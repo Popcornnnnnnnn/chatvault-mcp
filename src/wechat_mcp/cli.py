@@ -31,6 +31,7 @@ from typing import Any, Optional
 import click
 
 from wechat_mcp import __version__
+from wechat_mcp.companion.cli import companion
 from wechat_mcp.config import (
     Config,
     WeChatConfigError,
@@ -81,6 +82,9 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
         logging.getLogger().setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
     ctx.call_on_close(lambda: _notify_update_safe(ctx.invoked_subcommand))
+
+
+main.add_command(companion)
 
 
 def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | None:
@@ -904,9 +908,12 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 
 
 @main.command()
-@click.option("--transport", type=click.Choice(["stdio", "sse"]), default="stdio", help="MCP transport mechanism")
-@click.option("--host", default=None, help="Host to bind for SSE transport")
-@click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
+@click.option("--transport", type=click.Choice(["stdio", "sse", "streamable-http"]), default="stdio", help="MCP transport mechanism")
+@click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
+@click.option("--port", type=click.IntRange(1, 65535), default=None, help="SSE port (8301) or Streamable HTTP port (8302)")
+@click.option("--connection-profile", type=click.Path(file_okay=False, path_type=Path), help="Use an isolated read-only profile")
+@click.option("--companion", type=click.Path(dir_okay=False, path_type=Path), help="Absolute path to a trusted Swift Companion")
+@click.option("--http-token-file", type=click.Path(dir_okay=False, path_type=Path), help="Private token file for demo HTTP. Profiles use their own http-token")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--core-only", is_flag=True, default=False, envvar="WECHAT_MCP_CORE_ONLY", help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)")
@@ -923,17 +930,50 @@ def mcp(
     core_only: bool,
     demo: bool,
     demo_dir: str | None,
+    connection_profile: Path | None,
+    companion: Path | None,
+    http_token_file: Path | None,
 ) -> None:
-    """Run the FastMCP server exposing 48 tools (or 38 with --core-only)."""
+    """Run FastMCP with 48 tools, 38 core tools or a read-only connection profile."""
+    from wechat_mcp.companion.profile import ConnectionProblem, Profile
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
-    if demo:
+    address = "127.0.0.1" if host in (None, "localhost") else host
+    if transport != "stdio" and address not in ("127.0.0.1", "::1"):
+        raise click.UsageError("MCP HTTP transports require a loopback address.")
+    if companion is not None and connection_profile is None:
+        raise click.UsageError("--companion requires --connection-profile.")
+    if http_token_file is not None and (transport != "streamable-http" or not demo):
+        raise click.UsageError("--http-token-file is only used with --demo --transport streamable-http.")
+    if transport == "streamable-http" and connection_profile is None and not (demo and http_token_file):
+        raise click.UsageError("Streamable HTTP requires --connection-profile or --demo with --http-token-file.")
+
+    if connection_profile is not None:
+        from wechat_mcp.companion.manager import ConnectionManager
+        from wechat_mcp.mcp.connection import Snapshot, create_connection_server
+
+        if demo or demo_dir or db_dir or _resolve_config_path(ctx, config) or transport == "sse":
+            raise click.UsageError("Use a connection profile alone over stdio or authenticated Streamable HTTP.")
+        try:
+            bound = Profile(connection_profile)
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
+        manager = ConnectionManager(bound, companion)
+        snapshot = Snapshot(bound)
+        ctx.call_on_close(manager.close)
+        ctx.call_on_close(snapshot.close)
+        server = create_connection_server(manager, snapshot)
+        http_token_file = bound.root / "http-token"
+    elif demo:
         from wechat_mcp.demo import create_demo_workspace
 
         try:
+            if http_token_file:
+                from wechat_mcp.mcp.http import read_token
+                read_token(http_token_file)
             ws = create_demo_workspace(demo_dir)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, ConnectionProblem) as exc:
             raise click.ClickException(str(exc)) from exc
         click.echo(
             f"Starting FastMCP DEMO server (synthetic data only) at {ws.root_dir}...",
@@ -965,10 +1005,19 @@ def mcp(
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")
+    elif transport == "streamable-http":
+        from wechat_mcp.mcp.http import restrict_demo_tools, run_http
+
+        try:
+            if demo:
+                restrict_demo_tools(server)
+            run_http(server, address, port or 8302, http_token_file)
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
     else:
-        h = host or "127.0.0.1"
-        p = port or 8301
-        server.run(transport="sse", host=h, port=p)
+        from wechat_mcp.mcp.http import run_sse
+
+        run_sse(server, address, port or 8301)
 
 
 @main.command()
@@ -1979,7 +2028,9 @@ def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int 
             daemon=True,
         )
         api_thread.start()
-        mcp_srv.run(transport="sse", host=bind_host, port=sse_p)
+        from wechat_mcp.mcp.http import run_sse
+
+        run_sse(mcp_srv, bind_host, sse_p)
 
 
 @main.command()
@@ -1997,6 +2048,8 @@ def upgrade(check: bool, as_json: bool) -> None:
 @click.option("--ledger", type=click.Path(), default=None, help="Outbound ledger SQLite path")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage or decrypted directory")
 @click.option("--transport-cmd", default=None, help="External send helper argv (shlex-parsed); receives request JSON on stdin")
+@click.option("--connection-profile", type=click.Path(file_okay=False, path_type=Path), default=None,
+              help="Add account, conversation and revocation checks to an existing reply adapter")
 @click.option("--once", is_flag=True, help="Single poll+ingest+flush and exit")
 @click.option("--interval", "-i", type=float, default=10.0, help="Polling interval in seconds")
 @click.option("--self-wxid", default=None, help="Explicit own wxid to skip self-messages (overrides config.wxid)")
@@ -2009,6 +2062,7 @@ def reply(
     ledger: str | None,
     db_dir: str | None,
     transport_cmd: str | None,
+    connection_profile: Path | None,
     once: bool,
     interval: float,
     self_wxid: str | None,
@@ -2031,17 +2085,45 @@ def reply(
     from wechat_mcp.send_policy import SendSafetyPolicy
 
     config_file = _resolve_config_path(ctx, config)
+    profile = None
+    if connection_profile is not None:
+        from wechat_mcp.companion.profile import ConnectionProblem, Profile
+        from wechat_mcp.reply.receipts import account_scope
+
+        if not config_file or db_dir or allow_empty_self:
+            raise click.UsageError("Profile-gated replies require an explicit --config and its own database and actor.")
+        try:
+            profile = Profile(connection_profile)
+            if profile.policy().source != "registered":
+                raise ConnectionProblem("registered_profile_required")
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
     cfg, _ = _load_cli_config_strict(config_file, db_dir=db_dir)
 
     target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
     if target_db_dir is None:
         raise click.ClickException("No database directory. Pass --db-dir or configure wechat-mcp.")
-    reader = HistoryReader(target_db_dir)
     resolved_self_wxid = (self_wxid or (cfg.wxid if cfg else "") or "").strip()
     if not resolved_self_wxid and not allow_empty_self:
         raise click.ClickException(
             "Cannot resolve self wxid (risk of auto-reply self-loop). Set wxid in config or pass --self-wxid."
         )
+
+    permitted = None
+    if profile is not None:
+        if not cfg or resolved_self_wxid != cfg.wxid or profile.account != account_scope(cfg.wxid):
+            raise click.ClickException("account_mismatch")
+
+        def permitted() -> list[str]:
+            try:
+                access = profile.policy()
+                access.check("read")
+                return list(access.conversations)
+            except ConnectionProblem:
+                return []
+
+    reader = HistoryReader(target_db_dir)
+    ctx.call_on_close(reader.shards.close)
 
     def _resolve_display_name(session: str) -> str:
         try:
@@ -2054,12 +2136,13 @@ def reply(
         click.secho("Warning: no reply rules configured; nothing will be queued.", fg="yellow", err=True)
 
     ledger_path = Path(ledger) if ledger else (
+        profile.root / "reply-queue.sqlite" if profile is not None else
         (cfg.runtime_dir / "reply-queue.sqlite") if cfg else Path("reply-queue.sqlite")
     )
     out_ledger = OutboundLedger(ledger_path)
     transport = CommandTransport(shlex.split(transport_cmd)) if transport_cmd else NoopTransport()
     sessions = sorted(ruleset.sessions) if (ruleset.rules and not ruleset.has_catch_all) else None
-    source = ReaderPollSource(reader, self_wxid=resolved_self_wxid, sessions=sessions)
+    source = ReaderPollSource(reader, self_wxid=resolved_self_wxid, sessions=sessions, permitted_sessions=permitted)
     try:
         policy = SendSafetyPolicy.from_env_and_config(cfg)
     except (ValueError, WeChatConfigError) as exc:
@@ -2073,6 +2156,7 @@ def reply(
         resolve_display_name=_resolve_display_name,
         allow_empty_self_wxid=allow_empty_self,
         policy=policy,
+        profile=profile,
     )
 
     click.echo(

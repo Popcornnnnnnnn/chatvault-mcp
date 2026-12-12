@@ -40,6 +40,9 @@ def request_digest(req: OutboundRequest, draft: bool) -> str:
         req.source_server_id,
         req.reply_to,
     ]
+    if "connection_stamp" in req.metadata:
+        # Leave existing unscoped request hashes unchanged.
+        fields.append(["connection_stamp", req.metadata["connection_stamp"]])
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
 

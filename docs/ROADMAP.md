@@ -1,6 +1,6 @@
 # Independent WeChat capabilities
 
-Start with durable, truthful receipts. Keep existing local history, media and search available when no desktop integration is installed. Phase 0 and Phase 1 are offline work only. No client session, outbound delivery, installation or distribution is part of their acceptance.
+Keep existing local history, media and search available without a desktop integration. Phases 0 through 2 use synthetic accounts and local fixtures. Their acceptance covers no real client session, outbound delivery, installation or distribution.
 
 - [Inventory](FEATURE_MATRIX.md) maps the public reference to independent outcomes.
 - [Feasibility](FEASIBILITY.md) separates local evidence from unanswered client questions.
@@ -8,6 +8,7 @@ Start with durable, truthful receipts. Keep existing local history, media and se
 - [Decisions](DECISIONS.md) records trade-offs and when to revisit them.
 - [Acceptance](ACCEPTANCE.md) gives the checks and failure criteria.
 - [Progress](PROGRESS.md) records completed work, limitations and the next decision.
+- [Connection guide](COMPANION.md) covers the optional native helper, private profiles, permissions and event recovery.
 
 | Phase | Deliverable | Exit criterion |
 | --- | --- | --- |
@@ -20,7 +21,7 @@ Start with durable, truthful receipts. Keep existing local history, media and se
 | P6 | Independent desktop views, rules and alerts | Inspect plans before enabling them. Verify accessibility, localized UI, per-account isolation, quiet periods and no loops |
 | P7 | Maintenance, packaging and compatibility | Repeat offline and separately authorized client probes per build. Require distinct installation and distribution sign-off |
 
-P2 should run a read-only capability discovery experiment first. If the selected build cannot reliably identify a session or message, keep that operation unavailable and continue improving local tools. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 depends on those checks and durable individual results. P7 regression work starts with P1.
+P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 depends on those checks and durable individual results. P7 regression work starts with P1.
 
 ## How to continue
 

@@ -34,6 +34,35 @@ Two independent static reviews covered selected outbound files. The first identi
 
 Upgrade behavior is deliberately conservative. Unbound queued rows stay visible for manual binding and reapproval. Existing bridge holds without a recorded endpoint cannot prove historical endpoint identity. Remote-only decisions rely on the bridge for deduplication. A legacy adapter success remains an assertion by that adapter, and recipient delivery remains unknown.
 
+## Phase 2 — read-only connections
+
+The [Companion](COMPANION.md) runs as an optional macOS process. Python remains the owner of profile policy, routing, snapshot reads and the operation ledger. The Swift process accepts a negotiated discovery request and reads a private registration. It has no client control, network listener or send instruction. The nine-tool profile exposes only permitted data. Standard stdio and legacy SSE keep the existing 48/38 tool profiles.
+
+### What passed on synthetic instances
+
+| Outcome | Observation | Remaining limit |
+| --- | --- | --- |
+| READ01 | Duplicate names produced stable candidates. A page of size one remained ambiguous. Revoking a conversation or excluding it by privacy policy removed it before ranking | The name lookup resolves local records only |
+| SYS02 | A real SDK client initialized, cancelled a pending event wait, reconnected, closed its session and recovered after token rotation. A 1 MiB overflow returned 413. A 33rd simultaneous session returned 503, then a released slot admitted a new session | Local authenticated endpoint only. Legacy SSE is also loopback-only |
+| SYS03 | A client launched directly from the printed stdio entry. Status distinguished missing helpers, unsupported versions, stale observations and policy loss | HTTP placeholder expansion depends on the client |
+| SYS04 | The native binary negotiated version 1, refused an unsupported version, rejected the wrong process nonce and exposed inactive instances as ineligible | Connected and logged-in states are publisher observations |
+| SYS05 | Two simultaneous services used the same conversation ID with different synthetic content. Swapped credentials, cursors and snapshots failed. Disabling one profile left the other usable | The owner must supply correctly labelled data and protect the private directory |
+| SYS06 | Two matches required explicit selection. A new generation invalidated the old handle. A stopped child could reconnect with a fresh handle. Local reads remained available during the outage | No desktop login detection or build compatibility was established |
+| SYS09 | Replaying an event cursor returned the next item or a gap. Closing one session preserved another subscriber. Temporary loss prompted a re-read after recovery. Revocation ended the subscription | Hints can coalesce. The publisher must maintain the retained event tail |
+| SYS11 | The queue checked access on ingestion, claim and dispatch. A page of 101 obsolete items could not block a new authorized item. An approval lost after claim did not reach the fixture adapter | The checks restrict an existing adapter. They grant no native capability and cannot undo an external effect |
+
+The [acceptance runbook](ACCEPTANCE.md#p2--connection-profiles) connects the matrix to the tests. The [contract check](../tests/companion/test_contract.py) compares the actual P2 inventory with the acceptance table and the scoped tool registry with the published reference.
+
+### Acceptance record — 2026-12-13
+
+- **Scope.** All eight P2 rows have offline evidence, including READ01. The original 103-item baseline remains intact. The scoped registry has nine tools and one resource template. The default profiles still have 48 and 38 tools.
+- **Runtime.** On macOS, the full Python 3.13 suite passed 929 tests. All 85 P2 tests passed separately under Python 3.10, 3.11, 3.12, 3.13 and 3.14 with warnings treated as errors. The full suite was run on 3.13 only.
+- **Integration.** All eight existing isolated drivers passed. Authentication, cancellation, concurrent sessions and revocation also ran through real stdio, SSE and Streamable HTTP processes against synthetic data. The two-server test checked distinct content for the same conversation ID.
+- **Packaging.** Built a source distribution and a wheel locally. Installed the locked runtime dependencies and wheel offline in a clean environment. All 35 packages passed the dependency check. The optimized Swift build from the source archive compiled with warnings treated as errors. The packaged CLI's printed stdio entry completed discovery, lookup, a local read and a revocation check. No installed service, source checkout import or real account was required.
+- **Failure recovery.** Checks reproduced and corrected a stale queue page blocking fresh work, a dropped subscription after a transient interruption, an incorrect SDK invocation for legacy SSE, an HTTP stream teardown error, and a one-candidate page concealing ambiguity. SQLite fixture connections are explicitly closed. The development lock selects a compatible TestClient dependency for Python 3.10.
+
+The experiment verified registration semantics and local control paths. No desktop process was inspected or modified. No real client build, native message selection, media download, recipient delivery or production deployment was tested.
+
 ## Next decision
 
-P2 starts with capability discovery for an authorized test profile, plus a read-only connection prototype. Require exact account, instance, login generation and conversation evidence before enabling any write. Keep existing local reads usable without a companion. A new project phase, client testing, publication and installation each need their own scope. No native integration, client change, account action or release is included in P0/P1.
+Keep P3 gated on independent evidence for the actual actor, login generation, conversation and exact source message. Start with identity validation and readback on explicitly permitted test data. Neither a synthetic registration nor a successful local read qualifies a real client for native actions. No real account operation, client modification, deployment or release is included in P2.

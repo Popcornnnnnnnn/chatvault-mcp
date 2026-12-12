@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
 
 from wechat_mcp.reply.models import IncomingMessage
 
@@ -63,6 +63,8 @@ class ReaderPollSource:
         per_session_limit: int = 50,
         all_sessions_limit: int = 30,
         lookback_seconds: int = 300,
+        *,
+        permitted_sessions: Callable[[], list[str]] | None = None,
     ):
         self.reader = reader
         self.self_wxid = self_wxid
@@ -71,8 +73,12 @@ class ReaderPollSource:
         self.all_sessions_limit = max(1, int(all_sessions_limit))
         self.lookback_seconds = max(0, int(lookback_seconds))
         self._last_ts: Dict[str, int] = {}
+        self.permitted_sessions = permitted_sessions
 
     def _resolve_sessions(self) -> List[str]:
+        if self.permitted_sessions is not None:
+            allowed = self.permitted_sessions()
+            return [s for s in allowed if self.sessions is None or s in self.sessions]
         if self.sessions is not None:
             return self.sessions
         try:

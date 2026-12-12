@@ -238,13 +238,16 @@ def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
 
 def test_cli_mcp_sse_dispatch(cli_runner: CliRunner):
     """wechat-mcp mcp --transport sse binds custom host and port."""
-    with patch("wechat_mcp.mcp.create_mcp_server") as mock_create_mcp:
+    with patch("wechat_mcp.mcp.create_mcp_server") as mock_create_mcp, patch("uvicorn.run") as run:
         mock_server = MagicMock()
         mock_create_mcp.return_value = mock_server
 
-        result = cli_runner.invoke(main, ["mcp", "--transport", "sse", "--host", "0.0.0.0", "--port", "8355"])
+        result = cli_runner.invoke(main, ["mcp", "--transport", "sse", "--host", "127.0.0.1", "--port", "8355"])
         assert result.exit_code == 0
-        mock_server.run.assert_called_once_with(transport="sse", host="0.0.0.0", port=8355)
+        assert (mock_server.settings.host, mock_server.settings.port) == ("127.0.0.1", 8355)
+        mock_server.sse_app.assert_called_once_with()
+        assert run.call_args.args[0] is mock_server.sse_app.return_value
+        assert run.call_args.kwargs["port"] == 8355 and not run.call_args.kwargs["access_log"]
 
 
 def test_cli_api_dispatch(cli_runner: CliRunner):
@@ -373,7 +376,7 @@ def test_cli_serve_modes(cli_runner: CliRunner):
         with patch("wechat_mcp.mcp.create_mcp_server") as mock_create_mcp:
             mock_srv = MagicMock()
             mock_create_mcp.return_value = mock_srv
-            with patch("threading.Thread") as mock_thread_cls:
+            with patch("threading.Thread") as mock_thread_cls, patch("uvicorn.run") as run:
                 mock_thread = MagicMock()
                 mock_thread_cls.return_value = mock_thread
 
@@ -383,7 +386,7 @@ def test_cli_serve_modes(cli_runner: CliRunner):
                 assert "REST API:    http://127.0.0.1:8300" in result.output
                 assert "FastMCP SSE: http://127.0.0.1:8301/sse" in result.output
                 assert mock_thread.start.called
-                assert mock_srv.run.called
+                assert mock_srv.sse_app.called and run.call_args.kwargs["port"] == 8301
 
 
 @pytest.mark.parametrize("command", ["api", "serve"])

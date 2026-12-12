@@ -41,10 +41,10 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Set of extensions considered text files for code/content scanning
-SCANNABLE_EXTENSIONS = {".py", ".json", ".toml", ".md", ".txt", ".sh", ".yml", ".yaml"}
+SCANNABLE_EXTENSIONS = {".py", ".swift", ".json", ".toml", ".md", ".txt", ".sh", ".yml", ".yaml"}
 
 # Directories excluded from repository scans
-EXCLUDED_DIRS = {".git", ".venv", ".pytest_cache", "__pycache__", "build", "dist", "decrypted"}
+EXCLUDED_DIRS = {".git", ".venv", ".pytest_cache", "__pycache__", "build", ".build", "dist", "decrypted"}
 
 
 def get_all_scannable_files() -> List[Path]:

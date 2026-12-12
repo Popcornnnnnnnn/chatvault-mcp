@@ -1,6 +1,6 @@
 # Feasibility and evidence
 
-**Decision.** Keep Python as the offline authority for history and operation records. Evaluate a separate Swift companion for capabilities requiring an interactive client. The main uncertainty is whether a supported integration can identify the exact account, conversation, source message and effect. A longer implementation schedule cannot guarantee that visibility.
+**Decision.** Keep Python as the offline authority for history and operation records. The P2 Swift Companion reads independently published, account-scoped metadata. The main uncertainty is whether a supported client integration can identify the exact account, conversation, source message and effect. A longer implementation schedule cannot guarantee that visibility.
 
 ## Reference and scope
 
@@ -25,7 +25,7 @@ The three experiments constrain independent design. Local consistency is testabl
 | Local reader, import and export | Existing fixtures exercise SQL snapshots, archives, media and read scopes. This path works with the companion absent. | A missing or stale snapshot says nothing about remote existence. Report source and freshness. |
 | Configured HTTP or command adapter | Existing transports allow synthetic contract tests without accounts. A legacy success is a claim by an adapter. | The adapter may never supply an outbound server ID. Keep uncertain submissions pending investigation and never infer recipient delivery. |
 | Supported desktop actions in an optional companion | Apple's [Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement) is a candidate for user-authorized discovery. Only elements actually exposed by the selected app and build can qualify. | A shared display name, a screenshot, keyboard focus or a staged draft cannot establish identity or submission. Disable on uncertainty. Never require weaker system protections. |
-| Authenticated MCP client connectivity | Follow the [MCP transports specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) for future Streamable HTTP, including origin validation and loopback binding. | Current stdio, SSE and REST are distinct interfaces. Preserve them and avoid adding another listener in P1. |
+| Authenticated MCP client connectivity | The P2 adapter uses the [MCP transports specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) for Streamable HTTP with origin validation, loopback binding and session ownership. | Stdio, legacy SSE and REST remain distinct. The HTTP profile is explicit. No service starts on import. |
 | Client patching or reliance on an opaque binary | No reproducible compatibility or support contract established. | Excluded. Use independent views and supported actions, or report unavailable. |
 
 ## Compatibility evidence

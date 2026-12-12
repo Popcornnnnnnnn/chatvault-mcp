@@ -461,7 +461,7 @@ def test_circuit_breaker_trips_and_mcp_queue_control_resets(
 ):
     db_storage = tmp_path / "db_storage"
     (db_storage / "message").mkdir(parents=True)
-    with sqlite3.connect(db_storage / "message" / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(db_storage / "message" / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.commit()
@@ -849,7 +849,7 @@ def test_legacy_sqlite_migration_and_cli_approve_no_send(tmp_path: Path, monkeyp
     monkeypatch.delenv("SUDO_USER", raising=False)
     monkeypatch.delenv("WECHAT_CONFIG_FILE", raising=False)
     legacy_path = tmp_path / "legacy.sqlite"
-    with sqlite3.connect(legacy_path) as conn:
+    with contextlib.closing(sqlite3.connect(legacy_path)) as conn, conn:
         conn.execute(
             """
             CREATE TABLE outbound_ledger (

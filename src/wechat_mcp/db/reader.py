@@ -616,7 +616,9 @@ class HistoryReader:
     # Alias for legacy core protocol
     sessions = list_chats
 
-    def resolve_session(self, query: str, limit: int = 10) -> Dict[str, Any]:
+    def resolve_session(
+        self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
+    ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
         limit = max(1, min(int(limit), 100))
         needle = (query or "").strip()
@@ -646,6 +648,8 @@ class HistoryReader:
                 unread_count: int = 0,
                 summary: str = "",
             ) -> None:
+                if allowed_sessions is not None and uname not in allowed_sessions:
+                    return
                 if not uname or uname in candidates_map:
                     if uname in candidates_map and last_ts > candidates_map[uname]["last_timestamp"]:
                         candidates_map[uname]["last_timestamp"] = last_ts
@@ -667,7 +671,10 @@ class HistoryReader:
                 remark_l = remark.lower()
                 nick_l = nick.lower()
                 disp_l = disp.lower()
-                if uname_l == needle_l or (alias_l and alias_l == needle_l):
+                if uname == needle:
+                    rank = -1
+                    match_type = "exact_id"
+                elif uname_l == needle_l or (alias_l and alias_l == needle_l):
                     rank = 0
                     match_type = "exact_id"
                 elif remark_l == needle_l or nick_l == needle_l or disp_l == needle_l:
@@ -731,10 +738,10 @@ class HistoryReader:
                 c["display_name"].lower(),
                 c["username"],
             ),
-        )[:limit]
+        )
 
         cleaned: List[Dict[str, Any]] = []
-        for item in ranked:
+        for item in ranked[:limit]:
             copy_item = {k: v for k, v in item.items() if k != "_rank"}
             cleaned.append(copy_item)
 
@@ -749,7 +756,8 @@ class HistoryReader:
                 "candidates": [],
             }
 
-        if len(ranked) == 1 or ranked[0]["username"].lower() == needle_l:
+        # A one-row page does not establish that the best match is unique.
+        if len(ranked) == 1 or ranked[0]["username"] == needle:
             ambiguous = False
         elif ranked[0]["_rank"] == ranked[1]["_rank"]:
             ambiguous = True

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+from itertools import islice
 import json
 import logging
 import secrets
@@ -14,7 +15,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING
 
 from wechat_mcp.private_files import prepare_private_database
 from wechat_mcp.privacy import redact_sensitive
@@ -36,6 +37,9 @@ from wechat_mcp.send_policy import (
 )
 
 logger = logging.getLogger("wechat_mcp.reply.ledger")
+
+if TYPE_CHECKING:
+    from wechat_mcp.companion.profile import Profile
 
 _DELIVERABLE = (DeliveryState.PENDING.value, DeliveryState.UNWIRED.value)
 _INIT_LOCK = threading.Lock()
@@ -483,15 +487,31 @@ class OutboundLedger:
             return [{**dict(row), "receipt": parse_receipt(row["receipt"])} for row in rows]
 
     def deliverable(self, limit: int = 100, *, account_id: str | None = None) -> List[Dict[str, Any]]:
+        size = max(1, int(limit))
+        return list(islice(self.iter_deliverable(size, account_id=account_id), size))
+
+    def iter_deliverable(self, page_size: int = 100, *, account_id: str | None = None) -> Iterator[Dict[str, Any]]:
+        """Walk the initial queue in stable order without holding a reader during authorization."""
         self.recover_expired()
         scope = account_scope(account_id) if account_id is not None else None
+        size = max(1, min(500, int(page_size)))
         with self._open_conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM outbound_ledger WHERE state IN (?, ?) "
-                "AND (? IS NULL OR COALESCE(account_scope, '') = ?) ORDER BY created_at ASC LIMIT ?",
-                (*_DELIVERABLE, scope, scope, max(1, int(limit))),
-            )
-            return [dict(r) for r in rows]
+            last = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM outbound_ledger").fetchone()[0]
+        after = (float("-inf"), 0)
+        while last:
+            with self._open_conn() as conn:
+                rows = conn.execute(
+                    "SELECT rowid AS queue_row, * FROM outbound_ledger WHERE state IN (?, ?) "
+                    "AND (? IS NULL OR COALESCE(account_scope, '') = ?) "
+                    "AND rowid <= ? AND (created_at, rowid) > (?, ?) ORDER BY created_at, rowid LIMIT ?",
+                    (*_DELIVERABLE, scope, scope, last, *after, size),
+                ).fetchall()
+            for item in rows:
+                row = dict(item)
+                after = row["created_at"], row.pop("queue_row")
+                yield row
+            if len(rows) < size:
+                break
 
     def claim_deliverable(
         self, limit: int = 100, lease_seconds: float = 300.0, *, account_id: str = ""
@@ -1376,6 +1396,7 @@ class OutboundLedger:
         account_id: str = "",
         approve: bool = True,
         endpoint_scope: str = "",
+        profile: Profile | None = None,
     ) -> dict[str, Any] | None:
         """Fence a linked approval before the bridge may act. Remote-only approvals have no local row."""
         clean_id = external_id(approval_id)
@@ -1388,17 +1409,24 @@ class OutboundLedger:
                 (clean_id,),
             ).fetchall()
             if not rows:
+                if profile is not None:
+                    raise ValueError("Profile decisions require a linked local hold")
                 return None
             if len(rows) != 1:
                 raise ValueError("Ambiguous bridge approval ID")
             row = rows[0]
-            saved_endpoint = _parse_metadata_dict(row["metadata"]).get("bridge_scope")
+            metadata = _parse_metadata_dict(row["metadata"])
+            saved_endpoint = metadata.get("bridge_scope")
             if saved_endpoint and saved_endpoint != endpoint_scope:
                 raise ValueError("Bridge approval belongs to another endpoint")
             if (row["account_scope"] or "") != account_scope(account_id):
                 raise ValueError("Bridge approval belongs to another account")
             if row["state"] != "awaiting_approval":
                 raise ValueError("Approval has already been attempted. Inspect its receipt before taking action.")
+            if approve and (profile is not None or "connection_stamp" in metadata):
+                if profile is None:
+                    raise ValueError("The original connection profile is required")
+                profile.check_approval(account_id, row["target"], metadata.get("connection_stamp"))
             if approve and conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]:
                 raise ValueError("Outbound send queue is paused")
             now = time.time()

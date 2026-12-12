@@ -990,7 +990,7 @@ def create_mcp_server(
                         extra_alias=str(c.get("alias") or ""),
                         is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
                     )
-                ][:eff_limit]
+                ]
                 if not visible_cands:
                     res = {
                         "query": query,
@@ -1004,8 +1004,7 @@ def create_mcp_server(
                 else:
                     first = visible_cands[0]
                     first_uname = str(first.get("username") or "").lower()
-                    first_alias = str(first.get("alias") or "").lower()
-                    if len(visible_cands) == 1 or first_uname == needle_l or (first_alias and first_alias == needle_l):
+                    if len(visible_cands) == 1 or first_uname == needle_l:
                         ambiguous = False
                     else:
                         ambiguous = first.get("match_type") == visible_cands[1].get("match_type")
@@ -1017,7 +1016,7 @@ def create_mcp_server(
                         "session": winner.get("username") if winner else None,
                         "display_name": winner.get("display_name") if winner else None,
                         "is_group": bool(winner.get("is_group")) if winner else False,
-                        "candidates": visible_cands,
+                        "candidates": visible_cands[:eff_limit],
                     }
             return {
                 "schema": "wechat.core.v1",

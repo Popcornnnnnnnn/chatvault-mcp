@@ -18,8 +18,21 @@ CLI  /  MCP stdio and SSE  /  local rules           REST reads
 
 - **Python core, current.** [Reader](../src/wechat_mcp/db/reader.py) supplies the selected snapshot. [Media](../src/wechat_mcp/db/media.py) exposes local resources. [Privacy](../src/wechat_mcp/privacy_scope.py) constrains reads. No desktop adapter is required to query existing local data.
 - **Operations, current.** [Send policy](../src/wechat_mcp/send_policy.py) checks the action. The [ledger](../src/wechat_mcp/reply/ledger.py) owns claims, quotas and evidence. [Dispatch](../src/wechat_mcp/reply/dispatch.py) is shared by single sends and automatic replies. [Transport](../src/wechat_mcp/reply/transport.py) interprets the adapter envelope through [receipt rules](../src/wechat_mcp/reply/receipts.py). [Reconciliation](../src/wechat_mcp/reply/reconcile.py) never dispatches.
-- **Swift companion, proposed P2.** A separate user-controlled app would expose only capabilities verified for a supported build. Keep its lifecycle independent of the client and read service. No installed plugin, daemon or client change is a P1 prerequisite.
-- **Streamable HTTP, proposed P2.** Put a versioned MCP transport ahead of the same application methods. Retain stdio and SSE clients. Keep the REST read surface separate. Validate origin, authentication and session ownership before accepting requests.
+- **Swift Companion, P2.** An optional [native process](../companion/Sources/WeChatCompanion/main.swift) reads explicitly published observations for one account. The [connection manager](../src/wechat_mcp/companion/manager.py) validates the current policy and selects an exact instance. There is no connection to a live WeChat client.
+- **Streamable HTTP, P2.** The [HTTP adapter](../src/wechat_mcp/mcp/http.py) wraps FastMCP with a strict loopback address, exact Host and Origin checks, a private token and per-principal session ownership. It serves a scoped profile or a limited synthetic demo. The standard stdio and legacy SSE registries remain separate.
+
+## Connection lifecycle
+
+The owner chooses a [private profile](COMPANION.md). The server pins the directory identity, account digest, source kind and expected publisher build. Only the local owner CLI can change grants or replace the HTTP token. The scoped server starts with an allowlist of nine tools. It reuses account-bound reader methods without exposing the standard registry's global queries, prompts, aliases or write tools.
+
+1. **Connect.** Python starts the explicitly selected owner-controlled executable with inherited pipes and an open profile directory descriptor. The helper opens only `instances.json` relative to that descriptor. It has no socket or user account discovery. The request limit is 4 KiB and the response limit is 512 KiB.
+2. **Negotiate.** `hello` carries supported protocol versions, an account digest and a single-use request ID. The reply identifies protocol 1, macOS, discovery and event capabilities, a response bound and a process nonce. The parent validates these before requesting inventory. Every subsequent request checks its own ID and the same nonce. Failure closes the child. The next eligible read can renegotiate after a short delay.
+3. **Discover.** Each profile has one manager. The child filters observations to the negotiated account. Python independently checks schema, account, expected build, freshness, login generation, enabled state and grants. A cached inventory may be shared for one second while the child runs and the file identity, size, timestamps, permissions and owner stay unchanged. Policy and freshness are checked on every observation.
+4. **Resolve.** Require an exact conversation, the requested permission and one eligible instance. A local pin or an explicit selection may remove ambiguity. An HMAC handle includes the process lifetime, grant revision, account, instance, login generation, conversation and capability. New process, new login or changed authorization invalidates the handle.
+5. **Observe.** Notifications carry only a URI. The durable cursor scopes a sequence to the account, policy revision, instance, generation and conversation. It survives a process restart within that scope. Separate sessions own separate subscription tasks. Temporary pipe loss suppresses hints until safe recovery. An authorization change or new login ends the old subscription. Cursor gaps require explicit recovery.
+6. **Degrade.** Snapshot reads require their own matching account binding, granted conversation and current policy before and after the read. They remain available during a helper outage. A profile failure, disabled account or missing permission cannot enable a broader registry. Shutdown closes only this process's reader and child.
+
+Local publisher observations are trusted input for discovery. A real login, client readiness and an externally observable effect remain separate evidence requirements. Version matching is a necessary check for a registration. It cannot validate desktop support.
 
 ## Current operation model
 
@@ -69,13 +82,13 @@ Only queued work is eligible for automatic flush. Count potentially effective se
 
 The local ledger already contains plaintext targets and message bodies. Protect its directory and database. Keep payloads out of attempt history and MCP receipt projections. Match only the active configured actor and permitted session. A successful local observation requires an exact positive outbound server ID, matching sender, target, text, message type and a plausible timestamp. Text-only matches can be useful to an operator, including multiple matches, without proving identity. The current text check cannot independently verify quoted content. No operation exposes recipient read status.
 
-## Proposed companion contract
+## Contract evolution beyond read-only discovery
 
 | Exchange | Request and expected outcome |
 | --- | --- |
-| Negotiate | Version, supported operations, platform, build and limits. Disable unknown or mismatched versions |
-| Discover | List opt-in instances with opaque handles, actor identity, login generation, readiness and last observation time. Never transfer account credentials |
-| Resolve | Bind one actor, instance, generation, conversation and optional message reference. Return none or ambiguous explicitly |
+| Negotiate | Extend the existing version and capability negotiation for independently verified client builds |
+| Discover | Require live evidence for each opt-in instance, actor, login generation and observation. Never transfer account credentials |
+| Resolve | Extend the exact conversation binding with a verified source message reference. Report missing or ambiguous matches |
 | Authorize | Bind the approved action, preview digest, time limit, destination and attachment identity. Re-evaluate on account change or revocation |
 | Execute | Carry operation ID, attempt ID and the resolved reference. Reject changed identity or content before side effects |
 | Observe | Return structured evidence, job progress and cancellation status. A cancellation after dispatch still requires reconciliation |

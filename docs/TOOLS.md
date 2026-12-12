@@ -1,6 +1,26 @@
 # FastMCP & REST API Reference
 
-Full catalog of the 48 FastMCP tools, resource push protocol, and HTTP REST endpoints exposed by `wechat-mcp`.
+The default FastMCP server exposes 48 tools, or 38 with `--core-only`. The optional [connection profile](#connection-profile) has its own smaller catalog. The REST API is independent of both.
+
+## Connection profile
+
+Select one private profile with `mcp --connection-profile DIR`. The [operator guide](COMPANION.md) covers stdio, Streamable HTTP, registration and revocation. These nine tools are the entire scoped registry. Resolve a name first, then supply the exact conversation ID to the other tools. Local results include `source=local_snapshot` and `live=false`. A policy denial returns a redacted error envelope with a stable `code`.
+
+| Tool | Parameters | Result |
+| --- | --- | --- |
+| `wechat_core_health` | None | Connection and snapshot states, negotiated protocol, grants, source and filtered instance diagnostics |
+| `wechat_core_instances` | None | Current registrations visible to the profile, including logged-out, disconnected and incompatible entries |
+| `wechat_core_resolve_session` | `query`, optional `limit` (1–100) | Rank permitted snapshot contacts and conversations. A tied name yields stable candidates and no chosen session, even at limit 1 |
+| `wechat_core_resolve_instance` | `session`, optional `capability` (read, media or events), `instance` and `generation` | Exact route and temporary handle. Multiple eligible matches produce `ambiguous_instance` |
+| `wechat_core_messages` | `session`, optional `limit`, `cursor`, `latest`, `compact` | Page from the permitted local conversation |
+| `wechat_core_context` | `session`, `server_id`, optional `before`, `after` | Local text around the exact message |
+| `wechat_core_search` | `session`, `query`, optional `limit`, `cursor` | Local matches confined to the specified conversation |
+| `wechat_core_media_status` | `group`, `source_server_id` | Availability and provenance under the media grant. No export or download |
+| `wechat_core_events` | `group`, optional `cursor`, `limit`, `wait_seconds` (0–30), event `handle` | Up to 100 change hints, next cursor or an explicit gap |
+
+Subscribe to `wechat-core://events/{group}` using a percent-encoded identifier. A resource notification signals that the head changed. Re-read `wechat_core_events` with the last processed cursor. Persist `next_cursor` after processing. Cancel idle requests with MCP cancellation or end a subscription with `resources/unsubscribe`. Resubscribe after reconnecting or changing permissions.
+
+The profile's opaque event cursors are separate from legacy numeric journal cursors and from message page cursors. A gap returns no events, a null `next_cursor`, a reason and `resume_cursor` for explicit recovery at the earliest retained position. Silent rewind and automatic account switching are disabled.
 
 ## Core FastMCP Tools (38 Tools)
 

@@ -91,6 +91,20 @@ For a plain text confirmation we require a configured account binding, a positiv
 
 CLI `send` and `send-queue approve` return JSON and exit 2 for an unknown outcome. `submitted` exits 0 and is still unconfirmed. Inspect the JSON even on a zero exit. Linked bridge decisions consume a separate durable claim. A partial decision exits 1 and requires inspection. A remote-only approval has no local claim if the ledger or matching hold does not exist.
 
+## Profile-gated replies
+
+The optional `reply --connection-profile DIR --config FILE` adds restrictions to the existing rule runner. It requires a registered profile matching the explicit configuration's account. A synthetic profile cannot be used with this CLI path. Do not override the source with `--db-dir`. Use a dedicated ledger per profile. The default for this mode is `DIR/reply-queue.sqlite`.
+
+Polling is confined to permitted conversations. Enqueueing requires both read and write access. Each queued intent records a digest of the account, target and profile revision. The worker rechecks access before claiming and immediately before calling the selected adapter. Existing approval, pause, rate and target restrictions still apply. Changing or omitting the profile cannot reactivate an old intent.
+
+- A read-only rule match increments `skipped_scope` without creating work.
+- A confirmed revocation before claim increments `scope_revoked` and records `rejected` with no new attempt. Loss of authorization between claim and dispatch also stops before any adapter call.
+- If the profile is missing, unreadable or belongs to another worker, `scope_held` records the skip. The correct owner may still inspect the row. Held work does not consume the current worker's batch limit.
+
+The Python bridge-decision helper requires the original profile for approval of a profile-bound hold. It rechecks the grant after recording the decision claim. An unrelated or missing profile cannot approve it. Declining a hold remains possible after revocation.
+
+The read-only Companion provides no send transport. These checks add no permissions to the ordinary CLI, SDK, external bridge or native client. A policy change cannot recall work that already crossed the dispatch boundary.
+
 ## Migrating an existing ledger
 
 Opening an older file upgrades it in place. Stop other application versions first and preserve a consistent backup. Keep a separate ledger for each account. Never let an older writer reclaim a state it does not understand.

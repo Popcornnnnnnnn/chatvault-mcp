@@ -192,7 +192,20 @@ command = "wechat-mcp"
 args = ["mcp", "--transport", "stdio"]
 ```
 
-### SSE Remote Companion
+### Read-only connections and Streamable HTTP
+
+Use [the Companion guide](COMPANION.md) to create a private profile and generate a stdio entry. A connection profile has a dedicated, read-only registry and never falls back to default account discovery. Keep one profile and one token per account. The profile is selected only by an explicit CLI option.
+
+```sh
+wechat-mcp mcp --connection-profile DIR --companion /absolute/path/to/wechat-companion
+wechat-mcp mcp --connection-profile DIR --transport streamable-http --port 8302
+```
+
+The Swift helper is optional. Without it, authorized local snapshot queries still work. Streamable HTTP uses `/mcp`, the selected profile's private `http-token` file and the exact loopback authority. A standalone demo requires both `--demo` and a distinct `--http-token-file`. A regular `--config`, `--db-dir` or `--demo` cannot be combined with a connection profile. The CLI never reads REST credentials for this transport.
+
+### Legacy SSE
+
+SSE still uses the standard tool catalog. Bind only to loopback. Use stdio or authenticated Streamable HTTP for a connection profile.
 ```json
 {
   "mcpServers": {

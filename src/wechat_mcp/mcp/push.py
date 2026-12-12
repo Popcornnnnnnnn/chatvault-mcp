@@ -14,15 +14,17 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Event subscription and resource push (wechat-core://events/{group}) over MCP resource protocol."""
+
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
 import json
 import logging
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, unquote
 
+import anyio
 from pydantic import AnyUrl
 
 logger = logging.getLogger("wechat_mcp.mcp.push")
@@ -39,6 +41,8 @@ class EventPush:
         groups: Optional[List[str]] = None,
         interval: float = 1.0,
         send_timeout: float = 2.0,
+        *,
+        scoped: bool = False,
     ):
         if not 0.01 <= interval <= 60 or not 0.01 <= send_timeout <= 60:
             raise ValueError("Bounded subscription timing required")
@@ -46,16 +50,15 @@ class EventPush:
         self.journal = journal
         self.interval = interval
         self.send_timeout = send_timeout
+        self.scoped = scoped
 
         initial_groups = list(groups or [])
         if journal and hasattr(journal, "groups"):
             initial_groups.extend(journal.groups)
-        if not initial_groups:
+        if not initial_groups and not scoped:
             initial_groups = ["robot_test@chatroom"]
 
-        self.resources: Dict[str, str] = {
-            f"wechat-core://events/{quote(g, safe='')}": g for g in initial_groups
-        }
+        self.resources: Dict[str, str] = {f"wechat-core://events/{quote(g, safe='')}": g for g in initial_groups}
         self._sessions: Dict[int, Dict[str, Any]] = {}
         self._closed = False
 
@@ -66,10 +69,10 @@ class EventPush:
             return self.resources[value]
 
         prefix = "wechat-core://events/"
-        if value.startswith(prefix):
+        if value.startswith(prefix) and len(value) <= 768:
             grp = unquote(value[len(prefix) :])
-            self.resources[value] = grp
-            return grp
+            if grp and not any(c in grp for c in "/?#"):
+                return grp
 
         raise ValueError("Resource outside configured event scope")
 
@@ -94,6 +97,8 @@ class EventPush:
                 "recovery": "query_persisted_cursor_without_automatic_reset",
             }
 
+        head = dict(head)
+        head.pop("subscription_scope", None)
         return {
             **head,
             "schema": SCHEMA,
@@ -104,14 +109,21 @@ class EventPush:
             "resume": "wechat_core_events_from_persisted_processing_cursor",
         }
 
-    async def _token(self, group: str) -> Tuple[str, str]:
+    async def _token(self, group: str) -> Tuple[str, str, str]:
         try:
             if self.journal and hasattr(self.journal, "head"):
                 head = await asyncio.to_thread(self.journal.head, group)
-                return ("available", head.get("change_token", "default"))
-            return ("available", "static_token")
+                return ("available", head.get("change_token", "default"), head.get("subscription_scope", ""))
+            return ("available", "static_token", "")
         except Exception as error:
-            return ("unavailable", type(error).__name__)
+            if isinstance(error, (OSError, TimeoutError)) or getattr(error, "code", None) in (
+                "disconnected",
+                "timeout",
+                "input_unavailable",
+                "profile_unavailable",
+            ):
+                return ("interrupted", type(error).__name__, "")
+            return ("unavailable", type(error).__name__, "")
 
     async def subscribe(self, session: Any, uri: Union[str, AnyUrl]) -> None:
         """Subscribe session to URI notifications."""
@@ -126,12 +138,16 @@ class EventPush:
             return
 
         token = await self._token(group)
+        if self.scoped and not token[2]:
+            raise ValueError("Resource outside configured event scope")
         if self._closed:
             raise ValueError("Subscription manager is closed")
 
         state = self._sessions.get(key)
         if state is not None and value in state["subscriptions"]:
             return
+        if self.subscription_count >= 256 or (state and len(state["subscriptions"]) >= 32):
+            raise ValueError("Subscription limit reached")
 
         if state is None:
             state = {"session": session, "subscriptions": {}, "task": None}
@@ -151,11 +167,15 @@ class EventPush:
 
         state["subscriptions"].pop(str(uri), None)
         if not state["subscriptions"]:
-            self._sessions.pop(key, None)
-            if state["task"]:
-                state["task"].cancel()
-                with suppress(asyncio.CancelledError):
-                    await state["task"]
+            await self.close_session(session)
+
+    async def close_session(self, session: Any) -> None:
+        """The SDK runs a separate lifespan for each HTTP session."""
+        state = self._sessions.pop(id(session), None)
+        if state and state["task"]:
+            state["task"].cancel()
+            with suppress(asyncio.CancelledError):
+                await state["task"]
 
     async def _run(self, key: int, state: Dict[str, Any]) -> None:
         try:
@@ -165,7 +185,16 @@ class EventPush:
                     token = await self._token(subscription["group"])
                     if state["subscriptions"].get(uri) is not subscription:
                         continue
-                    if token == subscription["token"]:
+                    if self.scoped and token[0] == "interrupted":
+                        # No notification during an outage. Signal a re-read on safe recovery
+                        # even if the provider still reports the previous head.
+                        subscription["interrupted"] = True
+                        continue
+                    if self.scoped and (not token[2] or token[2] != subscription["token"][2]):
+                        # On revocation or a new login, even an update hint is out of scope.
+                        state["subscriptions"].pop(uri, None)
+                        continue
+                    if token == subscription["token"] and not subscription.get("interrupted"):
                         continue
 
                     try:
@@ -180,6 +209,7 @@ class EventPush:
                     except Exception:
                         return
                     subscription["token"] = token
+                    subscription.pop("interrupted", None)
         finally:
             if self._sessions.get(key) is state:
                 self._sessions.pop(key, None)
@@ -187,9 +217,7 @@ class EventPush:
     async def aclose(self) -> None:
         """Shut down all active push subscriptions."""
         self._closed = True
-        tasks = [
-            state["task"] for state in self._sessions.values() if state["task"]
-        ]
+        tasks = [state["task"] for state in self._sessions.values() if state["task"]]
         self._sessions.clear()
         for task in tasks:
             task.cancel()
@@ -206,10 +234,20 @@ def install_event_push(
     journal: Optional[Any] = None,
     interval: float = 1.0,
     send_timeout: float = 2.0,
+    *,
+    scoped: bool = False,
 ) -> EventPush:
     """Attach standard resources/subscribe to the FastMCP server."""
     low = getattr(server, "_mcp_server", None)
-    push = EventPush(journal=journal, interval=interval, send_timeout=send_timeout)
+    push = EventPush(journal=journal, interval=interval, send_timeout=send_timeout, scoped=scoped)
+    owners: dict[int, list[Any]] = {}
+
+    if scoped:
+
+        @server.resource("wechat-core://events/{group}", mime_type="application/json")
+        async def event_head(group: str) -> str:
+            """Read the current per-conversation cursor without advancing it."""
+            return json.dumps(await push.read(f"wechat-core://events/{group}"), ensure_ascii=False)
 
     for uri in list(push.resources.keys()):
         grp = push.group(uri)
@@ -217,6 +255,7 @@ def install_event_push(
         def _make_reader(res_uri: str):
             async def read_resource() -> str:
                 return json.dumps(await push.read(res_uri), ensure_ascii=False)
+
             return read_resource
 
         try:
@@ -230,17 +269,24 @@ def install_event_push(
             logger.debug("Resource registration note: %s", e)
 
     if low and hasattr(low, "subscribe_resource"):
+
         @low.subscribe_resource()
         async def subscribe(uri: AnyUrl) -> None:
-            session = getattr(low.request_context, "session", None)
-            if session:
-                await push.subscribe(session, uri)
+            context = low.request_context
+            session = getattr(context, "session", None)
+            owned = owners.get(id(getattr(context, "lifespan_context", None)))
+            if session is None or owned is None or (owned and owned[0] is not session):
+                raise ValueError("No active event session")
+            if not owned:
+                owned.append(session)
+            await push.subscribe(session, uri)
 
         @low.unsubscribe_resource()
         async def unsubscribe(uri: AnyUrl) -> None:
             session = getattr(low.request_context, "session", None)
-            if session:
-                await push.unsubscribe(session, uri)
+            if session is None:
+                raise ValueError("No active event session")
+            await push.unsubscribe(session, uri)
 
         if hasattr(low, "get_capabilities"):
             orig_caps = low.get_capabilities
@@ -258,11 +304,20 @@ def install_event_push(
 
             @asynccontextmanager
             async def lifespan(app: Any):
-                try:
-                    async with orig_lifespan(app) as ctx:
+                async with orig_lifespan(app) as ctx:
+                    # The SDK passes this exact object to every request in the session,
+                    # independent of which task handles a request.
+                    if id(ctx) in owners:
+                        raise RuntimeError("MCP sessions require separate lifespan contexts")
+                    owned: List[Any] = []
+                    owners[id(ctx)] = owned
+                    try:
                         yield ctx
-                finally:
-                    await push.aclose()
+                    finally:
+                        owners.pop(id(ctx), None)
+                        with anyio.CancelScope(shield=True):
+                            for session in owned:
+                                await push.close_session(session)
 
             low.lifespan = lifespan
 

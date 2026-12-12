@@ -9,13 +9,32 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Literal, TYPE_CHECKING
 
 from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
 from wechat_mcp.reply.receipts import bridge_scope, make_receipt
 from wechat_mcp.reply.transport import CommandTransport, HttpSendTransport, SendTransport
+
+if TYPE_CHECKING:
+    from wechat_mcp.companion.profile import Profile
+
+
+def profile_access(request: OutboundRequest, profile: Profile | None) -> Literal["allowed", "revoked", "held"]:
+    """A queued profile grant cannot be dropped, switched or silently renewed."""
+    if profile is None:
+        return "held" if "connection_stamp" in request.metadata else "allowed"
+    from wechat_mcp.companion.profile import ConnectionProblem
+
+    stamp = request.metadata.get("connection_stamp")
+    if not isinstance(stamp, str) or not stamp.startswith(profile.scope_id + "."):
+        return "held"
+    try:
+        return "allowed" if stamp == profile.queue_stamp(request.account_id, request.target) else "revoked"
+    except ConnectionProblem as exc:
+        # Missing files or another owner's work are not evidence of a policy decision.
+        return "revoked" if exc.code in ("disabled", "permission_denied") else "held"
 
 
 def dispatch(
@@ -25,6 +44,7 @@ def dispatch(
     transport: SendTransport,
     *,
     circuit_breaker_threshold: int = 0,
+    profile: Profile | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Submit exactly once for this claim. Only persistence may be retried here."""
     key = request.idempotency_key
@@ -34,6 +54,12 @@ def dispatch(
         paused = SendResult(DeliveryState.FAILED, "Queue paused", "queue_paused", "before_dispatch")
         row = ledger.record_result(key, paused, attempt_id=claimed["attempt_id"], count_failure=False)
         return row, paused.detail
+    access = profile_access(request, profile)
+    if access != "allowed":
+        reason = "permission_revoked" if access == "revoked" else "profile_unavailable"
+        denied = SendResult(DeliveryState.REJECTED, reason, reason, "before_dispatch")
+        row = ledger.record_result(key, denied, attempt_id=claimed["attempt_id"], count_failure=False)
+        return row, denied.detail
     try:
         result = transport.send(replace(request, operation_id=claimed["operation_id"]))
         if (

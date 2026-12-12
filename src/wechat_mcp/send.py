@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 import secrets
 import time
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 from wechat_mcp.config import Config
 from wechat_mcp.privacy import redact_sensitive
@@ -45,6 +45,9 @@ from wechat_mcp.send_policy import (
     parse_non_negative_float,
     parse_targets,
 )
+
+if TYPE_CHECKING:
+    from wechat_mcp.companion.profile import Profile
 
 
 class SendAdapterNotConfiguredError(RuntimeError):
@@ -466,6 +469,7 @@ def approve_and_send(
 def resolve_approval(
     adapter: SendAdapterConfig, approval_id: str, *, approve: bool,
     ledger: OutboundLedger | None, account_id: str = "", note: str = "",
+    profile: Profile | None = None,
 ) -> Dict[str, Any]:
     """Fence decisions linked to the local ledger. Remote-only decisions depend on the bridge."""
     import sqlite3
@@ -477,13 +481,20 @@ def resolve_approval(
     if not approval:
         raise ValueError("Invalid bridge approval ID")
     derive_bridge_base_url(adapter.api_url or "", require_loopback=True)
+    if profile is not None and ledger is None:
+        raise ValueError("Profile decisions require a linked local hold")
     claim = ledger.claim_bridge_approval(
-        approval, account_id=account_id, approve=approve, endpoint_scope=bridge_scope(adapter.api_url or ""),
+        approval, account_id=account_id, approve=approve, endpoint_scope=bridge_scope(adapter.api_url or ""), profile=profile,
     ) if ledger else None
     response: dict[str, Any] = {}
     error = ""
     state = "unknown"
     try:
+        if approve and profile is not None:
+            if not claim:
+                raise ValueError("Profile decisions require a linked local hold")
+            stamp = json.loads(claim["metadata"])["connection_stamp"]
+            profile.check_approval(account_id, claim["target"], stamp)
         response = resolve_bridge_approval(
             adapter.api_url or "", approval, approve=approve, token=adapter.token, note=note,
         )

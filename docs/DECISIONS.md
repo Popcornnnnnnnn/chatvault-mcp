@@ -25,3 +25,23 @@ A matching message body can appear twice or come from a manual send. Require an 
 ## D06 — Account and reference boundaries
 
 A configured identity is the strongest scope the local core can assert today. Bind it to requests and fail closed across account changes. A future companion must additionally prove the live instance and login generation. The local HTTP quote contract is opt-in for adapter tests only. No operator-facing native quote, download or multi-instance support is enabled by this work.
+
+## D07 — Keep account discovery separate from client access
+
+Use a small Swift executable launched over private inherited pipes, plus a Python manager with one profile per process. The helper consumes a bounded local registration. This makes the connection lifecycle independently testable, including logout and a changed login generation, without a client modification or a running account. A publisher can still be wrong. Require independent evidence for any future client action. Treat a publishable build label and an observed login as claims by the publisher.
+
+## D08 — Separate authorization, routing and cursor lifetimes
+
+Require an exact account digest, private owner-controlled profile, revision and conversation allowlist. Scope the optional MCP server to nine methods and a single event resource template. A query must pass both the profile's grant and the existing reader's restrictions. A native route needs a fresh matching instance as well.
+
+A handle expires on process replacement. A processing cursor may survive replacement within the same account, policy revision, login generation, conversation and instance. Returning to the wrong scope produces an explicit gap. Treat notification hints as disposable. On transient interruption, retry only observation. Drop the subscription on loss of permission or identity.
+
+## D09 — Recheck an existing reply adapter at the boundary
+
+Rule matching alone cannot authorize dispatch. Both read and write grants are required to enqueue a profile-bound intent. Include the profile and revision stamp in its request digest while preserving the original digest for ordinary work. An unavailable profile holds the item. A known revocation records a rejection. Traverse the initial queue in stable pages so older held items cannot exhaust the delivery budget. Recheck after the durable claim and before calling the adapter. Once the adapter has been called, the P1 uncertainty rules apply.
+
+## D10 — Authenticate the local HTTP transport separately
+
+Use the [Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and the [request cancellation protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation). Require the session-owner support in the project's locked Python MCP SDK. Authenticate GET, POST and DELETE with a dedicated owner-only credential. Strip the incoming Authorization header from the application context. Bind the SDK principal to the current credential. A rotation requires reinitialization and closes idle streams. Drain the matching GET before the SDK tears down its session.
+
+Loopback remains a deployment constraint. Do not run these endpoints on a public interface. A local token can authorize every permitted read for its profile. Keep credentials separate from the REST API and never place them in client configuration examples. The legacy SSE endpoint remains unauthenticated and is limited to loopback.

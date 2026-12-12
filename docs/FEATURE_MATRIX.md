@@ -29,6 +29,8 @@ Source — 2.14, 2.15.2, 2.18 and static behavior of the 2.18 release. Local evi
 | SYS10 | Long-running export jobs, progress and cancellation | Gap | P4 L | A canceled job leaves no completed artifact and can be inspected after restart |
 | SYS11 | Separate read, write, media and conversation grants | Partial | P2 C | Revoking write access leaves permitted reads intact and blocks queued dispatches |
 
+**P2 evidence.** The labels above preserve the original baseline. [The eight P2 checks](ACCEPTANCE.md#p2--connection-profiles) cover the new profile, synthetic registrations, two independently running servers and the existing reply adapter boundary. Client-dependent rows still need a separately authorized live provider. See [the guide](COMPANION.md) for the scope of each claim.
+
 ## Search and history
 
 Source — 2.14 to 2.18. Local evidence — [tool contracts](TOOLS.md), [reader](../src/wechat_mcp/db/reader.py) and [tests](../tests/test_mcp_tools.py).

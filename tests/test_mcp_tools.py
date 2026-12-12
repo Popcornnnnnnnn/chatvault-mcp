@@ -844,8 +844,17 @@ def test_core_only_env_var_and_serve_flag_forwarding(
     seen_core_only: list[bool] = []
 
     class _FakeServer:
-        def run(self, **_kwargs):
-            return None
+        def __init__(self):
+            from types import SimpleNamespace
+
+            self.settings = SimpleNamespace()
+
+        def run(self, *, transport):
+            assert transport == "stdio"
+
+        def sse_app(self):
+            assert (self.settings.host, self.settings.port) == ("127.0.0.1", 8301)
+            return object()
 
     def _fake_create(*_args, **kwargs):
         seen_core_only.append(bool(kwargs.get("core_only")))

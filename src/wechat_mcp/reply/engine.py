@@ -9,9 +9,9 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any, Callable, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional, TYPE_CHECKING
 
-from wechat_mcp.reply.dispatch import dispatch
+from wechat_mcp.reply.dispatch import dispatch, profile_access
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.reply.receipts import server_id
 from wechat_mcp.reply.models import (
@@ -24,6 +24,9 @@ from wechat_mcp.reply.rules import RuleSet
 from wechat_mcp.reply.sources import MessageSource
 from wechat_mcp.reply.transport import NoopTransport, SendTransport
 from wechat_mcp.send_policy import SendSafetyPolicy, compute_reply_jitter
+
+if TYPE_CHECKING:
+    from wechat_mcp.companion.profile import Profile
 
 logger = logging.getLogger("wechat_mcp.reply.engine")
 
@@ -47,6 +50,8 @@ class ReplyEngine:
         allow_empty_self_wxid: bool = False,
         policy: Optional[SendSafetyPolicy] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        *,
+        profile: Profile | None = None,
     ):
         self.ledger = ledger
         self.ruleset = ruleset
@@ -58,6 +63,7 @@ class ReplyEngine:
         self.resolve_display_name = resolve_display_name
         self.policy = policy
         self.sleep_fn = sleep_fn
+        self.profile = profile
 
     @staticmethod
     def idempotency_key(msg: IncomingMessage) -> str:
@@ -90,6 +96,8 @@ class ReplyEngine:
             "queued": 0,
             "duplicates": 0,
         }
+        if self.profile is not None:
+            stats["skipped_scope"] = 0
         for msg in messages:
             stats["seen"] += 1
             if msg.msg_id <= 0:
@@ -101,6 +109,15 @@ class ReplyEngine:
             if msg.msg_type != _TEXT_TYPE:
                 stats["skipped_non_text"] += 1
                 continue
+            grant = {}
+            if self.profile is not None:
+                from wechat_mcp.companion.profile import ConnectionProblem
+
+                try:
+                    grant["connection_stamp"] = self.profile.queue_stamp(self.self_wxid, msg.session)
+                except ConnectionProblem:
+                    stats["skipped_scope"] += 1
+                    continue
             match = self.ruleset.match(msg)
             if match is None:
                 stats["skipped_no_match"] += 1
@@ -115,6 +132,7 @@ class ReplyEngine:
                 source_server_id=source_id,
                 reply_to=(source_id or str(msg.msg_id)) if match.rule.reply_quote else None,
                 metadata={
+                    **grant,
                     "rule": match.rule.name,
                     "display_name": self._display_name(msg.session, match.rule.target_name),
                 },
@@ -147,26 +165,16 @@ class ReplyEngine:
             req,
             self.transport,
             circuit_breaker_threshold=cb_threshold,
+            profile=self.profile,
         )
         stats["attempted"] += 1
         state = DeliveryState(saved["state"])
         stats[state.value] = stats.get(state.value, 0) + 1
         return state
 
-    def flush(self) -> Dict[str, int]:
-        if self.ledger.is_paused():
-            base = {"paused": 1, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
-            if self.policy is not None:
-                base.update({"deferred": 0, "awaiting_approval": 0, "blocked": 0})
-            return base
-
-        stats = {"paused": 0, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
-        if self.policy is not None:
-            stats.update({"deferred": 0, "awaiting_approval": 0, "blocked": 0})
-        # Claim immediately before each call. A crash must not strand later, untouched rows.
-        candidates = self.ledger.deliverable(limit=self.max_delivery_per_flush, account_id=self.self_wxid)
-        need_jitter = False
-        for idx, row in enumerate(candidates):
+    def _candidates(self, stats: Dict[str, int]) -> list[OutboundRequest]:
+        candidates = []
+        for row in self.ledger.iter_deliverable(self.max_delivery_per_flush, account_id=self.self_wxid):
             meta = self._parse_metadata(row.get("metadata"))
             req = OutboundRequest(
                 idempotency_key=row["idempotency_key"],
@@ -178,6 +186,36 @@ class ReplyEngine:
                 source_server_id=row.get("source_server_id"),
                 metadata=meta,
             )
+            access = profile_access(req, self.profile)
+            if access == "revoked":
+                saved = self.ledger.record_result(
+                    req.idempotency_key,
+                    SendResult(DeliveryState.REJECTED, "permission_revoked", "permission_revoked", "before_dispatch"),
+                    count_failure=False,
+                    queued_only=True,
+                )
+                if saved["state"] == "rejected":
+                    stats["scope_revoked"] += 1
+            elif access == "held":
+                stats["scope_held"] = stats.get("scope_held", 0) + 1
+            else:
+                candidates.append(req)
+                if len(candidates) == self.max_delivery_per_flush:
+                    break
+        return candidates
+
+    def flush(self) -> Dict[str, int]:
+        stats = {"paused": int(self.ledger.is_paused()), "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
+        if self.policy is not None:
+            stats.update({"deferred": 0, "awaiting_approval": 0, "blocked": 0})
+        if self.profile is not None:
+            stats.update(scope_held=0, scope_revoked=0)
+        if stats["paused"]:
+            return stats
+        # Claim immediately before each call. A crash must not strand later, untouched rows.
+        candidates = self._candidates(stats)
+        need_jitter = False
+        for idx, req in enumerate(candidates):
             if self.policy is None:
                 status, claimed = self.ledger.claim_for_send(req, queued_only=True)
                 if status == "claimed" and claimed:
@@ -189,7 +227,7 @@ class ReplyEngine:
                     self.sleep_fn(jitter)
                 need_jitter = False
 
-            bypass_approval = bool(meta.get("approved"))
+            bypass_approval = bool(req.metadata.get("approved"))
             claim_status, info = self.ledger.claim_for_send_guarded(
                 req,
                 self.policy,

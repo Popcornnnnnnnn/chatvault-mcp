@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import replace
 import json
 import sqlite3
@@ -243,7 +244,7 @@ os._exit(7)
     row = ledger.get("k")
     assert row["state"] == "sending"
     assert ledger.claim_for_send(OutboundRequest("k", "filehelper", "fixture"))[0] == "in_flight"
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE outbound_ledger SET lease_until=0.1")
     recovered = OutboundLedger(path)
     assert recovered.claim_deliverable() == []
@@ -292,7 +293,7 @@ def test_persistence_failure_does_not_redispatch(tmp_path, adapter, monkeypatch)
 
 def test_failed_initial_commit_never_invokes_transport(tmp_path, adapter):
     ledger = OutboundLedger(tmp_path / "q")
-    with sqlite3.connect(ledger.db_path) as db:
+    with contextlib.closing(sqlite3.connect(ledger.db_path)) as db, db:
         db.execute("""CREATE TRIGGER deny_claim BEFORE INSERT ON outbound_attempts
                     BEGIN SELECT RAISE(ABORT, 'disk error'); END""")
     with pytest.raises(sqlite3.IntegrityError):
@@ -322,7 +323,7 @@ def history(cfg, messages):
     folder = cfg.db_dir / "message"
     folder.mkdir()
     table = md5_table(PEER)
-    with sqlite3.connect(folder / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(folder / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT)")
         db.execute("INSERT INTO TimeStamp VALUES (?)", (int(time.time()),))
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER)")
@@ -528,7 +529,7 @@ def test_dispatch_crash_does_not_strand_untouched_queue_or_repeat(tmp_path):
         ReplyEngine(ledger, RuleSet(), ACTOR, transport).flush()
     assert ledger.get("first")["state"] == "sending"
     assert ledger.get("second")["state"] == "pending"
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE outbound_ledger SET lease_until=1 WHERE idempotency_key='first'")
     resumed = OutboundLedger(path)
     engine = ReplyEngine(resumed, RuleSet(), ACTOR, transport)
@@ -542,7 +543,7 @@ def test_dispatch_crash_does_not_strand_untouched_queue_or_repeat(tmp_path):
 def test_failed_receipt_commit_keeps_initial_claim_and_no_invented_proof(tmp_path, adapter):
     path = tmp_path / "q"
     ledger = OutboundLedger(path)
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TRIGGER fail_result BEFORE UPDATE ON outbound_attempts
                     WHEN NEW.finished_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'full'); END""")
     adapter.side_effect = [Response({"status": "ok", "state": "sent"})]
@@ -550,7 +551,7 @@ def test_failed_receipt_commit_keeps_initial_claim_and_no_invented_proof(tmp_pat
     assert observed["status"] == "unknown" and observed["receipt"]["reason"] == "persistence_failed"
     assert ledger.get("op")["state"] == "sending"
     assert submit(ledger)["status"] == "pending" and adapter.call_count == 1
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("DROP TRIGGER fail_result")
         db.execute("UPDATE outbound_ledger SET lease_until=1")
     restarted = OutboundLedger(path)
@@ -564,7 +565,7 @@ def test_failed_receipt_commit_keeps_initial_claim_and_no_invented_proof(tmp_pat
 def test_legacy_migration_recovers_expired_only_without_fabricating_history(tmp_path):
     path = tmp_path / "old"
     now = time.time()
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TABLE outbound_ledger(
             idempotency_key TEXT PRIMARY KEY, target TEXT NOT NULL, body TEXT NOT NULL,
             source_msg_id INTEGER, reply_to TEXT, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -725,7 +726,7 @@ def test_late_bridge_receipt_keeps_evidence_but_does_not_clear_quarantine(tmp_pa
     submit(ledger)
 
     def delayed(*args, **kwargs):
-        with sqlite3.connect(ledger.db_path) as db:
+        with contextlib.closing(sqlite3.connect(ledger.db_path)) as db, db:
             db.execute("UPDATE outbound_ledger SET lease_until=1")
         ledger.recover_expired()
         return {"status": "ok", "state": "sent", "server_id": "733", "approval": {"body": "receipt body"}}
@@ -876,7 +877,7 @@ def test_expiry_counts_once_and_respects_recorded_breaker_threshold(tmp_path):
     req = OutboundRequest("k", PEER, "fixture")
     policy = SendSafetyPolicy.unrestricted(circuit_breaker_threshold=1)
     assert ledger.claim_for_send_guarded(req, policy)[0] == "claimed"
-    with sqlite3.connect(path) as db:
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE outbound_ledger SET lease_until=0")
     assert ledger.claim_for_send_guarded(replace(req, idempotency_key="another"), policy)[0] == "paused"
     assert ledger.is_paused()
@@ -914,7 +915,7 @@ def test_legacy_mark_cannot_override_a_consumed_claim(tmp_path):
 def test_activity_window_covers_long_custom_policies_and_old_rows_without_hash(tmp_path):
     ledger = OutboundLedger(tmp_path / "q")
     old = time.time() - 172800
-    with sqlite3.connect(ledger.db_path) as db:
+    with contextlib.closing(sqlite3.connect(ledger.db_path)) as db, db:
         db.execute(
             """INSERT INTO outbound_ledger
                (idempotency_key, target, body, state, created_at, updated_at, operation_id)

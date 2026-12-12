@@ -1,0 +1,101 @@
+# Read-only connection profiles
+
+Use one private directory and one MCP process per account. Each profile has its own policy, registration, optional snapshot and HTTP token. The Swift Companion reads **explicit local registrations**. A publisher supplies the observations. The Companion never enumerates running applications, accesses a client session or asks for login credentials. An instance marked `ready` has usable metadata under the current policy. Desktop support still requires an independent test.
+
+Use the existing `wechat-mcp mcp` command without profile options to keep the standard 48 tools or 38 core tools. The opt-in connection profile exposes [nine read-only tools](TOOLS.md#connection-profile). The scoped server has no send, sync, import, export, queue-control or permission-changing tool.
+
+## Try it without a WeChat account
+
+From a checkout with the Python package installed and Swift 5.9 or newer on macOS, build the standalone helper in a scratch directory. These examples use synthetic data. They do not install a service or change any client configuration.
+
+```sh
+work="$(mktemp -d)"
+profile="$work/alpha"
+swift build --package-path companion --scratch-path "$work/build" -c release
+helper="$(swift build --package-path companion --scratch-path "$work/build" -c release --show-bin-path)/wechat-companion"
+wechat-mcp companion init-demo --profile "$profile" --name alpha
+wechat-mcp companion status --profile "$profile" --companion "$helper"
+wechat-mcp companion client-config --profile "$profile" --companion "$helper"
+```
+
+Check for `source=synthetic`, `protocol=1`, `state=ready`, `snapshot=available` and `native_send=false`. The final command prints a stdio client entry. It uses the current Python interpreter and absolute paths. Keep the directory and executable available as long as the client uses the entry. The entry contains private paths and no token. Copying the JSON is optional.
+
+Run the server directly with `wechat-mcp mcp --connection-profile "$profile" --companion "$helper"`. Omit `--companion` to exercise local snapshot reads with discovery turned off. The one-time demo observation goes stale after an hour. Create a new profile to repeat the experiment. Stop the processes before removing their temporary directory.
+
+## Streamable HTTP
+
+The same profile can serve authenticated MCP at `http://127.0.0.1:8302/mcp`. Use one free port per process. The REST API and legacy SSE endpoint remain separate.
+
+```sh
+wechat-mcp companion client-config --profile "$profile" --transport streamable-http --port 8302
+wechat-mcp mcp --connection-profile "$profile" --companion "$helper" --transport streamable-http --port 8302
+```
+
+- Supply the contents of the private `http-token` file as a Bearer credential through your client's secret store. The printed HTTP configuration uses a `${WECHAT_MCP_HTTP_TOKEN}` placeholder. Use a client that supports substitution or configure a protected header directly. The server reads the file for each request. Never put the value in an argument, URL, repository or log.
+- `wechat-mcp companion rotate-token --profile "$profile"` replaces that file. Reconnect with the new credential. An existing session ID cannot be transferred to the new credential. Idle notification streams close on rotation.
+- Bind to `127.0.0.1` or `::1` only. `localhost` selects `127.0.0.1`. The Host must match the bound authority including port. A supplied Origin must be the matching HTTP origin. Pass the same `--host` and `--port` to the server and `companion client-config`. No proxy headers are trusted.
+- The endpoint uses the Python MCP SDK's stateful transport. It accepts up to 32 sessions, a 1 MiB request and a five-minute idle period. Reinitialize on a missing or expired session. Use event cursors for application-level recovery.
+- For a standalone sandbox without a connection profile, use `mcp --demo --demo-dir DIR --transport streamable-http --http-token-file FILE` with an independently generated owner-only token. The HTTP demo limits the standard catalog to local reads. Profile mode uses its own credential and refuses a token override.
+
+## Selecting a conversation
+
+Use `wechat_core_resolve_session` to look up an allowed conversation by name, remark, alias or exact identifier. The reader filters permissions before ranking candidates and checks ambiguity before truncating the page. If `ambiguous=true`, inspect the candidates and select a stable identifier. Then use that identifier for local reads or for `wechat_core_resolve_instance`. Only an event handle can be used with an event request.
+
+## Access and recovery
+
+Only local owner commands can change a profile. Each policy update creates a new revision and stores up to 32 change summaries within that private profile. Summaries include time, revision, switches and counts. They contain no message bodies or conversation identifiers. Read the current settings with `wechat-mcp companion policy --profile "$profile"`.
+
+```sh
+wechat-mcp companion policy --profile "$profile" --grants read,events --conversation wxid_alice
+wechat-mcp companion policy --profile "$profile" --disabled
+wechat-mcp companion policy --profile "$profile" --enabled --grants read
+```
+
+The conversation options replace the allowlist. Repeat the option for more than one conversation. Grants are also replaced as a set. An empty grant string revokes every grant. Use `--instance ID` to pin one registration or `--instance ''` to return to unique-match routing.
+
+| Condition | Effect and recovery |
+| --- | --- |
+| Disabled account, read permission removed or unreadable policy | No profile data, notification or queue dispatch. Check the selected owner's policy |
+| `not_configured`, `disconnected`, `timeout` | Discovery is unavailable. Authorized snapshot queries still work. A later observation may reconnect |
+| `unsupported_protocol`, `unsupported_build` | Keep native actions unavailable. Check the publisher contract and the exact expected build |
+| `logged_out`, `stale_login`, `stale_registration`, `stale_events` | Obtain a fresh observation from the correct login. A new login needs a higher generation |
+| `ambiguous_instance` | Resolve an exact instance explicitly or pin it locally. No selection by display name, list position or recency |
+| `stale_handle` | Resolve again after verifying scope. An old handle cannot follow another instance |
+| `snapshot_mismatch` or `snapshot_changed` | Stop using the snapshot. Verify its binding, location and provenance before restarting the reader |
+| `gap` | Retain the last processed cursor. Inspect the reason and resynchronize the affected conversation. Resume explicitly only after accepting the coverage gap |
+
+`read` is required for any data. `media` adds local availability inspection. `events` adds content-free notifications and cursor reads. `write` can only restrict an independently configured [reply adapter](REPLY.md#profile-gated-replies). The scoped MCP and Swift helper have no write instruction.
+
+## Local registration contract
+
+An independent, authorized publisher can use `wechat-mcp companion init --profile DIR --build BUILD` with a new directory. The prompt expects the exact configured account ID. Never enter a password, key or code. Only the SHA-256 digest of the trimmed UTF-8 identifier is retained for matching. This digest is private and conveys no authority. The new profile starts disabled with no permissions. Enable only the intended conversations and grants after verifying the source.
+
+Publish a full inventory through `wechat-mcp companion register --profile DIR < observation.json`. This operation updates private registration metadata only. The publisher must observe the instance state independently and renew it within 60 seconds for a registered profile. It must retain a monotonic login generation per instance across restarts. The account digest in every record must match. The example uses placeholders for the digest and timestamp.
+
+```json
+{
+  "version": 1,
+  "instances": [{
+    "account": "<64 lowercase hex digits>",
+    "id": "test-desktop",
+    "build": "demo-v1",
+    "generation": 1,
+    "observed_at": 1700000000,
+    "connected": true,
+    "logged_in": true,
+    "enabled": true,
+    "grants": ["read", "events"],
+    "conversations": [{
+      "id": "wxid_alice",
+      "head": 2,
+      "events": [{"seq": 1, "kind": "snapshot_changed"}, {"seq": 2, "kind": "messages_changed"}]
+    }]
+  }]
+}
+```
+
+- Use Unix seconds for `observed_at`. The accepted future clock skew is five seconds. The expected build is a publisher label. It cannot serve as evidence of any WeChat version.
+- A document may contain at most 32 instances, 128 conversations per instance and 256 retained events per conversation within 256 KiB. Use distinct instance IDs and distinct conversation IDs in each instance. The event array is a contiguous suffix ending at `head`. The three change kinds are `messages_changed`, `media_changed` and `snapshot_changed`. Message payloads are outside this protocol.
+- The profile owner and publisher are trusted to label observations truthfully. The protocol checks shape, scope, freshness and continuity. No component independently authenticates a live desktop login.
+- An optional private snapshot belongs at `DIR/snapshot/decrypted` in the existing reader format. Its publisher must supply `binding.json` inside that directory containing only `{"account":"<matching digest>"}`. Local media for registered snapshots belongs beneath `DIR/snapshot/media`. Use owner-only directories and regular files. No component automatically imports a daily profile, fetches missing bytes or starts synchronization.
+- Keep profile directories at mode `0700` and control files at `0600`. Select the trusted helper explicitly by absolute path. A user-writable registration cannot supply an executable or command. The owner is responsible for the provenance of both the executable and the snapshot.
