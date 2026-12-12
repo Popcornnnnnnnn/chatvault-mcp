@@ -529,7 +529,7 @@ def test_health_queue_operation_reconcile_and_honest_unsupported_tools(
         "wechat_core_reconcile", {"idempotency_key": "k_mcp_1", "confirm": True}
     )
     assert rec["status"] == "sent"
-    assert rec["state_confirmed_from_local_proof"] is True
+    assert rec["state_confirmed_from_local_proof"] is False
 
 
 def test_mcp_media_tools_wire_to_media_manager(tmp_path: Path):

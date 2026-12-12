@@ -3,11 +3,13 @@
 # the terms of the GNU General Public License, version 3 or later.
 
 """Durable, idempotent outbound ledger for replies awaiting delivery."""
+
 from __future__ import annotations
 
 import contextlib
 import json
 import logging
+import secrets
 from pathlib import Path
 import sqlite3
 import threading
@@ -15,7 +17,16 @@ import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from wechat_mcp.private_files import prepare_private_database
-from wechat_mcp.reply.models import DeliveryState, OutboundRequest
+from wechat_mcp.privacy import redact_sensitive
+from wechat_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
+from wechat_mcp.reply.receipts import (
+    account_scope,
+    external_id,
+    make_receipt,
+    parse_receipt,
+    request_digest,
+    server_id,
+)
 from wechat_mcp.send_policy import (
     SendSafetyPolicy,
     is_group_target,
@@ -30,19 +41,13 @@ _DELIVERABLE = (DeliveryState.PENDING.value, DeliveryState.UNWIRED.value)
 _INIT_LOCK = threading.Lock()
 
 
-def _local_midnight_ts(
-    now_ts: float, local_tm: Optional[time.struct_time] = None
-) -> float:
+def _local_midnight_ts(now_ts: float, local_tm: Optional[time.struct_time] = None) -> float:
     """Return epoch seconds for local midnight corresponding to ``now_ts``."""
     if local_tm is not None:
-        elapsed = (
-            local_tm.tm_hour * 3600 + local_tm.tm_min * 60 + local_tm.tm_sec
-        )
+        elapsed = local_tm.tm_hour * 3600 + local_tm.tm_min * 60 + local_tm.tm_sec
         return float(now_ts) - float(elapsed)
     tm = time.localtime(now_ts)
-    return float(
-        time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday, 0, 0, 0, 0, 0, -1))
-    )
+    return float(time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday, 0, 0, 0, 0, 0, -1)))
 
 
 def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
@@ -58,41 +63,52 @@ def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
     return {}
 
 
+def _approval_id(detail: str | None, meta: dict[str, Any]) -> str | None:
+    if not meta.get("bridge_approval_required"):
+        return None
+    marker = "bridge_approval_required:"
+    value = meta.get("bridge_approval_id")
+    if not value and (detail or "").startswith(marker):
+        value = detail[len(marker) :]
+    return external_id(value)
+
+
 def _check_existing_claim(
     existing: Dict[str, Any],
     *,
     target: str,
     body: str,
     is_draft: bool,
-    now_ts: float,
-    lease: float,
-    check_approval: bool = False,
+    req: OutboundRequest,
     bypass_approval: bool = False,
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
     """Validate an existing ledger row before claiming or re-claiming a key."""
     if existing["target"] != target or existing["body"] != body:
         return "conflict", existing
-    if existing["state"] == DeliveryState.SENT.value:
-        return "sent", existing
-
     existing_meta = _parse_metadata_dict(existing.get("metadata"))
     mode_mismatch = bool(existing_meta.get("draft_only")) != is_draft
 
-    if existing["state"] == DeliveryState.STAGED.value:
-        if "draft_only" in existing_meta:
-            return ("staged_conflict", existing) if mode_mismatch else ("staged", existing)
-        return ("staged", existing) if is_draft else ("staged_conflict", existing)
+    if mode_mismatch:
+        return "staged_conflict", existing
+    if existing.get("request_hash") and existing["request_hash"] != request_digest(req, is_draft):
+        return "conflict", existing
     if (
-        existing["state"] == DeliveryState.SENDING.value
-        and (now_ts - float(existing.get("updated_at") or 0.0)) < lease
+        existing.get("reply_to") != req.reply_to
+        or existing.get("source_msg_id") != req.source_msg_id
+        or existing.get("source_server_id") != req.source_server_id
+        or (existing.get("account_scope") or "") != account_scope(req.account_id)
     ):
-        return ("staged_conflict", existing) if mode_mismatch else ("in_flight", existing)
-    if check_approval and existing["state"] == DeliveryState.REJECTED.value:
-        return "rejected", existing
+        return "conflict", existing
+
+    state = existing["state"]
+    if state in ("sent", "staged", "submitted", "unknown", "rejected"):
+        return state, existing
+    if state == "sending":
+        return "in_flight", existing
+    if state not in (*_DELIVERABLE, "failed", "awaiting_approval"):
+        return "unknown", existing
     if existing["state"] == DeliveryState.AWAITING_APPROVAL.value:
-        if mode_mismatch:
-            return "staged_conflict", existing
-        if check_approval and existing_meta.get("bridge_approval_required"):
+        if existing_meta.get("bridge_approval_required"):
             if bypass_approval:
                 return "bridge_approval_required", existing
             existing["deduplicated"] = True
@@ -100,15 +116,14 @@ def _check_existing_claim(
         if not bypass_approval:
             existing["deduplicated"] = True
             return "awaiting_approval", existing
-    elif mode_mismatch:
-        return "staged_conflict", existing
     return None
 
 
 class OutboundLedger:
     """SQLite-backed outbound queue keyed by an idempotency key.
 
-    States: pending -> sending -> sent | staged | unwired | failed | awaiting_approval | rejected.
+    Each claim commits a unique attempt before dispatch. Submitted and unknown
+    operations are held for reconciliation, including expired in-flight leases.
     ``unwired`` means the reply was validated and queued but no real transport exists
     yet; a later ``flush`` with a configured transport will deliver it.
     """
@@ -122,7 +137,7 @@ class OutboundLedger:
         conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
-        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA synchronous = FULL;")
         return conn
 
     @contextlib.contextmanager
@@ -141,7 +156,7 @@ class OutboundLedger:
         )
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
-        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA synchronous = FULL;")
         return conn
 
     @staticmethod
@@ -181,16 +196,73 @@ class OutboundLedger:
                                 """
                             )
                             ledger_cols = self._table_columns(conn, "outbound_ledger")
-                            if "body_hash" not in ledger_cols:
-                                conn.execute("ALTER TABLE outbound_ledger ADD COLUMN body_hash TEXT;")
-                            if "sent_at" not in ledger_cols:
-                                conn.execute("ALTER TABLE outbound_ledger ADD COLUMN sent_at REAL;")
-
+                            for name, kind in (
+                                ("body_hash", "TEXT"),
+                                ("sent_at", "REAL"),
+                                ("operation_id", "TEXT"),
+                                ("request_hash", "TEXT"),
+                                ("account_scope", "TEXT"),
+                                ("source_server_id", "TEXT"),
+                                ("attempt_id", "TEXT"),
+                                ("dispatch_at", "REAL"),
+                                ("lease_until", "REAL"),
+                                ("receipt", "TEXT"),
+                                ("confirmed_at", "REAL"),
+                                ("proof_server_id", "TEXT"),
+                                ("bridge_approval_id", "TEXT"),
+                            ):
+                                if name not in ledger_cols:
+                                    conn.execute(f"ALTER TABLE outbound_ledger ADD COLUMN {name} {kind};")
+                            if "bridge_approval_id" not in ledger_cols:
+                                # Import old holds without creating evidence of a completed send.
+                                holds = conn.execute(
+                                    "SELECT idempotency_key, last_error, metadata FROM outbound_ledger "
+                                    "WHERE state='awaiting_approval'"
+                                ).fetchall()
+                                for hold in holds:
+                                    meta = _parse_metadata_dict(hold["metadata"])
+                                    approval = _approval_id(hold["last_error"], meta)
+                                    if approval:
+                                        conn.execute(
+                                            "UPDATE outbound_ledger SET bridge_approval_id=? WHERE idempotency_key=?",
+                                            (approval, hold["idempotency_key"]),
+                                        )
+                            conn.execute(
+                                "CREATE INDEX IF NOT EXISTS idx_bridge_hold ON outbound_ledger(bridge_approval_id) "
+                                "WHERE bridge_approval_id IS NOT NULL"
+                            )
+                            conn.execute(
+                                "CREATE UNIQUE INDEX IF NOT EXISTS idx_operation ON outbound_ledger(operation_id)"
+                            )
+                            conn.execute(
+                                "UPDATE outbound_ledger SET operation_id = lower(hex(randomblob(16))) "
+                                "WHERE operation_id IS NULL"
+                            )
+                            conn.execute(
+                                "CREATE UNIQUE INDEX IF NOT EXISTS idx_local_proof "
+                                "ON outbound_ledger(account_scope, target, proof_server_id) "
+                                "WHERE proof_server_id IS NOT NULL"
+                            )
+                            conn.execute(
+                                """CREATE TABLE IF NOT EXISTS outbound_attempts (
+                                    attempt_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL,
+                                    started_at REAL NOT NULL, dispatch_started_at REAL, finished_at REAL,
+                                    breaker_threshold INTEGER NOT NULL DEFAULT 0, receipt TEXT
+                                )"""
+                            )
+                            conn.execute(
+                                "CREATE INDEX IF NOT EXISTS idx_attempt_history "
+                                "ON outbound_attempts(operation_id, started_at)"
+                            )
                             conn.execute(
                                 "CREATE INDEX IF NOT EXISTS idx_ledger_state ON outbound_ledger(state, created_at);"
                             )
                             conn.execute(
                                 "CREATE INDEX IF NOT EXISTS idx_ledger_state_sent ON outbound_ledger(state, sent_at);"
+                            )
+                            conn.execute(
+                                "CREATE INDEX IF NOT EXISTS idx_ledger_activity ON outbound_ledger"
+                                "(state, COALESCE(sent_at, dispatch_at, updated_at, created_at))"
                             )
                             conn.execute(
                                 "CREATE INDEX IF NOT EXISTS idx_ledger_target_sent ON outbound_ledger(target, sent_at);"
@@ -224,6 +296,7 @@ class OutboundLedger:
                                 conn.execute("ALTER TABLE queue_state ADD COLUMN last_sent_at REAL;")
 
                             conn.execute("INSERT OR IGNORE INTO queue_state (id, paused) VALUES (1, 0);")
+                            self._expire(conn, time.time())
                             conn.execute("COMMIT;")
                         except Exception:
                             try:
@@ -239,101 +312,203 @@ class OutboundLedger:
                         continue
                     raise
 
-    def enqueue(self, req: OutboundRequest) -> bool:
-        """Insert a reply once. Returns True if newly queued, False if already present."""
-        now = time.time()
-        meta = json.dumps(req.metadata, ensure_ascii=False) if req.metadata else None
-        body_hash = normalize_body_hash(req.body)
-        with self._open_conn() as conn:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO outbound_ledger
-                    (idempotency_key, target, body, source_msg_id, reply_to,
-                     state, attempts, last_error, metadata, created_at, updated_at, body_hash)
-                VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?);
-                """,
+    @staticmethod
+    def _insert(
+        conn: sqlite3.Connection,
+        req: OutboundRequest,
+        state: str,
+        meta: dict[str, Any],
+        now: float,
+    ) -> bool:
+        cur = conn.execute(
+            """INSERT INTO outbound_ledger
+               (idempotency_key, target, body, source_msg_id, source_server_id, reply_to,
+                state, metadata, created_at, updated_at, body_hash, operation_id, request_hash, account_scope)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(idempotency_key) DO NOTHING""",
+            (
+                req.idempotency_key,
+                req.target.strip(),
+                req.body,
+                req.source_msg_id,
+                req.source_server_id,
+                req.reply_to,
+                state,
+                json.dumps(meta, ensure_ascii=False) if meta else None,
+                now,
+                now,
+                normalize_body_hash(req.body),
+                secrets.token_hex(16),
+                request_digest(req, bool(meta.get("draft_only"))),
+                account_scope(req.account_id),
+            ),
+        )
+        return cur.rowcount == 1
+
+    @staticmethod
+    def _start_attempt(
+        conn: sqlite3.Connection,
+        key: str,
+        now: float,
+        lease: float,
+        breaker_threshold: int = 0,
+    ) -> dict[str, Any]:
+        attempt = secrets.token_hex(16)
+        conn.execute(
+            "UPDATE outbound_ledger SET state='sending', attempt_id=?, dispatch_at=?, lease_until=?, "
+            "receipt=NULL, last_error=NULL, updated_at=? WHERE idempotency_key=?",
+            (attempt, now, now + lease, now, key),
+        )
+        row = dict(conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone())
+        conn.execute(
+            "INSERT INTO outbound_attempts(attempt_id, operation_id, started_at, breaker_threshold) VALUES (?, ?, ?, ?)",
+            (attempt, row["operation_id"], now, breaker_threshold),
+        )
+        return row
+
+    def begin_dispatch(self, claimed: dict[str, Any], req: OutboundRequest) -> bool:
+        """Consume a claim once. No external call may precede this commit."""
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            changed = conn.execute(
+                """UPDATE outbound_attempts SET dispatch_started_at=?
+                   WHERE attempt_id=? AND operation_id=? AND dispatch_started_at IS NULL AND finished_at IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM outbound_ledger WHERE idempotency_key=? AND state='sending'
+                       AND attempt_id=? AND operation_id=? AND lease_until>? AND request_hash=?
+                   )""",
                 (
+                    now,
+                    claimed["attempt_id"],
+                    claimed["operation_id"],
                     req.idempotency_key,
-                    req.target,
-                    req.body,
-                    req.source_msg_id,
-                    req.reply_to,
-                    DeliveryState.PENDING.value,
-                    meta,
+                    claimed["attempt_id"],
+                    claimed["operation_id"],
                     now,
-                    now,
-                    body_hash,
+                    request_digest(req, bool(req.metadata.get("draft_only"))),
                 ),
             )
-            conn.commit()
-            return cur.rowcount == 1
+            if changed.rowcount != 1:
+                raise ValueError("Dispatch claim expired, changed or already used")
+            return not conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]
+
+    @staticmethod
+    def _record_failure(conn: sqlite3.Connection, ts: float, threshold: int, reason: str) -> None:
+        conn.execute(
+            "UPDATE queue_state SET consecutive_failures=consecutive_failures+1, last_failure_at=? WHERE id=1",
+            (ts,),
+        )
+        if threshold > 0:
+            conn.execute(
+                "UPDATE queue_state SET paused=1, paused_reason=? WHERE id=1 AND paused=0 AND consecutive_failures>=?",
+                (f"circuit_breaker: {reason[:200]}", threshold),
+            )
+
+    @staticmethod
+    def _expire(conn: sqlite3.Connection, now: float) -> None:
+        expired = conn.execute(
+            """SELECT COALESCE(a.breaker_threshold,0) FROM outbound_ledger l
+               LEFT JOIN outbound_attempts a ON l.attempt_id=a.attempt_id
+               WHERE l.state='sending' AND COALESCE(l.lease_until, l.updated_at + 300) <= ?
+               ORDER BY l.updated_at""",
+            (now,),
+        ).fetchall()
+        if not expired:
+            return
+        for (threshold,) in expired:
+            OutboundLedger._record_failure(conn, now, threshold, "lease_expired")
+        # An old 'sending' row may represent a completed external action. Never requeue it.
+        receipt = json.dumps(
+            make_receipt(
+                SendResult(
+                    DeliveryState.UNKNOWN,
+                    reason="lease_expired",
+                    phase="recovery",
+                )
+            )
+        )
+        conn.execute(
+            """UPDATE outbound_attempts SET finished_at=?, receipt=?
+               WHERE attempt_id IN (
+                   SELECT attempt_id FROM outbound_ledger WHERE state='sending'
+                   AND COALESCE(lease_until, updated_at + 300) <= ?
+               ) AND finished_at IS NULL""",
+            (now, receipt, now),
+        )
+        conn.execute(
+            """UPDATE outbound_ledger SET state='unknown', attempts=attempts+1,
+               dispatch_at=COALESCE(dispatch_at, updated_at), last_error='lease_expired',
+               receipt=?, updated_at=?, lease_until=NULL
+               WHERE state='sending' AND COALESCE(lease_until, updated_at + 300) <= ?""",
+            (receipt, now, now),
+        )
+
+    def recover_expired(self) -> None:
+        # Keep ordinary inspection and idle queue polling off the writer lock.
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            now = time.time()
+            if not conn.execute(
+                "SELECT 1 FROM outbound_ledger WHERE state='sending' AND COALESCE(lease_until, updated_at+300)<=? LIMIT 1",
+                (now,),
+            ).fetchone():
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire(conn, now)
+
+    def enqueue(self, req: OutboundRequest) -> bool:
+        """Insert a reply once. Never replace an existing payload or receipt."""
+        with self._open_conn() as conn, conn:
+            return self._insert(conn, req, "pending", _parse_metadata_dict(req.metadata), time.time())
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         with self._open_conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)
-            ).fetchone()
+            row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
+            if (
+                row
+                and row["state"] == "sending"
+                and (row["lease_until"] if row["lease_until"] is not None else row["updated_at"] + 300) <= time.time()
+            ):
+                self.recover_expired()
+                row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
             return dict(row) if row else None
 
-    def deliverable(self, limit: int = 100) -> List[Dict[str, Any]]:
-        limit = max(1, int(limit))
+    def attempt_history(self, operation_id: str, limit: int = 10) -> list[dict[str, Any]]:
         with self._open_conn() as conn:
-            cur = conn.execute(
+            rows = conn.execute(
+                "SELECT attempt_id, started_at, dispatch_started_at, finished_at, receipt FROM outbound_attempts "
+                "WHERE operation_id=? ORDER BY started_at DESC, rowid DESC LIMIT ?",
+                (operation_id, max(1, min(100, limit))),
+            ).fetchall()
+            return [{**dict(row), "receipt": parse_receipt(row["receipt"])} for row in rows]
+
+    def deliverable(self, limit: int = 100, *, account_id: str | None = None) -> List[Dict[str, Any]]:
+        self.recover_expired()
+        scope = account_scope(account_id) if account_id is not None else None
+        with self._open_conn() as conn:
+            rows = conn.execute(
                 "SELECT * FROM outbound_ledger WHERE state IN (?, ?) "
-                "ORDER BY created_at ASC LIMIT ?;",
-                (*_DELIVERABLE, limit),
+                "AND (? IS NULL OR COALESCE(account_scope, '') = ?) ORDER BY created_at ASC LIMIT ?",
+                (*_DELIVERABLE, scope, scope, max(1, int(limit))),
             )
-            return [dict(r) for r in cur.fetchall()]
+            return [dict(r) for r in rows]
 
     def claim_deliverable(
-        self, limit: int = 100, lease_seconds: float = 300.0
+        self, limit: int = 100, lease_seconds: float = 300.0, *, account_id: str = ""
     ) -> List[Dict[str, Any]]:
-        """Atomically claim deliverable rows as ``sending`` so concurrent flushes never double-send."""
-        limit = max(1, int(limit))
+        """Claim queued rows once. An expired dispatch is never a queue candidate."""
         now = time.time()
-        stale_cutoff = now - max(1.0, float(lease_seconds))
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                paused_row = conn.execute(
-                    "SELECT paused FROM queue_state WHERE id = 1;"
-                ).fetchone()
-                if paused_row and paused_row["paused"]:
-                    conn.execute("ROLLBACK;")
-                    return []
-
-                rows = conn.execute(
-                    "SELECT * FROM outbound_ledger "
-                    "WHERE state IN (?, ?) OR (state = ? AND updated_at <= ?) "
-                    "ORDER BY created_at ASC LIMIT ?;",
-                    (*_DELIVERABLE, DeliveryState.SENDING.value, stale_cutoff, limit),
-                ).fetchall()
-                if not rows:
-                    conn.execute("ROLLBACK;")
-                    return []
-
-                keys = [r["idempotency_key"] for r in rows]
-                placeholders = ",".join("?" for _ in keys)
-                conn.execute(
-                    f"UPDATE outbound_ledger SET state = ?, updated_at = ? "
-                    f"WHERE idempotency_key IN ({placeholders});",
-                    (DeliveryState.SENDING.value, now, *keys),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
-
-        claimed: List[Dict[str, Any]] = []
-        for r in rows:
-            item = dict(r)
-            item["state"] = DeliveryState.SENDING.value
-            item["updated_at"] = now
-            claimed.append(item)
-        return claimed
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire(conn, now)
+            if conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]:
+                return []
+            keys = conn.execute(
+                "SELECT idempotency_key FROM outbound_ledger WHERE state IN (?, ?) "
+                "AND COALESCE(account_scope, '')=? ORDER BY created_at LIMIT ?",
+                (*_DELIVERABLE, account_scope(account_id), max(1, int(limit))),
+            ).fetchall()
+            return [self._start_attempt(conn, r[0], now, max(1.0, float(lease_seconds))) for r in keys]
 
     def claim_for_send(
         self,
@@ -341,87 +516,42 @@ class OutboundLedger:
         lease_seconds: float = 300.0,
         *,
         draft_only: Optional[bool] = None,
+        queued_only: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
-        """Atomically insert or transition one key to ``sending`` for single-shot send."""
+        """Claim one operation while preserving the policy-free test/helper API."""
         now = time.time()
-        req_meta = _parse_metadata_dict(req.metadata)
-        is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
-        req_meta["draft_only"] = is_draft
-        meta = json.dumps(req_meta, ensure_ascii=False)
-        body_hash = normalize_body_hash(req.body)
-        lease = max(1.0, float(lease_seconds))
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
-                    (req.idempotency_key,),
-                ).fetchone()
-                if row is None:
-                    conn.execute(
-                        """
-                        INSERT INTO outbound_ledger
-                            (idempotency_key, target, body, source_msg_id, reply_to,
-                             state, attempts, last_error, metadata, created_at, updated_at, body_hash)
-                        VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?);
-                        """,
-                        (
-                            req.idempotency_key,
-                            req.target,
-                            req.body,
-                            req.source_msg_id,
-                            req.reply_to,
-                            DeliveryState.SENDING.value,
-                            meta,
-                            now,
-                            now,
-                            body_hash,
-                        ),
-                    )
-                    created = dict(
-                        conn.execute(
-                            "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
-                            (req.idempotency_key,),
-                        ).fetchone()
-                    )
-                    conn.execute("COMMIT;")
-                    return "claimed", created
-
-                existing = dict(row)
-                existing_outcome = _check_existing_claim(
-                    existing,
-                    target=req.target,
+        meta = _parse_metadata_dict(req.metadata)
+        draft = bool(meta.get("draft_only")) if draft_only is None else bool(draft_only)
+        meta["draft_only"] = draft
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._expire(conn, now)
+            row = conn.execute(
+                "SELECT * FROM outbound_ledger WHERE idempotency_key=?", (req.idempotency_key,)
+            ).fetchone()
+            if queued_only and (row is None or row["state"] not in _DELIVERABLE):
+                return "unavailable", None
+            if row is not None:
+                outcome = _check_existing_claim(
+                    dict(row),
+                    target=req.target.strip(),
                     body=req.body,
-                    is_draft=is_draft,
-                    now_ts=now,
-                    lease=lease,
+                    req=req,
+                    is_draft=draft,
                 )
-                if existing_outcome is not None:
-                    conn.execute("ROLLBACK;")
-                    return existing_outcome
-
-                existing_meta = _parse_metadata_dict(existing.get("metadata"))
-                merged_meta = {**existing_meta, **req_meta}
-                meta_json = json.dumps(merged_meta, ensure_ascii=False)
+                if outcome is not None:
+                    return outcome
+            if conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]:
+                return "paused", None
+            if row is None:
+                self._insert(conn, req, "pending", meta, now)
+            else:
+                merged = {**_parse_metadata_dict(row["metadata"]), **meta}
                 conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
-                    "WHERE idempotency_key = ?;",
-                    (DeliveryState.SENDING.value, body_hash, meta_json, now, req.idempotency_key),
+                    "UPDATE outbound_ledger SET metadata=?, request_hash=? WHERE idempotency_key=?",
+                    (json.dumps(merged, ensure_ascii=False), request_digest(req, draft), req.idempotency_key),
                 )
-                updated = dict(
-                    conn.execute(
-                        "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
-                        (req.idempotency_key,),
-                    ).fetchone()
-                )
-                conn.execute("COMMIT;")
-                return "claimed", updated
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
+            return "claimed", self._start_attempt(conn, req.idempotency_key, now, max(1.0, float(lease_seconds)))
 
     @staticmethod
     def _check_delivery_rate_and_dedupe(
@@ -434,40 +564,39 @@ class OutboundLedger:
         now_ts: float,
         tm: time.struct_time,
         local_tm: Optional[time.struct_time],
-        lease: float,
     ) -> Optional[Tuple[str, Dict[str, Any]]]:
         """Evaluate quiet hours, rate limits, quotas, and dedupe for actual outbound sends."""
-        if policy.quiet_hours and not (
-            policy.quiet_hours_exempt_self and target == "filehelper"
-        ):
+        if policy.quiet_hours and not (policy.quiet_hours_exempt_self and target == "filehelper"):
             if is_in_quiet_hours(policy.quiet_hours, tm):
                 return "quiet_hours", {
                     "code": "quiet_hours",
-                    "reason": (
-                        f"Outbound sending paused during quiet hours ({policy.quiet_hours})"
-                    ),
+                    "reason": (f"Outbound sending paused during quiet hours ({policy.quiet_hours})"),
                     "quiet_hours": policy.quiet_hours,
                 }
 
-        stale_cutoff = now_ts - lease
         midnight_ts = _local_midnight_ts(now_ts, local_tm)
+        # Restrict the scan inside the write transaction, including long custom windows.
+        earliest = now_ts - max(
+            3600.0,
+            policy.min_target_interval_seconds,
+            policy.min_global_interval_seconds,
+            policy.dedupe_window_seconds,
+        )
+        if policy.max_per_day > 0:
+            earliest = min(earliest, midnight_ts)
         active_rows = conn.execute(
             """
-            SELECT idempotency_key, target, body, body_hash,
-                   COALESCE(sent_at, updated_at, created_at) AS effective_ts
+            SELECT target, CASE WHEN body_hash IS NULL OR body_hash='' THEN body END AS body, body_hash,
+                   COALESCE(sent_at, dispatch_at, updated_at, created_at) AS effective_ts
             FROM outbound_ledger
-            WHERE state = 'sent'
-               OR (state = 'sending' AND updated_at > ?);
+            WHERE state IN ('sent', 'sending', 'submitted', 'unknown')
+              AND COALESCE(sent_at, dispatch_at, updated_at, created_at) >= ?;
             """,
-            (stale_cutoff,),
+            (earliest,),
         ).fetchall()
 
         if policy.min_target_interval_seconds > 0:
-            target_times = [
-                float(r["effective_ts"])
-                for r in active_rows
-                if r["target"] == target
-            ]
+            target_times = [float(r["effective_ts"]) for r in active_rows if r["target"] == target]
             if target_times:
                 elapsed = now_ts - max(target_times)
                 if elapsed < policy.min_target_interval_seconds:
@@ -475,8 +604,7 @@ class OutboundLedger:
                     return "rate_limited", {
                         "code": "min_target_interval",
                         "reason": (
-                            f"Target send interval ({policy.min_target_interval_seconds}s) "
-                            f"not elapsed for '{target}'"
+                            f"Target send interval ({policy.min_target_interval_seconds}s) not elapsed for '{target}'"
                         ),
                         "retry_after": round(retry_after, 3),
                         "target": target,
@@ -489,27 +617,18 @@ class OutboundLedger:
                 retry_after = max(0.0, policy.min_global_interval_seconds - elapsed)
                 return "rate_limited", {
                     "code": "min_global_interval",
-                    "reason": (
-                        f"Global send interval ({policy.min_global_interval_seconds}s) "
-                        "not elapsed"
-                    ),
+                    "reason": (f"Global send interval ({policy.min_global_interval_seconds}s) not elapsed"),
                     "retry_after": round(retry_after, 3),
                 }
 
         if policy.max_per_minute > 0:
             minute_cutoff = now_ts - 60.0
-            minute_times = [
-                float(r["effective_ts"])
-                for r in active_rows
-                if float(r["effective_ts"]) > minute_cutoff
-            ]
+            minute_times = [float(r["effective_ts"]) for r in active_rows if float(r["effective_ts"]) > minute_cutoff]
             if len(minute_times) >= policy.max_per_minute:
                 retry_after = max(0.0, min(minute_times) + 60.0 - now_ts)
                 return "rate_limited", {
                     "code": "max_per_minute",
-                    "reason": (
-                        f"Per-minute rate limit ({policy.max_per_minute}/min) exceeded"
-                    ),
+                    "reason": (f"Per-minute rate limit ({policy.max_per_minute}/min) exceeded"),
                     "limit": policy.max_per_minute,
                     "used": len(minute_times),
                     "retry_after": round(retry_after, 3),
@@ -517,31 +636,23 @@ class OutboundLedger:
 
         if policy.max_per_hour > 0:
             hour_cutoff = now_ts - 3600.0
-            hour_times = [
-                float(r["effective_ts"])
-                for r in active_rows
-                if float(r["effective_ts"]) > hour_cutoff
-            ]
+            hour_times = [float(r["effective_ts"]) for r in active_rows if float(r["effective_ts"]) > hour_cutoff]
             if len(hour_times) >= policy.max_per_hour:
                 retry_after = max(0.0, min(hour_times) + 3600.0 - now_ts)
                 return "quota_exceeded", {
                     "code": "max_per_hour",
-                    "reason": (
-                        f"Hourly send quota ({policy.max_per_hour}/hr) exceeded"
-                    ),
+                    "reason": (f"Hourly send quota ({policy.max_per_hour}/hr) exceeded"),
                     "limit": policy.max_per_hour,
                     "used": len(hour_times),
                     "retry_after": round(retry_after, 3),
                 }
 
         if policy.max_per_day > 0:
-            day_times = [
-                float(r["effective_ts"])
-                for r in active_rows
-                if float(r["effective_ts"]) >= midnight_ts
-            ]
+            day_times = [float(r["effective_ts"]) for r in active_rows if float(r["effective_ts"]) >= midnight_ts]
             if len(day_times) >= policy.max_per_day:
-                retry_after = max(0.0, midnight_ts + 86400.0 - now_ts)
+                # Resolve the next calendar midnight independently on DST transitions.
+                next_midnight = time.mktime((tm.tm_year, tm.tm_mon, tm.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+                retry_after = max(0.0, (next_midnight if local_tm is None else midnight_ts + 86400.0) - now_ts)
                 return "quota_exceeded", {
                     "code": "max_per_day",
                     "reason": f"Daily send quota ({policy.max_per_day}/day) exceeded",
@@ -565,7 +676,7 @@ class OutboundLedger:
                 return "content_blocked", {
                     "code": "duplicate_body",
                     "reason": (
-                        f"Identical message already sent to '{target}' within "
+                        f"Identical message already attempted for '{target}' within "
                         f"{policy.dedupe_window_seconds}s dedupe window"
                     ),
                     "target": target,
@@ -579,7 +690,7 @@ class OutboundLedger:
                     return "content_blocked", {
                         "code": "broadcast_dedupe",
                         "reason": (
-                            f"Identical message already sent to {len(other_targets)} "
+                            f"Identical message already attempted for {len(other_targets)} "
                             f"other target(s) within {policy.dedupe_window_seconds}s window"
                         ),
                         "distinct_targets": len(other_targets),
@@ -597,6 +708,7 @@ class OutboundLedger:
         bypass_approval: bool = False,
         lease_seconds: float = 300.0,
         draft_only: Optional[bool] = None,
+        queued_only: bool = False,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Atomically evaluate ``SendSafetyPolicy`` and claim ``req`` inside ``BEGIN IMMEDIATE``."""
         target = (req.target or "").strip() if isinstance(req.target, str) else ""
@@ -614,38 +726,40 @@ class OutboundLedger:
         req_meta = _parse_metadata_dict(req.metadata)
         is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
         req_meta["draft_only"] = is_draft
-        meta = json.dumps(req_meta, ensure_ascii=False)
 
         with contextlib.closing(self._immediate_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                self._expire(conn, now_ts)
                 # 1. Existing idempotency record checks
                 row = conn.execute(
                     "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
                     (req.idempotency_key,),
                 ).fetchone()
                 existing: Optional[Dict[str, Any]] = dict(row) if row is not None else None
+                if queued_only and (existing is None or existing["state"] not in _DELIVERABLE):
+                    conn.execute("COMMIT")
+                    return "unavailable", None
                 if existing is not None:
                     existing_outcome = _check_existing_claim(
                         existing,
                         target=target,
                         body=req.body,
                         is_draft=is_draft,
-                        now_ts=now_ts,
-                        lease=lease,
-                        check_approval=True,
+                        req=req,
                         bypass_approval=bypass_approval,
                     )
                     if existing_outcome is not None:
-                        conn.execute("ROLLBACK;")
+                        conn.execute("COMMIT;")
                         return existing_outcome
 
+                # Preserve expiry recovery on all policy returns. No claim is written on denial.
                 # 2. Check queue_state.paused
                 q_row = conn.execute(
                     "SELECT paused, paused_reason, consecutive_failures FROM queue_state WHERE id = 1;"
                 ).fetchone()
                 if q_row and q_row["paused"]:
-                    conn.execute("ROLLBACK;")
+                    conn.execute("COMMIT;")
                     return "paused", {
                         "reason": q_row["paused_reason"] or "Outbound send queue is paused",
                         "paused_reason": q_row["paused_reason"],
@@ -655,14 +769,14 @@ class OutboundLedger:
                 # 3. Check target blocklist and group target restriction
                 blocked = set(policy.blocked_targets)
                 if target in blocked:
-                    conn.execute("ROLLBACK;")
+                    conn.execute("COMMIT;")
                     return "target_blocked", {
                         "code": "target_blocked",
                         "reason": f"Outbound target '{target}' is in blocked_targets",
                         "target": target,
                     }
                 if not policy.allow_groups and is_group_target(target):
-                    conn.execute("ROLLBACK;")
+                    conn.execute("COMMIT;")
                     return "group_disabled", {
                         "code": "group_disabled",
                         "reason": f"Group target '{target}' is disabled when allow_groups=False",
@@ -671,18 +785,15 @@ class OutboundLedger:
 
                 # 4. Check body content length & XML payloads
                 if policy.max_body_length > 0 and len(req.body) > policy.max_body_length:
-                    conn.execute("ROLLBACK;")
+                    conn.execute("COMMIT;")
                     return "content_blocked", {
                         "code": "body_too_long",
-                        "reason": (
-                            f"Message length {len(req.body)} exceeds "
-                            f"max_body_length={policy.max_body_length}"
-                        ),
+                        "reason": (f"Message length {len(req.body)} exceeds max_body_length={policy.max_body_length}"),
                         "length": len(req.body),
                         "max_body_length": policy.max_body_length,
                     }
                 if policy.block_xml_payloads and is_xml_payload(req.body):
-                    conn.execute("ROLLBACK;")
+                    conn.execute("COMMIT;")
                     return "content_blocked", {
                         "code": "xml_blocked",
                         "reason": "XML/appmsg outbound payloads are blocked by policy",
@@ -690,38 +801,17 @@ class OutboundLedger:
 
                 # 5. Check approval / allowlist
                 effective_allowlist = policy.effective_allowlist()
-                existing_meta = (
-                    _parse_metadata_dict(existing.get("metadata"))
-                    if existing is not None
-                    else {}
-                )
+                existing_meta = _parse_metadata_dict(existing.get("metadata")) if existing is not None else {}
                 existing_was_awaiting = existing is not None and (
-                    existing["state"] == DeliveryState.AWAITING_APPROVAL.value
-                    or bool(existing_meta.get("approved"))
+                    existing["state"] == DeliveryState.AWAITING_APPROVAL.value or bool(existing_meta.get("approved"))
                 )
+
+                # A caller-provided bypass flag cannot create the grant it purports to use.
+                bypass_approval = bypass_approval and existing_was_awaiting
 
                 def _store_awaiting_approval() -> Tuple[str, Dict[str, Any]]:
                     if existing is None:
-                        conn.execute(
-                            """
-                            INSERT INTO outbound_ledger
-                                (idempotency_key, target, body, source_msg_id, reply_to,
-                                 state, attempts, last_error, metadata, created_at, updated_at, body_hash)
-                            VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?);
-                            """,
-                            (
-                                req.idempotency_key,
-                                target,
-                                req.body,
-                                req.source_msg_id,
-                                req.reply_to,
-                                DeliveryState.AWAITING_APPROVAL.value,
-                                meta,
-                                now_ts,
-                                now_ts,
-                                body_hash,
-                            ),
-                        )
+                        self._insert(conn, req, "awaiting_approval", req_meta, now_ts)
                     else:
                         merged_await_meta = {**existing_meta, **req_meta}
                         conn.execute(
@@ -761,12 +851,8 @@ class OutboundLedger:
                         and not bool(existing_meta.get("approved"))
                     ):
                         return _store_awaiting_approval()
-                    approval_override = bypass_approval and (
-                        existing_was_awaiting
-                        or policy.approval_mode in ("non_allowlist", "all")
-                    )
-                    if policy.require_allowlist and not approval_override:
-                        conn.execute("ROLLBACK;")
+                    if policy.require_allowlist and not bypass_approval:
+                        conn.execute("COMMIT;")
                         return "not_allowlisted", {
                             "code": "not_allowlisted",
                             "reason": f"Outbound target '{target}' is not in allowed_targets",
@@ -784,69 +870,34 @@ class OutboundLedger:
                         now_ts=now_ts,
                         tm=tm,
                         local_tm=local_tm,
-                        lease=lease,
                     )
                     if gate is not None:
-                        conn.execute("ROLLBACK;")
+                        conn.execute("COMMIT;")
                         return gate
 
                 # 8. Claim as sending (persist approved=True in metadata if bypassing from approval)
+                merged_meta = {**existing_meta, **req_meta}
+                if bypass_approval:
+                    merged_meta["approved"] = True
+                    merged_meta.setdefault("approved_at", now_ts)
                 if existing is None:
-                    merged_meta = dict(req_meta)
-                    if bypass_approval and policy.approval_mode in ("non_allowlist", "all"):
-                        merged_meta["approved"] = True
-                        merged_meta["approved_at"] = now_ts
-                    meta_json = (
-                        json.dumps(merged_meta, ensure_ascii=False)
-                        if merged_meta
-                        else None
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO outbound_ledger
-                            (idempotency_key, target, body, source_msg_id, reply_to,
-                             state, attempts, last_error, metadata, created_at, updated_at, body_hash)
-                        VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?, ?);
-                        """,
-                        (
-                            req.idempotency_key,
-                            target,
-                            req.body,
-                            req.source_msg_id,
-                            req.reply_to,
-                            DeliveryState.SENDING.value,
-                            meta_json,
-                            now_ts,
-                            now_ts,
-                            body_hash,
-                        ),
-                    )
+                    self._insert(conn, req, "pending", merged_meta, now_ts)
                 else:
-                    merged_meta = {**existing_meta, **req_meta}
-                    if bypass_approval and existing_was_awaiting:
-                        merged_meta["approved"] = True
-                        merged_meta.setdefault("approved_at", now_ts)
-                    meta_json = (
-                        json.dumps(merged_meta, ensure_ascii=False)
-                        if merged_meta
-                        else existing.get("metadata")
-                    )
                     conn.execute(
-                        "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
-                        "WHERE idempotency_key = ?;",
+                        "UPDATE outbound_ledger SET body_hash=?, metadata=?, request_hash=? WHERE idempotency_key=?",
                         (
-                            DeliveryState.SENDING.value,
                             body_hash,
-                            meta_json,
-                            now_ts,
+                            json.dumps(merged_meta, ensure_ascii=False),
+                            request_digest(req, is_draft),
                             req.idempotency_key,
                         ),
                     )
-                claimed = dict(
-                    conn.execute(
-                        "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
-                        (req.idempotency_key,),
-                    ).fetchone()
+                claimed = self._start_attempt(
+                    conn,
+                    req.idempotency_key,
+                    now_ts,
+                    lease,
+                    policy.circuit_breaker_threshold,
                 )
                 conn.execute("COMMIT;")
                 return "claimed", claimed
@@ -857,72 +908,115 @@ class OutboundLedger:
                     pass
                 raise
 
-    def _mark(
+    @staticmethod
+    def _save_late_receipt(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        result: SendResult,
+        ts: float,
+    ) -> bool:
+        """Keep evidence for the original expired attempt without lifting quarantine."""
+        receipt = parse_receipt(row["receipt"])
+        if row["state"] != "unknown" or receipt.get("reason") != "lease_expired" or "late" in receipt:
+            return False
+        late = make_receipt(result)
+        receipt.update(late=late, late_at=ts)
+        if late.get("server_id") and result.state in (DeliveryState.SENT, DeliveryState.SUBMITTED):
+            receipt["server_id"] = late["server_id"]
+        payload = json.dumps(receipt)
+        conn.execute(
+            "UPDATE outbound_attempts SET receipt=? WHERE attempt_id=?",
+            (payload, row["attempt_id"]),
+        )
+        conn.execute(
+            "UPDATE outbound_ledger SET receipt=?, updated_at=? WHERE operation_id=?",
+            (payload, ts, row["operation_id"]),
+        )
+        return True
+
+    def record_result(
         self,
         key: str,
-        state: str,
-        error: Optional[str],
+        result: SendResult,
         *,
-        now: Optional[float] = None,
-    ) -> None:
-        now_ts = float(now if now is not None else time.time())
-        with self._open_conn() as conn:
+        attempt_id: str | None = None,
+        circuit_breaker_threshold: int = 0,
+        now: float | None = None,
+        count_failure: bool = True,
+        metadata_update: dict[str, Any] | None = None,
+        queued_only: bool = False,
+    ) -> dict[str, Any]:
+        """Commit the outcome, attempt and queue counters together. Never reopen a held effect."""
+        ts = time.time() if now is None else float(now)
+        state = result.state.value
+        if state in ("pending", "sending"):
+            raise ValueError("An in-flight state is not a transport outcome")
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
+            if row is None:
+                raise KeyError("Outbound operation does not exist")
+            if attempt_id is not None:
+                if row["attempt_id"] != attempt_id:
+                    return dict(row)
+                if row["state"] != "sending":
+                    self._save_late_receipt(conn, row, result, ts)
+                    return dict(
+                        conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
+                    )
+            elif row["state"] not in _DELIVERABLE:
+                if queued_only or row["state"] != "sending":
+                    return dict(row)
+                # The compatibility mark_* methods have no token. They cannot
+                # overrule an active dispatch that has consumed its claim.
+                if conn.execute(
+                    "SELECT 1 FROM outbound_attempts WHERE attempt_id=? AND dispatch_started_at IS NOT NULL",
+                    (row["attempt_id"],),
+                ).fetchone():
+                    return dict(row)
+
+            receipt = json.dumps(make_receipt(result))
+            detail = redact_sensitive(result.detail)[:500] or None
+            error = None if state in ("sent", "staged", "submitted") else detail
+            meta = _parse_metadata_dict(row["metadata"])
+            if metadata_update:
+                meta.update(metadata_update)
+            if result.approval_id and state == "awaiting_approval":
+                meta["bridge_approval_id"] = result.approval_id
+            if row["state"] == "sending" and row["attempt_id"]:
+                conn.execute(
+                    "UPDATE outbound_attempts SET finished_at=?, receipt=? WHERE attempt_id=? AND finished_at IS NULL",
+                    (ts, receipt, row["attempt_id"]),
+                )
             conn.execute(
-                "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
-                (state, error, now_ts, key),
+                """UPDATE outbound_ledger SET state=?, attempts=attempts+?, last_error=?, receipt=?,
+                   metadata=?, sent_at=?, updated_at=?, lease_until=NULL,
+                   bridge_approval_id=COALESCE(?, bridge_approval_id) WHERE idempotency_key=?""",
+                (
+                    state,
+                    int(not queued_only),
+                    error,
+                    receipt,
+                    json.dumps(meta, ensure_ascii=False) if meta else None,
+                    ts if state == "sent" else None,
+                    ts,
+                    _approval_id(detail, meta),
+                    key,
+                ),
             )
-            conn.commit()
+            if state == "sent":
+                conn.execute("UPDATE queue_state SET consecutive_failures=0, last_sent_at=? WHERE id=1", (ts,))
+            elif state in ("staged", "submitted", "awaiting_approval"):
+                conn.execute("UPDATE queue_state SET consecutive_failures=0 WHERE id=1")
+            elif state in ("failed", "unknown") and count_failure:
+                self._record_failure(conn, ts, circuit_breaker_threshold, error or state)
+            return dict(conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone())
 
     def mark_sent(self, key: str, *, now: Optional[float] = None) -> None:
-        now_ts = float(now if now is not None else time.time())
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                    "last_error = NULL, sent_at = ?, updated_at = ? WHERE idempotency_key = ?;",
-                    (DeliveryState.SENT.value, now_ts, now_ts, key),
-                )
-                conn.execute(
-                    "UPDATE queue_state SET consecutive_failures = 0, last_sent_at = ? "
-                    "WHERE id = 1;",
-                    (now_ts,),
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
+        self.record_result(key, SendResult(DeliveryState.SENT), now=now)
 
-    def mark_staged(
-        self,
-        key: str,
-        *,
-        now: Optional[float] = None,
-    ) -> None:
-        """Record a staged (draft-only) result without burning outbound send quotas."""
-        now_ts = float(now if now is not None else time.time())
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                    "last_error = NULL, updated_at = ? WHERE idempotency_key = ?;",
-                    (DeliveryState.STAGED.value, now_ts, key),
-                )
-                conn.execute(
-                    "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
+    def mark_staged(self, key: str, *, now: Optional[float] = None) -> None:
+        self.record_result(key, SendResult(DeliveryState.STAGED), now=now)
 
     def mark_awaiting_approval(
         self,
@@ -932,42 +1026,12 @@ class OutboundLedger:
         metadata_update: Optional[Dict[str, Any]] = None,
         now: Optional[float] = None,
     ) -> None:
-        """Record an external-approval pause without counting a transport failure."""
-        now_ts = float(now if now is not None else time.time())
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                if metadata_update:
-                    row = conn.execute(
-                        "SELECT metadata FROM outbound_ledger WHERE idempotency_key = ?;",
-                        (key,),
-                    ).fetchone()
-                    existing_meta = _parse_metadata_dict(
-                        row["metadata"] if row is not None else None
-                    )
-                    existing_meta.update(metadata_update)
-                    meta_json = json.dumps(existing_meta, ensure_ascii=False)
-                    conn.execute(
-                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                        "last_error = ?, metadata = ?, updated_at = ? WHERE idempotency_key = ?;",
-                        (DeliveryState.AWAITING_APPROVAL.value, detail, meta_json, now_ts, key),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                        "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
-                        (DeliveryState.AWAITING_APPROVAL.value, detail, now_ts, key),
-                    )
-                conn.execute(
-                    "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
-                )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
+        self.record_result(
+            key,
+            SendResult(DeliveryState.AWAITING_APPROVAL, detail or ""),
+            metadata_update=metadata_update,
+            now=now,
+        )
 
     def mark_failed(
         self,
@@ -978,59 +1042,27 @@ class OutboundLedger:
         now: Optional[float] = None,
         count_failure: bool = True,
     ) -> None:
-        now_ts = float(now if now is not None else time.time())
-        threshold = max(0, int(circuit_breaker_threshold))
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                    "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
-                    (DeliveryState.FAILED.value, error, now_ts, key),
-                )
-                if count_failure:
-                    conn.execute(
-                        "UPDATE queue_state SET consecutive_failures = consecutive_failures + 1, "
-                        "last_failure_at = ? WHERE id = 1;",
-                        (now_ts,),
-                    )
-                    if threshold > 0:
-                        q_row = conn.execute(
-                            "SELECT consecutive_failures FROM queue_state WHERE id = 1;"
-                        ).fetchone()
-                        if q_row and int(q_row["consecutive_failures"] or 0) >= threshold:
-                            reason = f"circuit_breaker: {(error or '')[:200]}"
-                            conn.execute(
-                                "UPDATE queue_state SET paused = 1, paused_reason = ? WHERE id = 1;",
-                                (reason,),
-                            )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
+        self.record_result(
+            key,
+            SendResult(DeliveryState.FAILED, error),
+            now=now,
+            circuit_breaker_threshold=circuit_breaker_threshold,
+            count_failure=count_failure,
+        )
 
     def mark_unwired(self, key: str, detail: str = "") -> None:
-        self._mark(key, DeliveryState.UNWIRED.value, detail)
+        self.record_result(key, SendResult(DeliveryState.UNWIRED, detail))
 
     def counts(self) -> Dict[str, int]:
-        counts: Dict[str, int] = {
-            "pending": 0,
-            "sending": 0,
-            "staged": 0,
-            "unwired": 0,
-            "sent": 0,
-            "failed": 0,
-            "awaiting_approval": 0,
-            "rejected": 0,
-        }
+        self.recover_expired()
+        counts = {state.value: 0 for state in DeliveryState}
         with self._open_conn() as conn:
-            for row in conn.execute(
-                "SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;"
-            ).fetchall():
-                counts[row["state"]] = counts.get(row["state"], 0) + row["n"]
+            for row in conn.execute("SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;").fetchall():
+                counts[row["state"]] = row["n"]
+            counts["unbound"] = conn.execute(
+                "SELECT count(*) FROM outbound_ledger WHERE state IN ('pending','unwired','awaiting_approval') "
+                "AND COALESCE(account_scope, '')=''"
+            ).fetchone()[0]
         counts["processed"] = counts["sent"] + counts["failed"]
         return counts
 
@@ -1039,12 +1071,11 @@ class OutboundLedger:
             if paused:
                 conn.execute(
                     "UPDATE queue_state SET paused = 1, paused_reason = ? WHERE id = 1;",
-                    (reason,),
+                    (redact_sensitive(reason)[:500] if reason else None,),
                 )
             else:
                 conn.execute(
-                    "UPDATE queue_state SET paused = 0, paused_reason = NULL, "
-                    "consecutive_failures = 0 WHERE id = 1;"
+                    "UPDATE queue_state SET paused = 0, paused_reason = NULL, consecutive_failures = 0 WHERE id = 1;"
                 )
             conn.commit()
 
@@ -1087,20 +1118,17 @@ class OutboundLedger:
         else:
             now_ts = time.time()
         midnight_ts = _local_midnight_ts(now_ts, local_tm)
-        stale_cutoff = now_ts - 300.0
         with self._open_conn() as conn:
             rows = conn.execute(
                 """
-                SELECT COALESCE(sent_at, updated_at, created_at) AS effective_ts
+                SELECT COALESCE(sent_at, dispatch_at, updated_at, created_at) AS effective_ts
                 FROM outbound_ledger
-                WHERE state = 'sent'
-                   OR (state = 'sending' AND updated_at > ?);
+                WHERE state IN ('sent', 'sending', 'submitted', 'unknown')
+                  AND COALESCE(sent_at, dispatch_at, updated_at, created_at) >= ?;
                 """,
-                (stale_cutoff,),
+                (min(midnight_ts, now_ts - 3600.0),),
             ).fetchall()
-            qs = conn.execute(
-                "SELECT last_sent_at FROM queue_state WHERE id = 1;"
-            ).fetchone()
+            qs = conn.execute("SELECT last_sent_at FROM queue_state WHERE id = 1;").fetchone()
         times = [float(r["effective_ts"]) for r in rows]
         minute_count = sum(1 for ts in times if ts > now_ts - 60.0)
         hour_count = sum(1 for ts in times if ts > now_ts - 3600.0)
@@ -1113,25 +1141,77 @@ class OutboundLedger:
             "day_start": midnight_ts,
         }
 
-    def list_approvals(self, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_unbound(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Inspect migration candidates locally without printing message bodies."""
+        with self._open_conn() as conn:
+            rows = conn.execute(
+                """SELECT idempotency_key, operation_id, target, state, created_at, attempts
+                   FROM outbound_ledger WHERE COALESCE(account_scope, '')=''
+                   AND state IN ('pending','unwired','awaiting_approval')
+                   ORDER BY created_at LIMIT ?""",
+                (max(1, int(limit)),),
+            )
+            return [dict(row) for row in rows]
+
+    def bind_unbound(self, key: str, *, account_id: str, target: str) -> dict[str, Any]:
+        """Bind one unclaimed local item. Always revoke any earlier grant and require a new approval."""
+        scope = account_scope(account_id)
+        if not scope or not target.strip():
+            raise ValueError("An account and target are required")
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT * FROM outbound_ledger WHERE idempotency_key=? AND target=?
+                   AND COALESCE(account_scope,'')='' AND state IN ('pending','unwired','awaiting_approval')""",
+                (key, target),
+            ).fetchone()
+            if row is None:
+                raise ValueError("No matching unbound queue item")
+            meta = json.loads(row["metadata"] or "{}")
+            if not isinstance(meta, dict) or meta.get("bridge_approval_required") or row["bridge_approval_id"]:
+                raise ValueError("External or invalid approvals cannot be rebound locally")
+            if (row["attempts"] and row["state"] != "unwired") or meta.get("draft_only"):
+                raise ValueError("Only unattempted local work or explicitly unwired replies may be bound")
+            meta.pop("approved", None)
+            meta.pop("approved_at", None)
+            meta["bound_at"] = time.time()
+            req = OutboundRequest(
+                key,
+                target,
+                row["body"],
+                source_msg_id=row["source_msg_id"],
+                reply_to=row["reply_to"],
+                source_server_id=row["source_server_id"],
+                account_id=account_id,
+                metadata=meta,
+            )
+            conn.execute(
+                """UPDATE outbound_ledger SET state='awaiting_approval', account_scope=?, request_hash=?,
+                   metadata=?, last_error=NULL, receipt=NULL, updated_at=? WHERE idempotency_key=?""",
+                (scope, request_digest(req, False), json.dumps(meta, ensure_ascii=False), meta["bound_at"], key),
+            )
+            return {"operation_id": row["operation_id"], "idempotency_key": key, "status": "awaiting_approval"}
+
+    def list_approvals(self, limit: int = 100, *, account_id: str | None = None) -> List[Dict[str, Any]]:
         limit = max(1, int(limit))
+        scope = account_scope(account_id) if account_id is not None else None
         with self._open_conn() as conn:
             cur = conn.execute(
                 "SELECT * FROM outbound_ledger WHERE state = ? "
-                "ORDER BY created_at ASC LIMIT ?;",
-                (DeliveryState.AWAITING_APPROVAL.value, limit),
+                "AND (? IS NULL OR COALESCE(account_scope, '')=?) ORDER BY created_at ASC LIMIT ?;",
+                (DeliveryState.AWAITING_APPROVAL.value, scope, scope, limit),
             )
             return [dict(r) for r in cur.fetchall()]
 
-    def approve(self, key: str) -> Dict[str, Any]:
+    def approve(self, key: str, *, account_id: str | None = None) -> Dict[str, Any]:
         now_ts = time.time()
         with contextlib.closing(self._immediate_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)
-                ).fetchone()
-                if row is None:
+                row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)).fetchone()
+                if row is None or (
+                    account_id is not None and (row["account_scope"] or "") != account_scope(account_id)
+                ):
                     conn.execute("ROLLBACK;")
                     return {
                         "status": "not_found",
@@ -1169,9 +1249,7 @@ class OutboundLedger:
                     ),
                 )
                 updated = dict(
-                    conn.execute(
-                        "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)
-                    ).fetchone()
+                    conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)).fetchone()
                 )
                 conn.execute("COMMIT;")
                 return {
@@ -1187,15 +1265,15 @@ class OutboundLedger:
                     pass
                 raise
 
-    def reject(self, key: str, reason: str = "") -> Dict[str, Any]:
+    def reject(self, key: str, reason: str = "", *, account_id: str | None = None) -> Dict[str, Any]:
         now_ts = time.time()
         with contextlib.closing(self._immediate_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
-                    "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)
-                ).fetchone()
-                if row is None:
+                row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)).fetchone()
+                if row is None or (
+                    account_id is not None and (row["account_scope"] or "") != account_scope(account_id)
+                ):
                     conn.execute("ROLLBACK;")
                     return {
                         "status": "not_found",
@@ -1206,7 +1284,10 @@ class OutboundLedger:
                 if existing["state"] in (
                     DeliveryState.SENT.value,
                     DeliveryState.SENDING.value,
-                ):
+                    DeliveryState.SUBMITTED.value,
+                    DeliveryState.UNKNOWN.value,
+                    DeliveryState.STAGED.value,
+                ) or _parse_metadata_dict(existing["metadata"]).get("bridge_approval_required"):
                     conn.execute("ROLLBACK;")
                     return {
                         "status": existing["state"],
@@ -1222,16 +1303,13 @@ class OutboundLedger:
                         "updated": False,
                         "record": existing,
                     }
-                err_msg = (reason or "").strip() or "rejected by operator"
+                err_msg = redact_sensitive((reason or "").strip())[:500] or "rejected by operator"
                 conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, last_error = ?, updated_at = ? "
-                    "WHERE idempotency_key = ?;",
+                    "UPDATE outbound_ledger SET state = ?, last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
                     (DeliveryState.REJECTED.value, err_msg, now_ts, key),
                 )
                 updated = dict(
-                    conn.execute(
-                        "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)
-                    ).fetchone()
+                    conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key = ?;", (key,)).fetchone()
                 )
                 conn.execute("COMMIT;")
                 return {
@@ -1248,19 +1326,92 @@ class OutboundLedger:
                 raise
 
     def reconcile(self, key: str, confirm: bool = False) -> Dict[str, Any]:
+        """Read persisted evidence. An adapter acknowledgement cannot confirm local history."""
         rec = self.get(key)
-        result: Dict[str, Any] = {
+        return {
             "idempotency_key": key,
             "record": rec,
-            "state_confirmed_from_local_proof": False,
+            "status": rec["state"] if rec else "not_found",
+            "state_confirmed_from_local_proof": bool(rec and rec.get("confirmed_at")),
         }
-        if rec is None:
-            result["status"] = "not_found"
-            return result
-        result["status"] = rec["state"]
-        if confirm and rec["state"] == DeliveryState.SENT.value:
-            result["state_confirmed_from_local_proof"] = True
-        return result
+
+    def confirm_local(self, record: dict[str, Any], observed_id: str) -> bool:
+        """Bind one independently observed outbound ID to one dispatch, without a new attempt."""
+        observed_id = server_id(observed_id)
+        if not observed_id or not record.get("account_scope"):
+            return False
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT * FROM outbound_ledger WHERE operation_id=? AND attempt_id=?",
+                (record["operation_id"], record["attempt_id"]),
+            ).fetchone()
+            if not current or not current["dispatch_at"] or current["state"] not in ("sent", "submitted", "unknown"):
+                return False
+            if parse_receipt(current["receipt"]).get("server_id") != observed_id:
+                return False
+            if current["confirmed_at"]:
+                return current["proof_server_id"] == observed_id
+            ts = time.time()
+            try:
+                conn.execute(
+                    """UPDATE outbound_ledger SET state='sent', confirmed_at=?, proof_server_id=?,
+                       sent_at=COALESCE(sent_at, dispatch_at), updated_at=?, last_error=NULL
+                       WHERE operation_id=?""",
+                    (ts, observed_id, ts, current["operation_id"]),
+                )
+            except sqlite3.IntegrityError:
+                # A receipt cannot be counted as proof of two different local operations.
+                return False
+            conn.execute(
+                "UPDATE queue_state SET last_sent_at=MAX(COALESCE(last_sent_at, 0), ?) WHERE id=1",
+                (current["dispatch_at"],),
+            )
+            return True
+
+    def claim_bridge_approval(
+        self,
+        approval_id: str,
+        *,
+        account_id: str = "",
+        approve: bool = True,
+        endpoint_scope: str = "",
+    ) -> dict[str, Any] | None:
+        """Fence a linked approval before the bridge may act. Remote-only approvals have no local row."""
+        clean_id = external_id(approval_id)
+        if not clean_id:
+            raise ValueError("Invalid bridge approval ID")
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM outbound_ledger WHERE bridge_approval_id=?",
+                (clean_id,),
+            ).fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise ValueError("Ambiguous bridge approval ID")
+            row = rows[0]
+            saved_endpoint = _parse_metadata_dict(row["metadata"]).get("bridge_scope")
+            if saved_endpoint and saved_endpoint != endpoint_scope:
+                raise ValueError("Bridge approval belongs to another endpoint")
+            if (row["account_scope"] or "") != account_scope(account_id):
+                raise ValueError("Bridge approval belongs to another account")
+            if row["state"] != "awaiting_approval":
+                raise ValueError("Approval has already been attempted. Inspect its receipt before taking action.")
+            if approve and conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]:
+                raise ValueError("Outbound send queue is paused")
+            now = time.time()
+            previous = conn.execute(
+                "SELECT breaker_threshold FROM outbound_attempts WHERE attempt_id=?",
+                (row["attempt_id"],),
+            ).fetchone()
+            claimed = self._start_attempt(conn, row["idempotency_key"], now, 300.0, previous[0] if previous else 0)
+            conn.execute(
+                "UPDATE outbound_attempts SET dispatch_started_at=? WHERE attempt_id=?",
+                (now, claimed["attempt_id"]),
+            )
+            return claimed
 
     def reconcile_bridge_approval(
         self,
@@ -1268,96 +1419,89 @@ class OutboundLedger:
         *,
         delivery_state: str,
         reason: str = "",
+        server_message_id: str | None = None,
+        adapter_operation_id: str | None = None,
+        account_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> Dict[str, Any]:
-        """Reconcile any awaiting_approval row referencing `bridge_approval_required:<approval_id>`."""
-        clean_id = (approval_id or "").strip()
+        """Apply a bridge receipt once. The direct API can also resolve an existing external hold."""
+        clean_id = external_id(approval_id)
         if not clean_id:
-            raise ValueError("approval_id is required")
-        valid_states = (
-            DeliveryState.SENT.value,
-            DeliveryState.STAGED.value,
-            DeliveryState.REJECTED.value,
-        )
-        if delivery_state not in valid_states:
-            raise ValueError(
-                f"Unsupported delivery_state {delivery_state!r}; expected one of {valid_states}"
-            )
+            raise ValueError("Invalid bridge approval ID")
+        if delivery_state not in ("sent", "staged", "rejected", "submitted", "unknown"):
+            raise ValueError(f"Unsupported delivery_state {delivery_state!r}")
 
-        now_ts = time.time()
-        marker = f"bridge_approval_required:{clean_id}"
-        updated_keys: List[str] = []
-        with contextlib.closing(self._immediate_conn()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                rows = conn.execute(
-                    "SELECT * FROM outbound_ledger WHERE state = ?;",
-                    (DeliveryState.AWAITING_APPROVAL.value,),
-                ).fetchall()
-                for raw_row in rows:
-                    rec = dict(raw_row)
-                    meta = _parse_metadata_dict(rec.get("metadata"))
-                    last_err = str(rec.get("last_error") or "")
-                    if last_err != marker and meta.get("bridge_approval_id") != clean_id:
+        updated_keys = []
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM outbound_ledger WHERE bridge_approval_id=?",
+                (clean_id,),
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError("Ambiguous bridge approval ID")
+            for row in rows:
+                if (row["account_scope"] or "") != account_scope(account_id or ""):
+                    raise ValueError("Bridge approval belongs to another account")
+                if attempt_id is None:
+                    if row["state"] != "awaiting_approval":
                         continue
-                    meta["bridge_reconciled"] = True
-                    meta["bridge_approval_id"] = clean_id
-                    meta["bridge_reconciled_at"] = now_ts
-                    meta_json = json.dumps(meta, ensure_ascii=False)
-                    if delivery_state == DeliveryState.SENT.value:
-                        conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                            "last_error = NULL, metadata = ?, sent_at = ?, updated_at = ? "
-                            "WHERE idempotency_key = ?;",
-                            (
-                                DeliveryState.SENT.value,
-                                meta_json,
-                                now_ts,
-                                now_ts,
-                                rec["idempotency_key"],
-                            ),
-                        )
-                    elif delivery_state == DeliveryState.STAGED.value:
-                        conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                            "last_error = NULL, metadata = ?, updated_at = ? "
-                            "WHERE idempotency_key = ?;",
-                            (
-                                DeliveryState.STAGED.value,
-                                meta_json,
-                                now_ts,
-                                rec["idempotency_key"],
-                            ),
-                        )
-                    else:
-                        err_msg = (reason or "").strip() or "rejected on bridge"
-                        conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, last_error = ?, metadata = ?, updated_at = ? "
-                            "WHERE idempotency_key = ?;",
-                            (
-                                DeliveryState.REJECTED.value,
-                                err_msg,
-                                meta_json,
-                                now_ts,
-                                rec["idempotency_key"],
-                            ),
-                        )
-                    updated_keys.append(str(rec["idempotency_key"]))
-
-                if updated_keys:
-                    if delivery_state == DeliveryState.SENT.value:
-                        conn.execute(
-                            "UPDATE queue_state SET consecutive_failures = 0, last_sent_at = ? "
-                            "WHERE id = 1;",
-                            (now_ts,),
-                        )
-                conn.execute("COMMIT;")
-            except Exception:
-                try:
-                    conn.execute("ROLLBACK;")
-                except sqlite3.Error:
-                    pass
-                raise
-
+                elif not attempt_id or row["attempt_id"] != attempt_id:
+                    continue
+                ts = time.time()
+                meta = _parse_metadata_dict(row["metadata"])
+                if meta.get("draft_only") and delivery_state in ("sent", "submitted"):
+                    delivery_state = "unknown"
+                meta.update(bridge_reconciled=True, bridge_approval_id=clean_id, bridge_reconciled_at=ts)
+                result = SendResult(
+                    DeliveryState(delivery_state),
+                    reason="bridge_" + delivery_state,
+                    phase="bridge_approval",
+                    adapter_operation_id=adapter_operation_id,
+                    server_id=server_message_id,
+                    approval_id=clean_id,
+                )
+                if attempt_id and row["state"] != "sending":
+                    if self._save_late_receipt(conn, row, result, ts):
+                        updated_keys.append(str(row["idempotency_key"]))
+                        delivery_state = "unknown"
+                    continue
+                receipt = json.dumps(make_receipt(result))
+                error = None
+                if delivery_state == "rejected":
+                    error = redact_sensitive(reason.strip())[:500] or "rejected on bridge"
+                elif delivery_state == "unknown":
+                    error = "bridge_result_unknown"
+                if attempt_id:
+                    conn.execute(
+                        "UPDATE outbound_attempts SET finished_at=?, receipt=? WHERE attempt_id=?",
+                        (ts, receipt, attempt_id),
+                    )
+                conn.execute(
+                    """UPDATE outbound_ledger SET state=?, last_error=?, metadata=?, receipt=?,
+                       attempts=attempts+?, dispatch_at=?, sent_at=?, updated_at=?, lease_until=NULL
+                       WHERE idempotency_key=?""",
+                    (
+                        delivery_state,
+                        error,
+                        json.dumps(meta, ensure_ascii=False),
+                        receipt,
+                        int(bool(attempt_id)),
+                        row["dispatch_at"] if attempt_id else ts,
+                        ts if delivery_state == "sent" else None,
+                        ts,
+                        row["idempotency_key"],
+                    ),
+                )
+                updated_keys.append(str(row["idempotency_key"]))
+                if delivery_state == "sent":
+                    conn.execute("UPDATE queue_state SET consecutive_failures=0, last_sent_at=? WHERE id=1", (ts,))
+                elif delivery_state == "unknown" and attempt_id:
+                    threshold = conn.execute(
+                        "SELECT breaker_threshold FROM outbound_attempts WHERE attempt_id=?",
+                        (attempt_id,),
+                    ).fetchone()
+                    self._record_failure(conn, ts, threshold[0] if threshold else 0, "bridge_result_unknown")
         return {
             "matched_count": len(updated_keys),
             "updated_keys": updated_keys,

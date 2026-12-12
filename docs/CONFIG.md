@@ -1,5 +1,9 @@
 # Configuration, Client Setup & Troubleshooting
 
+## Outbound ledger upgrade
+
+Use a separate `WECHAT_SEND_LEDGER` for each account. Stop older writers before opening a ledger with the new code. Missing account bindings are never inferred from the active profile. Use [the explicit migration workflow](REPLY.md#migrating-an-existing-ledger) for eligible queued work. No new send permission is enabled by migration.
+
 ## Configuration Precedence
 
 **Explicit CLI Flags > Environment Variables > JSON Config File > Auto-Discovery Defaults**
@@ -100,7 +104,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_SEND_ALLOWED_TARGETS` | Empty (`filehelper` always allowed unless blocked) | Comma-separated session allowlist for outbound sending |
 | `WECHAT_SEND_BLOCKED_TARGETS` | Empty | Comma-separated session blocklist for outbound sending |
 | `WECHAT_SEND_TIMEOUT` | `15.0` | Timeout in seconds for outbound HTTP adapter calls |
-| `WECHAT_SEND_LEDGER` | `<runtime_dir>/outbound.sqlite` | Path to the SQLite WAL outbound idempotency ledger |
+| `WECHAT_SEND_LEDGER` | `<runtime_dir>/outbound.sqlite` | Private SQLite WAL operation ledger. Use a separate file per account and preserve it across upgrades. See [receipt recovery](REPLY.md#operation-receipts) |
 | `WECHAT_SEND_REQUIRE_ALLOWLIST` | `1` (`true`) | Require target to be in allowlist (`filehelper` exempt unless blocked); set `0` to opt out |
 | `WECHAT_SEND_ALLOW_GROUPS` | `0` (`false`) | Allow sending to `*@chatroom` group sessions when explicitly enabled |
 | `WECHAT_SEND_MIN_TARGET_INTERVAL` | `10.0` | Minimum seconds between consecutive sends to the same target |

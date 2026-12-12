@@ -841,18 +841,23 @@ def _read_existing_outbound_state(ledger_path: Path) -> Optional[Dict[str, Any]]
                     paused_reason = redact_sensitive(str(q_row["paused_reason"]))
                 if "consecutive_failures" in cols:
                     consecutive_failures = int(q_row["consecutive_failures"] or 0)
-        awaiting_approval = 0
-        row = conn.execute(
-            "SELECT COUNT(*) AS n FROM outbound_ledger WHERE state = 'awaiting_approval';"
-        ).fetchone()
-        if row:
-            awaiting_approval = int(row["n"] or 0)
+        counts = dict(conn.execute("SELECT state, COUNT(*) FROM outbound_ledger GROUP BY state"))
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(outbound_ledger)")}
+        unbound = sum(counts.get(state, 0) for state in ("pending", "unwired", "awaiting_approval"))
+        if "account_scope" in columns:
+            unbound = conn.execute(
+                "SELECT count(*) FROM outbound_ledger WHERE state IN ('pending','unwired','awaiting_approval') "
+                "AND COALESCE(account_scope, '')=''"
+            ).fetchone()[0]
         return {
             "unreadable": False,
             "paused": paused,
             "paused_reason": paused_reason,
             "consecutive_failures": consecutive_failures,
-            "awaiting_approval": awaiting_approval,
+            "awaiting_approval": counts.get("awaiting_approval", 0),
+            "unknown": counts.get("unknown", 0),
+            "submitted": counts.get("submitted", 0),
+            "unbound": unbound,
         }
     except sqlite3.Error as exc:
         return {
@@ -929,7 +934,8 @@ def _check_outbound_send(
         details["paused"] = ledger_state["paused"]
         details["paused_reason"] = ledger_state["paused_reason"]
         details["consecutive_failures"] = ledger_state["consecutive_failures"]
-        details["awaiting_approval"] = ledger_state["awaiting_approval"]
+        for field in ("awaiting_approval", "unknown", "submitted", "unbound"):
+            details[field] = ledger_state[field]
 
     bridge_status: Optional[Dict[str, Any]] = None
     if configured and send_cfg.api_url:

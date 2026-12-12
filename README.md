@@ -152,6 +152,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 ## Documentation & License
 
+- [Operation receipts](docs/REPLY.md#operation-receipts) and [independent capability roadmap](docs/ROADMAP.md) — inspect uncertain submissions without resending. An adapter acknowledgement alone does not prove delivery.
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 48 MCP tools, Resources & Prompts, SSE push, and REST endpoints
 - [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including `WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`, `WECHAT_EXCLUDED_*`, `WECHAT_LIVE_SQLCIPHER`, Whisper/STT, and outbound guardrails), client snippets, and FAQ
 - Continuous incremental sync: `wechat-mcp sync --watch` (supports `--core-only`, `--debounce-ms`, `--fallback-interval`, `--full-sync-interval`, `--status-file`), managed background `LaunchAgent` (`wechat-mcp daemon install|status|uninstall`), optional Keychain/0600 passphrase salt-rotation auto-heal (`keys --save-passphrase` / `--clear-passphrase`), per-DB Page 1 HMAC checks in `wechat-mcp doctor`, and MCP pre-query auto-sync (`WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`)

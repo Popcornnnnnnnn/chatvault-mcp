@@ -16,6 +16,8 @@ class DeliveryState(str, Enum):
     PENDING = "pending"
     SENDING = "sending"
     STAGED = "staged"
+    SUBMITTED = "submitted"  # accepted for processing, no final send acknowledgement
+    UNKNOWN = "unknown"  # dispatch may have taken effect; never reclaim automatically
     SENT = "sent"
     FAILED = "failed"
     UNWIRED = "unwired"  # queued correctly, but no real send transport is configured
@@ -48,6 +50,9 @@ class OutboundRequest:
     source_msg_id: Optional[int] = None
     reply_to: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    account_id: str = field(default="", repr=False)
+    source_server_id: Optional[str] = None
+    operation_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -56,3 +61,8 @@ class SendResult:
 
     state: DeliveryState
     detail: str = ""
+    reason: str = ""
+    phase: str = "adapter_response"
+    adapter_operation_id: Optional[str] = None
+    server_id: Optional[str] = None
+    approval_id: Optional[str] = None

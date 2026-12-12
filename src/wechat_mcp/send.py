@@ -33,7 +33,10 @@ import time
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union
 
 from wechat_mcp.config import Config
+from wechat_mcp.privacy import redact_sensitive
+from wechat_mcp.reply.dispatch import dispatch
 from wechat_mcp.reply.ledger import OutboundLedger
+from wechat_mcp.reply.receipts import account_scope, operation_view
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest
 from wechat_mcp.reply.transport import HttpSendTransport
 from wechat_mcp.send_policy import (
@@ -198,7 +201,7 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
     reason = str(detail.get("reason") or "")
     if status == "conflict":
         raise IdempotencyConflictError(
-            "idempotency_key already exists for a different target or body"
+            "idempotency_key already exists for a different target or body, account or message reference"
         )
     if status == "staged_conflict":
         existing_meta: Dict[str, Any] = {}
@@ -220,7 +223,7 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
                 "idempotency_key is already staged as a draft; use a new idempotency_key to send for real"
             )
         raise IdempotencyConflictError(
-            "idempotency_key is already reserved for a different draft_only mode; use a new idempotency_key"
+            "idempotency_key is already reserved for a different draft_only mode. Check the original receipt first."
         )
     if status == "bridge_approval_required":
         raise SendApprovalRequiredError(
@@ -267,15 +270,18 @@ def send_text(
     bypass_approval: bool = False,
     draft_only: bool = False,
     display_name: Optional[str] = None,
+    source_msg_id: Optional[int] = None,
+    source_server_id: Optional[str] = None,
+    reply_to: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send one text message through the configured optional HTTP adapter.
 
     Guarantees:
     - Refuses to send if queue is paused, target/content/rate/quota/quiet-hours policy fails,
       or adapter URL is unconfigured.
-    - Deduplicates repeated ``idempotency_key`` calls with matching ``(target, body)``.
-    - Rejects reusing an existing ``idempotency_key`` for a different ``(target, body)``.
-    - Atomically claims the key as ``sending`` so concurrent retries never double-send.
+    - Deduplicates by actor, target, text, draft mode and source reference.
+    - Rejects reuse of an existing key for a different request.
+    - Atomically claims each attempt and holds submitted and uncertain results.
     """
     if not target or not isinstance(target, str) or not target.strip():
         raise ValueError("target is required")
@@ -283,16 +289,12 @@ def send_text(
         raise ValueError("body is required")
     clean_target = target.strip()
 
+    if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
+        raise ValueError("An explicit idempotency_key must not be blank")
     key = (
-        idempotency_key.strip()
-        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        idempotency_key.strip() if idempotency_key is not None
         else f"{clean_target}:{int(time.time() * 1000)}:{secrets.token_hex(4)}"
     )
-
-    if ledger is not None and ledger.is_paused():
-        qstate = ledger.queue_state()
-        reason = qstate.get("paused_reason") or "Outbound send queue is paused"
-        raise QueuePausedError(reason)
 
     adapter = SendAdapterConfig.from_env_and_config(
         config=config,
@@ -347,6 +349,10 @@ def send_text(
         target=clean_target,
         body=body,
         metadata=meta,
+        source_msg_id=source_msg_id,
+        source_server_id=source_server_id,
+        reply_to=reply_to,
+        account_id=config.wxid if config else "",
     )
     claim_status, existing = active_ledger.claim_for_send_guarded(
         req,
@@ -354,87 +360,37 @@ def send_text(
         bypass_approval=bypass_approval,
         draft_only=draft_only,
     )
-    if claim_status == "sent":
-        return {
-            "schema": "wechat.core.v1",
-            "status": "ok",
-            "target": clean_target,
-            "idempotency_key": key,
-            "deduplicated": True,
-            "result": (existing or {}).get("last_error") or "",
-        }
-    if claim_status == "staged":
-        return {
-            "schema": "wechat.core.v1",
-            "status": "staged",
-            "draft_only": True,
-            "target": clean_target,
-            "idempotency_key": key,
-            "deduplicated": True,
-            "result": (existing or {}).get("last_error") or "staged",
-        }
-    if claim_status == "in_flight":
-        return {
-            "schema": "wechat.core.v1",
-            "status": "pending",
-            "target": clean_target,
-            "idempotency_key": key,
-            "deduplicated": True,
-            "result": "delivery in progress",
-        }
-    if claim_status == "awaiting_approval":
-        out_await: Dict[str, Any] = {
-            "schema": "wechat.core.v1",
-            "status": "awaiting_approval",
-            "target": clean_target,
-            "idempotency_key": key,
-            "deduplicated": bool((existing or {}).get("deduplicated", False)),
-            "result": (existing or {}).get("last_error") or "awaiting human approval",
-        }
-        if draft_only:
-            out_await["draft_only"] = True
-        return out_await
-    if claim_status != "claimed":
+    if claim_status not in (
+        "claimed", "sent", "submitted", "unknown", "staged", "in_flight", "awaiting_approval",
+    ):
         _raise_policy_error(claim_status, existing, clean_target)
-
-    try:
-        outcome = transport.send(req)
-    except Exception as exc:
-        active_ledger.mark_failed(
-            key,
-            repr(exc)[:500],
+    if existing is None:
+        raise RuntimeError("Missing outbound claim")
+    row = existing
+    deduplicated = True
+    if claim_status == "claimed":
+        row, detail = dispatch(
+            active_ledger, existing, req, transport,
             circuit_breaker_threshold=resolved_policy.circuit_breaker_threshold,
         )
-        raise
-
-    if outcome.state == DeliveryState.SENT:
-        active_ledger.mark_sent(key)
-        status = "ok"
-    elif outcome.state == DeliveryState.STAGED:
-        active_ledger.mark_staged(key)
-        status = "staged"
-    elif outcome.state == DeliveryState.AWAITING_APPROVAL:
-        active_ledger.mark_awaiting_approval(
-            key,
-            outcome.detail,
-            metadata_update={"bridge_approval_required": True},
-        )
-        status = "awaiting_approval"
+        deduplicated = False
+    elif claim_status == "awaiting_approval":
+        detail = existing.get("last_error") or "awaiting human approval"
+        deduplicated = bool(existing.get("deduplicated"))
+    elif claim_status == "in_flight":
+        detail = "delivery in progress"
     else:
-        active_ledger.mark_failed(
-            key,
-            outcome.detail,
-            circuit_breaker_threshold=resolved_policy.circuit_breaker_threshold,
-        )
-        status = "failed"
+        detail = existing.get("last_error") or ("" if claim_status == "sent" else claim_status)
 
-    out: Dict[str, Any] = {
+    status = {"sent": "ok", "sending": "pending"}.get(row["state"], row["state"])
+    out = {
         "schema": "wechat.core.v1",
+        **operation_view(row),
         "status": status,
         "target": clean_target,
         "idempotency_key": key,
-        "deduplicated": False,
-        "result": outcome.detail,
+        "deduplicated": deduplicated,
+        "result": redact_sensitive(detail),
     }
     if status == "staged" or draft_only:
         out["draft_only"] = True
@@ -460,7 +416,7 @@ def approve_and_send(
         resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
     )
     row = active_ledger.get(key)
-    if row is None:
+    if row is None or (row["account_scope"] or "") != account_scope(config.wxid if config else ""):
         raise ValueError(f"Outbound request '{key}' not found")
 
     state = row.get("state")
@@ -500,4 +456,92 @@ def approve_and_send(
         token=token,
         policy=policy,
         bypass_approval=True,
+        display_name=parsed_meta.get("display_name"),
+        source_msg_id=row.get("source_msg_id"),
+        source_server_id=row.get("source_server_id"),
+        reply_to=row.get("reply_to"),
     )
+
+
+def resolve_approval(
+    adapter: SendAdapterConfig, approval_id: str, *, approve: bool,
+    ledger: OutboundLedger | None, account_id: str = "", note: str = "",
+) -> Dict[str, Any]:
+    """Fence decisions linked to the local ledger. Remote-only decisions depend on the bridge."""
+    import sqlite3
+
+    from wechat_mcp.bridge_client import BridgeClientError, derive_bridge_base_url, resolve_bridge_approval
+    from wechat_mcp.reply.receipts import bridge_scope, classify_http, external_id
+
+    approval = external_id(approval_id)
+    if not approval:
+        raise ValueError("Invalid bridge approval ID")
+    derive_bridge_base_url(adapter.api_url or "", require_loopback=True)
+    claim = ledger.claim_bridge_approval(
+        approval, account_id=account_id, approve=approve, endpoint_scope=bridge_scope(adapter.api_url or ""),
+    ) if ledger else None
+    response: dict[str, Any] = {}
+    error = ""
+    state = "unknown"
+    try:
+        response = resolve_bridge_approval(
+            adapter.api_url or "", approval, approve=approve, token=adapter.token, note=note,
+        )
+        echoed = response.get("approval", {})
+        if (
+            not isinstance(echoed, dict)
+            or str(echoed.get("id", approval)) != approval
+            or str(response.get("approval_id", approval)) != approval
+        ):
+            raise ValueError("Mismatched bridge approval ID")
+        if claim and any(
+            source.get(k, claim[k]) != claim[k] for source in (response, echoed) for k in ("target", "body")
+        ):
+            raise ValueError("Mismatched bridge approval request")
+        raw = str(response.get("state") or "").strip().lower()
+        # An echoed ID identifies this decision. It is not a request for a new approval.
+        decision = {"status": "ok", **response}
+        decision.pop("approval_id", None)
+        http_status = response.get("http_status", 200)
+        classified = classify_http(decision, http_status)
+        if approve and raw in ("unknown", "submitted", "sent", "staged"):
+            state = classified.state.value
+            if state not in ("unknown", "submitted", "sent", "staged"):
+                raise ValueError("Inconsistent bridge approval receipt")
+        elif (
+            not approve and raw == "rejected" and decision["status"] == "ok" and http_status != 202
+            and classified.state == DeliveryState.REJECTED
+        ):
+            state = "rejected"
+        else:
+            raise ValueError("Unrecognized bridge decision receipt")
+    except (BridgeClientError, ValueError, OSError) as exc:
+        state = "unknown"
+        error = redact_sensitive(str(exc))[:300]
+
+    reconciled = {
+        "matched_count": 0, "updated_keys": [], "state": state, "approval_id": approval,
+        "ledger_exists": ledger is not None,
+    }
+    if ledger:
+        try:
+            reconciled = ledger.reconcile_bridge_approval(
+                approval, delivery_state=state, reason=note, account_id=account_id,
+                server_message_id=response.get("server_id") if not error else None,
+                adapter_operation_id=response.get("operation_id") if not error else None,
+                attempt_id=claim["attempt_id"] if claim else "",
+            )
+            if claim and not reconciled["matched_count"]:
+                raise ValueError("Approval claim changed before receipt was saved")
+            state = reconciled["state"]
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            error = redact_sensitive(str(exc))[:300]
+            reconciled["reconciled"] = False
+    if error:
+        reconciled.update(error=error, hint="Inspect the bridge and local receipt. Do not repeat the decision.")
+    return {
+        "status": "partial" if error else (state if state in ("unknown", "submitted") else "ok"),
+        "approval_id": approval,
+        "bridge": {"state": state, "approval_id": approval},
+        "ledger_reconciled": reconciled, "retry_unknown": False,
+    }

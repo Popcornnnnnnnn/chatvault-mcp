@@ -1,0 +1,33 @@
+# Feasibility and evidence
+
+**Decision.** Keep Python as the offline authority for history and operation records. Evaluate a separate Swift companion for capabilities requiring an interactive client. The main uncertainty is whether a supported integration can identify the exact account, conversation, source message and effect. A longer implementation schedule cannot guarantee that visibility.
+
+## Reference and scope
+
+The [tagged history](https://github.com/X1a0He/X1a0HeWeChatPlugin/blob/2.18.0/change-log.md) describes features added across releases. The [build table](https://github.com/X1a0He/X1a0HeWeChatPlugin/blob/2.18.0/README.md) lists build 270604 with 2.17.0/2.17.1 and lists 270641–270645 and 270688–270689 with 2.18.0. The [2.18.0 release](https://github.com/X1a0He/X1a0HeWeChatPlugin/releases/tag/2.18.0) is the comparison target. None of these pairs is an acceptance result for this project.
+
+Prior static inspection of the published release identified a service, a separate client-side component, session routing, durable operations, reference checks and a distinction between submission and delivery. This informs the questions we test. Public names, static calls and release notes do not prove runtime success. The design below uses our own API contracts, code and fixtures. No private client interface is a dependency.
+
+## Three critical experiments
+
+| Question | Offline observation and reproducible check | Remaining client experiment and stop condition |
+| --- | --- | --- |
+| Can we target one account? | The profile identifies the configured account. A visible window alone cannot prove a live session. [Scope tests](../tests/test_operation_receipts.py) exercise changed and missing account bindings, including queued work. An operation key alone cannot authorize a different actor. | With separately authorized test profiles, enumerate capabilities and map each visible session to a stable actor and login generation. Require one eligible match at both preview and execution. Stop on duplicates, logout or a generation change. |
+| Can we quote one message? | [Inbound conversion](../src/wechat_mcp/reply/sources.py) prefers a local row ID. [HistoryReader](../src/wechat_mcp/db/reader.py) also exposes positive server IDs and conversation-scoped lookup. [Reference tests](../tests/test_operation_receipts.py) distinguish same-body messages and conflicting quote IDs. A reply hint in a transport request proves intent only. | Require a supported quote action and verify the actual quoted parent in a separate readback. Refuse a stale, deleted, ambiguous or wrong-conversation source. Never downgrade to unquoted text. |
+| Can we fetch an original? | The [media fixture](../tests/test_media.py) supplies local, missing and derived resources. The [manager](../src/wechat_mcp/db/media.py) can re-read availability. Its preferred available resource can be a fallback. A fresh file and matching source, size, variant and content checks are needed before an original claim. | With a permitted test attachment, observe absence, explicitly authorize acquisition, and recheck the same source under a deadline. Report unavailable if the client exposes no supported action. Timeout, a changed source, a thumbnail or a partial file cannot prove an original. |
+
+The three experiments constrain independent design. Local consistency is testable now. Observability, native behavior, multi-account routing and remote acquisition remain unverified. The public quote and download tools continue to report unsupported until the corresponding experiments pass.
+
+## Options considered
+
+| Route | Evidence and value | Limit and fallback |
+| --- | --- | --- |
+| Local reader, import and export | Existing fixtures exercise SQL snapshots, archives, media and read scopes. This path works with the companion absent. | A missing or stale snapshot says nothing about remote existence. Report source and freshness. |
+| Configured HTTP or command adapter | Existing transports allow synthetic contract tests without accounts. A legacy success is a claim by an adapter. | The adapter may never supply an outbound server ID. Keep uncertain submissions pending investigation and never infer recipient delivery. |
+| Supported desktop actions in an optional companion | Apple's [Accessibility API](https://developer.apple.com/documentation/applicationservices/axuielement) is a candidate for user-authorized discovery. Only elements actually exposed by the selected app and build can qualify. | A shared display name, a screenshot, keyboard focus or a staged draft cannot establish identity or submission. Disable on uncertainty. Never require weaker system protections. |
+| Authenticated MCP client connectivity | Follow the [MCP transports specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) for future Streamable HTTP, including origin validation and loopback binding. | Current stdio, SSE and REST are distinct interfaces. Preserve them and avoid adding another listener in P1. |
+| Client patching or reliance on an opaque binary | No reproducible compatibility or support contract established. | Excluded. Use independent views and supported actions, or report unavailable. |
+
+## Compatibility evidence
+
+Record OS, architecture, distribution, client build, companion protocol, actor scope, observed capability and result per action. A passing read probe enables only that read. Re-test after any change. Never infer desktop support from Windows read tests, remote delivery from a local entry, or client behavior from an offline fixture.

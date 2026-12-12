@@ -38,6 +38,14 @@ class BridgeClientError(RuntimeError):
     """Raised when a loopback bridge control/status request fails."""
 
 
+def response_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """An ambiguous JSON acknowledgement cannot establish the outcome of a write."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return data
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -161,6 +169,7 @@ def _request_loopback_json(
     payload: Optional[Dict[str, Any]] = None,
     token: Optional[str] = None,
     timeout: float = 5.0,
+    include_http_status: bool = False,
 ) -> Any:
     base_url = derive_bridge_base_url(send_api_url, require_loopback=True)
     target_url = base_url + rel_path
@@ -181,10 +190,12 @@ def _request_loopback_json(
                 raise BridgeClientError(
                     f"Bridge response exceeded {_MAX_RESPONSE_BYTES} bytes limit"
                 )
-            text = raw.decode("utf-8", errors="replace").strip()
-            if not text:
-                return {}
-            return json.loads(text)
+            text = raw.decode("utf-8").strip()
+            data = json.loads(text, object_pairs_hook=response_object) if text else {}
+            if include_http_status and isinstance(data, dict):
+                # Bind the result to the actual status, even if the body claims another code.
+                data["http_status"] = resp.status
+            return data
     except urllib.error.HTTPError as err:
         detail = ""
         try:
@@ -327,6 +338,7 @@ def resolve_bridge_approval(
         payload=payload,
         token=token,
         timeout=timeout,
+        include_http_status=True,
     )
     if not isinstance(data, dict):
         raise BridgeClientError(f"Expected JSON object from bridge {path}")

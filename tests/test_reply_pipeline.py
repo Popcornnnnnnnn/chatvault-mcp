@@ -89,7 +89,7 @@ def test_ledger_states_and_reconcile(tmp_path):
     counts = led.counts()
     assert counts["sent"] == 1 and counts["processed"] == 1 and counts["pending"] == 0
     rec = led.reconcile("k", confirm=True)
-    assert rec["status"] == "sent" and rec["state_confirmed_from_local_proof"] is True
+    assert rec["status"] == "sent" and rec["state_confirmed_from_local_proof"] is False
     assert led.reconcile("missing")["status"] == "not_found"
 
 
@@ -221,7 +221,7 @@ def test_command_transport_success_and_failure():
     assert res.state == DeliveryState.SENT and res.detail == "k"
 
     bad = CommandTransport([sys.executable, "-c", "import sys;sys.exit(3)"])
-    assert bad.send(OutboundRequest("k2", "t", "b")).state == DeliveryState.FAILED
+    assert bad.send(OutboundRequest("k2", "t", "b")).state == DeliveryState.UNKNOWN
 
 
 def test_reader_poll_source_maps_and_dedupes(tmp_path):
@@ -384,10 +384,10 @@ def test_engine_requires_non_empty_self_wxid_by_default(tmp_path):
 
 def test_command_transport_rejects_empty_or_stateless_output():
     empty = CommandTransport([sys.executable, "-c", "pass"])
-    assert empty.send(OutboundRequest("k_empty", "t", "b")).state == DeliveryState.FAILED
+    assert empty.send(OutboundRequest("k_empty", "t", "b")).state == DeliveryState.UNKNOWN
 
     stateless = CommandTransport([sys.executable, "-c", "print('{\"detail\":\"ok\"}')"])
-    assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.FAILED
+    assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.UNKNOWN
 
 
 def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path, monkeypatch):

@@ -354,6 +354,19 @@ def test_media_manager_end_to_end(tmp_path: Path):
         assert (img_out.stat().st_mode & 0o777) == 0o600
     assert dat_path.read_bytes() == v2_bytes  # untouched
 
+    # A simulated cache change is observable without a download or client session.
+    # Availability and variant are separate signals. Neither proves remote origin.
+    hidden = tmp_path / "held-image"
+    dat_path.rename(hidden)
+    unavailable = mgr.media_status(session, "2001")
+    assert not unavailable["media_bytes_available"]
+    assert not mgr.media_status("wxid_bob", "2001")["found_message"]
+    hidden.rename(dat_path)
+    restored = mgr.media_status(session, "2001")
+    assert restored["media_bytes_available"]
+    assert restored["resources"][0]["variant"] == "hd"
+    assert restored["resources"][0]["size"] == len(v2_bytes)
+
     # 5. derive_audio (decodes SILK -> WAV, 0600 perms; or cleanly reports unavailable without pilk)
     if pilk is not None:
         derived_wav = mgr.derive_audio("default", session, "2002")

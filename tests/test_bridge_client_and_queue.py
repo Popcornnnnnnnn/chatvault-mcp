@@ -508,7 +508,8 @@ def test_bridge_hardening_proxy_bypass_redaction_and_reconcile_edge_cases(
             ],
         )
         assert res_unk.exit_code == 1
-        assert ledger.get("k-unk")["state"] == DeliveryState.AWAITING_APPROVAL.value
+        assert ledger.get("k-unk")["state"] == DeliveryState.UNKNOWN.value
+        assert ledger.claim_deliverable() == []
         mock_srv.force_approve_state = None
 
         # 6. Staged reconciliation preserves consecutive_failures & is idempotent on 2nd call

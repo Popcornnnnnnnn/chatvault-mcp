@@ -3,6 +3,7 @@
 # the terms of the GNU General Public License, version 3 or later.
 
 """Auto-reply engine: ingest inbound -> match rules -> enqueue -> deliver."""
+
 from __future__ import annotations
 
 import json
@@ -10,7 +11,9 @@ import logging
 import time
 from typing import Any, Callable, Dict, Iterable, Optional
 
+from wechat_mcp.reply.dispatch import dispatch
 from wechat_mcp.reply.ledger import OutboundLedger
+from wechat_mcp.reply.receipts import server_id
 from wechat_mcp.reply.models import (
     DeliveryState,
     IncomingMessage,
@@ -19,16 +22,14 @@ from wechat_mcp.reply.models import (
 )
 from wechat_mcp.reply.rules import RuleSet
 from wechat_mcp.reply.sources import MessageSource
-from wechat_mcp.reply.transport import HttpSendTransport, NoopTransport, SendTransport
+from wechat_mcp.reply.transport import NoopTransport, SendTransport
 from wechat_mcp.send_policy import SendSafetyPolicy, compute_reply_jitter
 
 logger = logging.getLogger("wechat_mcp.reply.engine")
 
 _TEXT_TYPE = 1
 _DEFER_STATUSES = frozenset({"paused", "rate_limited", "quota_exceeded", "quiet_hours"})
-_BLOCK_STATUSES = frozenset(
-    {"target_blocked", "group_disabled", "not_allowlisted", "content_blocked", "conflict"}
-)
+_BLOCK_STATUSES = frozenset({"target_blocked", "group_disabled", "not_allowlisted", "content_blocked", "conflict"})
 
 
 class ReplyEngine:
@@ -104,12 +105,15 @@ class ReplyEngine:
             if match is None:
                 stats["skipped_no_match"] += 1
                 continue
+            source_id = server_id(msg.raw.get("server_id"))
             req = OutboundRequest(
                 idempotency_key=self.idempotency_key(msg),
                 target=msg.session,
                 body=match.body,
                 source_msg_id=msg.msg_id,
-                reply_to=str(msg.msg_id) if match.rule.reply_quote else None,
+                account_id=self.self_wxid,
+                source_server_id=source_id,
+                reply_to=(source_id or str(msg.msg_id)) if match.rule.reply_quote else None,
                 metadata={
                     "rule": match.rule.name,
                     "display_name": self._display_name(msg.session, match.rule.target_name),
@@ -135,43 +139,19 @@ class ReplyEngine:
         return {}
 
     def _deliver_one(
-        self, req: OutboundRequest, stats: Dict[str, int], *, cb_threshold: int = 0
+        self, req: OutboundRequest, row: dict[str, Any], stats: Dict[str, int], *, cb_threshold: int = 0
     ) -> DeliveryState:
-        try:
-            result = self.transport.send(req)
-        except Exception as e:  # a misbehaving transport must not crash the loop
-            logger.error("transport raised: %s", e)
-            result = SendResult(DeliveryState.FAILED, str(e))
+        saved, _ = dispatch(
+            self.ledger,
+            row,
+            req,
+            self.transport,
+            circuit_breaker_threshold=cb_threshold,
+        )
         stats["attempted"] += 1
-        if result.state == DeliveryState.SENT:
-            self.ledger.mark_sent(req.idempotency_key)
-            stats["sent"] += 1
-        elif result.state == DeliveryState.STAGED:
-            self.ledger.mark_staged(req.idempotency_key)
-            stats["staged"] = stats.get("staged", 0) + 1
-        elif result.state == DeliveryState.AWAITING_APPROVAL:
-            meta_upd = (
-                {"bridge_approval_required": True}
-                if isinstance(self.transport, HttpSendTransport)
-                else None
-            )
-            self.ledger.mark_awaiting_approval(
-                req.idempotency_key,
-                result.detail,
-                metadata_update=meta_upd,
-            )
-            stats["awaiting_approval"] = stats.get("awaiting_approval", 0) + 1
-        elif result.state == DeliveryState.UNWIRED:
-            self.ledger.mark_unwired(req.idempotency_key, result.detail)
-            stats["unwired"] += 1
-        else:
-            self.ledger.mark_failed(
-                req.idempotency_key,
-                result.detail,
-                circuit_breaker_threshold=cb_threshold,
-            )
-            stats["failed"] += 1
-        return result.state
+        state = DeliveryState(saved["state"])
+        stats[state.value] = stats.get(state.value, 0) + 1
+        return state
 
     def flush(self) -> Dict[str, int]:
         if self.ledger.is_paused():
@@ -180,31 +160,11 @@ class ReplyEngine:
                 base.update({"deferred": 0, "awaiting_approval": 0, "blocked": 0})
             return base
 
-        if self.policy is None:
-            stats = {"paused": 0, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
-            for row in self.ledger.claim_deliverable(limit=self.max_delivery_per_flush):
-                req = OutboundRequest(
-                    idempotency_key=row["idempotency_key"],
-                    target=row["target"],
-                    body=row["body"],
-                    source_msg_id=row.get("source_msg_id"),
-                    reply_to=row.get("reply_to"),
-                    metadata=self._parse_metadata(row.get("metadata")),
-                )
-                self._deliver_one(req, stats)
-            return stats
-
-        stats = {
-            "paused": 0,
-            "attempted": 0,
-            "sent": 0,
-            "unwired": 0,
-            "failed": 0,
-            "deferred": 0,
-            "awaiting_approval": 0,
-            "blocked": 0,
-        }
-        candidates = self.ledger.deliverable(limit=self.max_delivery_per_flush)
+        stats = {"paused": 0, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
+        if self.policy is not None:
+            stats.update({"deferred": 0, "awaiting_approval": 0, "blocked": 0})
+        # Claim immediately before each call. A crash must not strand later, untouched rows.
+        candidates = self.ledger.deliverable(limit=self.max_delivery_per_flush, account_id=self.self_wxid)
         need_jitter = False
         for idx, row in enumerate(candidates):
             meta = self._parse_metadata(row.get("metadata"))
@@ -214,8 +174,15 @@ class ReplyEngine:
                 body=row["body"],
                 source_msg_id=row.get("source_msg_id"),
                 reply_to=row.get("reply_to"),
+                account_id=self.self_wxid,
+                source_server_id=row.get("source_server_id"),
                 metadata=meta,
             )
+            if self.policy is None:
+                status, claimed = self.ledger.claim_for_send(req, queued_only=True)
+                if status == "claimed" and claimed:
+                    self._deliver_one(req, claimed, stats)
+                continue
             if need_jitter:
                 jitter = compute_reply_jitter(self.policy, req.body)
                 if jitter > 0.0:
@@ -227,14 +194,19 @@ class ReplyEngine:
                 req,
                 self.policy,
                 bypass_approval=bypass_approval,
+                queued_only=True,
             )
+            if claim_status == "content_blocked" and (info or {}).get("code") in (
+                "duplicate_body",
+                "broadcast_dedupe",
+            ):
+                # This new item has never been dispatched. Only its eligibility window is blocked.
+                stats["deferred"] += 1
+                continue
             if claim_status in _DEFER_STATUSES:
                 code = str((info or {}).get("code") or "")
-                is_target_scoped = (
-                    claim_status == "rate_limited" and code == "min_target_interval"
-                ) or (
-                    claim_status == "quiet_hours"
-                    and self.policy.quiet_hours_exempt_self
+                is_target_scoped = (claim_status == "rate_limited" and code == "min_target_interval") or (
+                    claim_status == "quiet_hours" and self.policy.quiet_hours_exempt_self
                 )
                 if is_target_scoped:
                     stats["deferred"] += 1
@@ -250,22 +222,20 @@ class ReplyEngine:
                 continue
             if claim_status in _BLOCK_STATUSES:
                 reason = str((info or {}).get("reason") or claim_status)
-                self.ledger.mark_failed(
+                self.ledger.record_result(
                     req.idempotency_key,
-                    reason,
-                    circuit_breaker_threshold=0,
+                    SendResult(DeliveryState.FAILED, reason, "policy_blocked", "before_dispatch"),
                     count_failure=False,
+                    queued_only=True,
                 )
                 stats["blocked"] += 1
                 stats["failed"] += 1
                 continue
-            if claim_status != "claimed":
+            if claim_status != "claimed" or not info:
                 continue
 
-            outcome_state = self._deliver_one(
-                req, stats, cb_threshold=self.policy.circuit_breaker_threshold
-            )
-            if outcome_state == DeliveryState.SENT:
+            outcome_state = self._deliver_one(req, info, stats, cb_threshold=self.policy.circuit_breaker_threshold)
+            if outcome_state in (DeliveryState.SENT, DeliveryState.SUBMITTED):
                 need_jitter = True
             elif self.ledger.is_paused():
                 # Circuit breaker just tripped on this failure: defer remaining rows cleanly

@@ -7,24 +7,34 @@
 This is the single seam where the real WeChat send primitive plugs in. The
 default :class:`NoopTransport` never sends: replies stay ``unwired`` in the
 ledger so they can be delivered once a transport is configured. A
-:class:`CommandTransport` drives an external helper (for example the
-instrumented-client driver produced by the send-path RE) via stdin/stdout JSON.
+:class:`CommandTransport` drives an explicitly selected helper via stdin/stdout JSON.
 """
+
 from __future__ import annotations
 
+from dataclasses import replace
 import json
-import logging
+import socket
 import subprocess
 from typing import Protocol, Sequence, runtime_checkable
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from wechat_mcp.bridge_client import response_object
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
+from wechat_mcp.reply.receipts import classify_command, classify_http, external_id, server_id
 
-logger = logging.getLogger("wechat_mcp.reply.transport")
 
-_VALID_STATES = {state.value for state in DeliveryState}
+def _echo_conflict(req: OutboundRequest, data: dict[str, object]) -> SendResult | None:
+    if "target" in data and data["target"] != req.target:
+        return SendResult(DeliveryState.UNKNOWN, "Mismatched target", "target_mismatch")
+    if "idempotency_key" in data:
+        echo = data["idempotency_key"]
+        if not echo or echo not in (req.idempotency_key, req.operation_id):
+            return SendResult(DeliveryState.UNKNOWN, "Mismatched operation", "key_mismatch")
+    return None
 
 
 @runtime_checkable
@@ -44,7 +54,7 @@ class CommandTransport:
 
     Writes the request as a JSON object to the child's stdin and reads a JSON
     object on stdout: ``{"state": "sent"|"failed"|"unwired", "detail": "..."}``.
-    A non-zero exit code is treated as ``failed``.
+    A missing acknowledgement or nonzero exit is uncertain after launch.
     """
 
     def __init__(self, argv: Sequence[str], timeout: float = 15.0):
@@ -62,6 +72,8 @@ class CommandTransport:
                 "source_msg_id": req.source_msg_id,
                 "reply_to": req.reply_to,
                 "metadata": req.metadata,
+                **({"operation_id": req.operation_id} if req.operation_id else {}),
+                **({"source_server_id": req.source_server_id} if req.source_server_id else {}),
             },
             ensure_ascii=False,
         )
@@ -76,29 +88,25 @@ class CommandTransport:
         except FileNotFoundError as e:
             return SendResult(DeliveryState.FAILED, f"transport not found: {e}")
         except subprocess.TimeoutExpired:
-            return SendResult(
-                DeliveryState.FAILED, f"transport timed out after {self.timeout}s"
-            )
+            return SendResult(DeliveryState.UNKNOWN, "Command timed out", "timeout", "after_dispatch")
         except OSError as e:
             return SendResult(DeliveryState.FAILED, f"transport error: {e}")
 
         if proc.returncode != 0:
-            detail = (proc.stderr or "").strip()[:500] or f"exit {proc.returncode}"
-            return SendResult(DeliveryState.FAILED, detail)
+            return SendResult(DeliveryState.UNKNOWN, f"exit {proc.returncode}", "command_exit", "after_dispatch")
 
         out = (proc.stdout or "").strip()
-        if not out:
-            return SendResult(DeliveryState.FAILED, "empty response from command transport")
         try:
-            data = json.loads(out)
-        except json.JSONDecodeError:
-            return SendResult(DeliveryState.FAILED, f"invalid JSON from command transport: {out[:200]}")
-        if not isinstance(data, dict) or "state" not in data:
-            return SendResult(DeliveryState.FAILED, f"missing state field in command transport response: {out[:200]}")
-        state = str(data["state"]).lower()
-        if state not in _VALID_STATES:
-            return SendResult(DeliveryState.FAILED, f"invalid transport state {state!r}")
-        return SendResult(DeliveryState(state), str(data.get("detail", ""))[:500])
+            data = json.loads(out, object_pairs_hook=response_object)
+        except ValueError:
+            return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
+        if not isinstance(data, dict):
+            return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
+        conflict = _echo_conflict(req, data)
+        if conflict:
+            return conflict
+        result = classify_command(data, draft=bool(req.metadata.get("draft_only")))
+        return replace(result, detail=redact_sensitive(str(data.get("detail", "")))[:500])
 
 
 class HttpSendTransport:
@@ -115,11 +123,14 @@ class HttpSendTransport:
         timeout: float = 15.0,
         allowed_targets: Sequence[str] = (),
         blocked_targets: Sequence[str] = (),
+        *,
+        supports_quote: bool = False,
     ):
         parsed = urllib.parse.urlparse(api_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("api_url must be a valid http:// or https:// URL")
         self.api_url = api_url
+        self.supports_quote = supports_quote
         self.token = token or None
         self.timeout = float(timeout)
         self.allowed_targets = frozenset(t.strip() for t in allowed_targets if t and t.strip())
@@ -138,12 +149,27 @@ class HttpSendTransport:
 
         parsed_path = urllib.parse.urlparse(self.api_url).path.rstrip("/")
         use_bridge_schema = draft_only or parsed_path.endswith("/send")
+        if req.reply_to is not None and not (
+            self.supports_quote
+            and use_bridge_schema
+            and server_id(req.source_server_id)
+            and req.reply_to == req.source_server_id
+        ):
+            return SendResult(
+                DeliveryState.FAILED,
+                "No verified quote capability or source reference",
+                "quote_unavailable",
+                "before_dispatch",
+            )
         if use_bridge_schema:
             payload: dict[str, object] = {
                 "target": req.target,
                 "text": req.body,
                 "draft_only": draft_only,
             }
+            if req.reply_to is not None:
+                payload["reply_to"] = req.reply_to
+                payload["source_server_id"] = req.source_server_id
             if display_name:
                 payload["display_name"] = display_name
             if isinstance(is_group, bool):
@@ -160,61 +186,34 @@ class HttpSendTransport:
             method="POST",
         )
         request.add_header("Content-Type", "application/json")
+        # Bind retries at a cooperating adapter without changing legacy JSON schemas.
+        if req.operation_id and external_id(req.operation_id):
+            request.add_header("Idempotency-Key", req.operation_id)
         if self.token:
             request.add_header("Authorization", f"Bearer {self.token}")
 
+        opened = False
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                opened = True
                 http_status = getattr(response, "status", None)
-                raw = response.read().decode("utf-8", errors="replace")
+                raw = response.read()
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace") if error.fp else str(error)
-            return SendResult(DeliveryState.FAILED, f"HTTP {error.code}: {detail.strip()[:400]}")
+            try:
+                return SendResult(DeliveryState.UNKNOWN, f"HTTP {error.code}", "http_uncertain", "after_dispatch")
+            finally:
+                error.close()
         except Exception as error:
-            return SendResult(DeliveryState.FAILED, repr(error)[:500])
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not opened and isinstance(cause, (ConnectionRefusedError, socket.gaierror)):
+                return SendResult(DeliveryState.FAILED, type(cause).__name__, "connect_failed", "before_dispatch")
+            reason = "timeout" if isinstance(cause, TimeoutError) else "transport_error"
+            return SendResult(DeliveryState.UNKNOWN, type(cause).__name__, reason, "after_dispatch")
 
-        stripped = raw.strip()
         try:
-            data = json.loads(stripped)
-        except json.JSONDecodeError:
-            return SendResult(
-                DeliveryState.FAILED, f"invalid JSON response from send adapter: {stripped[:200]}"
-            )
-
+            data = json.loads(raw.decode("utf-8"), object_pairs_hook=response_object)
+        except ValueError:
+            return SendResult(DeliveryState.UNKNOWN, "Invalid JSON response", "invalid_response")
         if not isinstance(data, dict):
-            return SendResult(DeliveryState.FAILED, f"unexpected response payload: {stripped[:200]}")
-
-        status_str = str(data.get("status", "")).strip().lower()
-        if status_str == "approval_required" or (
-            http_status == 202 and (data.get("approval_id") or status_str != "ok")
-        ):
-            approval_id = str(data.get("approval_id") or "").strip()
-            detail = (
-                f"bridge_approval_required:{approval_id}"
-                if approval_id
-                else "bridge_approval_required"
-            )
-            return SendResult(DeliveryState.AWAITING_APPROVAL, detail[:500])
-
-        status_ok = status_str == "ok"
-        retcode_ok = "retcode" not in data or data.get("retcode") == 0
-        raw_state = data.get("state")
-        state_present = raw_state is not None and str(raw_state).strip() != ""
-        state_val = str(raw_state or "").strip().lower()
-
-        if draft_only:
-            confirmed_staged = (
-                state_val == "staged" if state_present else data.get("draft_only") is True
-            )
-            if status_ok and retcode_ok and confirmed_staged:
-                return SendResult(DeliveryState.STAGED, stripped[:500])
-            return SendResult(
-                DeliveryState.FAILED,
-                f"draft_only rejected: adapter did not confirm staged state ({stripped[:400]})",
-            )
-
-        if status_ok and retcode_ok:
-            if state_val == "staged":
-                return SendResult(DeliveryState.STAGED, stripped[:500])
-            return SendResult(DeliveryState.SENT, stripped[:500])
-        return SendResult(DeliveryState.FAILED, stripped[:500])
+            return SendResult(DeliveryState.UNKNOWN, "Unexpected response payload", "invalid_response")
+        return _echo_conflict(req, data) or classify_http(data, http_status, draft=draft_only)

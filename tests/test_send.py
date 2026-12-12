@@ -158,9 +158,10 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
         lambda req, timeout: _FakeResponse(b'not json "status" "ok"'),
     )
     bad_json = send_mod.send_text("filehelper", "hi", "k_badjson")
-    assert bad_json["status"] == "failed"
+    assert bad_json["status"] == "unknown"
+    assert bad_json["retry_unknown"] is False
 
-    # Non-zero retcode in JSON must fail even if status == "ok"
+    # A conflicting retcode cannot establish success or safely authorize a retry.
     monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "badrc.sqlite"))
     monkeypatch.setattr(
         urllib.request,
@@ -168,7 +169,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
         lambda req, timeout: _FakeResponse(b'{"status":"ok","retcode":1400}'),
     )
     bad_rc = send_mod.send_text("filehelper", "hi", "k_badrc")
-    assert bad_rc["status"] == "failed"
+    assert bad_rc["status"] == "unknown"
 
     # Connection error must report failed cleanly
     monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "netfail.sqlite"))
@@ -248,7 +249,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
             metadata={"draft_only": True, "display_name": "File Transfer"},
         )
     )
-    assert rejected.state == DeliveryState.FAILED
+    assert rejected.state == DeliveryState.UNKNOWN
     assert "draft_only rejected" in rejected.detail
 
     # Explicit state="sent" with echoed draft_only=true must STILL fail closed
@@ -267,7 +268,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
             metadata={"draft_only": True},
         )
     )
-    assert sent_despite_flag.state == DeliveryState.FAILED
+    assert sent_despite_flag.state == DeliveryState.UNKNOWN
     assert "draft_only rejected" in sent_despite_flag.detail
     assert seen[-1] == {
         "target": "filehelper",

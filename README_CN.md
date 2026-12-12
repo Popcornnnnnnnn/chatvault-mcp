@@ -151,6 +151,8 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 
 ## 文档索引与协议
 
+- [操作回执](docs/REPLY.md#operation-receipts)与[独立实现路线图](docs/ROADMAP.md) — 遇到 `submitted` 或 `unknown`，请用原请求键核查，避免重复发送。适配器确认无法证明对方已收到。
+- [旧队列迁移](docs/REPLY.md#migrating-an-existing-ledger) — 升级前停止旧写入进程并备份账本。用 `send-queue list --unbound` 查找缺少账号归属的项目。确认账号和目标后，可逐项绑定并重新审批。
 - [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 48 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
 - [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 `WECHAT_MCP_AUTO_SYNC`、`WECHAT_MCP_AUTO_SYNC_INTERVAL`、`WECHAT_EXCLUDED_*`、`WECHAT_LIVE_SQLCIPHER`、Whisper/STT 与外发护栏）、客户端配置与 FAQ
 - 持续增量同步：`wechat-mcp sync --watch`（支持 `--core-only`、`--debounce-ms`、`--fallback-interval`、`--full-sync-interval`、`--status-file`）、内置 macOS LaunchAgent 守护进程（`wechat-mcp daemon install|status|uninstall`）、可选 Keychain/0600 口令盐轮换自愈（`keys --save-passphrase` / `--clear-passphrase`）、`doctor` 逐库 Page 1 HMAC 体检，以及 MCP 查询前默认增量自同步（`WECHAT_MCP_AUTO_SYNC`、`WECHAT_MCP_AUTO_SYNC_INTERVAL`）

@@ -70,6 +70,8 @@ from wechat_mcp.privacy_scope import (
     resolve_meta_matches_by_name,
 )
 from wechat_mcp.reply.ledger import OutboundLedger
+from wechat_mcp.reply.receipts import account_scope, operation_view
+from wechat_mcp.reply.reconcile import check_history
 from wechat_mcp.send import (
     SendAdapterConfig,
     resolve_outbound_ledger_path,
@@ -658,6 +660,9 @@ def create_mcp_server(
                     "consecutive_failures": qstate["consecutive_failures"],
                     "pending": counts["pending"],
                     "sending": counts["sending"],
+                    "submitted": counts["submitted"],
+                    "unknown": counts["unknown"],
+                    "unbound": counts["unbound"],
                     "staged": counts.get("staged", 0),
                     "sent": counts["sent"],
                     "failed": counts["failed"],
@@ -670,6 +675,13 @@ def create_mcp_server(
                     "paused_reason": None,
                     "consecutive_failures": 0,
                     "pending": 0,
+                    "sending": 0,
+                    "submitted": 0,
+                    "unknown": 0,
+                    "unbound": 0,
+                    "sent": 0,
+                    "failed": 0,
+                    "rejected": 0,
                     "staged": 0,
                     "awaiting_approval": 0,
                 }
@@ -2582,7 +2594,7 @@ def create_mcp_server(
             error_type="NotImplementedError",
         )
 
-    def _enforce_media_session(policy: PrivacyPolicy, session: str) -> Optional[Dict[str, Any]]:
+    def _enforce_session(policy: PrivacyPolicy, session: str) -> Optional[Dict[str, Any]]:
         if policy.is_empty:
             return None
         meta_index = _build_session_meta_index(policy)
@@ -2666,7 +2678,7 @@ def create_mcp_server(
         """Export unchanged local bytes to a private configured directory; optionally extract document text when extract_text=True."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
-            blocked = _enforce_media_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
             res = active_media.export_media(
@@ -2707,7 +2719,7 @@ def create_mcp_server(
         """Derive bounded WAV from exact local SILK or OPUS_RAW_V1 voice; optionally transcribe locally when transcribe=True."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
-            blocked = _enforce_media_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
             res = active_media.derive_audio(
@@ -2758,7 +2770,7 @@ def create_mcp_server(
         """Decode an exact local V1/V2/XOR DAT image; optionally extract OCR text (ocr=True) or return native MCP ImageContent (return_image=True)."""
         def _impl() -> Any:
             _ensure_fresh(refresh)
-            blocked = _enforce_media_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
             res = active_media.derive_image(
@@ -2819,13 +2831,15 @@ def create_mcp_server(
         draft_only: bool = False,
         display_name: str = "",
     ) -> dict:
-        """Send or stage (draft_only=True) one text via the configured send adapter; same key never sends twice."""
+        """Send or stage text. Inspect submitted or unknown outcomes by the original key. Do not resend."""
         if demo_mode:
             return safe_error(
                 PermissionError("Outbound messaging is disabled in demo mode."),
                 error_type="DemoModeSendDisabled",
             )
         def _impl() -> dict:
+            if not idempotency_key.strip():
+                raise ValueError("idempotency_key is required")
             existing_ledger = _get_outbound_ledger(create=False)
             ledger_path = None if existing_ledger is not None else _resolve_ledger_path()
             return _send_text(
@@ -2852,73 +2866,65 @@ def create_mcp_server(
             error_type="NotImplementedError",
         )
 
+    def _operation_result(key: str, *, reconcile: bool = False, confirm: bool = False, refresh: bool = False) -> dict:
+        key = key.strip()
+        ledger = _get_outbound_ledger(create=False)
+        rec = ledger.get(key) if ledger is not None else None
+        actor = ((config.wxid if config else "") or "").strip()
+        result: dict[str, Any] = {
+            "schema": "wechat.core.v1", "status": "not_found", "idempotency_key": key,
+            "retry_unknown": False, "state_confirmed_from_local_proof": False,
+        }
+        if reconcile:
+            result["reconciliation"] = {}
+        if not ledger or not rec or (rec.get("account_scope") and rec["account_scope"] != account_scope(actor)):
+            return result
+        blocked = _enforce_session(_get_privacy_policy(), rec["target"])
+        if blocked:
+            return blocked
+        observation = "not_requested"
+        if reconcile and confirm and not rec.get("confirmed_at"):
+            _ensure_fresh(refresh)
+            blocked = _enforce_session(_get_privacy_policy(), rec["target"])
+            if blocked:
+                return blocked
+            observation = check_history(ledger, rec, reader, actor)
+            rec = ledger.get(key) or rec
+        elif rec.get("confirmed_at"):
+            observation = "already_confirmed"
+
+        evidence = operation_view(rec)
+        error = redact_sensitive(rec["last_error"]) if rec["last_error"] else None
+        # Preserve local diagnostics. Never publish helper output, rejection notes or body echoes.
+        if error and (rec["attempt_id"] or rec["state"] == "rejected" or redact_sensitive(rec["body"]) in error):
+            error = evidence["receipt"].get("reason") or rec["state"]
+        view = {
+            **evidence,
+            "idempotency_key": key, "status": rec["state"], "target": rec["target"],
+            "last_error": error,
+            "created_at": rec["created_at"], "updated_at": rec["updated_at"],
+        }
+        result.update(view)
+        result["attempt_history"] = ledger.attempt_history(rec["operation_id"])
+        if reconcile:
+            result["reconciliation"] = {
+                "idempotency_key": key, "status": rec["state"], "record": view,
+                "observation": observation,
+                "state_confirmed_from_local_proof": view["state_confirmed_from_local_proof"],
+            }
+        return result
+
     @server.tool()
     def wechat_core_operation_get(idempotency_key: str) -> dict:
-        """Read request, native attempt and server receipt without sending."""
-        def _impl() -> dict:
-            ledger = _get_outbound_ledger(create=False)
-            rec = ledger.get(idempotency_key) if ledger is not None else None
-            if rec is None:
-                return {
-                    "schema": "wechat.core.v1",
-                    "status": "not_found",
-                    "idempotency_key": idempotency_key,
-                    "retry_unknown": False,
-                }
-            return {
-                "schema": "wechat.core.v1",
-                "status": rec["state"],
-                "idempotency_key": idempotency_key,
-                "target": rec["target"],
-                "attempts": rec["attempts"],
-                "last_error": redact_sensitive(rec["last_error"]) if rec["last_error"] else None,
-                "created_at": rec["created_at"],
-                "updated_at": rec["updated_at"],
-                "retry_unknown": False,
-            }
-        return safe(_impl)
+        """Inspect a local operation and its last ten dispatch receipts without sending."""
+        return safe(_operation_result, idempotency_key)
 
     @server.tool()
     def wechat_core_reconcile(
         idempotency_key: str, refresh: bool = False, confirm: bool = False
     ) -> dict:
-        """Check exact local record; optional confirm checks local history and updates ledger."""
-        def _impl() -> dict:
-            _ensure_fresh(refresh)
-            ledger = _get_outbound_ledger(create=False)
-            if ledger is None:
-                return {
-                    "schema": "wechat.core.v1",
-                    "idempotency_key": idempotency_key,
-                    "status": "not_found",
-                    "reconciliation": {},
-                    "state_confirmed_from_local_proof": False,
-                }
-            rec_res = ledger.reconcile(idempotency_key, confirm=confirm)
-            rec = rec_res.get("record")
-            confirmed = bool(rec_res.get("state_confirmed_from_local_proof", False))
-            self_wxid = (config.wxid if config else "").strip()
-            if confirm and rec is not None and not confirmed and self_wxid and rec.get("target") and rec.get("body"):
-                recent = reader.get_messages(rec["target"], limit=20)
-                for msg in recent.get("messages", []):
-                    if msg.get("sender_wxid") != self_wxid:
-                        continue
-                    if (
-                        msg.get("content") == rec["body"]
-                        and (msg.get("create_time") or 0) >= int(rec.get("created_at") or 0) - 60
-                    ):
-                        ledger.mark_sent(idempotency_key)
-                        rec_res = ledger.reconcile(idempotency_key, confirm=True)
-                        confirmed = True
-                        break
-            return {
-                "schema": "wechat.core.v1",
-                "idempotency_key": idempotency_key,
-                "status": rec_res.get("status", "not_found"),
-                "reconciliation": rec_res,
-                "state_confirmed_from_local_proof": confirmed,
-            }
-        return safe(_impl)
+        """Optionally corroborate an outbound server ID in local history. Never resend."""
+        return safe(_operation_result, idempotency_key, reconcile=True, confirm=confirm, refresh=refresh)
 
     @server.tool()
     def wechat_core_queue_control(paused: bool) -> dict:

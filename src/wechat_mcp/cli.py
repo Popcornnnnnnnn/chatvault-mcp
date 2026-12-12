@@ -1038,7 +1038,9 @@ def send(
         raise click.ClickException(str(exc)) from exc
 
     click.echo(json.dumps(result, ensure_ascii=False))
-    if result.get("status") not in ("ok", "staged", "awaiting_approval", "pending"):
+    if result.get("status") == "unknown":
+        ctx.exit(2)
+    if result.get("status") not in ("ok", "staged", "awaiting_approval", "pending", "submitted"):
         raise click.ClickException("send failed: " + str(result.get("result")))
 
 
@@ -1098,6 +1100,9 @@ def send_queue_status(
             "counts": {
                 "pending": 0,
                 "sending": 0,
+                "submitted": 0,
+                "unknown": 0,
+                "unbound": 0,
                 "staged": 0,
                 "unwired": 0,
                 "sent": 0,
@@ -1123,24 +1128,52 @@ def send_queue_status(
 
 
 @send_queue.command("list")
+@click.option("--unbound", is_flag=True, help="Show unbound work without message bodies")
 @click.option("--limit", type=int, default=100, show_default=True, help="Max approval rows to show")
 @click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def send_queue_list(
-    ctx: click.Context, limit: int, ledger: str | None, config: str | None, as_json: bool
+    ctx: click.Context, limit: int, unbound: bool, ledger: str | None, config: str | None, as_json: bool
 ) -> None:
     """List outbound messages currently awaiting human approval."""
     from wechat_mcp.reply.ledger import OutboundLedger
 
-    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
-    if not ledger_path.is_file():
-        payload = {"approvals": [], "total": 0}
-    else:
-        rows = OutboundLedger(ledger_path).list_approvals(limit=limit)
-        payload = {"approvals": rows, "total": len(rows)}
+    cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    rows = []
+    if ledger_path.is_file():
+        queue = OutboundLedger(ledger_path)
+        rows = queue.list_unbound(limit) if unbound else queue.list_approvals(
+            limit=limit, account_id=cfg.wxid if cfg else "",
+        )
+    payload = {"unbound" if unbound else "approvals": rows, "total": len(rows)}
     click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("bind")
+@click.argument("key")
+@click.option("--account", required=True, help="Must match the selected profile's account ID")
+@click.option("--target", required=True, help="Must match the stored target exactly")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.pass_context
+def send_queue_bind(
+    ctx: click.Context, key: str, account: str, target: str, ledger: str | None, config: str | None,
+) -> None:
+    """Bind one unbound local queue item for review. Never approve or send it."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+
+    cfg, path = _resolve_send_queue_context(ctx, config, ledger)
+    if not cfg or not account.strip() or account.strip() != (cfg.wxid or "").strip():
+        raise click.ClickException("Account must match the selected profile")
+    if not path.is_file():
+        raise click.ClickException("Outbound ledger not found")
+    try:
+        result = OutboundLedger(path).bind_unbound(key, account_id=account, target=target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False))
 
 
 @send_queue.command("approve")
@@ -1207,11 +1240,13 @@ def send_queue_approve(
         ) as exc:
             raise click.ClickException(str(exc)) from exc
         click.echo(json.dumps(res, ensure_ascii=False, indent=2 if as_json else None))
-        if res.get("status") not in ("ok", "pending"):
+        if res.get("status") == "unknown":
+            ctx.exit(2)
+        if res.get("status") not in ("ok", "pending", "submitted", "staged", "awaiting_approval"):
             raise click.ClickException("approved send failed: " + str(res.get("result")))
         return
 
-    res = out_ledger.approve(key)
+    res = out_ledger.approve(key, account_id=cfg.wxid if cfg else "")
     if res.get("status") == "not_found":
         raise click.ClickException(f"Outbound request '{key}' not found")
     if not res.get("updated") and res.get("status") != "pending":
@@ -1239,10 +1274,10 @@ def send_queue_reject(
     """Reject an awaiting_approval or pending outbound request."""
     from wechat_mcp.reply.ledger import OutboundLedger
 
-    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
     if not ledger_path.is_file():
         raise click.ClickException(f"Outbound ledger not found: {ledger_path}")
-    res = OutboundLedger(ledger_path).reject(key, reason=reason)
+    res = OutboundLedger(ledger_path).reject(key, reason=reason, account_id=cfg.wxid if cfg else "")
     if res.get("status") == "not_found":
         raise click.ClickException(f"Outbound request '{key}' not found")
     if not res.get("updated") and res.get("status") != "rejected":
@@ -1356,12 +1391,39 @@ def _redact_bridge_payload(payload: Any) -> Any:
     return _walk_text_fields(scrubbed)
 
 
-def _parse_bridge_approval_state(bridge_res: dict[str, Any]) -> Optional[str]:
-    """Return explicit 'sent' or 'staged' from bridge response, or None when unrecognized."""
-    raw = str(bridge_res.get("state") or "").strip().lower()
-    if raw in ("sent", "staged"):
-        return raw
-    return None
+def _bridge_decision(
+    ctx: click.Context, approval_id: str, ledger: str | None, config: str | None,
+    api_url: str | None, as_json: bool, *, approve: bool, reason: str = "",
+) -> None:
+    import sqlite3
+
+    from wechat_mcp.privacy import redact_sensitive
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send import resolve_approval, resolve_outbound_ledger_path
+
+    cfg, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
+    path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
+    try:
+        result = resolve_approval(
+            adapter, approval_id, approve=approve, note=reason, account_id=cfg.wxid if cfg else "",
+            ledger=OutboundLedger(path) if path.is_file() else None,
+        )
+    except (sqlite3.Error, ValueError, OSError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    payload = _redact_bridge_payload(result)
+    info = payload["ledger_reconciled"]
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif payload["status"] == "partial":
+        click.secho(f"{info['error']}. {info['hint']}", fg="yellow", err=True)
+    else:
+        click.secho(
+            f"Bridge approval {approval_id} ({info['state']}). Reconciled {info['matched_count']} local row(s).",
+            fg="green" if payload["status"] == "ok" else "yellow",
+        )
+    if payload["status"] in ("partial", "unknown"):
+        ctx.exit(1 if payload["status"] == "partial" else 2)
 
 
 @send_queue.command("bridge-status")
@@ -1449,107 +1511,7 @@ def send_queue_bridge_approve(
     as_json: bool,
 ) -> None:
     """Approve an item on the bridge and reconcile any matching local OutboundLedger row."""
-    import sqlite3
-
-    from wechat_mcp.bridge_client import BridgeClientError, resolve_bridge_approval
-    from wechat_mcp.privacy import redact_sensitive
-    from wechat_mcp.reply.ledger import OutboundLedger
-    from wechat_mcp.send import resolve_outbound_ledger_path
-
-    cfg, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
-    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
-    ledger_path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
-    try:
-        bridge_res = resolve_bridge_approval(
-            adapter.api_url,
-            approval_id,
-            approve=True,
-            token=adapter.token,
-        )
-    except (BridgeClientError, ValueError) as exc:
-        raise click.ClickException(redact_sensitive(str(exc))) from exc
-
-    delivery_state = _parse_bridge_approval_state(bridge_res)
-    if delivery_state is None:
-        err_msg = (
-            f"Bridge /approve returned unrecognized delivery state {bridge_res.get('state')!r}; "
-            "local ledger left untouched."
-        )
-        partial_payload = _redact_bridge_payload(
-            {
-                "status": "partial",
-                "approval_id": approval_id,
-                "bridge": bridge_res,
-                "ledger_reconciled": {
-                    "matched_count": 0,
-                    "updated_keys": [],
-                    "reconciled": False,
-                    "error": err_msg,
-                },
-            }
-        )
-        if as_json:
-            click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
-        else:
-            click.secho(err_msg, fg="red", err=True)
-        sys.exit(1)
-
-    if ledger_path.is_file():
-        try:
-            reconciled = OutboundLedger(ledger_path).reconcile_bridge_approval(
-                approval_id, delivery_state=delivery_state
-            )
-        except sqlite3.Error as exc:
-            err_msg = redact_sensitive(str(exc) or type(exc).__name__)
-            partial_payload = _redact_bridge_payload(
-                {
-                    "status": "partial",
-                    "approval_id": approval_id,
-                    "bridge": bridge_res,
-                    "ledger_reconciled": {
-                        "matched_count": 0,
-                        "updated_keys": [],
-                        "state": delivery_state,
-                        "approval_id": approval_id,
-                        "reconciled": False,
-                        "error": err_msg,
-                        "hint": f"Bridge approval succeeded ({delivery_state}); re-run `wechat-mcp send-queue bridge-approve {approval_id}` after SQLite lock clears.",
-                    },
-                }
-            )
-            if as_json:
-                click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
-            else:
-                click.secho(
-                    f"Bridge approval {approval_id} succeeded ({delivery_state}), but local ledger reconciliation failed: {err_msg}",
-                    fg="yellow",
-                    err=True,
-                )
-            sys.exit(1)
-    else:
-        reconciled = {
-            "matched_count": 0,
-            "updated_keys": [],
-            "state": delivery_state,
-            "approval_id": approval_id,
-            "ledger_exists": False,
-        }
-
-    payload = _redact_bridge_payload(
-        {
-            "status": "ok",
-            "approval_id": approval_id,
-            "bridge": bridge_res,
-            "ledger_reconciled": reconciled,
-        }
-    )
-    if as_json:
-        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    click.secho(
-        f"Bridge approval {approval_id} approved ({delivery_state}); reconciled {reconciled['matched_count']} local row(s).",
-        fg="green",
-    )
+    _bridge_decision(ctx, approval_id, ledger, config, api_url, as_json, approve=True)
 
 
 @send_queue.command("bridge-reject")
@@ -1570,82 +1532,7 @@ def send_queue_bridge_reject(
     as_json: bool,
 ) -> None:
     """Reject a bridge approval and mark any matching local OutboundLedger row rejected."""
-    import sqlite3
-
-    from wechat_mcp.bridge_client import BridgeClientError, resolve_bridge_approval
-    from wechat_mcp.privacy import redact_sensitive
-    from wechat_mcp.reply.ledger import OutboundLedger
-    from wechat_mcp.send import resolve_outbound_ledger_path
-
-    cfg, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
-    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
-    ledger_path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
-    try:
-        bridge_res = resolve_bridge_approval(
-            adapter.api_url,
-            approval_id,
-            approve=False,
-            note=reason,
-            token=adapter.token,
-        )
-    except (BridgeClientError, ValueError) as exc:
-        raise click.ClickException(redact_sensitive(str(exc))) from exc
-
-    if ledger_path.is_file():
-        try:
-            reconciled = OutboundLedger(ledger_path).reconcile_bridge_approval(
-                approval_id, delivery_state="rejected", reason=reason
-            )
-        except sqlite3.Error as exc:
-            err_msg = redact_sensitive(str(exc) or type(exc).__name__)
-            partial_payload = _redact_bridge_payload(
-                {
-                    "status": "partial",
-                    "approval_id": approval_id,
-                    "bridge": bridge_res,
-                    "ledger_reconciled": {
-                        "matched_count": 0,
-                        "updated_keys": [],
-                        "state": "rejected",
-                        "approval_id": approval_id,
-                        "reconciled": False,
-                        "error": err_msg,
-                        "hint": f"Bridge rejection succeeded; re-run `wechat-mcp send-queue bridge-reject {approval_id}` after SQLite lock clears.",
-                    },
-                }
-            )
-            if as_json:
-                click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
-            else:
-                click.secho(
-                    f"Bridge approval {approval_id} rejected, but local ledger reconciliation failed: {err_msg}",
-                    fg="yellow",
-                    err=True,
-                )
-            sys.exit(1)
-    else:
-        reconciled = {
-            "matched_count": 0,
-            "updated_keys": [],
-            "state": "rejected",
-            "approval_id": approval_id,
-            "ledger_exists": False,
-        }
-
-    payload = _redact_bridge_payload(
-        {
-            "status": "ok",
-            "approval_id": approval_id,
-            "bridge": bridge_res,
-            "ledger_reconciled": reconciled,
-        }
-    )
-    if as_json:
-        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    click.echo(
-        f"Bridge approval {approval_id} rejected; reconciled {reconciled['matched_count']} local row(s)."
-    )
+    _bridge_decision(ctx, approval_id, ledger, config, api_url, as_json, approve=False, reason=reason)
 
 
 @send_queue.command("ilink-senders")
@@ -1778,12 +1665,11 @@ def send_queue_review(
         derive_bridge_base_url,
         list_bridge_approvals,
         list_ilink_senders,
-        resolve_bridge_approval,
         resolve_ilink_sender,
     )
     from wechat_mcp.privacy import redact_sensitive, redact_text
     from wechat_mcp.reply.ledger import OutboundLedger
-    from wechat_mcp.send import SendAdapterConfig, approve_and_send
+    from wechat_mcp.send import SendAdapterConfig, approve_and_send, resolve_approval
 
     cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
     try:
@@ -1800,7 +1686,7 @@ def send_queue_review(
     local_rows: list[dict[str, Any]] = []
     if ledger_path.is_file():
         out_ledger = OutboundLedger(ledger_path)
-        for row in out_ledger.list_approvals(limit=100):
+        for row in out_ledger.list_approvals(limit=100, account_id=cfg.wxid if cfg else ""):
             raw_meta = row.get("metadata")
             meta: dict[str, Any] = {}
             if isinstance(raw_meta, str) and raw_meta.strip():
@@ -1868,15 +1754,16 @@ def send_queue_review(
             try:
                 if adapter.api_url:
                     res = approve_and_send(key, config=cfg, ledger=out_ledger, api_url=adapter.api_url)
-                    click.secho(f"  -> {res.get('status')}", fg="green")
+                    color = "green" if res.get("status") == "ok" else "yellow"
+                    click.secho(f"  -> {res.get('status')}", fg=color)
                 else:
-                    out_ledger.approve(key)
+                    out_ledger.approve(key, account_id=cfg.wxid if cfg else "")
                     click.secho("  -> marked pending", fg="green")
             except Exception as exc:
                 click.secho(f"  -> approve failed: {redact_sensitive(str(exc))}", fg="red")
         elif action == "r":
             reason = click.prompt("Rejection reason (optional)", default="", show_default=False)
-            out_ledger.reject(key, reason=reason)
+            out_ledger.reject(key, reason=reason, account_id=cfg.wxid if cfg else "")
             click.echo("  -> rejected")
 
     for appr in bridge_rows:
@@ -1890,52 +1777,18 @@ def send_queue_review(
             return
         if action == "s":
             continue
-        if action == "a":
+        if action in ("a", "r"):
+            note = click.prompt("Rejection note (optional)", default="", show_default=False) if action == "r" else ""
             try:
-                res = resolve_bridge_approval(
-                    adapter.api_url or "", appr_id, approve=True, token=adapter.token
+                result = resolve_approval(
+                    adapter, appr_id, approve=action == "a", note=note, ledger=out_ledger,
+                    account_id=cfg.wxid if cfg else "",
                 )
-                dstate = _parse_bridge_approval_state(res)
-                if dstate is None:
-                    click.secho(
-                        f"  -> bridge returned unrecognized state {res.get('state')!r}; local ledger left untouched",
-                        fg="yellow",
-                    )
-                    continue
-                if ledger_path.is_file():
-                    try:
-                        OutboundLedger(ledger_path).reconcile_bridge_approval(
-                            appr_id, delivery_state=dstate
-                        )
-                    except sqlite3.Error as exc:
-                        click.secho(
-                            f"  -> bridge approved ({dstate}), but local ledger reconcile failed: {redact_sensitive(str(exc))}",
-                            fg="yellow",
-                        )
-                        continue
-                click.secho(f"  -> bridge approved ({dstate})", fg="green")
-            except (BridgeClientError, ValueError) as exc:
-                click.secho(f"  -> approve failed: {redact_sensitive(str(exc))}", fg="red")
-        elif action == "r":
-            reason = click.prompt("Rejection note (optional)", default="", show_default=False)
-            try:
-                resolve_bridge_approval(
-                    adapter.api_url or "", appr_id, approve=False, note=reason, token=adapter.token
-                )
-                if ledger_path.is_file():
-                    try:
-                        OutboundLedger(ledger_path).reconcile_bridge_approval(
-                            appr_id, delivery_state="rejected", reason=reason
-                        )
-                    except sqlite3.Error as exc:
-                        click.secho(
-                            f"  -> bridge rejected, but local ledger reconcile failed: {redact_sensitive(str(exc))}",
-                            fg="yellow",
-                        )
-                        continue
-                click.echo("  -> bridge rejected")
-            except (BridgeClientError, ValueError) as exc:
-                click.secho(f"  -> reject failed: {redact_sensitive(str(exc))}", fg="red")
+                info = result["ledger_reconciled"]
+                color = "green" if result["status"] == "ok" else "yellow"
+                click.secho(f"  -> bridge {info['state']} {info.get('hint', '')}".rstrip(), fg=color)
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                click.secho(f"  -> bridge decision failed: {redact_sensitive(str(exc))}", fg="red")
 
     for sender in ilink_rows:
         sender_id = str(sender.get("sender_id") or "")
