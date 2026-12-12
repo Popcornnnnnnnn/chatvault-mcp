@@ -107,20 +107,25 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--transport", type=click.Choice(["stdio", "streamable-http"]), default="stdio")
 @click.option("--host", type=click.Choice(["127.0.0.1", "::1", "localhost"]), default="127.0.0.1")
 @click.option("--port", type=click.IntRange(1, 65535), default=8302, show_default=True)
+@click.option("--message-tools", is_flag=True, help="Add session and count tools to the stdio server")
 @_local
-def client_config(profile: Path, companion: Path | None, transport: str, host: str, port: int) -> dict:
+def client_config(
+    profile: Path, companion: Path | None, transport: str, host: str, port: int, message_tools: bool
+) -> dict:
     """Print a client entry without writing client settings or including credentials."""
     bound = Profile(profile)
     if transport == "stdio":
         args = ["-m", "wechat_mcp.cli", "mcp", "--connection-profile", str(bound.root)]
         if companion is not None:
             args.extend(["--companion", str(executable_path(companion))])
+        if message_tools:
+            args.append("--message-tools")
         entry = {"command": sys.executable, "args": args}
     else:
         from wechat_mcp.mcp.http import http_address
 
-        if companion is not None:
-            raise click.UsageError("Specify --companion on the HTTP server.")
+        if companion is not None or message_tools:
+            raise click.UsageError("Specify --companion and --message-tools on the HTTP server.")
         address = http_address("127.0.0.1" if host == "localhost" else host, port)
         entry = {"url": f"http://{address}/mcp", "headers": {"Authorization": "Bearer ${WECHAT_MCP_HTTP_TOKEN}"}}
     return {"mcpServers": {f"wechat-{bound.tag(bound.account)}": entry}}

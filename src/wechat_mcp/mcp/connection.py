@@ -15,13 +15,15 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from wechat_mcp.companion.manager import ConnectionManager
-from wechat_mcp.companion.profile import ConnectionProblem, Profile, checked_directory
+from wechat_mcp.companion.profile import ConnectionProblem, Profile, checked_directory, read_json
 from wechat_mcp.config import Config
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.mcp.errors import safe_error
 from wechat_mcp.mcp.push import install_event_push
 from wechat_mcp.mcp.server import create_mcp_server
 from wechat_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded
+from wechat_mcp.reply.receipts import account_scope
+from wechat_mcp.reply.receipts import server_id as parse_server_id
 
 
 def _error(problem: ConnectionProblem) -> dict[str, Any]:
@@ -52,6 +54,9 @@ class Snapshot:
             from wechat_mcp.demo import _build_demo_config
 
             cfg = _build_demo_config(root)
+            actor = read_json(root / ".demo-ready.json").get("wxid")
+            if isinstance(actor, str) and account_scope(actor) == self.profile.account:
+                cfg.wxid = actor
         else:
             cfg = Config(
                 db_dir=db,
@@ -88,6 +93,55 @@ class Snapshot:
         ]
         return {"schema": "wechat.core.v1", **result}
 
+    def _sessions(
+        self, conversations: list[str], *, limit: int = 50, offset: int = 0, unread_only: bool = False
+    ) -> dict[str, Any]:
+        assert self.reader is not None
+        policy = self._privacy.get()
+        allowed = frozenset(conversations)
+        index = None
+        if not policy.is_empty:
+            index = SessionMetaIndex.build(self.reader, include_chats=True, policy=policy)
+            allowed = frozenset(name for name in allowed if not is_session_excluded(policy, name, index))
+        # A profile admits at most 128 conversations. Filter the complete allowed set
+        # before computing the total or exposing a continuation.
+        rows = self.reader.list_chats(limit=128, allowed_sessions=allowed, unread_only=unread_only)
+        if index is not None:
+            rows = [
+                clean
+                for row in rows
+                if (
+                    clean := policy.sanitize_session(row, session_meta_map=index.meta_map, _name_index=index.name_index)
+                )
+                is not None
+            ]
+        page = rows[offset : offset + limit]
+        return {
+            "schema": "wechat.core.v1",
+            "sessions": page,
+            "total": len(rows),
+            "count": len(page),
+            "offset": offset,
+            "has_more": offset + len(page) < len(rows),
+        }
+
+    @staticmethod
+    def _count(core: FastMCP, args: dict[str, Any]) -> dict[str, Any]:
+        # The core reports an exact total in one query unless privacy filtering
+        # requires counting the visible rows. No body leaves the count endpoint.
+        offset = 0
+        while True:
+            page = core.call_tool_sync(
+                "wechat_core_messages", {**args, "offset": offset, "limit": 500 if offset else 1}
+            )
+            if page.get("error_type"):
+                return page
+            if page.get("total_is_exact", True):
+                return {"schema": "wechat.core.v1", "session": args["session"], "count": page["total"]}
+            if not page.get("count"):
+                raise ConnectionProblem("incomplete_snapshot")
+            offset += page["count"]
+
     def call(self, name: str, session: str | None, **args: Any) -> dict[str, Any]:
         try:
             with self._lock:
@@ -97,7 +151,10 @@ class Snapshot:
                     0 <= args.get(key, 0) <= 100 for key in ("before", "after")
                 ):
                     return safe_error("Requested page exceeds profile bounds", error_type="ValidationError")
-                if name == "resolve_session":
+                if name == "sessions":
+                    if args.get("offset", 0) < 0:
+                        return safe_error("Invalid offset", error_type="ValidationError")
+                elif name == "resolve_session":
                     if args.get("limit", 10) > 100:
                         return safe_error("Too many session candidates", error_type="ValidationError")
                 elif not session:
@@ -105,14 +162,25 @@ class Snapshot:
                 elif name == "media_status":
                     policy.check("media", session)
                     args["group"] = session
-                elif name in ("messages", "context", "search"):
+                elif name in ("messages", "context", "search", "message_count"):
                     args["session"] = session
+                    if name == "context" and args.get("server_id") is not None:
+                        sid = parse_server_id(args["server_id"])
+                        if not sid:
+                            raise ConnectionProblem("invalid_server_id")
+                        args["server_id"] = int(sid)
+                elif name == "group_members" and policy.source == "synthetic":
+                    args["group"] = session
                 else:
                     raise ConnectionProblem("unsupported_capability")
                 root = self.profile.snapshot()
                 core = self._open(root, policy.source == "synthetic")
                 if name == "resolve_session":
                     result = self._resolve(policy.conversations, args["query"], args.get("limit", 10))
+                elif name == "sessions":
+                    result = self._sessions(policy.conversations, **args)
+                elif name == "message_count":
+                    result = self._count(core, args)
                 else:
                     result = core.call_tool_sync("wechat_core_" + name, args)
                 # Do not release a result obtained while the owner revoked the scope.
@@ -123,6 +191,8 @@ class Snapshot:
                     raise ConnectionProblem("snapshot_changed")
                 if result.get("error_type"):
                     return safe_error("Snapshot read failed", error_type="SnapshotUnavailable")
+                for message in result.get("messages", result.get("results", [])):
+                    message["server_id_str"] = parse_server_id(message.get("server_id"))
                 return {**result, "source": "local_snapshot", "live": False}
         except ConnectionProblem as problem:
             return _error(problem)
@@ -136,7 +206,7 @@ class Snapshot:
                 self.reader = self._server = None
 
 
-def create_connection_server(manager: ConnectionManager, snapshot: Snapshot) -> FastMCP:
+def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, message_tools: bool = False) -> FastMCP:
     """A separate tool registry prevents prompts, aliases and global reads escaping a grant."""
     server = FastMCP("wechat-connection")
 
@@ -179,6 +249,24 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot) -> 
         except ConnectionProblem as problem:
             return _error(problem)
 
+    if message_tools:
+
+        @server.tool()
+        async def wechat_core_sessions(limit: int = 50, offset: int = 0, unread_only: bool = False) -> dict:
+            """List permitted snapshot conversations with unread counts and last previews."""
+            return await asyncio.to_thread(
+                snapshot.call, "sessions", None, limit=limit, offset=offset, unread_only=unread_only
+            )
+
+        @server.tool()
+        async def wechat_core_message_count(
+            session: str, since: int = 0, until: int | None = None, type_: int | None = None, sender: str | None = None
+        ) -> dict:
+            """Count visible local messages over an inclusive Unix-time interval."""
+            return await asyncio.to_thread(
+                snapshot.call, "message_count", session, since=since, until=until, type_=type_, sender=sender
+            )
+
     @server.tool()
     async def wechat_core_messages(
         session: str,
@@ -186,24 +274,59 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot) -> 
         cursor: str | None = None,
         latest: bool = False,
         compact: bool = True,
+        since: int = 0,
+        until: int | None = None,
+        sender: str | None = None,
+        type_: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
     ) -> dict:
         """Read one permitted snapshot conversation, even while the Companion is offline."""
         return await asyncio.to_thread(
-            snapshot.call, "messages", session, limit=limit, cursor=cursor, latest=latest, compact=compact
+            snapshot.call,
+            "messages",
+            session,
+            limit=limit,
+            cursor=cursor,
+            latest=latest,
+            compact=compact,
+            since=since,
+            until=until,
+            sender=sender,
+            type_=type_,
+            order=order,
         )
 
     @server.tool()
-    async def wechat_core_context(session: str, server_id: int, before: int = 10, after: int = 10) -> dict:
+    async def wechat_core_context(session: str, server_id: str | int, before: int = 10, after: int = 10) -> dict:
         """Read local context for an exact conversation and message identifier."""
         return await asyncio.to_thread(
             snapshot.call, "context", session, server_id=server_id, before=before, after=after
         )
 
     @server.tool()
-    async def wechat_core_search(session: str, query: str, limit: int = 20, cursor: str | None = None) -> dict:
+    async def wechat_core_search(
+        session: str,
+        query: str,
+        limit: int = 20,
+        cursor: str | None = None,
+        since: int = 0,
+        until: int | None = None,
+        sender: str | None = None,
+        type_: int | None = None,
+    ) -> dict:
         """Search only the selected conversation in the bound snapshot."""
         return await asyncio.to_thread(
-            snapshot.call, "search", session, query=query, limit=limit, cursor=cursor, compact=True
+            snapshot.call,
+            "search",
+            session,
+            query=query,
+            limit=limit,
+            cursor=cursor,
+            compact=True,
+            since=since,
+            until=until,
+            sender=sender,
+            type_=type_,
         )
 
     @server.tool()

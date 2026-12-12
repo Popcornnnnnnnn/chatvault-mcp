@@ -252,6 +252,25 @@ def _format_appmsg(
             out["file_size"] = file_size
         return out
 
+    if app_type == 3:
+        label = " — ".join(part for part in (title, des) if part)
+        return {
+            "text": _truncate_text(f"[音乐] {label}".strip(), max_chars),
+            "kind": "music",
+            "is_compact_summary": True,
+        }
+
+    if app_type in (51, 63) or appmsg.find("finderFeed") is not None or appmsg.find("finderLive") is not None:
+        live = app_type == 63 or appmsg.find("finderLive") is not None
+        node = "finderLive" if live else "finderFeed"
+        label = title or _findtext_any(appmsg, f"{node}/desc", f"{node}/nickname") or des
+        prefix = "[视频号直播]" if live else "[视频号]"
+        return {
+            "text": _truncate_text(f"{prefix} {label}".strip(), max_chars),
+            "kind": "channels_live" if live else "channels_video",
+            "is_compact_summary": True,
+        }
+
     # 3. Link / Article
     if app_type in (4, 5):
         safe_url = _safe_http_url(_findtext_any(appmsg, "url", "lowurl"))

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import heapq
+import itertools
 import logging
 import os
 from pathlib import Path
@@ -118,6 +120,23 @@ def _sender_matches(
         or sender_low in sender_wxid.lower()
         or sender_low in sender_name.lower()
     )
+
+
+# A local ID and sort sequence belong to a shard. Use the same order in SQL,
+# the overflow merge and context windows so equal times never straddle a gap.
+_TIME_FIELDS = ("create_time", "sort_seq", "local_id", "server_id")
+_ORDER_FIELDS = tuple(f"COALESCE({field}, 0)" for field in _TIME_FIELDS)
+
+
+def _message_order(descending: bool, *, attached: bool = True) -> str:
+    direction = "DESC" if descending else "ASC"
+    fields = (*_ORDER_FIELDS, "_shard") if attached else _ORDER_FIELDS
+    return "ORDER BY " + ", ".join(f"{name} {direction}" for name in fields)
+
+
+def _message_key(item: tuple[Any, str]) -> tuple[int, int, int, int, str]:
+    row, shard = item
+    return row[5] or 0, row[3] or 0, row[0] or 0, row[1] or 0, shard
 
 
 def _apply_compact_formatting(
@@ -283,7 +302,7 @@ class HistoryReader:
                         )
                     ) as db:
                         cur = db.execute(
-                            "SELECT username, last_timestamp FROM SessionTable ORDER BY last_timestamp DESC;"
+                            "SELECT username, last_timestamp FROM SessionTable ORDER BY last_timestamp DESC, username ASC;"
                         )
                         for uname, last_ts in cur.fetchall():
                             if not uname:
@@ -445,11 +464,15 @@ class HistoryReader:
         is_group: Optional[bool] = None,
         unread_only: bool = False,
         since_time: Optional[int] = None,
+        *,
+        allowed_sessions: frozenset[str] | None = None,
     ) -> List[Dict[str, Any]]:
         """List active chat sessions with filtering and pagination, ordered by latest timestamp."""
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
         q_low = (query or "").strip().lower()
+        if allowed_sessions is not None and not allowed_sessions:
+            return []
 
         results: List[Dict[str, Any]] = []
         self.sender.reload_if_changed()
@@ -464,6 +487,10 @@ class HistoryReader:
                         db.row_factory = sqlite3.Row
                         clauses: List[str] = []
                         params: List[Any] = []
+                        if allowed_sessions is not None:
+                            placeholders = ", ".join("?" for _ in allowed_sessions)
+                            clauses.append(f"username IN ({placeholders})")
+                            params.extend(sorted(allowed_sessions))
                         if unread_only:
                             clauses.append("unread_count > 0")
                         if since_time is not None:
@@ -481,7 +508,7 @@ class HistoryReader:
                                 SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender
                                 FROM SessionTable
                                 {where_sql}
-                                ORDER BY last_timestamp DESC;
+                                ORDER BY last_timestamp DESC, username ASC;
                                 """,
                                 params,
                             )
@@ -529,7 +556,7 @@ class HistoryReader:
                             SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender
                             FROM SessionTable
                             {where_sql}
-                            ORDER BY last_timestamp DESC
+                            ORDER BY last_timestamp DESC, username ASC
                             LIMIT ? OFFSET ?;
                             """,
                             (*params, limit, offset),
@@ -564,6 +591,8 @@ class HistoryReader:
                 for tname in chat_tables:
                     tinfo = self.resolve_table_info(tname)
                     resolved_uname = tinfo["session"] or tname
+                    if allowed_sessions is not None and resolved_uname not in allowed_sessions:
+                        continue
                     resolved_disp = tinfo["chat_name"] if tinfo["session"] else tname
                     resolved_group = bool(tinfo["is_group"])
                     if is_group is not None and resolved_group != is_group:
@@ -608,7 +637,7 @@ class HistoryReader:
                             "count": count,
                         }
                     )
-                results.sort(key=lambda x: x["last_timestamp"], reverse=True)
+                results.sort(key=lambda x: (-x["last_timestamp"], x["username"]))
                 results = results[offset : offset + limit]
 
             return results
@@ -714,7 +743,7 @@ class HistoryReader:
                         db.row_factory = sqlite3.Row
                         cur = db.execute(
                             "SELECT username, unread_count, summary, last_timestamp "
-                            "FROM SessionTable ORDER BY last_timestamp DESC;"
+                            "FROM SessionTable ORDER BY last_timestamp DESC, username ASC;"
                         )
                         for r in cur.fetchall():
                             _upsert(
@@ -907,11 +936,7 @@ class HistoryReader:
         sender_raw = (sender or "").strip()
         sender_low = sender_raw.lower()
         desc_scan = bool(latest or order == "desc")
-        order_sql = (
-            "ORDER BY create_time DESC, sort_seq DESC, local_id DESC"
-            if desc_scan
-            else "ORDER BY create_time ASC, sort_seq ASC, local_id ASC"
-        )
+        order_sql = _message_order(desc_scan)
 
         empty_result: Dict[str, Any] = {
             "messages": [],
@@ -994,7 +1019,7 @@ class HistoryReader:
                             f"""
                             SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
                                    create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, NULL
+                                   WCDB_CT_message_content, NULL AS _shard
                             FROM "{tname}"
                             {where_sql}
                             {order_sql};
@@ -1010,7 +1035,7 @@ class HistoryReader:
 
                 if overflow_entries:
                     matched_rows.sort(
-                        key=lambda item: (item[0][5] or 0, item[0][3] or 0, item[0][0] or 0),
+                        key=_message_key,
                         reverse=desc_scan,
                     )
                 total_count = len(matched_rows)
@@ -1095,7 +1120,7 @@ class HistoryReader:
                             f"""
                             SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
                                    create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, NULL
+                                   WCDB_CT_message_content, NULL AS _shard
                             FROM "{tname}"
                             {ov_where_sql}
                             {order_sql}
@@ -1108,7 +1133,7 @@ class HistoryReader:
                         logger.debug("Error querying overflow shard %s: %s", shard_tag, e)
 
                 all_rows.sort(
-                    key=lambda item: (item[0][5] or 0, item[0][3] or 0, item[0][0] or 0),
+                    key=_message_key,
                     reverse=desc_scan,
                 )
                 tagged_rows = all_rows[offset : offset + limit]
@@ -1184,35 +1209,35 @@ class HistoryReader:
 
             anchor: Optional[Tuple[Any, str]] = None
             if server_id is not None:
-                try:
-                    sid_int = int(str(server_id).strip())
-                except (TypeError, ValueError):
+                if type(server_id) is not int or not 0 < server_id <= 2**63 - 1:
                     return empty_ctx
                 for src_conn, tbl_expr, forced_shard, shard_col in sources:
                     try:
-                        row = src_conn.execute(
+                        rows = src_conn.execute(
                             f"""
                             SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
                                    create_time, status, source, message_content, compress_content,
                                    WCDB_CT_message_content, {shard_col}
                             FROM {tbl_expr}
                             WHERE server_id = ?
-                            LIMIT 1;
+                            LIMIT 2;
                             """,
-                            (sid_int,),
-                        ).fetchone()
-                        if row is not None:
-                            anchor = (row, forced_shard or row[11] or "main")
-                            break
-                    except sqlite3.OperationalError:
-                        continue
+                            (server_id,),
+                        ).fetchall()
+                    except sqlite3.DatabaseError:
+                        return {**empty_ctx, "incomplete": True}
+                    if len(rows) > 1 or (rows and anchor is not None):
+                        return {**empty_ctx, "ambiguous": True}
+                    if rows:
+                        row = rows[0]
+                        anchor = (row, forced_shard or row[11] or "main")
             else:
                 target_ts = int(around_time)  # type: ignore[arg-type]
                 anchor_candidates: List[Tuple[Any, str]] = []
                 for src_conn, tbl_expr, forced_shard, shard_col in sources:
                     for cond, dir_sql in (
-                        ("create_time <= ?", "ORDER BY create_time DESC, sort_seq DESC, local_id DESC"),
-                        ("create_time >= ?", "ORDER BY create_time ASC, sort_seq ASC, local_id ASC"),
+                        ("create_time <= ?", _message_order(True, attached=forced_shard is None)),
+                        ("create_time >= ?", _message_order(False, attached=forced_shard is None)),
                     ):
                         try:
                             row = src_conn.execute(
@@ -1237,29 +1262,25 @@ class HistoryReader:
                         key=lambda item: (
                             abs((item[0][5] or 0) - target_ts),
                             0 if (item[0][5] or 0) <= target_ts else 1,
-                            item[0][5] or 0,
-                            item[0][3] or 0,
-                            item[0][0] or 0,
+                            _message_key(item),
                         ),
                     )
 
             if anchor is None:
                 return empty_ctx
 
-            anchor_row, anchor_shard = anchor
-            a_lid = int(anchor_row[0] or 0)
-            a_seq = int(anchor_row[3] or 0)
-            a_ts = int(anchor_row[5] or 0)
+            anchor_row, _ = anchor
+            position = _message_key(anchor)
 
-            before_pool: List[Tuple[Any, str]] = []
-            after_pool: List[Tuple[Any, str]] = []
-
-            if before > 0:
-                before_sql = (
-                    "(create_time < ? OR (create_time = ? AND "
-                    "(COALESCE(sort_seq, 0) < ? OR (COALESCE(sort_seq, 0) = ? AND COALESCE(local_id, 0) < ?))))"
-                )
+            def neighbors(size: int, earlier: bool) -> List[Tuple[Any, str]]:
+                if not size:
+                    return []
+                pool: List[Tuple[Any, str]] = []
+                operator = "<" if earlier else ">"
                 for src_conn, tbl_expr, forced_shard, shard_col in sources:
+                    fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced_shard is None else "?"))
+                    tag = () if forced_shard is None else (forced_shard,)
+                    order = _message_order(earlier, attached=forced_shard is None)
                     try:
                         rows = src_conn.execute(
                             f"""
@@ -1267,43 +1288,19 @@ class HistoryReader:
                                    create_time, status, source, message_content, compress_content,
                                    WCDB_CT_message_content, {shard_col}
                             FROM {tbl_expr}
-                            WHERE {before_sql}
-                            ORDER BY create_time DESC, COALESCE(sort_seq, 0) DESC, COALESCE(local_id, 0) DESC
-                            LIMIT ?;
+                            WHERE ({fields}) {operator} (?, ?, ?, ?, ?)
+                            {order} LIMIT ?;
                             """,
-                            (a_ts, a_ts, a_seq, a_seq, a_lid, before),
+                            (*tag, *position, size),
                         ).fetchall()
-                        before_pool.extend((r, forced_shard or r[11] or "main") for r in rows)
                     except sqlite3.OperationalError:
                         continue
-                before_pool.sort(key=lambda item: (item[0][5] or 0, item[0][3] or 0, item[0][0] or 0))
-                before_pool = before_pool[-before:]
+                    pool.extend((r, forced_shard or r[11] or "main") for r in rows)
+                pool.sort(key=_message_key)
+                return pool[-size:] if earlier else pool[:size]
 
-            if after > 0:
-                after_sql = (
-                    "(create_time > ? OR (create_time = ? AND "
-                    "(COALESCE(sort_seq, 0) > ? OR (COALESCE(sort_seq, 0) = ? AND COALESCE(local_id, 0) > ?))))"
-                )
-                for src_conn, tbl_expr, forced_shard, shard_col in sources:
-                    try:
-                        rows = src_conn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                                   create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, {shard_col}
-                            FROM {tbl_expr}
-                            WHERE {after_sql}
-                            ORDER BY create_time ASC, COALESCE(sort_seq, 0) ASC, COALESCE(local_id, 0) ASC
-                            LIMIT ?;
-                            """,
-                            (a_ts, a_ts, a_seq, a_seq, a_lid, after),
-                        ).fetchall()
-                        after_pool.extend((r, forced_shard or r[11] or "main") for r in rows)
-                    except sqlite3.OperationalError:
-                        continue
-                after_pool.sort(key=lambda item: (item[0][5] or 0, item[0][3] or 0, item[0][0] or 0))
-                after_pool = after_pool[:after]
-
+            before_pool = neighbors(before, True)
+            after_pool = neighbors(after, False)
             combined_tagged = [*before_pool, anchor, *after_pool]
             msgs, _ = self._rows_to_messages(combined_tagged, compact=compact)
             anchor_idx = len(before_pool)
@@ -1405,146 +1402,129 @@ class HistoryReader:
                     else bool(table_info["is_group"])
                 )
 
-                sources: List[Tuple[sqlite3.Connection, str, Optional[str]]] = []
-                for shard_tag, oconn in reversed(overflow_tables.get(tname, ())):
-                    sources.append(
-                        (
-                            oconn,
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time, message_content,
-                                   compress_content, WCDB_CT_message_content, NULL, real_sender_id
-                            FROM "{tname}"
-                            {where_sql}
-                            ORDER BY create_time DESC
-                            """,
-                            shard_tag,
-                        )
-                    )
+                sources = [(oconn, f'"{tname}"', shard) for shard, oconn in overflow_tables.get(tname, ())]
                 if tname in attached_tables and ensure_view(tname):
-                    sources.append(
-                        (
-                            conn,
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time, message_content,
-                                   compress_content, WCDB_CT_message_content, _shard, real_sender_id
-                            FROM "v_{tname}"
-                            {where_sql}
-                            ORDER BY create_time DESC
-                            """,
-                            None,
-                        )
-                    )
+                    sources.append((conn, f'"v_{tname}"', None))
 
-                scanned_table = 0
-                for src_conn, base_sql, forced_shard in sources:
-                    if max_scan_per_chat is not None:
-                        remaining = max_scan_per_chat - scanned_table
-                        if remaining <= 0:
-                            break
-                        sql = f"{base_sql} LIMIT ?;"
-                        sql_params: Tuple[Any, ...] = (*where_params, remaining)
-                    else:
-                        sql = f"{base_sql};"
-                        sql_params = tuple(where_params)
-
+                def stream(cur: sqlite3.Cursor, forced_shard: Optional[str]):
                     try:
-                        cur = src_conn.cursor()
-                        cur.row_factory = None
-                        cur.execute(sql, sql_params)
-                        with contextlib.closing(cur):
-                            while True:
-                                batch = cur.fetchmany(batch_size)
-                                if not batch:
-                                    break
-                                scanned_table += len(batch)
-                                for r in batch:
-                                    shard_tag = forced_shard or r[7] or "main"
-                                    sender_wxid: Optional[str] = None
-                                    sender_name: Optional[str] = None
-                                    if sender_low:
-                                        sender_wxid, sender_name = resolve_sender(
-                                            shard_tag, r[8] or 0
-                                        )
-                                        if not _sender_matches(
-                                            sender_raw, sender_low, sender_wxid, sender_name
-                                        ):
-                                            continue
-
-                                    mc = r[4]
-                                    cc = r[5]
-                                    if (
-                                        use_fast_decomp
-                                        and (cc is None or cc == b"")
-                                        and type(mc) is str
-                                        and len(mc) * 4 <= MAX_CONTENT_BYTES
-                                    ):
-                                        content = mc
-                                    else:
-                                        content = decomp_fn(mc, r[6], cc)
-                                    if query_lower not in content.lower():
-                                        continue
-
-                                    if sender_wxid is None or sender_name is None:
-                                        sender_wxid, sender_name = resolve_sender(
-                                            shard_tag, r[8] or 0
-                                        )
-
-                                    raw_type = r[2] or 0
-                                    base_type = (
-                                        raw_type & 0xFFFFFFFF
-                                        if raw_type > 0xFFFFFFFF
-                                        else raw_type
-                                    )
-                                    sub_type = (
-                                        (raw_type >> 32) & 0xFFFFFFFF
-                                        if raw_type > 0xFFFFFFFF
-                                        else 0
-                                    )
-
-                                    hit: Dict[str, Any] = {
-                                        "table": tname,
-                                        "session": resolved_session,
-                                        "chat_name": resolved_chat_name,
-                                        "is_group": resolved_is_group,
-                                        "local_id": r[0],
-                                        "server_id": r[1],
-                                        "type": base_type,
-                                        "sub_type": sub_type,
-                                        "type_name": MSG_TYPE_NAMES.get(
-                                            base_type, f"类型{base_type}"
-                                        ),
-                                        "create_time": r[3],
-                                        "time": fmt_time(r[3]),
-                                        "content": content,
-                                        "shard": shard_tag,
-                                        "sender": sender_name,
-                                        "sender_wxid": sender_wxid,
-                                    }
-
-                                    if compact:
-                                        fmt = _apply_compact_formatting(
-                                            hit, content, base_type, sub_type, sender_wxid
-                                        )
-                                        if fmt["is_compact_summary"]:
-                                            quoted_c = str(fmt.get("quoted", {}).get("content") or "")
-                                            if (
-                                                query_lower not in fmt["text"].lower()
-                                                and query_lower not in quoted_c.lower()
-                                            ):
-                                                continue
-                                        hit["snippet"] = extract_match_snippet(
-                                            content if base_type == 1 else fmt["text"], query
-                                        )
-
-                                    matched_seen += 1
-                                    if matched_seen <= offset:
-                                        continue
-
-                                    append_result(hit)
-                                    if len(results) >= limit:
-                                        return results
+                        while batch := cur.fetchmany(batch_size):
+                            for row in batch:
+                                yield row, forced_shard or row[7] or "main"
                     except sqlite3.OperationalError:
-                        continue
+                        return
+
+                with contextlib.ExitStack() as stack:
+                    streams = []
+                    for src_conn, table, forced_shard in sources:
+                        shard_column = "_shard" if forced_shard is None else "NULL"
+                        order = _message_order(True, attached=forced_shard is None)
+                        sql = f"""
+                            SELECT local_id, server_id, local_type, create_time, message_content,
+                                   compress_content, WCDB_CT_message_content, {shard_column}, real_sender_id, sort_seq
+                            FROM {table} {where_sql} {order}
+                        """
+                        cur = stack.enter_context(contextlib.closing(src_conn.cursor()))
+                        cur.row_factory = None
+                        try:
+                            if max_scan_per_chat is None:
+                                cur.execute(sql, where_params)
+                            else:
+                                cur.execute(sql + " LIMIT ?", (*where_params, max_scan_per_chat))
+                        except sqlite3.OperationalError:
+                            continue
+                        streams.append(stream(cur, forced_shard))
+
+                    def key(item: tuple[Any, str]):
+                        row, shard = item
+                        return row[3] or 0, row[9] or 0, row[0] or 0, row[1] or 0, shard
+
+                    merged = heapq.merge(*streams, key=key, reverse=True)
+                    for r, shard_tag in itertools.islice(merged, max_scan_per_chat):
+                        sender_wxid: Optional[str] = None
+                        sender_name: Optional[str] = None
+                        if sender_low:
+                            sender_wxid, sender_name = resolve_sender(
+                                shard_tag, r[8] or 0
+                            )
+                            if not _sender_matches(
+                                sender_raw, sender_low, sender_wxid, sender_name
+                            ):
+                                continue
+
+                        mc = r[4]
+                        cc = r[5]
+                        if (
+                            use_fast_decomp
+                            and (cc is None or cc == b"")
+                            and type(mc) is str
+                            and len(mc) * 4 <= MAX_CONTENT_BYTES
+                        ):
+                            content = mc
+                        else:
+                            content = decomp_fn(mc, r[6], cc)
+                        if query_lower not in content.lower():
+                            continue
+
+                        if sender_wxid is None or sender_name is None:
+                            sender_wxid, sender_name = resolve_sender(
+                                shard_tag, r[8] or 0
+                            )
+
+                        raw_type = r[2] or 0
+                        base_type = (
+                            raw_type & 0xFFFFFFFF
+                            if raw_type > 0xFFFFFFFF
+                            else raw_type
+                        )
+                        sub_type = (
+                            (raw_type >> 32) & 0xFFFFFFFF
+                            if raw_type > 0xFFFFFFFF
+                            else 0
+                        )
+
+                        hit: Dict[str, Any] = {
+                            "table": tname,
+                            "session": resolved_session,
+                            "chat_name": resolved_chat_name,
+                            "is_group": resolved_is_group,
+                            "local_id": r[0],
+                            "server_id": r[1],
+                            "type": base_type,
+                            "sub_type": sub_type,
+                            "type_name": MSG_TYPE_NAMES.get(
+                                base_type, f"类型{base_type}"
+                            ),
+                            "create_time": r[3],
+                            "time": fmt_time(r[3]),
+                            "content": content,
+                            "shard": shard_tag,
+                            "sender": sender_name,
+                            "sender_wxid": sender_wxid,
+                        }
+
+                        if compact:
+                            fmt = _apply_compact_formatting(
+                                hit, content, base_type, sub_type, sender_wxid
+                            )
+                            if fmt["is_compact_summary"]:
+                                quoted_c = str(fmt.get("quoted", {}).get("content") or "")
+                                if (
+                                    query_lower not in fmt["text"].lower()
+                                    and query_lower not in quoted_c.lower()
+                                ):
+                                    continue
+                            hit["snippet"] = extract_match_snippet(
+                                content if base_type == 1 else fmt["text"], query
+                            )
+
+                        matched_seen += 1
+                        if matched_seen <= offset:
+                            continue
+
+                        append_result(hit)
+                        if len(results) >= limit:
+                            return results
 
             return results
 
@@ -1749,84 +1729,18 @@ class HistoryReader:
     def get_message_by_server_id(
         self, session: str, server_id: Union[int, str]
     ) -> Optional[Dict[str, Any]]:
-        """Look up one message in a session by exact server_id."""
+        """Return an unambiguous, positive server ID only within this session."""
         if not session:
             return None
         try:
             sid = int(str(server_id).strip())
         except (TypeError, ValueError):
             return None
-
-        tname = md5_table(session)
-        with self.shards._lock:
-            in_attached = self.shards.table_exists(tname)
-            overflow_entries = self.shards.get_overflow_tables().get(tname, ())
-            if not in_attached and not overflow_entries:
-                return None
-
-            row = None
-            forced_shard: Optional[str] = None
-            if in_attached:
-                try:
-                    conn = self.shards.get_connection()
-                    row = conn.execute(
-                        f"""
-                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                               create_time, status, source, message_content, compress_content,
-                               WCDB_CT_message_content, _shard
-                        FROM "v_{tname}"
-                        WHERE server_id = ?
-                        LIMIT 1;
-                        """,
-                        (sid,),
-                    ).fetchone()
-                except Exception as e:
-                    logger.debug("Error looking up server_id=%s: %s", sid, e)
-
-            if row is None:
-                for shard_tag, oconn in overflow_entries:
-                    try:
-                        row = oconn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                                   create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, NULL
-                            FROM "{tname}"
-                            WHERE server_id = ?
-                            LIMIT 1;
-                            """,
-                            (sid,),
-                        ).fetchone()
-                        if row is not None:
-                            forced_shard = shard_tag
-                            break
-                    except Exception as e:
-                        logger.debug("Error looking up overflow server_id=%s: %s", sid, e)
-
-            if not row:
-                return None
-
-            decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
-            text = decomp_fn(row[8], row[10], row[9])
-            raw_type = row[2] or 0
-            base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
-            sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
-            shard_tag = forced_shard or row[11] or "main"
-            sender_wxid, sender_name = self.sender.resolve(shard_tag, row[4] or 0)
-            return {
-                "session": session,
-                "local_id": row[0],
-                "server_id": row[1],
-                "type": base_type,
-                "sub_type": sub_type,
-                "type_name": MSG_TYPE_NAMES.get(base_type, f"类型{base_type}"),
-                "create_time": row[5],
-                "time": fmt_time(row[5]),
-                "sender": sender_name,
-                "sender_wxid": sender_wxid,
-                "content": text,
-                "shard": shard_tag,
-            }
+        result = self.get_context(session, server_id=sid, before=0, after=0, compact=False)
+        if not result["found"]:
+            return None
+        message = result["messages"][0]
+        return {"session": session, **{k: v for k, v in message.items() if k not in ("is_anchor", "ts", "status")}}
 
     def iter_media_messages(
         self,

@@ -243,8 +243,8 @@ def initialize_demo(root: Path, name: str) -> Profile:
         raise ConnectionProblem("invalid_demo_name")
     root = _reject_path_symlinks(root.expanduser())
     root.mkdir(mode=0o700, exist_ok=False)
-    workspace = create_demo_workspace(root / "snapshot")
-    actor = account_scope("wxid_test_" + name)
+    workspace = create_demo_workspace(root / "snapshot", profile_name=name)
+    actor = account_scope(workspace.wxid)
     settings = Policy(
         version=1,
         source="synthetic",

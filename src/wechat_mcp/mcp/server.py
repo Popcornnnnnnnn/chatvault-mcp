@@ -1039,6 +1039,7 @@ def create_mcp_server(
         compact: bool = False,
         sender: Optional[str] = None,
         max_chars: Optional[int] = None,
+        type_: Optional[int] = None,
     ) -> dict:
         """Page one session's bounded snapshot (use latest=True, compact=True for concise agent reads)."""
         def _impl() -> dict:
@@ -1074,6 +1075,8 @@ def create_mcp_server(
                     }
 
             base_kwargs: Dict[str, Any] = {"since_time": since or None}
+            if type_ is not None:
+                base_kwargs["type_"] = type_
             if until is not None:
                 base_kwargs["until_time"] = until
             if order != "asc":
@@ -1173,6 +1176,9 @@ def create_mcp_server(
             if truncated:
                 payload["truncated"] = True
                 payload["omitted_count"] = omitted_count
+                if not latest and messages and omitted_count:
+                    payload["has_more"] = True
+                    payload["next_cursor"] = f"cursor_{parsed_offset + len(messages)}"
             return payload
         return safe(_impl)
 

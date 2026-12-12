@@ -912,6 +912,7 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
 @click.option("--port", type=click.IntRange(1, 65535), default=None, help="SSE port (8301) or Streamable HTTP port (8302)")
 @click.option("--connection-profile", type=click.Path(file_okay=False, path_type=Path), help="Use an isolated read-only profile")
+@click.option("--message-tools", is_flag=True, help="Include allowed conversation summaries and counts for a profile")
 @click.option("--companion", type=click.Path(dir_okay=False, path_type=Path), help="Absolute path to a trusted Swift Companion")
 @click.option("--http-token-file", type=click.Path(dir_okay=False, path_type=Path), help="Private token file for demo HTTP. Profiles use their own http-token")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
@@ -933,6 +934,7 @@ def mcp(
     connection_profile: Path | None,
     companion: Path | None,
     http_token_file: Path | None,
+    message_tools: bool,
 ) -> None:
     """Run FastMCP with 48 tools, 38 core tools or a read-only connection profile."""
     from wechat_mcp.companion.profile import ConnectionProblem, Profile
@@ -942,8 +944,8 @@ def mcp(
     address = "127.0.0.1" if host in (None, "localhost") else host
     if transport != "stdio" and address not in ("127.0.0.1", "::1"):
         raise click.UsageError("MCP HTTP transports require a loopback address.")
-    if companion is not None and connection_profile is None:
-        raise click.UsageError("--companion requires --connection-profile.")
+    if (companion is not None or message_tools) and connection_profile is None:
+        raise click.UsageError("--companion and --message-tools require --connection-profile.")
     if http_token_file is not None and (transport != "streamable-http" or not demo):
         raise click.UsageError("--http-token-file is only used with --demo --transport streamable-http.")
     if transport == "streamable-http" and connection_profile is None and not (demo and http_token_file):
@@ -963,7 +965,7 @@ def mcp(
         snapshot = Snapshot(bound)
         ctx.call_on_close(manager.close)
         ctx.call_on_close(snapshot.close)
-        server = create_connection_server(manager, snapshot)
+        server = create_connection_server(manager, snapshot, message_tools=message_tools)
         http_token_file = bound.root / "http-token"
     elif demo:
         from wechat_mcp.demo import create_demo_workspace

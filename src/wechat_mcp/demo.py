@@ -167,7 +167,7 @@ def _remove_demo_subpaths(base: Path) -> None:
             shutil.rmtree(target)
 
 
-def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
+def _seed_sqlite_files(base: Path, actor: str) -> Dict[str, Any]:
     docs_root = base / "Documents"
     kv_dir = docs_root / "app_data" / "net" / "kvcomm"
     acct_dir = docs_root / "xwechat_files" / _DEMO_ACCT_WXID
@@ -259,7 +259,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         cdb.execute("CREATE TABLE name2id(username TEXT PRIMARY KEY);")
 
         users = [
-            (_DEMO_ACCT_WXID, 1, "demo_me", "", "Demo User"),
+            (actor, 1, "demo_me", "", "Demo User"),
             (session_alice, 1, "alice_pm", "Alice Chen (PM)", "Alice"),
             (session_bob, 1, "bob_eng", "Bob Lin (Eng)", "Bob"),
             (session_group, 2, "", "", "Launch Squad / 发布冲刺群"),
@@ -309,6 +309,9 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 86400,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        # Keep the three existing session row IDs stable. Self has a distinct
+        # Name2Id row, independent of the contact table's numbering.
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(4, ?, 0)", (actor,))
         for idx, sess in enumerate(sessions, start=1):
             mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 0);", (idx, sess))
             tname = _md5_table(sess)
@@ -325,18 +328,18 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
 
         alice_tbl = _md5_table(session_alice)
         alice_msgs = [
-            (1, 5000, 1, 1, 2, now - 3600, 2, "", "明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单，我发你最新设计稿。", None, 0, 0),
-            (2, 5001, 3, 2, 2, now - 3200, 2, "", f'<msg><img md5="{img_md5}" length="{len(v2_bytes)}" hdlength="{len(v2_bytes)}" /></msg>', None, 0, 0),
-            (3, 5002, 34, 3, 2, now - 2800, 2, "", '<msg><voicemsg voicelength="200" length="348" /></msg>', None, 0, 0),
-            (4, 5004, 1, 4, 1, now - 2400, 2, "", "Sounds good — I'll bring the release checklist.", None, 0, 0),
+            (1, 5000, 1, 1, 1, now - 3600, 2, "", "明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单，我发你最新设计稿。", None, 0, 0),
+            (2, 5001, 3, 2, 1, now - 3200, 2, "", f'<msg><img md5="{img_md5}" length="{len(v2_bytes)}" hdlength="{len(v2_bytes)}" /></msg>', None, 0, 0),
+            (3, 5002, 34, 3, 1, now - 2800, 2, "", '<msg><voicemsg voicelength="200" length="348" /></msg>', None, 0, 0),
+            (4, 5004, 1, 4, 4, now - 2400, 2, "", "Sounds good — I'll bring the release checklist.", None, 0, 0),
         ]
         mdb.executemany(f'INSERT INTO "{alice_tbl}" VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);', alice_msgs)
 
         grp_tbl = _md5_table(session_group)
         grp_msgs = [
-            (1, 5101, 1, 1, 2, now - 7200, 2, "", "下周三前完成发布验收，大家把问题列在这里。", None, 0, 0),
+            (1, 5101, 1, 1, 1, now - 7200, 2, "", "下周三前完成发布验收，大家把问题列在这里。", None, 0, 0),
             (2, 5102, 1, 2, 3, now - 5400, 2, "", "Benchmark passed with zero regressions.", None, 0, 0),
-            (3, 5103, 49, 3, 2, now - 4000, 2, "", '<msg><appmsg><title>v1.0 Launch Readiness Checklist</title><des>Final QA and release verification steps</des><type>5</type><url>https://example.com/launch-checklist</url></appmsg></msg>', None, 0, 0),
+            (3, 5103, 49, 3, 1, now - 4000, 2, "", '<msg><appmsg><title>v1.0 Launch Readiness Checklist</title><des>Final QA and release verification steps</des><type>5</type><url>https://example.com/launch-checklist</url></appmsg></msg>', None, 0, 0),
         ]
         mdb.executemany(f'INSERT INTO "{grp_tbl}" VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);', grp_msgs)
 
@@ -467,6 +470,7 @@ def create_demo_workspace(
     root_dir: Optional[Path | str] = None,
     *,
     force: bool = False,
+    profile_name: str | None = None,
 ) -> DemoWorkspace:
     """Create or reuse an isolated synthetic WeChat sandbox under *root_dir*."""
     raw_base = Path(root_dir).expanduser() if root_dir else default_demo_dir()
@@ -486,10 +490,19 @@ def create_demo_workspace(
         _assert_no_symlink_subpaths(base)
 
     cfg = _build_demo_config(base)
+    if profile_name is not None:
+        if not profile_name.isascii() or not profile_name.isalnum() or len(profile_name) > 24:
+            raise ValueError("Invalid demo profile name")
+        cfg.wxid = "wxid_test_" + profile_name
     if marker_path.is_file() and cfg.decrypted_dir.is_dir():
+        if profile_name is not None:
+            raise ValueError("A named profile requires a new synthetic snapshot")
         try:
             meta = json.loads(marker_path.read_text(encoding="utf-8"))
             if isinstance(meta, dict):
+                actor = meta.get("wxid")
+                if isinstance(actor, str) and actor.startswith("wxid_test_") and actor[10:].isalnum():
+                    cfg.wxid = actor
                 return DemoWorkspace(
                     root_dir=base,
                     account_dir=cfg.wechat_base_dir,
@@ -508,10 +521,10 @@ def create_demo_workspace(
         except (OSError, ValueError):
             pass
 
-    meta = _seed_sqlite_files(base)
+    meta = _seed_sqlite_files(base, cfg.wxid)
     payload = {
         "schema": "wechat.core.demo.v1",
-        "wxid": _DEMO_ACCT_WXID,
+        "wxid": cfg.wxid,
         **meta,
     }
     with private_output(marker_path, "w") as out:
