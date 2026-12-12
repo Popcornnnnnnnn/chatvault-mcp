@@ -85,7 +85,8 @@ def test_no_fallback_for_invalid_assets_mentions_or_changed_labels(social):
         {"audience": "selected"},
         {"audience": "self", "mentions": [ALICE]},
         {"audience": "friends", "labels": ["tag-work"]},
-        {"audience": "friends", "assets": ["photo"] * 10},
+        {"audience": "friends", "assets": ["photo", "photo"]},
+        {"audience": "friends", "assets": [f"photo-{n}" for n in range(10)]},
     ):
         with pytest.raises(ValidationError):
             request("post_publish", text="Sample", **fields)

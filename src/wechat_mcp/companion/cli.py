@@ -356,6 +356,7 @@ def social(
     """Read a JSON object from stdin for search, profile, tags, group, shared,
     timeline, post, favorites, note, attachment or save. Demo profiles also
     provide requests, group_code and assets. Use pick for interactive selection.
+    Add --sandbox for preview, simulate or operation_get on an initialized demo.
     """
     from contextlib import closing
 

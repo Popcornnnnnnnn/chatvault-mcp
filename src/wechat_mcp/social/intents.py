@@ -19,6 +19,9 @@ from wechat_mcp.social.records import Audience
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 Body = Annotated[str, StringConstraints(max_length=8192)]
 Members = Annotated[list[ConversationID], Field(max_length=100)]
+# A contact can have more labels than the login's conversation limit.
+# 1,024 generated label IDs and the rest of an approval fit the 64 KiB owner input.
+MAX_AFFECTED = 1024
 
 
 class Change(StrictRecord):
@@ -199,7 +202,7 @@ class Approval(StrictRecord):
     approved: bool
     subject: ConversationID
     destination: ConversationID | None = None
-    affected: list[ConversationID] = Field(default_factory=list, max_length=128)
+    affected: list[ConversationID] = Field(default_factory=list, max_length=MAX_AFFECTED)
     retain_history: bool = False
 
     def binding(self) -> str:

@@ -89,7 +89,9 @@ def test_expiry_collision_and_private_ledger(social, monkeypatch):
     monkeypatch.setattr("time.time", lambda: preview["expires_at"])
     with pytest.raises(ConnectionProblem, match="preview_expired"):
         actions.simulate(req, approve(preview))
-    assert actions.get(LOGIN, req.idempotency_key)["attempts"] == 0
+    expired = actions.get(LOGIN, req.idempotency_key)
+    assert expired["attempts"] == 0 and expired["state"] == "expired" and "confirmation" not in expired
+    assert expired["expires_at"] == preview["expires_at"]
     assert Directory(social).profile(LOGIN, ALICE)["revision"] == 1
 
 
@@ -239,11 +241,14 @@ def test_expired_quarantine_needs_positive_rollback_evidence(social, monkeypatch
     run(social, request("friend_request", GUEST, key="explicit-new-review", greeting="Follow up"))
 
 
-def test_other_work_prevents_inference_from_expiry_alone(social, monkeypatch):
+def test_untracked_change_prevents_inference_from_expiry_alone(social, monkeypatch):
     actions = Actions(social)
     req = request("friend_request", GUEST, greeting="Pending")
     preview = actions.preview(req)
     actions._reserve(req, approve(preview))
+    with social.read(LOGIN) as view:
+        untracked = view.contact(ALICE).changed(remark="Unknown history")
+    change(social, contacts={ALICE: untracked})
     run(social, request("contact_setting", BOB, setting="starred", enabled=True))
     monkeypatch.setattr("time.time", lambda: preview["expires_at"] + 1)
     outcome = actions.get(LOGIN, req.idempotency_key, reconcile=True)
@@ -272,3 +277,31 @@ def test_committed_asset_loss_stays_unknown_until_bytes_match_again(social, monk
     path.write_bytes(original)
     verified = actions.get(LOGIN, req.idempotency_key, reconcile=True)
     assert verified["state"] == "simulated" and verified["attempts"] == 1
+
+
+def test_only_contiguous_verified_intervening_changes_can_settle_a_reservation(social, monkeypatch):
+    actions = Actions(social)
+    req = request("friend_request", GUEST, greeting="Pending")
+    preview = actions.preview(req)
+    winner, claim = actions._reserve(req, approve(preview))
+    assert winner
+    changed = request("contact_remark", BOB, text="Changed elsewhere")
+    winner2, other_claim = actions._reserve(changed, approve(actions.preview(changed)))
+    assert winner2
+    actions._apply(changed, other_claim)
+    run(social, request("tag_add", "tag-work", members=[PEER, GUEST]), state="partial")
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: preview["expires_at"] + 1)
+        assert actions.get(LOGIN, req.idempotency_key, True)["state"] == "unknown"
+        assert actions.get(LOGIN, changed.idempotency_key, True)["fixture_verified"]
+        assert actions.get(LOGIN, req.idempotency_key)["state"] == "unknown"
+        result = actions.get(LOGIN, req.idempotency_key, reconcile=True)
+        assert result["state"] == "rejected" and result["rollback_verified"]
+        assert result["reason"] == "other_changes_verified"
+    with pytest.raises(ConnectionProblem, match="claim_lost"):
+        actions._apply(req, claim)
+    assert actions.simulate(req, approve(preview)) == result
+    run(social, request("friend_request", GUEST, greeting="Fresh approval", key="new-request"))
+    with social.read(LOGIN) as view:
+        (event,) = view.data.events.values()
+        assert event.greeting == "Fresh approval" and event.subject == GUEST

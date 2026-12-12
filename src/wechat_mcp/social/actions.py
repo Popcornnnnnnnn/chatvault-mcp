@@ -28,15 +28,18 @@ def _confirmation(row: sqlite3.Row) -> str:
 
 def _receipt(row: sqlite3.Row) -> dict:
     proof = json.loads(row["outcomes"]) if row["verified"] is not None else {}
+    expired = row["state"] == "previewed" and not _within_window(row)
     return {
         "operation_id": row["id"],
         "action": row["action"],
-        "state": row["state"],
-        "reason": row["reason"],
+        "state": "expired" if expired else row["state"],
+        "reason": "preview_expired" if expired else row["reason"],
+        **({"expires_at": row["created"] + TTL} if row["state"] == "previewed" else {}),
         "retry_unknown": False,
         "attempts": int(row["applied"] is not None),
         "fixture_verified": row["verified"] is not None,
-        "rollback_verified": row["state"] == "rejected" and row["reason"] == "fixture_unchanged",
+        "rollback_verified": row["state"] == "rejected"
+        and row["reason"] in ("fixture_unchanged", "other_changes_verified"),
         "verified_at": row["verified"],
         "result_id": proof.get("result_id"),
         "items": proof.get("items", []),
@@ -51,13 +54,42 @@ def _lookup(db, key: str, request: Request | None = None):
     return row
 
 
-def _fresh(row):
-    require(0 <= time.time() - row["created"] < TTL, "preview_expired")
+def _within_window(row: sqlite3.Row) -> bool:
+    return 0 <= time.time() - row["created"] < TTL
+
+
+def _fresh(row: sqlite3.Row) -> None:
+    require(_within_window(row), "preview_expired")
 
 
 def _fixture_stamp(db: sqlite3.Connection) -> str:
     row = require(db.execute("SELECT revision,payload FROM fixture WHERE id=1").fetchone(), "fixture_missing")
     return digest(row["revision"], row["payload"])
+
+
+def _rollback_proof(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
+    """No client I/O is possible here. Prove that a reserved worker did not commit locally."""
+    if row["reason"] != "reserved" or row["outcomes"] is not None or time.time() < row["created"] + TTL:
+        return None
+    current = _fixture_stamp(db)
+    if current == row["reserved_fixture"]:
+        return "fixture_unchanged"
+    if row["pending_subject"] is None:
+        return None
+    # An unrelated edit must not strand a friend request forever. Account for every revision
+    # from reservation to now. Each edge needs its own committed outcome and verified readback.
+    proof = db.execute(
+        """WITH RECURSIVE chain(stamp) AS (
+              SELECT ?
+              UNION
+              SELECT op.committed_fixture FROM operations op JOIN chain ON op.prior_fixture=chain.stamp
+              WHERE op.scope=? AND op.id!=? AND op.pending_subject IS NOT ?
+                AND op.state IN ('simulated','partial') AND op.verified IS NOT NULL
+                AND op.outcomes IS NOT NULL AND op.committed_fixture IS NOT NULL
+           ) SELECT 1 FROM chain WHERE stamp=? LIMIT 1""",
+        (row["reserved_fixture"], row["scope"], row["id"], row["pending_subject"], current),
+    ).fetchone()
+    return "other_changes_verified" if proof else None
 
 
 def _prepare(plan: Plan) -> None:
@@ -119,10 +151,10 @@ class Actions:
                 )
                 row = _lookup(db, key)
             scope.validate()
+            _fresh(row)
             return {
                 **_receipt(row),
                 "confirmation": _confirmation(row),
-                "expires_at": created + TTL,
                 "preview": plan.preview(),
             }
 
@@ -181,11 +213,15 @@ class Actions:
                     "stale_preview",
                 )
                 # A fully skipped batch still needs item evidence but must not invalidate a snapshot.
+                prior = committed = None
                 if plan.data != plan.before.data:
+                    prior = _fixture_stamp(db)
                     self.store.replace(db, plan.before.revision, plan.data)
+                    committed = _fixture_stamp(db)
                 db.execute(
-                    "UPDATE operations SET reason='awaiting_readback',outcomes=? WHERE id=?",
-                    (json.dumps(plan.evidence(), separators=(",", ":")), claim["id"]),
+                    """UPDATE operations SET reason='awaiting_readback',outcomes=?,
+                       prior_fixture=?,committed_fixture=? WHERE id=?""",
+                    (json.dumps(plan.evidence(), separators=(",", ":")), prior, committed, claim["id"]),
                 )
                 _fresh(current)
                 if request.change.kind == "friend_accept":
@@ -193,16 +229,10 @@ class Actions:
                 scope.validate()
 
     def _verify(self, scope, db, row) -> None:
-        if not row["outcomes"]:
-            # This proof is specific to the private fixture. There is no external side effect.
-            # Every committed effect increments the fixture revision and writes outcomes in
-            # the same transaction. Fence a delayed worker under the same exclusive writer lock.
-            if (
-                row["reason"] == "reserved"
-                and time.time() >= row["created"] + TTL
-                and _fixture_stamp(db) == row["reserved_fixture"]
-            ):
-                db.execute("UPDATE operations SET state='rejected',reason='fixture_unchanged' WHERE id=?", (row["id"],))
+        if row["outcomes"] is None:
+            # Fence any delayed worker under the same exclusive writer lock.
+            if reason := _rollback_proof(db, row):
+                db.execute("UPDATE operations SET state='rejected',reason=? WHERE id=?", (reason, row["id"]))
             return
         evidence = json.loads(row["outcomes"])
         view = scope.load(db)
@@ -227,7 +257,7 @@ class Actions:
         self.access.profile.policy().check("read")
         with self.store.open(login) as db:
             original = require(_lookup(db, idempotency_key), "operation_unavailable")
-        with self.access.open(login, media=bool(original["media"])) as scope:
+        with self.access.open(login, media=bool(original["media"]), write=reconcile) as scope:
             require(scope.identity == original["scope"], "scope_changed")
             with self.store.open(login, write=reconcile) as db:
                 row = require(_lookup(db, idempotency_key), "operation_unavailable")

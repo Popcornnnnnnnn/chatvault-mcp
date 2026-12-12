@@ -192,3 +192,61 @@ def test_bad_optional_fields_and_favorite_rows_keep_the_rest(registered):
 def test_export_page_limit_marked_in_receipt(social):
     receipt = Archives(social).export(Selection(login=LOGIN, limit=1))
     assert receipt["posts"] == 1 and receipt["has_more"] and receipt["state"] == "completed"
+
+
+def test_directory_metadata_failure_preserves_the_cause(registered, monkeypatch):
+    def missing(*args, **kwargs):
+        raise sqlite3.OperationalError("unavailable")
+
+    monkeypatch.setattr(local, "_directory", missing)
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", BOB)
+    with pytest.raises(ConnectionProblem, match="directory_unavailable"):
+        Feed(registered).timeline(LOGIN)
+
+
+def test_failed_save_removes_temporary_output(registered, monkeypatch):
+    from wechat_mcp.social import archive
+
+    original = archive.private_output
+
+    @contextmanager
+    def replace_after_staging(*args, **kwargs):
+        with original(*args, **kwargs) as out:
+            replace_post(registered, "<likes/>")
+            yield out
+
+    monkeypatch.setattr(archive, "private_output", replace_after_staging)
+    with pytest.raises(ConnectionProblem, match="scope_changed"):
+        Archives(registered).save(Selection(login=LOGIN))
+    assert not list((registered.profile.root / "social-exports").iterdir())
+
+
+def test_registered_media_requires_an_explicit_private_social_mapping(registered):
+    data = _make_demo_png(16, 16)
+    sha = hashlib.sha256(data).hexdigest()
+    unrelated = registered.profile.snapshot() / "media"
+    unrelated.mkdir(mode=0o700, exist_ok=True)
+    (unrelated / sha).write_bytes(data)
+    (unrelated / sha).chmod(0o600)
+    replace_post(
+        registered,
+        f"<mediaList><media><type>image</type><sha256>{sha}</sha256><size>{len(data)}</size></media></mediaList>",
+    )
+    post = Feed(registered).post(LOGIN, "8001", check_media=True)
+    assert post["media"][0]["status"] == "media_missing"
+    assert not post["audience_observed"]
+
+
+def test_archive_expiry_rechecked_before_returning_bytes(registered, monkeypatch):
+    from types import SimpleNamespace
+
+    from wechat_mcp.social import archive
+
+    service = Archives(registered)
+    times = iter([0, 119, 120])
+    monkeypatch.setattr(archive, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    handle = service.export(Selection(login=LOGIN))["handle"]
+    with pytest.raises(ConnectionProblem, match="archive_expired"):
+        service.read(LOGIN, handle)
+    with pytest.raises(ConnectionProblem, match="archive_unavailable"):
+        service.read(LOGIN, handle)

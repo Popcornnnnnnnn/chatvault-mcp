@@ -127,6 +127,7 @@ class Visible:
         # View.rooms already tests each ID before looking up any optional contact details.
         self.allowed = scope.view.rooms.difference(data.ambiguous)
         if not scope.view.privacy.is_empty:
+            require("directory_unavailable" not in data.gaps, "directory_unavailable")
             # No alias, remark or label exclusion can be established from a missing contact.
             self.allowed.intersection_update(data.contacts)
         for key, record in data.contacts.items():

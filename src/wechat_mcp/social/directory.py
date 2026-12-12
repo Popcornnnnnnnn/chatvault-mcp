@@ -39,6 +39,7 @@ def page(rows: list, offset: int, limit: int) -> dict:
     items = rows[offset : offset + limit]
     return {
         "items": items,
+        "count_scope": "visible",
         "count": len(items),
         "total": len(rows),
         "offset": offset,

@@ -136,9 +136,9 @@ The [social guide](SOCIAL.md) lists the read surface and the synthetic changes. 
 | NOTE04 | Delete a note after an intervening edit | Reject the old confirmation and verify absence following fresh approval |
 | NOTE05 | Share one note with one friend | Check both identities and revision. Reject a group, multiple recipients or substitution |
 
-[Recovery tests](../tests/social/test_recovery.py) race independent connections and exit at three points around a commit. A reservation alone proves no success. Confirm only by reconstructing the expected state after commit. A timed-out reservation may be closed as rejected only with matching unchanged fixture proof and no outcome. Keep a changed or incomplete result in `unknown`. The same key is never applied a second time.
+[Recovery tests](../tests/social/test_recovery.py) race independent connections and exit at three points around a commit. A reservation alone proves no success. Confirm only by reconstructing the expected state after commit. After expiry and in the absence of an outcome, require the original unchanged fixture or, for a friendship request, a continuous series of verified unrelated changes covering every intervening revision. Keep incomplete or conflicting evidence in `unknown`. The same key is never applied a second time.
 
-[Stdio checks](../tests/social/test_stdio.py) start isolated workers from the generated configuration. Verify that the default profile still lists nine tools, read-only tools work on a generated registered copy, two accounts cannot exchange confirmations, the older catalogs work alongside the new one, and no MCP tool accepts a save path.
+[Stdio checks](../tests/social/test_stdio.py) start isolated workers from the generated configuration. Race two confirmations for each of the 28 change kinds. Require one attempt, ordered readback of nine generated photos and identical receipts after restart. Verify that the default profile still lists nine tools, read-only tools work on a generated registered copy, two accounts cannot exchange confirmations, the older catalogs work alongside the new one, and no MCP tool accepts a save path.
 
 ### Native acceptance still required
 

@@ -118,7 +118,7 @@ The [shared catalog](../src/wechat_mcp/social/api.py) binds individual method si
 3. **Apply.** Only the reservation holder can rebuild and compare the plan. Update the fixture and evidence references together in one SQLite transaction. Every changed fixture advances its revision. Recheck permission inputs and expiry before commit. A wholly skipped batch records outcomes without advancing the fixture.
 4. **Read back.** Reopen the records, independently check affected objects, slots, message and history evidence, and compare the resulting digest. An unconfirmed record has no successful item claims. An explicit reconciliation never invokes the mutation path. [D18](DECISIONS.md#d18--resolve-only-provable-local-rollbacks) specifies the sole rollback proof.
 
-[Archives](../src/wechat_mcp/social/archive.py) validates a local ZIP against an ordered manifest. A random handle is valid for one server and one current scope, with a monotonic expiry. A new archive replaces it. The owner can also save a fresh ZIP under a private generated name. No destination, arbitrary input path, URL, native action or network adapter is available through the social tool registry.
+[The archive builder](../src/wechat_mcp/social/archive.py) validates a local ZIP against an ordered manifest. A random handle is valid for one server and one current scope, with a monotonic expiry. A new archive replaces it. The owner can also save a fresh ZIP under a private generated name. No filesystem destination, arbitrary input path, URL, native action or network adapter is available through the social tool registry.
 
 ## Contract evolution beyond read-only discovery
 

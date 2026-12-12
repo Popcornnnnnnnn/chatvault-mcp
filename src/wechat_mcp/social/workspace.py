@@ -26,7 +26,8 @@ CREATE TABLE operations(
     id TEXT PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL,
     action TEXT NOT NULL, scope TEXT NOT NULL, media INTEGER NOT NULL, fingerprint TEXT NOT NULL,
     plan TEXT NOT NULL, approval TEXT NOT NULL, expected TEXT NOT NULL, created REAL NOT NULL, state TEXT NOT NULL,
-    reason TEXT NOT NULL, applied REAL, verified REAL, outcomes TEXT, pending_subject TEXT, reserved_fixture TEXT
+    reason TEXT NOT NULL, applied REAL, verified REAL, outcomes TEXT, pending_subject TEXT, reserved_fixture TEXT,
+    prior_fixture TEXT UNIQUE, committed_fixture TEXT
 );
 CREATE UNIQUE INDEX one_pending_request ON operations(pending_subject) WHERE state='unknown';
 """

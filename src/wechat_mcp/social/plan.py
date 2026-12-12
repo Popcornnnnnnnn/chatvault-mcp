@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from wechat_mcp.messaging.model import digest
 from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.social.feed import describe_assets, read_asset
-from wechat_mcp.social.intents import Request
+from wechat_mcp.social.intents import MAX_AFFECTED, Request
 from wechat_mcp.social.records import Data
 from wechat_mcp.social.scope import Visible, require
 
@@ -24,15 +24,22 @@ def history(view: Visible, session: str) -> dict:
     result = hashlib.sha256()
     cursor = None
     count = 0
-    while True:
-        rows, cursor = view.scope.view.page(session, cursor, 500)
+    size = 500
+    source = view.scope.view
+    # Filtered pages can be empty. Bound traversal by the raw snapshot count and
+    # reject repeated or regressing positions even when a whole page is hidden.
+    maximum = max(1, (source.reader.count_messages(session) + size - 1) // size)
+    for _ in range(maximum):
+        previous = cursor
+        rows, cursor = source.page(session, cursor, size)
         for row in rows:
             result.update(digest(row).encode())
         count += len(rows)
         if cursor is None:
             break
-    require(count == view.scope.view.count(session), "incomplete_history")
-    return {"count": count, "proof": digest(view.scope.view.revision, result.hexdigest())}
+        require(previous is None or cursor > previous, "incomplete_history")
+    require(cursor is None and count == source.count(session), "incomplete_history")
+    return {"count": count, "proof": digest(source.revision, result.hexdigest())}
 
 
 def observe(view: Visible, evidence: dict) -> str:
@@ -144,6 +151,7 @@ class Plan:
         }
 
     def hashes(self) -> tuple[str, str, str]:
+        require(len(self.affected) <= MAX_AFFECTED, "too_many_affected")
         projected = Visible(self.before.scope, self.before.revision, self.data)
         require(projected.allowed == self.before.allowed, "visibility_changed")
         evidence = self.evidence()

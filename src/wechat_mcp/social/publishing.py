@@ -45,6 +45,7 @@ def _publish(plan: Plan) -> None:
                 selection.add(person.id)
     if cmd.audience != "self":
         require(selection and selection <= view.allowed, "incomplete_audience")
+        require(plan.actor not in selection, "self_not_recipient")
     for person_id in sorted(selection):
         person = view.contact(person_id, friend=True)
         require(person.chat_only is False and person.hide_my_moments is False, "audience_unavailable")

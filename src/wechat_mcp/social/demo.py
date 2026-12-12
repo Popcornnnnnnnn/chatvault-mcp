@@ -154,6 +154,8 @@ def seed(actor: str, folder: Path) -> Data:
     missing = asset("missing.png", "image", _make_demo_png(8, 8), False)
     note_file = asset("checklist.txt", "file", b"offline attachment\n")
     data.assets.update({"photo": photo, "video": video, "file": note_file})
+    for index in range(2, 10):
+        data.assets[f"photo-{index}"] = asset(f"tile-{index}.png", "image", _make_demo_png(32 + index, 32))
     data.posts["8001"] = Post(
         id="8001",
         author=ALICE,

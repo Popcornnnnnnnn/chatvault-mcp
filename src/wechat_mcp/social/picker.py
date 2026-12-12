@@ -22,7 +22,8 @@ def default_language() -> str:
 
 
 def line(value: str) -> str:
-    return "".join(" " if unicodedata.category(c)[0] == "C" or c in "\u2028\u2029" else c for c in value)[:72]
+    text = "".join(" " if unicodedata.category(c)[0] == "C" or c in "\u2028\u2029" else c for c in value)
+    return text if len(text) <= 72 else text[:71] + "…"
 
 
 def pick(

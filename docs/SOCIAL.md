@@ -48,11 +48,11 @@ Use `--connection-profile` and `--companion` on `wechat-mcp mcp`, or `--profile`
 
 Use a different process and profile for each account. Start with `wechat_core_instances` and use the selected `instance` and `generation` in `login`. The profile policy, current registration and privacy settings restrict every read, including nested identities. The scope is at most 128 explicitly permitted conversation IDs. Include permitted person IDs as well as group IDs to see those members. Shared groups also need the account's own ID on the permitted roster. A directory search never implicitly chooses one of several matches.
 
-All calls require `read`. The helper issues no native write route. Reading bytes, checking media, requesting a QR sample or using synthetic assets requires `media`. The demo initializer grants `write` for local rehearsals. Both a current write grant and the separate sandbox flag are necessary for preview and simulation. Any policy revision invalidates old confirmations and receipt access under the new scope.
+All calls require `read`. The helper issues no native write route. Reading bytes, checking media, requesting a QR sample or using synthetic assets requires `media`. The demo initializer grants `write` for local rehearsals. A current write grant and the separate sandbox flag are required for preview, simulation and explicit receipt reconciliation. An owner can save a readable snapshot without a demo write grant. Any policy revision invalidates old confirmations and receipt access under the new scope.
 
 ## Tool reference
 
-The caller provides a `login` object with `instance` and `generation` unless the tool accepts a nested `selection` or `request`. IDs are strings. Offsets and slot indexes start at zero. List pages contain at most 100 rows. Timestamps are Unix seconds, including both endpoints.
+The caller provides a `login` object with `instance` and `generation` unless the tool accepts a nested `selection` or `request`. IDs are strings. Offsets and slot indexes start at zero. List pages contain at most 100 rows. `count_scope=visible` means counts cover visible matches only. `roster_resolved` describes whether the source roster could be resolved, independently of privacy filtering. Timestamps are Unix seconds, including both endpoints.
 
 | Tool | Other arguments and result |
 | --- | --- |
@@ -62,7 +62,7 @@ The caller provides a `login` object with `instance` and `generation` unless the
 | `wechat_social_group` | `group_id` and optional `query`, `offset`, `limit`. Check `roster_resolved` and the individual roles before interpreting the roster |
 | `wechat_social_shared` | `contact_id` and optional `offset`, `limit`. Includes non-friends when both memberships are visible |
 | `wechat_social_timeline` | Optional `author`, `since`, `until`, `offset`, `limit`. Shows the account tag, observation time, age and gaps. Select an author for an album |
-| `wechat_social_post` | `post_id` and optional `include_location`, `check_media`. Unobserved likes and comments remain null. Hidden parents suppress their replies |
+| `wechat_social_post` | `post_id` and optional `include_location`, `check_media`. Unobserved likes and comments remain null. `audience_observed=false` means the local copy cannot establish who was allowed to see a post. Hidden parents suppress their replies |
 | `wechat_social_favorites` | Optional `kind`, `query`, `label`, `offset`, `limit` combined as filters |
 | `wechat_social_note` | `note_id` and optional `check_media`. Retains the original order, including unavailable attachment slots |
 | `wechat_social_attachment` | `source` of `post` or `note`, `source_id`, `revision`, `index` and optional offset and byte limit. Returns the variant and full digest with the requested bytes |
@@ -70,7 +70,7 @@ The caller provides a `login` object with `instance` and `generation` unless the
 | `wechat_social_archive_read` | `handle` and optional `offset` and `limit`. Read base64 chunks of up to 256 KiB and follow `next_offset` until null |
 | `wechat_social_requests` | Demo only. Optional `offset` and `limit`. Incoming IDs, subjects, revisions and expiry |
 | `wechat_social_group_code` | Demo only. `group_id` of `demo_team@chatroom`. A five-minute sample PNG encodes `offline:demo_team` and has `joinable=false` |
-| `wechat_social_assets` | Demo only. Inspect fixture IDs `photo`, `video` and `file`. The API accepts no filesystem path |
+| `wechat_social_assets` | Demo only. Inspect fixture IDs `photo`, `photo-2` through `photo-9`, `video` and `file`. The API accepts no filesystem path |
 | `wechat_social_preview` | Sandbox only. `request` with `login`, `idempotency_key` and `change`. Returns a bound preview, confirmation value and expiry |
 | `wechat_social_simulate` | Sandbox only. The original `request` and an explicit `approval` for that preview. Changes only the selected private fixture |
 | `wechat_social_operation_get` | Sandbox only. `idempotency_key` and optional `reconcile`. Checks existing evidence without repeating an operation |
@@ -86,7 +86,7 @@ request='{"login":{"instance":"demo-alpha","generation":1},"idempotency_key":"st
 printf '{"request":%s}\n' "$request" | social_demo preview --sandbox
 ```
 
-Only after reviewing the exact result, copy `preview.confirm` into `approval` and add `approved=true` and the top-level `confirmation` string. In this example the defaults for the other approval fields already match. Replace the placeholder with the reviewed value. The confirmation expires in 120 seconds.
+Only after reviewing the exact result, copy `preview.confirm` into `approval` and add `approved=true` and the top-level `confirmation` string. In this example the defaults for the other approval fields already match. Replace the placeholder with the reviewed value. The confirmation expires in 120 seconds. A receipt lookup then reports `expired` for an unused preview. Start a new review with a new key only if the change is still intended.
 
 ```sh
 printf '{"request":%s,"approval":{"approved":true,"subject":"wxid_alice","confirmation":"REVIEWED_VALUE"}}\n' "$request" | social_demo simulate --sandbox
@@ -107,7 +107,7 @@ Every existing object requires its exact `subject` ID and positive `revision`. R
 | `contact_setting` | `setting` of `chat_only`, `hide_my_moments`, `hide_their_moments`, `starred` or `blocked`, and boolean `enabled` |
 | `friend_accept` | `request_id` and `request_revision` for an unexpired request belonging to the exact person |
 | `friend_request` | `greeting` and optional `group` with verified shared membership. Stores a synthetic submission only |
-| `friend_delete` | `retain_history=true`. Confirm affected labels and retention. The receipt includes a separate history check |
+| `friend_delete` | `retain_history=true`. Confirm affected labels and retention. Up to 1,024 generated label IDs fit the confirmation. A larger set stops before preview. The receipt includes a separate history check |
 | `tag_create` | `name` for a new unique label |
 | `tag_rename` | `name` distinct after normalization |
 | `tag_delete` | Confirm the current member IDs |
@@ -133,7 +133,7 @@ Every existing object requires its exact `subject` ID and positive `revision`. R
 
 Group management requires a verified owner or administrator. Personal preferences and leaving have separate rules. A fresh role check occurs when the change is applied. Membership and label batches report one outcome per selected identity. A mixed result is `partial`. If every entry is skipped the result is `rejected`, with no change to the fixture.
 
-For a post choose `self`, `friends` or `selected`. Only `selected` accepts `people` or `labels`, and at least one is required. The preview expands the union to visible, eligible friends. An incomplete label, unknown permission, missing recipient or changed selection prevents the operation. Mentions must be inside that exact audience. Supply up to nine distinct image IDs or a single video ID. The bundled demo has one sample photo. No client upload occurs.
+For a post choose `self`, `friends` or `selected`. Only `selected` accepts `people` or `labels`, and at least one is required. The preview expands the union to visible, eligible friends. The actor is never an eligible friend. Use `self` for a private post. An incomplete label, unknown permission, missing recipient or changed selection prevents the operation. Mentions must be inside that exact audience. Supply up to nine distinct image IDs or a single video ID. The bundled demo provides nine generated images so the full selection and ordering can be rehearsed. No client upload occurs.
 
 ## Snapshot coverage and export
 
@@ -141,7 +141,7 @@ A registered copy can supply typed contacts and optional profile columns, group 
 
 Optional normalized metadata can include `likes/like` with `author` and `comments/comment` with `id`, `author` and optional `replyTo`. Unsupported or ambiguous interaction data stays unobserved. A malformed field can produce `incomplete_timeline` without dropping an attributable post. The observation time for a registered timeline estimates the last local database or WAL write. `complete=false` means the local copy cannot establish remote coverage.
 
-A registered attachment needs a supplied SHA-256, expected size and matching owner-only bytes under `snapshot/social-media/<sha256>`. A declared variant describes that snapshot. File, image and video validation can reject unsupported formats. The reader never follows a remote URL or promotes a thumbnail to an original.
+A registered attachment needs a supplied SHA-256, expected size and matching owner-only bytes under `snapshot/social-media/<sha256>`. The snapshot publisher supplies that optional directory. The reader never substitutes files from the chat media directory. A declared variant describes that snapshot. File, image and video validation can reject unsupported formats. The reader never follows a remote URL or promotes a thumbnail to an original.
 
 The ZIP includes `manifest.json` and only requested, verified local media. Location is omitted by default. The receipt reports `has_more` for a limited selection, `missing` for requested files and `gaps` for snapshot limitations. Missing media or incomplete timeline metadata produces `partial`. The archive limit is 128 MiB. An unavailable timeline produces no archive. Each server holds at most one active archive handle for 120 seconds. A new export replaces it. Scope changes invalidate access. The CLI saves an owner-only ZIP under `social-exports/` in the selected profile. No stdio tool accepts a destination path.
 
@@ -149,6 +149,8 @@ The ZIP includes `manifest.json` and only requested, verified local media. Locat
 
 Use the original profile, login and key. A different request with the same key conflicts. A repeated simulation returns the recorded outcome. Reconciliation can verify committed changes after a lost reply. If the evidence is absent or different, keep the result in `unknown` and never issue a new key to force a retry. An uncertain friendship request also blocks a second key for the same person.
 
-Only this synthetic workspace can prove an expired reservation failed to commit. Explicit reconciliation requires the original fixture revision and content digest, an expired confirmation and no recorded outcome. Under the writer lock it closes the reservation as `rejected` with `rollback_verified=true`. A late worker cannot then apply it. No operation is automatically retried. This rule cannot resolve any external send.
+A worker that encounters a known precondition failure rolls back its own transaction. After a crash, only this private synthetic store can prove non-commit. Explicit reconciliation requires an expired reservation and no outcome. It checks the original fixture revision and content digest. For a pending friendship request it can also account for every intervening revision through separately verified operations, excluding any other request for the same person. A missing link leaves the request in `unknown`.
+
+With proof, reconciliation closes the old key as `rejected` with `rollback_verified=true` under the writer lock. A late worker cannot then apply it. A new change requires a fresh review. Nothing retries automatically. This rule cannot resolve any external send.
 
 See the [acceptance table](ACCEPTANCE.md#p5--social-workspace) and [recovery tests](../tests/social/test_recovery.py) for the limits of these claims.

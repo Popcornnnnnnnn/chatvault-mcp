@@ -122,3 +122,10 @@ def test_demo_profile_labels_do_not_collide_with_fixture_names(tmp_path, binary,
     initialize(root)
     directory = cli(*args(root, binary), "search", payload={"login": {"instance": "demo-" + label, "generation": 1}})
     assert directory["total"] == 13 and len({item["id"] for item in directory["items"]}) == 13
+
+
+def test_picker_marks_clipped_names_and_strips_controls():
+    from wechat_mcp.social.picker import line
+
+    assert line("Name\x1b\n") == "Name  "
+    assert line("名" * 80) == "名" * 71 + "…"

@@ -63,7 +63,7 @@ def test_permission_revoked_inside_write_rolls_back_before_commit(social, profil
         profile.update(grants=["read"])
 
     monkeypatch.setattr(actions.store, "replace", revoke)
-    with pytest.raises(ConnectionProblem, match="scope_changed"):
+    with pytest.raises(ConnectionProblem, match="permission_denied"):
         actions.simulate(req, approval)
     assert Directory(social).profile(LOGIN, ALICE, ["starred"])["starred"] is False
     with social.workspace.open(LOGIN) as db:
@@ -126,3 +126,52 @@ def test_stored_actor_must_still_be_visible(social):
         social.workspace.replace(db, version, data)
     with pytest.raises(ConnectionProblem, match="actor_unavailable"):
         Actions(social).preview(request("contact_setting", ALICE, setting="starred", enabled=True))
+
+
+def test_actor_is_not_an_eligible_friend_in_a_selected_audience(social):
+    with pytest.raises(ConnectionProblem, match="self_not_recipient"):
+        Actions(social).preview(
+            request("post_publish", audience="selected", people=[social.workspace.actor], text="Draft")
+        )
+    assert run(social, request("post_publish", audience="self", text="Private"))["state"] == "simulated"
+
+
+def test_nonadvancing_history_page_cannot_claim_retention(social, monkeypatch):
+    from wechat_mcp.media_jobs.source import View
+
+    calls = []
+
+    def stalled(_view, _session, cursor, _size):
+        calls.append(cursor)
+        assert len(calls) <= 2
+        return [], (0,)
+
+    monkeypatch.setattr(View, "page", stalled)
+    with pytest.raises(ConnectionProblem, match="incomplete_history"):
+        Actions(social).preview(request("friend_delete", BOB, retain_history=True))
+
+
+def test_read_only_account_can_export_but_not_reconcile(social, profile):
+    actions = Actions(social)
+    req = request("contact_remark", BOB, text="Example")
+    actions.preview(req)
+    profile.update(grants=["read"])
+    with pytest.raises(ConnectionProblem, match="permission_denied"):
+        actions.get(LOGIN, req.idempotency_key, reconcile=True)
+    assert Archives(social).save(Selection(login=LOGIN))["state"] == "completed"
+
+
+def test_retention_crosses_a_wholly_excluded_first_page(social, profile, monkeypatch):
+    """History paging must advance even when a whole page disappears under policy."""
+    path = profile.snapshot() / "decrypted/message/message_0.db"
+    table = md5_table(TEAM)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            f"""INSERT INTO "{table}" VALUES(?,?,1,?,1,?,2,'','Synthetic',NULL,0,0)""",
+            [(i + 10, i + 10000, i - 600, i + 1) for i in range(501)],
+        )
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", ALICE)
+    req = request("group_leave", TEAM, retain_history=True)
+    preview = Actions(social).preview(req)
+    assert preview["preview"]["details"]["history_count"] == 1
+    assert run(social, req)["history_preserved"]

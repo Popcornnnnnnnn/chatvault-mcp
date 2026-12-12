@@ -9,7 +9,9 @@ import base64
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,8 @@ from tests.social.conftest import LOGIN
 from tests.social.helpers import approve, request
 from wechat_mcp.cli import main
 from wechat_mcp.social.api import ACTIONS, ARCHIVE, DEMO, READ
-from wechat_mcp.social.demo import ALICE, BOB, TEAM
+from wechat_mcp.social.demo import ALICE, BOB, GUEST, PEER, TEAM
+from wechat_mcp.social.intents import Request
 
 
 def cli(*args, payload=None):
@@ -176,3 +179,92 @@ def test_reject_registered_sandbox_and_uninitialized_demo(registered, profile, b
                 "synthetic_profile_required" if bound == registered.profile else "profile_unavailable"
             ) in result.output
             assert not (bound.root / "social").exists()
+
+
+async def test_every_change_kind_races_two_workers_and_survives_restart(tmp_path, binary):
+    """Exercise the published schema, competing confirmations and durable receipt for each kind."""
+    root = tmp_path / "alpha"
+    initialize(root)
+    params = config(root, binary, "--social-sandbox")
+    login = LOGIN.model_dump()
+    receipts = {}
+    async with client(params) as first, client(params) as second:
+        workers = (first, second)
+
+        async def exercise(kind, subject=None, revision=1, *, partial=False, **options):
+            assert kind not in receipts
+            intent = request(kind, subject, revision, key=kind, **options).model_dump()
+            left, right = await asyncio.gather(*(call(w, "preview", request=intent) for w in workers))
+            assert left == right and left["state"] == "previewed"
+            assert left["preview"]["change"] == intent["change"] and left["preview"]["login"] == login
+            decision = approve(left).model_dump()
+            results = await asyncio.gather(*(call(w, "simulate", request=intent, approval=decision) for w in workers))
+            receipt = await call(second, "operation_get", login=login, idempotency_key=kind, reconcile=True)
+            assert {r["operation_id"] for r in results} == {left["operation_id"]} == {receipt["operation_id"]}
+            assert receipt["state"] == ("partial" if partial else "simulated")
+            assert receipt["fixture_verified"] and receipt["attempts"] == 1 and not receipt["retry_unknown"]
+            assert all(r == receipt or r["state"] == "unknown" for r in results)
+            if partial:
+                assert {r["changed"] for r in receipt["items"]} == {True, False}
+            if kind in ("group_leave", "friend_delete"):
+                assert receipt["history_preserved"]
+            receipts[kind] = receipt
+            return receipt["result_id"]
+
+        await exercise("contact_card", ALICE, destination=BOB)
+        await exercise("contact_setting", ALICE, setting="starred", enabled=True)
+        await exercise("contact_remark", ALICE, 2, text="Reviewed")
+        inbox = await call(first, "requests", login=login)
+        pending = next(item for item in inbox["items"] if not item["expired"])
+        await exercise(
+            "friend_accept", pending["subject"], request_id=pending["id"], request_revision=pending["revision"]
+        )
+        await exercise("friend_request", GUEST, group=TEAM, greeting="Private demo")
+        tag = await exercise("tag_create", name="Trial")
+        await exercise("tag_rename", tag, name="Renamed")
+        await exercise("tag_add", tag, 2, members=[ALICE, GUEST], partial=True)
+        await exercise("tag_remove", tag, 3, members=[ALICE])
+        await exercise("tag_delete", tag, 4)
+        await exercise("group_pin", TEAM, message_id="5101")
+        await exercise("group_unpin", TEAM, 2, message_id="5101")
+        await exercise("group_invite", TEAM, 3, members=[PEER, BOB], partial=True)
+        await exercise("group_remove", TEAM, 4, members=[BOB, ALICE], partial=True)
+        await exercise("group_rename", TEAM, 5, name="New team")
+        await exercise("group_announcement", TEAM, 6, text="Plain notice")
+        await exercise("group_setting", TEAM, 7, setting="muted", enabled=True)
+        await exercise("group_nickname", TEAM, 8, text="Demo nickname")
+        await exercise("post_like", "8001", enabled=True)
+        await exercise("post_comment", "8001", 2, parent="comment-one", text="Reply")
+        inventory = await call(first, "assets", login=login)
+        photos = {a["id"]: a["sha256"] for a in inventory["items"] if a["kind"] == "image"}
+        assert len(set(photos.values())) == 9
+        post = await exercise(
+            "post_publish",
+            text="Example",
+            assets=list(reversed(photos)),
+            audience="selected",
+            labels=["tag-work"],
+            mentions=[ALICE],
+        )
+        result = await call(second, "post", login=login, post_id=post, check_media=True)
+        assert result["recipients"] == [ALICE, BOB] and result["labels"] == ["tag-work"]
+        assert [a["sha256"] for a in result["media"]] == list(reversed(photos.values()))
+        await exercise("post_delete", post)
+        note = await exercise("note_create", title="Memo", text="Example", assets=["file", "photo"])
+        await exercise("note_edit", note, title="Plan", text="Edited")
+        await exercise("note_share", note, 2, destination=BOB)
+        await exercise("note_delete", note, 2)
+        await exercise("friend_delete", BOB, retain_history=True)
+        await exercise("group_leave", TEAM, 9, retain_history=True)
+        assert set(receipts) == set(Request.model_json_schema()["properties"]["change"]["discriminator"]["mapping"])
+
+    async with client(params) as restarted:
+        for key, receipt in receipts.items():
+            assert receipt == await call(restarted, "operation_get", login=login, idempotency_key=key)
+        assert (await call(restarted, "group", login=login, group_id=TEAM))["left"]
+        assert not (await call(restarted, "profile", login=login, contact_id=BOB))["friend"]
+    with closing(sqlite3.connect((root / "social/social.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT count(*),count(verified) FROM operations").fetchone() == (28, 28)
+        version, payload = db.execute("SELECT revision,payload FROM fixture").fetchone()
+        assert version == 29 and len(json.loads(payload)["events"]) == 3

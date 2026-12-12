@@ -163,3 +163,34 @@ def test_delete_requires_history_and_label_confirmation(social):
     assert directory.profile(LOGIN, BOB, ["labels"])["labels"] == []
     with social.read(LOGIN) as view:
         assert view.scope.view.exact(BOB, "5201")
+
+
+def test_retention_approval_covers_more_labels_than_registered_contacts(social):
+    from wechat_mcp.social.records import Tag
+
+    tags = {f"tag-{i}": Tag(id=f"tag-{i}", name=f"Tag {i}", members=[BOB]) for i in range(129)}
+    change(social, tags=tags)
+    req = request("friend_delete", BOB, retain_history=True)
+    preview = Actions(social).preview(req)
+    assert len(approve(preview).affected) == 130
+    assert run(social, req)["history_preserved"]
+    assert not Directory(social).profile(LOGIN, BOB, ["labels"])["labels"]
+
+
+def test_hidden_tag_names_are_not_a_conflict_oracle(social, monkeypatch):
+    monkeypatch.setenv("WECHAT_EXCLUDED_TAGS", "Work,Hidden")
+    for name in ("Work", "Hidden"):
+        with pytest.raises(ConnectionProblem, match="tag_unavailable"):
+            Actions(social).preview(request("tag_create", name=name))
+
+
+def test_unsupported_approval_size_never_issues_a_preview(social):
+    from wechat_mcp.social.intents import MAX_AFFECTED
+    from wechat_mcp.social.records import Tag
+
+    tags = {f"tag-{i}": Tag(id=f"tag-{i}", name=f"Label {i}", members=[BOB]) for i in range(MAX_AFFECTED)}
+    change(social, tags=tags)
+    with pytest.raises(ConnectionProblem, match="too_many_affected"):
+        Actions(social).preview(request("friend_delete", BOB, retain_history=True))
+    with social.workspace.open(LOGIN) as db:
+        assert not db.execute("SELECT 1 FROM operations").fetchall()

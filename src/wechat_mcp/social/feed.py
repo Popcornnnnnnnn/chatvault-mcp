@@ -145,6 +145,7 @@ def details(view: Visible, post: Post, location: bool = False, *, check_media: b
         "comments": comments(view, post),
         "media": describe_assets(view, post.media, check=check_media),
         "audience": post.audience,
+        "audience_observed": post.audience is not None,
     }
     if location:
         result["location"] = redact_sensitive(post.location) if post.location else None

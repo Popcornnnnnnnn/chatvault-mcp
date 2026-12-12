@@ -25,6 +25,8 @@ from wechat_mcp.private_files import private_output
 from wechat_mcp.social.feed import coverage, details, read_asset, selected
 from wechat_mcp.social.scope import Access, Visible, require
 
+HANDLE_TTL = 120
+
 
 class Selection(StrictRecord):
     login: Login
@@ -46,7 +48,6 @@ class Archive:
     scope: str
     login: Login
     media: bool
-    deadline: float
     count: int
     missing: int
     has_more: bool
@@ -116,7 +117,6 @@ def build(view: Visible, selection: Selection) -> Archive:
         _scope(view),
         selection.login,
         selection.include_media,
-        time.monotonic() + 120,
         len(manifest["posts"]),
         missing,
         manifest["has_more"],
@@ -130,6 +130,7 @@ class Archives:
     def __init__(self, access: Access):
         self.access = access
         self._current: Archive | None = None
+        self._deadline = 0.0
         self._lock = threading.Lock()
 
     def export(self, selection: Selection) -> dict:
@@ -137,15 +138,19 @@ class Archives:
             with self.access.read(selection.login, media=selection.include_media, section="timeline") as view:
                 result = build(view, selection)
             self._current = result
-            return {**result.receipt(), "handle": result.handle, "expires_in": 120}
+            self._deadline = time.monotonic() + HANDLE_TTL
+            return {**result.receipt(), "handle": result.handle, "expires_in": HANDLE_TTL}
+
+    def _check_expiry(self) -> None:
+        if self._current and time.monotonic() >= self._deadline:
+            self._current = None
+            raise ConnectionProblem("archive_expired")
 
     def read(self, login: Login, handle: str, offset: int = 0, limit: int = MAX_READ) -> dict:
         require(offset >= 0 and 1 <= limit <= MAX_READ, "invalid_range")
         with self._lock:
+            self._check_expiry()
             current = self._current
-            if current and time.monotonic() >= current.deadline:
-                self._current = None
-                raise ConnectionProblem("archive_expired")
             require(
                 current and current.login == login and secrets.compare_digest(handle.encode(), current.handle.encode()),
                 "archive_unavailable",
@@ -155,12 +160,14 @@ class Archives:
                 require(offset <= len(current.data), "invalid_range")
                 chunk = current.data[offset : offset + limit]
                 end = offset + len(chunk)
-                return {
+                result = {
                     **current.receipt(),
                     "base64": base64.b64encode(chunk).decode("ascii"),
                     "offset": offset,
                     "next_offset": end if end < len(current.data) else None,
                 }
+            self._check_expiry()
+            return result
 
     def save(self, selection: Selection) -> dict:
         """A local owner operation. No arbitrary paths or overwrites."""
