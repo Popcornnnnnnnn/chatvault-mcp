@@ -242,3 +242,25 @@ def test_cache_proof_is_reopened_and_tampering_is_not_reported_as_success(jobs, 
     for read in [lambda: jobs.get(first["job_id"]), lambda: jobs.inspect(target, req.reference)]:
         with pytest.raises(ConnectionProblem, match="artifact_changed"):
             read()
+
+
+def test_one_rule_cycle_is_paged_resumable_and_does_not_reauthorize(jobs, target, monkeypatch):
+    jobs.configure(Rule(target=target, image=7100, video=1, file=128, note_image=4096, note_video=100))
+    free = RESERVE + 400
+    monkeypatch.setattr(store, "_bytes_free", lambda _: free)
+    first = jobs.scan(target, advance=True, limit=3)
+    assert first["has_more"] and first["offset"] == 0
+    assert [row["state"] for row in first["items"]] == ["paused", "completed", "ineligible"]
+    next_page = jobs.scan(target, advance=True, offset=3)
+    assert [row["state"] for row in next_page["items"]] == ["ineligible", "paused", "completed", "ineligible"]
+    assert not next_page["has_more"]
+    free += 50000
+    recovered = jobs.scan(target, advance=True)
+    assert [item["state"] for item in recovered["items"]].count("completed") == 4
+    assert [item.get("job_id") for item in first["items"] + next_page["items"]] == [
+        item.get("job_id") for item in recovered["items"]
+    ]
+    with jobs.store.open() as db:
+        assert db.execute("SELECT count(*) FROM cache").fetchone()[0] == 4
+    with pytest.raises(ConnectionProblem, match="invalid_page"):
+        jobs.scan(target, advance=True, limit=101)

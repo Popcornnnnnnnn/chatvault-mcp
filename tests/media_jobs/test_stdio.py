@@ -104,6 +104,12 @@ async def test_two_live_stdio_workers_keep_overlapping_ids_and_acquisitions_sepa
         pending = await invoke(another, "scan", target=a)
         filejob = next(item["job_id"] for item in pending["items"] if "job_id" in item)
         assert (await invoke(resumed, "job_cancel", job_id=filejob))["state"] == "cancelled"
+        replay = await invoke(another, "scan", target=a, advance=True, offset=1, limit=1)
+        assert replay["items"][0]["state"] == "cancelled" and replay["has_more"]
+        cli(*owner, "rule", payload={"rule": dict(target=a, note_image=2048, note_video=512)})
+        automatic = await invoke(another, "scan", target=a, advance=True, offset=4, limit=2)
+        assert [r["state"] for r in automatic["items"]] == ["completed", "completed"]
+        assert all(r["reason"] == "" for r in automatic["items"])
     result = cli(*owner, "save", payload={"job_id": key})
     assert (Path(result["directory"]) / output["name"]).read_bytes() == _make_demo_png(48, 48)
     assert not (root / "action-sandbox").exists()

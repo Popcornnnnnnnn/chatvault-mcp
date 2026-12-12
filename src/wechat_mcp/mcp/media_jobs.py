@@ -50,9 +50,9 @@ def install_media(server: FastMCP, jobs: Jobs) -> None:
         return await call(jobs.preview, target, sticker_id)
 
     @server.tool()
-    async def wechat_media_scan(target: Target) -> dict:
-        """Queue eligible synthetic assets under an existing owner rule. Does not run jobs."""
-        return await call(jobs.scan, target)
+    async def wechat_media_scan(target: Target, advance: bool = False, offset: int = 0, limit: int = 50) -> dict:
+        """Queue one page under an existing synthetic rule. Set advance to process eligible items now."""
+        return await call(jobs.scan, target, advance, offset, limit)
 
     @server.tool()
     async def wechat_media_job_start(request: Request) -> dict:

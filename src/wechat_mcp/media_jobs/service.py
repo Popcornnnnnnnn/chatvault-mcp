@@ -73,8 +73,10 @@ class Jobs:
         self.store.configure(rule, scope)
         return {"rule": rule.model_dump()}
 
-    def scan(self, target: Target) -> dict:
-        """One explicit scan. Rules authorize eligible jobs independently, without polling."""
+    def scan(self, target: Target, advance: bool = False, offset: int = 0, limit: int = 50) -> dict:
+        """One bounded, owner-authorized scan. Optionally advance each eligible item once."""
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ConnectionProblem("invalid_page")
         with self.library(target) as lib:
             version, rule = self.store.rule(target, lib.view.scope)
             candidates = []
@@ -92,8 +94,10 @@ class Jobs:
                         visible[ref.source_id] = True
                 if visible[ref.source_id]:
                     candidates.append((ref, asset))
+                    if len(candidates) > offset + limit:
+                        break
         items = []
-        for ref, asset in candidates:
+        for ref, asset in candidates[offset : offset + limit]:
             result = {"reference": ref.model_dump(exclude_none=True)}
             if not rule.admits(asset.kind, asset.size, note=ref.index is not None):
                 result["state"] = "ineligible"
@@ -106,7 +110,13 @@ class Jobs:
                 )
                 try:
                     job = self._start(req, rule_id=version)
-                    result.update(job_id=job.id, state=job.state)
+                    if job.rule_id != version:
+                        raise ConnectionProblem("rule_changed")
+                    if advance:
+                        outcome = self.run(job.id)
+                        result.update(job_id=job.id, state=outcome["state"], reason=outcome["reason"])
+                    else:
+                        result.update(job_id=job.id, state=job.state)
                 except ConnectionProblem as exc:
                     result["state"] = exc.code
             items.append(result)
@@ -115,7 +125,7 @@ class Jobs:
                 raise ConnectionProblem("source_changed")
             if self.store.rule(target, lib.view.scope)[0] != version:
                 raise ConnectionProblem("rule_changed")
-            return {"items": items}
+            return {"items": items, "offset": offset, "has_more": len(candidates) > offset + limit}
 
     def _start(self, request: Request, *, rule_id: str | None = None) -> Job:
         existing = self.store.find(request)

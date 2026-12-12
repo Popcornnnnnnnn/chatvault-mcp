@@ -2,7 +2,7 @@
 
 Export an authorized local snapshot and inspect each result before saving files. The optional tools run over stdio with a selected profile and the [read-only Companion](COMPANION.md). They never open a client, send a message, install a worker or use the network. Ordinary history tools and their defaults are unchanged.
 
-**Evidence boundary.** A registered profile supports local search, transcripts of the chat, cached media and voice exports. The fixture publisher for missing originals, supplied voice transcripts, saved stickers and shared notes exists only in a newly created synthetic profile. A successful exercise proves no native support. The ordinary `wechat_core_download_original` and `wechat_core_media_operation` tools remain unavailable.
+**Evidence boundary.** A registered profile supports local search, chat transcripts, cached media and voice exports. The fixture publisher for missing originals, supplied voice transcripts, saved stickers and shared notes exists only in a newly created synthetic profile. Each synthetic cache success requires a fresh readback and reports `synthetic_cache_verified=true`. Native support remains unverified. The ordinary `wechat_core_download_original` and `wechat_core_media_operation` tools remain unavailable.
 
 ## Try a local export
 
@@ -41,16 +41,16 @@ Pass one JSON object on stdin to `companion media-job OPERATION`. The CLI operat
 | --- | --- | --- |
 | `wechat_media_search` | `search` | `login`, `query` and optional `limit`, `offset`. Search message text, attachment titles and attributable favorites, newest first. No OCR, file-body scan or external index |
 | `wechat_media_info` | `info` | `target` and `reference`. Inspect variants, voice transcript origin or note revision and slots |
-| `wechat_media_stickers` | `stickers` | `target` with optional `offset` and `limit`. Page by ID, indicate availability and link duplicate content |
+| `wechat_media_stickers` | `stickers` | `target` with optional `offset` and `limit`. Page the inventory, indicate availability and link duplicate content |
 | `wechat_media_sticker_preview` | `preview` | `target` and `sticker_id`. Return up to 256 KiB of verified image bytes as base64 |
-| `wechat_media_scan` | `scan` | `target`. Apply the owner's rule once and queue each eligible item separately |
+| `wechat_media_scan` | `scan` | `target`, optional `offset`, `limit` and `advance`. Apply the owner's rule to a page of up to 100 items and optionally process each eligible item |
 | `wechat_media_job_start` | `start` | `request`. Reserve a job with one stable idempotency key |
 | `wechat_media_job_run` | `run` | `job_id` and optional `steps`, 1–100. Process bounded batches and return the new state |
 | `wechat_media_job_get` | `get` | `job_id` and optional `limit`, `offset`. Inspect progress or a page of outcomes |
 | `wechat_media_job_cancel` | `cancel` | `job_id`. Cancel pending work and erase staged files. Completed work retains its result |
 | `wechat_media_job_read` | `read` | `job_id`, published `name`, optional byte `offset` and `limit`. Decode base64 and follow `next_offset` until null. Compare the full size and SHA-256 |
 
-Every result identifies `synthetic`, `network_used` and `native_verified`. An unavailable request reports a code. A job reports its own state. Use the original request to recover a lost start receipt. Changing the request under the same key is a conflict. A worker can stop after any batch. The next explicit `run` continues from durable progress. No scheduler runs between calls. A paused or waiting job has a reason. The next worker rechecks eligibility and the deadline. Inspection also expires overdue jobs.
+Every result identifies `synthetic`, `network_used` and `native_verified`. An unavailable request reports a code. A job reports its own state. Use the original request to recover a lost start receipt. Changing the request under the same key is a conflict. A cancelled, failed or timed-out job keeps its original key. A new manual attempt requires a new key and fresh authorization for any acquisition. A worker can stop after any batch. The next explicit `run` continues from durable progress. No scheduler runs between calls. A paused or waiting job has a reason. The next worker rechecks eligibility and the deadline. Inspection also expires overdue jobs.
 
 ## Choose a request
 
@@ -60,7 +60,7 @@ Each `request` includes `target`, `idempotency_key`, `method` and optional `time
 | --- | --- | --- |
 | `chat` | `format` of `jsonl` (default), `txt` or `md`. Optional `include_media` | UTF-8 chronological transcript. TXT separates UTC time, message ID, sender, type, text and attachment with tabs and escapes embedded delimiters. Markdown keeps untrusted content literal |
 | `media` | `reference`, optional `variant` | Unmodified available bytes. `preview` favors a thumbnail. `normal` and `thumbnail` require their exact variant. `default` selects an available resource. `original` requires a matching HD candidate or a verified fixture original. Check `variant` and `source`. An opaque DAT stays opaque |
-| `wav` | `reference` | 16 kHz mono PCM WAV from local voice bytes. A missing decoder yields `codec_unavailable` |
+| `wav` | `reference` | 16 kHz mono PCM WAV from local voice bytes. A missing decoder yields `codec_unavailable`. Voice stores without a verifiable conversation mapping are unavailable |
 | `stickers` | `stickers` as an array of 1–500 distinct IDs or the string `all` | Preserve selected bytes, including GIF frames. A batch reports each missing or invalid file |
 | `note` | `reference` including `revision` and optional zero-based `index` | Export the document plus its items or one exact attachment. Optional name and size must match unambiguously |
 | `acquire` | `reference` for an exact missing source or note slot | Copy a matching synthetic input to a newly verified private cache entry after owner authorization |
@@ -74,16 +74,18 @@ The demo offers a cached file `5300`, a sample video container `5301`, two small
 ```sh
 orig="$(printf '{"request":{"target":%s,"method":"acquire","reference":{"source_id":"5302"},"idempotency_key":"original-1"}}' "$target")"
 printf '%s\n' "$orig" | profile_media_job authorize
-printf '%s\n' "$orig" | profile_media_job start
+original_job="$(printf '%s\n' "$orig" | profile_media_job start | python3 -c 'import json,sys;print(json.load(sys.stdin)["job_id"])')"
+printf '{"job_id":"%s"}\n' "$original_job" | profile_media_job run
+printf '{"target":%s,"reference":{"source_id":"5302"}}\n' "$target" | profile_media_job info
 ```
 
-Run the returned job ID and inspect `5302` again. A thumbnail, a different digest, a replaced input and an expired job cannot create the new cache proof. The result remains `native_verified=false`.
+The second inspection of `5302` should now show a 7,028-byte synthetic original beside the two smaller variants. A thumbnail, a different digest, a replaced input and an expired job cannot create the new cache proof. The result remains `native_verified=false`.
 
 Use `rule` to allow an explicit scan to queue work automatically. Limits are bytes per item. Omitted types default to zero. Each exact conversation needs its own rule. `budget` bounds cumulative successful bytes under that rule. `reserve` keeps at least 16 MiB free, with additional room for staging. Low space pauses work. Changing a rule cancels outstanding work under its prior version. Replacing it with all zeroes disables the rule.
 
 ```sh
 printf '{"rule":{"target":%s,"image":65536,"file":4096,"note_image":4096,"note_video":2048,"budget":131072}}\n' "$target" | profile_media_job rule
-printf '{"target":%s}\n' "$target" | profile_media_job scan
+printf '{"target":%s,"advance":true}\n' "$target" | profile_media_job scan
 ```
 
-Use `run` on the returned jobs. A missing input may still arrive before the deadline. No background scan, network transfer or operating-system service is installed. `save` accepts only a published job ID. It writes verified files into a new owner-only subdirectory of `PROFILE/media-jobs`. Both the job database and saved copies remain private local data. Stop the test processes before removing the disposable workspace. Revoking access prevents further reads through the profile and cannot recall a copy already saved by its owner.
+With `advance=true`, one call processes the eligible jobs on this page. Follow `has_more` with an increased `offset`. Repeating a scan under the same rule reuses its job IDs. Omit `advance` to queue only, then use `run` on selected jobs. A missing input may still arrive before the deadline. No background scan, network transfer or operating-system service is installed. `save` accepts only a published job ID. It writes verified files into a new owner-only subdirectory of `PROFILE/media-jobs`. Both the job database and saved copies remain private local data. Stop the test processes before removing the disposable workspace. Changing the owner policy invalidates previous job scopes. The CLI discards invalidated staged data immediately and subsequent inspections also enforce expiry and revocation. A copy already saved by the owner remains on disk.
