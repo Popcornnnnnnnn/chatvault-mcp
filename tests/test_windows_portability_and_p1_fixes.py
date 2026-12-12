@@ -16,6 +16,7 @@
 """Tests for Windows portability guards, SQLite URI safety, and P1 bug/privacy fixes."""
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -89,7 +90,7 @@ def test_moments_cache_export_enforces_privacy_policy(
     contact_dir.mkdir(parents=True)
     msg_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute(
             "CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);"
         )
@@ -97,13 +98,13 @@ def test_moments_cache_export_enforces_privacy_policy(
         cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'Secret', 'Secret');")
         cdb.commit()
 
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
         mdb.commit()
 
     alice_md5 = "11111111111111111111111111111111"
     secret_md5 = "22222222222222222222222222222222"
-    with sqlite3.connect(sns_dir / "sns.db") as sdb:
+    with contextlib.closing(sqlite3.connect(sns_dir / "sns.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)"
         )
@@ -218,7 +219,7 @@ def test_timeline_reads_overflow_shards_and_paginates(tmp_path: Path) -> None:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute(
             "CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);"
         )
@@ -227,7 +228,7 @@ def test_timeline_reads_overflow_shards_and_paginates(tmp_path: Path) -> None:
         cdb.commit()
 
     # Only wxid_alice is listed in session.db; wxid_bob exists solely in overflow shard message_11.db
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, "
             "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
@@ -239,7 +240,7 @@ def test_timeline_reads_overflow_shards_and_paginates(tmp_path: Path) -> None:
     t_bob = md5_table("wxid_bob")
 
     for i in range(12):
-        with sqlite3.connect(msg_dir / f"message_{i}.db") as db:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{i}.db")) as db, db:
             db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, 'wxid_bob', 1);")
@@ -306,7 +307,7 @@ def test_shard_manager_special_chars_in_path(tmp_path: Path) -> None:
 
     t_alice = md5_table("wxid_alice")
     for idx, text in ((0, "shard0-msg"), (1, "shard1-msg")):
-        with sqlite3.connect(msg_dir / f"message_{idx}.db") as db:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as db, db:
             db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
             _create_msg_table(db, t_alice)

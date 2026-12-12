@@ -16,6 +16,7 @@
 """Comprehensive unit tests for the unified Click CLI router and all subcommands."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import logging
@@ -408,12 +409,12 @@ def test_cli_dossier_favorites_index_and_find(cli_runner: CliRunner, tmp_path: P
     fav_dir.mkdir(parents=True)
     contact_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Lead', 'Alice');")
         cdb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )
@@ -517,18 +518,18 @@ def test_cli_index_chats_and_find_kind_chat(cli_runner: CliRunner, tmp_path: Pat
     for d in (msg_dir, contact_dir, sess_dir):
         d.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Lead', 'Alice');")
         cdb.commit()
 
-    with sqlite3.connect(sess_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(sess_dir / "session.db")) as sdb, sdb:
         sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY);")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice');")
         sdb.commit()
 
     t_alice = md5_table("wxid_alice")
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
         mdb.execute(
@@ -603,11 +604,11 @@ def test_cli_index_files_and_find_kind_file(cli_runner: CliRunner, tmp_path: Pat
     sess_dir = db_dir / "session"
     for d in (msg_dir, contact_dir, sess_dir):
         d.mkdir(parents=True)
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_bob', '', 'Bob', 'Bob');")
         cdb.commit()
-    with sqlite3.connect(sess_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(sess_dir / "session.db")) as sdb, sdb:
         sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, unread_count INT, summary TEXT, is_hidden INT, sort_timestamp INT, last_timestamp INT);")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_bob', 0, '', 0, 1796700000, 1796700000);")
         sdb.commit()
@@ -629,7 +630,7 @@ def test_cli_index_files_and_find_kind_file(cli_runner: CliRunner, tmp_path: Pat
         "<msg><appmsg><title>VendorMatrix.xlsx</title><type>6</type>"
         "<appattach><totallen>512</totallen><fileext>xlsx</fileext></appattach></appmsg></msg>"
     )
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_bob', 0);")
         mdb.execute(

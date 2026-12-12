@@ -22,6 +22,7 @@ anti-recall watcher, summary pipeline, packaging/CLI, and service migration.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,7 @@ def test_t3_01_f1_f2_extract_key_then_decrypt_database(tmp_path: Path):
     )
 
     assert decrypt_database(enc_path, dec_path, extracted_key)
-    with sqlite3.connect(dec_path) as db:
+    with contextlib.closing(sqlite3.connect(dec_path)) as db, db:
         row = db.execute("SELECT v FROM t WHERE id=1").fetchone()
         assert row[0] == "ok"
 
@@ -165,7 +166,7 @@ def test_t3_06_f6_f4_event_journal_triggers_mcp_push_notification(
     mock_mcp_server.subscribers[group] = ["subscriber_alpha"]
 
     # Insert event
-    with sqlite3.connect(journal_path) as db:
+    with contextlib.closing(sqlite3.connect(journal_path)) as db, db:
         db.execute("CREATE TABLE ev (seq INTEGER PRIMARY KEY, grp TEXT, data TEXT);")
         db.execute("INSERT INTO ev (grp, data) VALUES (?, ?);", (group, "new_message"))
 

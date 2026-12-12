@@ -14,6 +14,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Comprehensive unit tests for wechat_mcp.watcher.recall RecallArchive and FastMCP/CLI integration."""
+import contextlib
 import os
 from pathlib import Path
 import sqlite3
@@ -50,7 +51,7 @@ def test_recall_archive_initialization(tmp_path: Path):
     assert archive.archive_path == archive_file.resolve()
     assert archive_file.exists()
 
-    with sqlite3.connect(archive_file) as db:
+    with contextlib.closing(sqlite3.connect(archive_file)) as db, db:
         cur = db.execute("PRAGMA table_info(recalls);")
         cols = {row[1] for row in cur.fetchall()}
         assert "server_id" in cols
@@ -551,7 +552,7 @@ def test_recall_scans_latest_window_past_1000_and_compact_redacts_secrets(tmp_pa
     session = "room_large@chatroom"
     tname = md5_table(session)
 
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(2000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")

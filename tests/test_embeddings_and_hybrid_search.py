@@ -16,6 +16,7 @@
 """Tests for loopback-only local embeddings, vector storage, RRF hybrid search & privacy."""
 from __future__ import annotations
 
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -259,19 +260,19 @@ def _seed_multimodal_corpus(tmp_path: Path) -> Path:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Finance', 'Alice');")
         cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'Secret Person', 'Secret');")
         cdb.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute("CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'ok', 1710000100, 'wxid_alice');")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_secret', 1, 0, 'ok', 1710000050, 'wxid_secret');")
         sdb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

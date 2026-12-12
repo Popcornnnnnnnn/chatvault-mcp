@@ -22,6 +22,7 @@ and security edge conditions across all 12 features (F1 through F12).
 """
 from __future__ import annotations
 
+import contextlib
 import base64
 import json
 import os
@@ -242,7 +243,7 @@ def test_f3_bound_02_missing_name2id_table_in_shard(tmp_path: Path):
     db_path = msg_dir / "message_0.db"
     tname = md5_table("wxid_user1")
 
-    with sqlite3.connect(db_path) as db:
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         # No Name2Id table!
@@ -285,7 +286,7 @@ def test_f3_bound_05_unknown_message_type_handling(tmp_path: Path):
     db_path = msg_dir / "message_0.db"
     tname = md5_table("wxid_test")
 
-    with sqlite3.connect(db_path) as db:
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute(f"""
@@ -498,7 +499,7 @@ def test_f6_bound_06_journal_schema_migration_safety(tmp_path: Path):
     """F6-B6: Opens older schema journal database and applies additive column safely."""
     db_file = tmp_path / "legacy_journal.sqlite"
     # Create older schema lacking 'metadata' column
-    with sqlite3.connect(db_file) as conn:
+    with contextlib.closing(sqlite3.connect(db_file)) as conn, conn:
         conn.execute(
             "CREATE TABLE event_journal (seq INTEGER PRIMARY KEY, timestamp REAL, event_type TEXT, chatroom_id TEXT, payload TEXT);"
         )
@@ -526,7 +527,7 @@ def test_f7_bound_01_revoke_tip_without_matching_message(tmp_path: Path):
     db_path = msg_dir / "message_0.db"
     tname = md5_table("lonely_chat@chatroom")
 
-    with sqlite3.connect(db_path) as db:
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute(f"""
@@ -561,7 +562,7 @@ def test_f7_bound_03_vanished_detection_on_empty_database(synthetic_wechat_envir
     # Empty the whole table
     msg_db = synthetic_wechat_environment / "message" / "message_0.db"
     tname = md5_table(session)
-    with sqlite3.connect(msg_db) as db:
+    with contextlib.closing(sqlite3.connect(msg_db)) as db, db:
         db.execute(f'DELETE FROM "{tname}";')
         db.commit()
 
@@ -846,7 +847,7 @@ def test_f11_bound_03_large_shard_count_scaling(tmp_path: Path):
     msg_dir.mkdir(parents=True)
     for i in range(20):
         db_file = msg_dir / f"message_{i}.db"
-        with sqlite3.connect(db_file) as db:
+        with contextlib.closing(sqlite3.connect(db_file)) as db, db:
             db.execute("CREATE TABLE TimeStamp(timestamp INT);")
             db.execute("INSERT INTO TimeStamp VALUES(?);", (1700000000 - i * 1000,))
 

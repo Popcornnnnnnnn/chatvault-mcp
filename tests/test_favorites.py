@@ -16,6 +16,7 @@
 """Unit tests for FavoritesReader against synthetic favorite/favorite.db."""
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import sqlite3
 
@@ -30,7 +31,7 @@ def _create_favorite_db(base_dir: Path) -> Path:
     contact_dir = base_dir / "contact"
     contact_dir.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Boss', 'Alice');")
         cdb.commit()
@@ -71,7 +72,7 @@ def _create_favorite_db(base_dir: Path) -> Path:
     )
     broken_xml = "<favitem><broken"
 
-    with sqlite3.connect(db_path) as db:
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
         db.execute(
             """
             CREATE TABLE fav_db_item(
@@ -201,7 +202,7 @@ def test_favorites_strip_wechat_cdn_keys_fragments_and_keep_out_of_index(tmp_pat
         "<link>https://example.com/post?id=9&amp;chksm=CHK999#access_token=FRAGSECRET</link>"
         "</favitem>"
     )
-    with sqlite3.connect(fav_dir / "favorite.db") as db:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
         db.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

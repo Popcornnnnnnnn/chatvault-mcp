@@ -16,6 +16,7 @@
 """Unit tests for FastAPI REST query endpoints on port 8300 using TestClient."""
 from __future__ import annotations
 
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
@@ -42,20 +43,20 @@ def api_test_client(tmp_path: Path) -> TestClient:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db, db:
         db.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         db.execute("INSERT INTO contact VALUES(1, 'wxid_alice', 'alice_alias', 'Alice Boss', 'Alice');")
         db.execute("INSERT INTO contact VALUES(2, 'wxid_bob', 'bob_alias', '', 'Bob Developer');")
         db.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db, db:
         db.execute("CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
         db.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'Hi Alice', 1710000000, 'wxid_alice');")
         db.execute("INSERT INTO SessionTable VALUES('wxid_bob', 1, 0, 'Hi Bob', 1709000000, 'wxid_bob');")
         db.commit()
 
     tname_alice = md5_table("wxid_alice")
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1708000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -244,12 +245,12 @@ def test_new_dossier_favorites_and_index_endpoints(tmp_path: Path) -> None:
     fav_dir.mkdir(parents=True)
     contact_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Boss', 'Alice');")
         cdb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

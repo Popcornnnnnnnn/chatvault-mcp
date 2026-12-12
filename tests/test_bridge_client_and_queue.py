@@ -16,6 +16,7 @@
 """Tests for SSRF-hardened bridge_client, doctor 4.2+/iLink checks, and CLI bridge/iLink queue UX."""
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
 from pathlib import Path
@@ -519,7 +520,7 @@ def test_bridge_hardening_proxy_bypass_redaction_and_reconcile_edge_cases(
             "bridge_approval_required:apr-stg",
             metadata_update={"bridge_approval_required": True},
         )
-        with sqlite3.connect(ledger_path) as conn:
+        with contextlib.closing(sqlite3.connect(ledger_path)) as conn, conn:
             conn.execute("UPDATE queue_state SET consecutive_failures = 2 WHERE id = 1;")
             conn.commit()
         r1 = ledger.reconcile_bridge_approval("apr-stg", delivery_state=DeliveryState.STAGED.value)

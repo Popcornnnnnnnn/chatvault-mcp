@@ -16,6 +16,7 @@
 """W1 integration tests for Config, CLI keys/timeline, MCP timeline/privacy, and doctor."""
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import sys
 import datetime
@@ -110,7 +111,7 @@ def _build_rich_decrypted_db(root: Path) -> Path:
 
     token = _make_sample_token()
 
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db, db:
         db.execute(
             """
             CREATE TABLE contact(
@@ -149,7 +150,7 @@ def _build_rich_decrypted_db(root: Path) -> Path:
         db.execute("INSERT INTO chatroom_member VALUES(10, 1), (10, 2);")
         db.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db, db:
         db.execute(
             """
             CREATE TABLE SessionTable(
@@ -192,7 +193,7 @@ def _build_rich_decrypted_db(root: Path) -> Path:
         )
         return tname
 
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
         db.execute("INSERT INTO TimeStamp VALUES(1780000500);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -231,7 +232,7 @@ def _build_rich_decrypted_db(root: Path) -> Path:
         )
         db.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )
@@ -912,7 +913,7 @@ def test_p1_group_members_and_meta_map_msg_md5_and_pagination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
-    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(dec_dir / "contact" / "contact.db")) as db, db:
         # Make team_work@chatroom have mixed visible + excluded + unresolved members and excluded owner
         db.execute("INSERT INTO chat_room VALUES(11, 'team_work@chatroom', 'wxid_bob');")
         db.execute("INSERT INTO name2id(rowid, username) VALUES(4, 'wxid_test_hidden');")
@@ -992,7 +993,7 @@ def test_p1_dossier_and_prompts_privacy_enforcement(
     from wechat_mcp.db.favorites import FavoritesReader as _FavReader
 
     dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
-    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(dec_dir / "contact" / "contact.db")) as db, db:
         db.execute("INSERT INTO chat_room VALUES(11, 'team_work@chatroom', 'wxid_alice');")
         db.execute("INSERT INTO chat_room VALUES(12, 'secret_ops@chatroom', 'wxid_alice');")
         db.execute("INSERT INTO chatroom_member VALUES(11, 1), (12, 1);")
@@ -1465,7 +1466,7 @@ def test_p1_dossier_recall_sender_wxid_chatroom_id_moments_and_strict_cli_config
     from wechat_mcp.privacy import PrivacyPolicy
 
     dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
-    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(dec_dir / "contact" / "contact.db")) as db, db:
         db.execute(
             "INSERT INTO contact VALUES(9, 'wxid_doc1', 'drlee', '', 'Dr Lee', 'medical');"
         )

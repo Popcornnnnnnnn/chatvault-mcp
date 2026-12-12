@@ -16,6 +16,7 @@
 """Unit tests for offline DossierBuilder and deterministic open-loop cues."""
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import sqlite3
 import time
@@ -40,7 +41,7 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
 
     now = int(time.time())
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
         cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
@@ -53,7 +54,7 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
         cdb.execute("INSERT INTO chatroom_member VALUES(10, 3);")
         cdb.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute("CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'See you tomorrow', ?, 'wxid_alice');", (now - 100,))
         sdb.execute("INSERT INTO SessionTable VALUES('group1@chatroom', 2, 0, 'Checked build', ?, 'wxid_alice');", (now - 50,))
@@ -61,7 +62,7 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
 
     t_alice = md5_table("wxid_alice")
     t_group = md5_table("group1@chatroom")
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 3600,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -86,7 +87,7 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
         mdb.execute(f'INSERT INTO "{t_group}" VALUES(1, 201, 1, 1, 1, ?, 3, "", "Released RC1 in group", NULL, 0, 0);', (now - 200,))
         mdb.commit()
 
-    with sqlite3.connect(sns_dir / "sns.db") as sndb:
+    with contextlib.closing(sqlite3.connect(sns_dir / "sns.db")) as sndb, sndb:
         sndb.execute(
             "CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT);"
         )
@@ -102,7 +103,7 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
         sndb.execute("INSERT INTO SnsTimeLine(tid, user_name, content, pack_info_buf) VALUES(9001, 'wxid_alice', ?, '');", (feed_xml,))
         sndb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INTEGER PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

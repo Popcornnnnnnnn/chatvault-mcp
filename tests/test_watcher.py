@@ -14,6 +14,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Comprehensive unit tests for wechat_mcp.watcher kqueue monitor and EventJournal."""
+import contextlib
 import os
 from pathlib import Path
 import sqlite3
@@ -253,7 +254,7 @@ def test_event_journal_locked_database_retry(tmp_path: Path):
 def test_event_journal_schema_migration(tmp_path: Path):
     db_path = tmp_path / "old_journal.sqlite"
     # Create older schema without metadata, sender_id, msg_id
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
             """
             CREATE TABLE event_journal (
@@ -270,7 +271,7 @@ def test_event_journal_schema_migration(tmp_path: Path):
     journal = EventJournal(db_path)
     journal.migrate_schema()
 
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
         cur = conn.execute("PRAGMA table_info(event_journal);")
         cols = {row[1] for row in cur.fetchall()}
         assert "metadata" in cols

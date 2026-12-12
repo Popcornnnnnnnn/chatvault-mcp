@@ -257,8 +257,12 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
             assert aud["sample_rate"] == 16000
             assert Path(aud["wav_path"]).is_file()
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        with proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            reader_thread.join(timeout=5)
+            assert not reader_thread.is_alive()

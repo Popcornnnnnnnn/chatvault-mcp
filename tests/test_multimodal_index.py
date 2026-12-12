@@ -16,6 +16,7 @@
 """Unit tests for MultimodalIndex FTS5 trigram store, OCR selection, and voice indexing."""
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import sqlite3
 import sys
@@ -50,7 +51,7 @@ def test_multimodal_index_cold_start_does_not_create_db(tmp_path: Path):
 def test_multimodal_index_favorites_and_cjk_short_queries(tmp_path: Path):
     fav_dir = tmp_path / "favorite"
     fav_dir.mkdir()
-    with sqlite3.connect(fav_dir / "favorite.db") as db:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
         db.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

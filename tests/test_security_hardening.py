@@ -739,7 +739,7 @@ def test_media_traversal_symlinks_and_media_crypto_bounds(tmp_path: Path, monkey
     sym_dat = base_dir / "msg" / "attach" / "d1" / "d2" / "Img" / "abcd.dat"
     sym_dat.symlink_to(outside_file)
 
-    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(hl_dir / "hardlink.db")) as hdb, hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, 'd1'), (2, 'd2');")
         hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
@@ -1118,7 +1118,7 @@ def test_api_server_hardening(tmp_path: Path):
             # Out-of-int64-range /api/favorites?type=... returns clean 200 empty (never 500)
             fav_dir = dec_dir / "favorite"
             fav_dir.mkdir(exist_ok=True)
-            with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+            with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
                 fdb.execute("CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, content TEXT);")
                 fdb.commit()
             fav_over = client.get("/api/favorites?type=99999999999999999999")

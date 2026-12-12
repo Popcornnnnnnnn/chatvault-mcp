@@ -16,6 +16,7 @@
 """Performance, lazy TEMP VIEW, >10-shard overflow, full-history search, cached OCR, and FTS chat tests."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -158,7 +159,7 @@ def test_parallel_sync_determinism_filtered_total_and_fresh_sync(tmp_path: Path,
 def test_lazy_temp_views_with_500_tables(tmp_path: Path):
     msg_dir = tmp_path / "message"
     msg_dir.mkdir(parents=True)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         for i in range(500):
             tname = md5_table(f"wxid_test_user_{i:04d}")
             _create_msg_table(db, tname)
@@ -198,7 +199,7 @@ def test_overflow_shards_12_shards_end_to_end(tmp_path: Path):
     msg_dir.mkdir(parents=True)
     contact_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Overflow', 'Alice');")
         cdb.commit()
@@ -209,7 +210,7 @@ def test_overflow_shards_12_shards_end_to_end(tmp_path: Path):
     overflow_only_table = md5_table(overflow_only_user)
 
     for i in range(12):
-        with sqlite3.connect(msg_dir / f"message_{i}.db") as db:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{i}.db")) as db, db:
             db.execute("CREATE TABLE TimeStamp(timestamp INT);")
             db.execute(f"INSERT INTO TimeStamp VALUES({1700000000 + i * 1000});")
             db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
@@ -295,7 +296,7 @@ def test_search_messages_finds_matches_past_row_500(tmp_path: Path):
 
     user = "wxid_alice"
     tname = md5_table(user)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         _create_msg_table(db, tname)
         rows = []
         # Insert 1200 rows: oldest rows (create_time=1000..1004) contain the needle,
@@ -407,12 +408,12 @@ def test_multimodal_index_chats_incremental_cursor(tmp_path: Path):
     session_dir.mkdir(parents=True)
     contact_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Team', 'Alice');")
         cdb.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
         )
@@ -421,7 +422,7 @@ def test_multimodal_index_chats_incremental_cursor(tmp_path: Path):
 
     tname = md5_table("wxid_alice")
     msg_db_path = msg_dir / "message_0.db"
-    with sqlite3.connect(msg_db_path) as mdb:
+    with contextlib.closing(sqlite3.connect(msg_db_path)) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
         _create_msg_table(mdb, tname)
@@ -453,7 +454,7 @@ def test_multimodal_index_chats_incremental_cursor(tmp_path: Path):
     assert r2["indexed"] == 0
 
     # Append 2 new messages: one at same timestamp (local_id=3), one later (local_id=4)
-    with sqlite3.connect(msg_db_path) as mdb:
+    with contextlib.closing(sqlite3.connect(msg_db_path)) as mdb, mdb:
         mdb.execute(
             f'INSERT INTO "{tname}" VALUES(3, 503, 1, 3, 1, 1710000200, 2, "", "Same-second follow up item", NULL, 0, 0);'
         )
@@ -581,7 +582,7 @@ def test_multimodal_index_chats_partial_limit_and_overflow_shards(tmp_path: Path
     user = "wxid_alice"
     tname = md5_table(user)
     for i in range(12):
-        with sqlite3.connect(msg_dir / f"message_{i}.db") as mdb:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{i}.db")) as mdb, mdb:
             mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
             mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
             if i == 0:

@@ -16,6 +16,7 @@
 """Unit tests for multi-shard DB engine, connection pooling, Name2Id mapping, and decompression."""
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import sqlite3
@@ -52,7 +53,7 @@ def multi_shard_environment(tmp_path: Path) -> Path:
     session_dir.mkdir(parents=True)
 
     # 1. Contact database
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db, db:
         db.execute("""
             CREATE TABLE contact(
                 id INTEGER PRIMARY KEY,
@@ -68,7 +69,7 @@ def multi_shard_environment(tmp_path: Path) -> Path:
         db.commit()
 
     # 2. Session database
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db, db:
         db.execute("""
             CREATE TABLE SessionTable(
                 username TEXT PRIMARY KEY,
@@ -87,7 +88,7 @@ def multi_shard_environment(tmp_path: Path) -> Path:
     tname = md5_table("chat_target@chatroom")
 
     # Shard 0: 2026 messages
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
         db.execute("INSERT INTO TimeStamp VALUES(1710000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -119,7 +120,7 @@ def multi_shard_environment(tmp_path: Path) -> Path:
         db.commit()
 
     # Shard 1: 2025 messages - Note: rowid 1 in Shard 1 is Bob, not Alice!
-    with sqlite3.connect(msg_dir / "message_1.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_1.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
         db.execute("INSERT INTO TimeStamp VALUES(1680000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -284,7 +285,7 @@ def test_history_reader_corner_cases(multi_shard_environment: Path, tmp_path: Pa
     orphan_msg = orphan_db / "message"
     orphan_msg.mkdir(parents=True)
     tname = md5_table("orphan_user")
-    with sqlite3.connect(orphan_msg / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(orphan_msg / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         # No Name2Id table!

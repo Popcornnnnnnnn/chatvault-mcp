@@ -16,6 +16,7 @@
 """Unit tests for FastMCP server tool surface, parameter validation, error envelopes, and legacy parity."""
 from __future__ import annotations
 
+import contextlib
 import asyncio
 from datetime import timedelta
 import json
@@ -94,18 +95,18 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db, db:
         db.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         db.execute("INSERT INTO contact VALUES(1, 'wxid_test1', 'alias1', 'Remark1', 'Nick1');")
         db.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db, db:
         db.execute("CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
         db.execute("INSERT INTO SessionTable VALUES('wxid_test1', 1, 0, 'hello', 1700000000, 'wxid_test1');")
         db.commit()
 
     tname = md5_table("wxid_test1")
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -246,7 +247,7 @@ def test_wechat_core_messages_cursor_pagination_advances_offset(tmp_path: Path):
     msg_dir.mkdir(parents=True)
 
     tname = md5_table("user_paged")
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute(f"""
@@ -408,7 +409,7 @@ def test_group_members_returns_real_chatroom_members(tmp_path: Path):
     contact_dir = db_storage / "contact"
     contact_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db, db:
         db.execute(
             "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);"
         )
@@ -445,7 +446,7 @@ def test_health_queue_operation_reconcile_and_honest_unsupported_tools(
     msg_dir = db_storage / "message"
     msg_dir.mkdir(parents=True)
     tname = md5_table("filehelper")
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -553,7 +554,7 @@ def test_mcp_media_tools_wire_to_media_manager(tmp_path: Path):
     md5 = hashlib.md5(xor_dat).hexdigest()
     (img_dir / f"{md5}.dat").write_bytes(xor_dat)
 
-    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(hl_dir / "hardlink.db")) as hdb, hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?), (2, '2026-12');", (chat_md5,))
         hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
@@ -561,7 +562,7 @@ def test_mcp_media_tools_wire_to_media_manager(tmp_path: Path):
         hdb.commit()
 
     tname = md5_table(session)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -638,7 +639,7 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     msg_dir.mkdir(parents=True)
     tname = md5_table("wxid_alice")
     now = int(time.time())
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(?);", (now,))
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -700,14 +701,14 @@ def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Pat
         d.mkdir(parents=True, exist_ok=True)
 
     now = int(time.time())
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Boss', 'Alice');")
         cdb.execute("INSERT INTO contact VALUES(2, 'group1@chatroom', '', '', 'Dev Team');")
         cdb.commit()
 
     t_alice = md5_table("wxid_alice")
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 1000,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -728,7 +729,7 @@ def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Pat
         )
         mdb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )

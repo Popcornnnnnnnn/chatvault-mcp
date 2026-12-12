@@ -16,6 +16,7 @@
 """Unit tests for offline WeChat 4.1+ V2 DAT image AES/XOR key derivation."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -91,7 +92,7 @@ def test_derive_v2_image_keys_from_kvcomm_and_auto_decode_media(tmp_path: Path):
     assert verify_v2_image_aes_key(v2_bytes, "0000000000000000") is False
 
     # Build minimal hardlink + message DBs and verify MediaManager decodes without manual AES key
-    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(hl_dir / "hardlink.db")) as hdb, hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?), (2, ?);", (chat_md5, ym))
         hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
@@ -99,7 +100,7 @@ def test_derive_v2_image_keys_from_kvcomm_and_auto_decode_media(tmp_path: Path):
         hdb.commit()
 
     tname = md5_table(session)
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -212,7 +213,7 @@ def test_mixed_v2_v1_legacy_xor_and_plain_container_decode(tmp_path: Path):
     assert media_crypto.decode_dat_bytes(samples[702][1], aes_key=v2_aes_hex16, xor_key=0x99)[0] == plain_jpg
     assert media_crypto.decode_dat_bytes(samples[703][1], aes_key=v2_aes_hex16, xor_key=0x99)[0] == plain_jpg
 
-    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(hl_dir / "hardlink.db")) as hdb, hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?), (2, ?);", (chat_md5, ym))
         hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
@@ -224,7 +225,7 @@ def test_mixed_v2_v1_legacy_xor_and_plain_container_decode(tmp_path: Path):
         hdb.commit()
 
     tname = md5_table(session)
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")

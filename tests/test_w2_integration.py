@@ -16,6 +16,7 @@
 """Integration tests for W2 wiring: config, OPUS_RAW_V1 media, CLI import-zip/report/export, MCP tools, and doctor."""
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import sys
 import csv
@@ -115,7 +116,7 @@ def _build_w2_decrypted_db(dec_dir: Path) -> Path:
     for d in (msg_dir, contact_dir, session_dir, fav_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute(
             "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);"
         )
@@ -127,7 +128,7 @@ def _build_w2_decrypted_db(dec_dir: Path) -> Path:
         cdb.commit()
 
     base_ts = 1790000000
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, summary TEXT, last_timestamp INT, sort_timestamp INT);"
         )
@@ -137,7 +138,7 @@ def _build_w2_decrypted_db(dec_dir: Path) -> Path:
         sdb.execute("INSERT INTO SessionTable VALUES('hidden_ops@chatroom', 2, 0, 'Hidden ops msg', ?, ?);", (base_ts + 150, base_ts + 150))
         sdb.commit()
 
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (base_ts + 400,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -193,7 +194,7 @@ def _build_w2_decrypted_db(dec_dir: Path) -> Path:
         )
         mdb.commit()
 
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )
@@ -299,7 +300,7 @@ def test_opus_audio_wiring_and_db_exports(
     session = "wxid_alice"
     tname = md5_table(session)
 
-    with sqlite3.connect(msg_dir / "media_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "media_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?);", (session,))
         mdb.execute(
@@ -311,7 +312,7 @@ def test_opus_audio_wiring_and_db_exports(
         )
         mdb.commit()
 
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000200);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -727,7 +728,7 @@ def test_p1_sender_level_privacy_in_visible_group_across_cli(
     dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
     base_ts = 1790000000
     t_team = md5_table("team_work@chatroom")
-    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "message" / "message_0.db")) as mdb, mdb:
         # Bob (excluded contact / tag='personal') speaks inside visible team_work@chatroom
         mdb.execute(
             f'INSERT INTO "{t_team}" VALUES(2, 3002, 1, 2, 3, ?, 3, "", "TOPSECRET_BOB_IN_TEAM_GROUP", NULL, 0, 0);',
@@ -878,15 +879,15 @@ def test_p1_report_portrait_unconfigured_snapshot_validate_evidence(
     (snap_dir / "contact").mkdir(parents=True)
     (snap_dir / "session").mkdir(parents=True)
 
-    with sqlite3.connect(snap_dir / "contact" / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(snap_dir / "contact" / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);")
         cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', 'alice_a', 'Alice', 'Alice', '');")
         cdb.commit()
-    with sqlite3.connect(snap_dir / "session" / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(snap_dir / "session" / "session.db")) as sdb, sdb:
         sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, summary TEXT, last_timestamp INT, sort_timestamp INT);")
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'Yes, shipped already!', 1790000200, 1790000200);")
         sdb.commit()
-    with sqlite3.connect(snap_dir / "message" / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(snap_dir / "message" / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(1790000300);")
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -976,15 +977,15 @@ def test_p1_report_portrait_unconfigured_snapshot_validate_evidence(
 def test_p2_obsidian_export_deduplicates_colliding_display_names(tmp_path: Path) -> None:
     dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
     base_ts = 1790000000
-    with sqlite3.connect(dec_dir / "contact" / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "contact" / "contact.db")) as cdb, cdb:
         cdb.execute("INSERT INTO contact VALUES(6, 'wxid_dup_1', 'd1', 'Alice', 'Alice', '');")
         cdb.execute("INSERT INTO contact VALUES(7, 'wxid_dup_2', 'd2', 'alice', 'alice', '');")
         cdb.commit()
-    with sqlite3.connect(dec_dir / "session" / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "session" / "session.db")) as sdb, sdb:
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_dup_1', 1, 0, 'First Alice msg', ?, ?);", (base_ts + 400, base_ts + 400))
         sdb.execute("INSERT INTO SessionTable VALUES('wxid_dup_2', 1, 0, 'Second Alice msg', ?, ?);", (base_ts + 410, base_ts + 410))
         sdb.commit()
-    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "message" / "message_0.db")) as mdb, mdb:
         mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(6, 'wxid_dup_1', 0);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(7, 'wxid_dup_2', 0);")
         for idx, (uname, text) in enumerate(
@@ -1100,7 +1101,7 @@ def test_p2_favorites_nested_redact_and_report_hygiene(
 
     dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
     now_ts = int(time.time())
-    with sqlite3.connect(dec_dir / "favorite" / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "favorite" / "favorite.db")) as fdb, fdb:
         fdb.execute(
             """
             INSERT INTO fav_db_item VALUES(
@@ -1114,7 +1115,7 @@ def test_p2_favorites_nested_redact_and_report_hygiene(
         fdb.commit()
 
     t_alice = md5_table("wxid_alice")
-    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "message" / "message_0.db")) as mdb, mdb:
         mdb.execute("UPDATE TimeStamp SET timestamp = ?;", (now_ts,))
         # msg_type=0 system notice should NOT be treated as msg_type=1 text citation
         mdb.execute(

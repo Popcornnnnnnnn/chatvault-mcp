@@ -21,6 +21,7 @@ Systematically tests happy paths and functional coverage for all 12 features
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -283,7 +284,7 @@ def test_f2_04_full_database_roundtrip_decrypt(tmp_path: Path):
     success = decrypt_database(enc_path, dec_path, enc_key)
     assert success is True
 
-    with sqlite3.connect(dec_path) as db:
+    with contextlib.closing(sqlite3.connect(dec_path)) as db, db:
         row = db.execute("SELECT id, name FROM contact WHERE id=42").fetchone()
         assert row == (42, "Alice")
         integrity = db.execute("PRAGMA integrity_check").fetchone()
@@ -293,7 +294,7 @@ def test_f2_04_full_database_roundtrip_decrypt(tmp_path: Path):
 def test_f2_05_wal_checkpoint_truncate_before_decrypt(tmp_path: Path):
     """F2-5: Executes PRAGMA wal_checkpoint(TRUNCATE) before decryption."""
     db_path = tmp_path / "wal_test.db"
-    with sqlite3.connect(db_path) as db:
+    with contextlib.closing(sqlite3.connect(db_path)) as db, db:
         db.execute("PRAGMA journal_mode=WAL;")
         db.execute("CREATE TABLE t(x INT);")
         db.execute("INSERT INTO t VALUES(1);")
@@ -331,7 +332,7 @@ def test_f3_01_sqlite_attach_all_shards(synthetic_wechat_environment: Path):
     msg_dir = synthetic_wechat_environment / "message"
     main_db = msg_dir / "message_0.db"
 
-    with sqlite3.connect(main_db) as db:
+    with contextlib.closing(sqlite3.connect(main_db)) as db, db:
         for idx in range(1, 5):
             shard_path = msg_dir / f"message_{idx}.db"
             if shard_path.exists():
@@ -350,7 +351,7 @@ def test_f3_02_temp_view_union_with_shard_tag(synthetic_wechat_environment: Path
     chat = "wxid_alice111111"
     tname = md5_table(chat)
 
-    with sqlite3.connect(main_db) as db:
+    with contextlib.closing(sqlite3.connect(main_db)) as db, db:
         db.execute(f"ATTACH DATABASE '{(msg_dir / 'message_1.db').as_posix()}' AS shard_1;")
 
         # Construct union view
@@ -674,7 +675,7 @@ def test_f7_02_dual_signal_vanished_body_detection(synthetic_wechat_environment:
     # Delete message 1 from database directly
     msg_db = synthetic_wechat_environment / "message" / "message_0.db"
     tname = md5_table(session)
-    with sqlite3.connect(msg_db) as db:
+    with contextlib.closing(sqlite3.connect(msg_db)) as db, db:
         db.execute(f'DELETE FROM "{tname}" WHERE local_id=1;')
         db.commit()
 
@@ -715,7 +716,7 @@ def test_f7_05_recall_compressed_wcdb_content(synthetic_wechat_environment: Path
     # Delete local_id=2 (which was zstd compressed)
     msg_db = synthetic_wechat_environment / "message" / "message_0.db"
     tname = md5_table(session)
-    with sqlite3.connect(msg_db) as db:
+    with contextlib.closing(sqlite3.connect(msg_db)) as db, db:
         db.execute(f'DELETE FROM "{tname}" WHERE local_id=2;')
         db.commit()
 
@@ -1121,15 +1122,14 @@ def handle_sigterm(signum, frame):
 signal.signal(signal.SIGTERM, handle_sigterm)
 time.sleep(10)
 """
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-c", script],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    time.sleep(0.1)
-    proc.send_signal(signal.SIGTERM)
-    ret = proc.wait(timeout=2)
-    assert ret == 0
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ) as proc:
+        time.sleep(0.1)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=2) == 0
 
 
 def test_f12_04_port_8300_conflict_detection():

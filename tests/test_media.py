@@ -16,6 +16,7 @@
 """Tests for local chat media crypto (V1/V2/XOR DAT + SILK->WAV) and MediaManager."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 from pathlib import Path
@@ -217,7 +218,7 @@ def test_media_manager_end_to_end(tmp_path: Path):
         silk_bytes = b"\x02#!SILK_V3" + (b"\x00" * 64)
 
     # hardlink.db
-    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(hl_dir / "hardlink.db")) as hdb, hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?), (2, ?);", (chat_md5, ym))
         hdb.execute(
@@ -240,7 +241,7 @@ def test_media_manager_end_to_end(tmp_path: Path):
         hdb.commit()
 
     # media_0.db
-    with sqlite3.connect(msg_dir / "media_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "media_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY);")
         mdb.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?);", (session,))
         mdb.execute(
@@ -254,7 +255,7 @@ def test_media_manager_end_to_end(tmp_path: Path):
 
     # message_0.db
     tname = md5_table(session)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000200);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -541,7 +542,7 @@ def test_media_manager_file_fallback_and_prepare_inline_image(
 
     session = "wxid_colleague01"
     table = md5_table(session)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute(
             "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);"
         )

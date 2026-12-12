@@ -54,7 +54,7 @@ def _seed_synthetic_workspace(tmp_path: Path) -> tuple[Path, int]:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute(
             "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);"
         )
@@ -65,7 +65,7 @@ def _seed_synthetic_workspace(tmp_path: Path) -> tuple[Path, int]:
         cdb.execute("INSERT INTO contact VALUES(5, 'room_eng@chatroom', '', 'Eng Core', 'Eng Core');")
         cdb.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
         )
@@ -87,7 +87,7 @@ def _seed_synthetic_workspace(tmp_path: Path) -> tuple[Path, int]:
         )
         sdb.commit()
 
-    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 86400,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -400,7 +400,7 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert not received_webhooks
 
         # 3. Insert new incoming message from Alice + excluded Hidden user
-        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             ta = md5_table("wxid_alice")
             th_tbl = md5_table("wxid_hidden")
             mdb.execute(
@@ -422,7 +422,7 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert "Urgent" in received_webhooks[0]["preview"]
 
         # 4. Cooldown suppresses second alert within 300s even on another message
-        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             ta = md5_table("wxid_alice")
             mdb.execute(
                 f'INSERT INTO "{ta}" VALUES(5, 105, 1, 5, 2, ?, 3, "", "Urgent follow-up!", NULL, 0, 0);',
@@ -556,13 +556,13 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
         assert engine.evaluate_once()["seeded"] is True
 
         # Add a brand-new session containing old historical 'Urgent' message (not in initial seed)
-        with sqlite3.connect(db_dir / "session" / "session.db") as sdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "session" / "session.db")) as sdb, sdb:
             sdb.execute(
                 "INSERT INTO SessionTable VALUES('wxid_late', 1, 1, 'Urgent old history', ?, 'wxid_late');",
                 (now - 7200,),
             )
             sdb.commit()
-        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(5, 'wxid_late', 0);")
             tl = md5_table("wxid_late")
             mdb.execute(
@@ -580,7 +580,7 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
         assert r_new["fired"] == 0
 
         # New message in wxid_late AFTER it was seeded DOES fire
-        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             tl = md5_table("wxid_late")
             mdb.execute(
                 f'INSERT INTO "{tl}" VALUES(2, 502, 1, 2, 5, ?, 3, "", "Urgent live follow-up", NULL, 0, 0);',
@@ -620,14 +620,14 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
         )
 
         # Contact-only contact hidden by display name on /api/index/search
-        with sqlite3.connect(db_dir / "contact" / "contact.db") as cdb:
+        with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as cdb, cdb:
             cdb.execute("INSERT INTO contact VALUES(6, 'wxid_contactonly', '', 'NoSessionHidden', 'NoSess');")
             cdb.commit()
         from wechat_mcp.db.multimodal_index import MultimodalIndex
 
         idx = MultimodalIndex(db_dir)
         idx._ensure_schema()
-        with sqlite3.connect(idx.index_path) as ic:
+        with contextlib.closing(sqlite3.connect(idx.index_path)) as ic, ic:
             idx._upsert_entry(
                 ic,
                 doc_key="fav:hidden_conly",

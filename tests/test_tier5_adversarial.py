@@ -29,6 +29,7 @@ into a unified canonical suite of 38 adversarial challenge tests exercising:
 """
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import concurrent.futures
 import errno
@@ -396,7 +397,7 @@ def test_shards_non_sqlite_corrupted_shard_detection(tmp_path: Path) -> None:
 
     # Create valid message_0.db
     m0 = msg_dir / "message_0.db"
-    with sqlite3.connect(m0) as db:
+    with contextlib.closing(sqlite3.connect(m0)) as db, db:
         db.execute("CREATE TABLE Msg_aaa (local_id INTEGER PRIMARY KEY, message_content TEXT);")
         db.execute("INSERT INTO Msg_aaa VALUES (1, 'hello from shard 0');")
 
@@ -425,7 +426,7 @@ def test_shards_thread_collision_under_rapid_access_and_invalidation(tmp_path: P
     msg_dir.mkdir()
 
     m0 = msg_dir / "message_0.db"
-    with sqlite3.connect(m0) as db:
+    with contextlib.closing(sqlite3.connect(m0)) as db, db:
         db.execute("CREATE TABLE Msg_thread (local_id INTEGER PRIMARY KEY, content TEXT);")
         db.execute("INSERT INTO Msg_thread VALUES (1, 'concurrent data');")
 
@@ -473,7 +474,7 @@ def test_shards_connection_pool_limits_and_many_shards(tmp_path: Path) -> None:
     # Create 12 shards (message_0.db to message_11.db)
     for i in range(12):
         db_p = msg_dir / f"message_{i}.db"
-        with sqlite3.connect(db_p) as db:
+        with contextlib.closing(sqlite3.connect(db_p)) as db, db:
             db.execute(f"CREATE TABLE Msg_test_{i} (id INT);")
             db.execute("CREATE TABLE TimeStamp (timestamp INT);")
             db.execute(f"INSERT INTO TimeStamp VALUES ({1700000000 + i * 100});")
@@ -502,16 +503,16 @@ def test_sender_unmapped_rowids_and_missing_name2id(tmp_path: Path) -> None:
     (root / "message").mkdir(parents=True)
 
     # Shard 0 with Name2Id mapping 1 -> user_alice
-    with sqlite3.connect(root / "message" / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "message" / "message_0.db")) as db, db:
         db.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);")
         db.execute("INSERT INTO Name2Id VALUES (1, 'user_alice');")
 
     # Shard 1 without Name2Id table at all
-    with sqlite3.connect(root / "message" / "message_1.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "message" / "message_1.db")) as db, db:
         db.execute("CREATE TABLE SomeOtherTable (id INT);")
 
     # Contact DB with only user_alice
-    with sqlite3.connect(root / "contact" / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "contact" / "contact.db")) as db, db:
         db.execute("CREATE TABLE contact (username TEXT, nick_name TEXT, remark TEXT, alias TEXT);")
         db.execute("INSERT INTO contact VALUES ('user_alice', 'AliceNick', 'AliceRemark', 'alice_alias');")
 
@@ -868,7 +869,7 @@ def test_adv_mcp_negative_limit_and_offset_bounds(tmp_path: Path) -> None:
     msg_dir = tmp_path / "message"
     msg_dir.mkdir(parents=True)
     tname = md5_table("user_bound")
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute(
@@ -1164,7 +1165,7 @@ def test_adv_watcher_recall_mass_suppression_guard_on_empty_db(tmp_path: Path) -
     tname = md5_table(session)
     db_file = msg_dir / "message_0.db"
 
-    with sqlite3.connect(db_file) as db:
+    with contextlib.closing(sqlite3.connect(db_file)) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
         db.execute(
@@ -1182,7 +1183,7 @@ def test_adv_watcher_recall_mass_suppression_guard_on_empty_db(tmp_path: Path) -
     assert len(archive._indexed_msgs[session]) == 20
 
     # Wipe all messages from database (simulates cleared history or DB reset)
-    with sqlite3.connect(db_file) as db:
+    with contextlib.closing(sqlite3.connect(db_file)) as db, db:
         db.execute(f'DELETE FROM "{tname}";')
         db.commit()
 

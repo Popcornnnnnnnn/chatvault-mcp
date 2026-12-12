@@ -651,14 +651,14 @@ def test_timeline_shard_error_marks_truncated_and_multishard_tie_cursor(tmp_path
     msg_dir.mkdir()
     session_dir.mkdir()
 
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db, db:
         db.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
         db.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'hi', 1780000100, 'wxid_alice');")
         db.commit()
 
     t_alice = md5_table("wxid_alice")
     for idx, text in ((0, "from main shard"), (1, "from shard 1")):
-        with sqlite3.connect(msg_dir / f"message_{idx}.db") as db:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as db, db:
             db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
             db.execute(

@@ -16,6 +16,7 @@
 """Tests for agent-first message formatting, HistoryReader upgrades, and actionable errors."""
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 import sqlite3
 
@@ -53,7 +54,7 @@ def _setup_multi_shard_db(root: Path) -> HistoryReader:
     contact_dir.mkdir(parents=True)
     session_dir.mkdir(parents=True)
 
-    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
         cdb.executemany(
             "INSERT INTO contact VALUES (?, ?, ?, ?, ?);",
@@ -67,7 +68,7 @@ def _setup_multi_shard_db(root: Path) -> HistoryReader:
         )
         cdb.commit()
 
-    with sqlite3.connect(session_dir / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
         )
@@ -87,7 +88,7 @@ def _setup_multi_shard_db(root: Path) -> HistoryReader:
     old_room_t = md5_table("room_old@chatroom")
 
     # Shard 0 holds messages 1..4 in room1 + alice + old_room
-    with sqlite3.connect(msg_dir / "message_0.db") as m0:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as m0, m0:
         m0.execute("CREATE TABLE TimeStamp(timestamp INT);")
         m0.execute("INSERT INTO TimeStamp VALUES(1000);")
         m0.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -128,14 +129,14 @@ def _setup_multi_shard_db(root: Path) -> HistoryReader:
 
     # Create filler shards 1..10 so shard 11 is an overflow shard (>10)
     for idx in range(1, 11):
-        with sqlite3.connect(msg_dir / f"message_{idx}.db") as ms:
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as ms, ms:
             ms.execute("CREATE TABLE TimeStamp(timestamp INT);")
             ms.execute("INSERT INTO TimeStamp VALUES(1200);")
             ms.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
             ms.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_alice01', 0), (2, 'wxid_bob0002', 0);")
             ms.commit()
 
-    with sqlite3.connect(msg_dir / "message_11.db") as m11:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_11.db")) as m11, m11:
         m11.execute("CREATE TABLE TimeStamp(timestamp INT);")
         m11.execute("INSERT INTO TimeStamp VALUES(2000);")
         m11.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -417,7 +418,7 @@ def test_p2_redaction_and_edge_cases(tmp_path: Path):
     msg_dir.mkdir(parents=True)
     t_old = "Msg_" + "0" * 32
     t_new = "Msg_" + "f" * 32
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(300);")
         _create_msg_table(db, t_old)
@@ -435,7 +436,7 @@ def test_p2_redaction_and_edge_cases(tmp_path: Path):
     mal_dir = tmp_path / "malformed_ts"
     (mal_dir / "message").mkdir(parents=True)
     (mal_dir / "session").mkdir(parents=True)
-    with sqlite3.connect(mal_dir / "session" / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(mal_dir / "session" / "session.db")) as sdb, sdb:
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp TEXT, last_msg_sender TEXT);"
         )
@@ -485,7 +486,7 @@ def test_phase_b_mcp_agent_ux_tools_and_privacy(tmp_path: Path, monkeypatch: pyt
     dec_dir = reader.db_dir
     fav_dir = dec_dir / "favorite"
     fav_dir.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, "
             "content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
@@ -781,7 +782,7 @@ def test_p1_excluded_quoted_sender_scrubbed_across_surfaces(
         "<content>Deploy secret [图片 800x600]</content>"
         "</refermsg></appmsg></msg>"
     )
-    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
         db.execute(
             f'INSERT INTO "{tbl}" VALUES(199, 199, 49, 199, 1, 2500, 2, "", ?, NULL, 0, 0);',
             (quoted_xml,),
@@ -929,7 +930,7 @@ def test_p2_cli_find_privacy_filtering(
 
     reader = _setup_multi_shard_db(tmp_path)
     room_tbl = md5_table("room1@chatroom")
-    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
         db.execute(
             f'INSERT INTO "{room_tbl}" VALUES(201, 201, 1, 201, 1, 2200, 2, "", "DeployPlan approved by Alice", NULL, 0, 0);'
         )
@@ -941,7 +942,7 @@ def test_p2_cli_find_privacy_filtering(
 
     fav_dir = reader.db_dir / "favorite"
     fav_dir.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, fromusr TEXT, realchatname TEXT, source_id TEXT, content TEXT);"
         )
@@ -1101,7 +1102,7 @@ def test_r2_p1_timeline_excludes_sender_and_scrubs_quoted_refermsg(
         "<content>Bob timeline secret quote</content>"
         "</refermsg></appmsg></msg>"
     )
-    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
         db.execute(
             f'INSERT INTO "{room_tbl}" VALUES(299, 299, 49, 299, 1, 2600, 2, "", ?, NULL, 0, 0);',
             (quoted_xml,),
@@ -1153,7 +1154,7 @@ def test_r2_p1_dossier_scrubs_quoted_dms_and_recalls(
         "<content>Bob dossier secret quote</content>"
         "</refermsg></appmsg></msg>"
     )
-    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
         db.execute(
             f'INSERT INTO "{alice_tbl}" VALUES(501, 501, 49, 501, 1, 2500, 2, "", ?, NULL, 0, 0);',
             (dm_xml,),
@@ -1261,7 +1262,7 @@ def test_r2_p1_compact_quote_no_displayname_and_snippet_truncate_oracle(
         f"<content>{long_body}</content>"
         "</refermsg></appmsg></msg>"
     )
-    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
         db.execute(
             f'INSERT INTO "{room_tbl}" VALUES(601, 601, 49, 601, 1, 2600, 2, "", ?, NULL, 0, 0);',
             (anon_quote_xml,),
@@ -1377,7 +1378,7 @@ def test_r2_p2_search_minimal_filters_messages_total_and_session_summary(
 
     # 2. P2-C & P2-F on real multi-shard DB
     reader = _setup_multi_shard_db(tmp_path)
-    with sqlite3.connect(reader.session_db) as sdb:
+    with contextlib.closing(sqlite3.connect(reader.session_db)) as sdb, sdb:
         sdb.execute(
             "UPDATE SessionTable SET summary = ?, last_msg_sender = ? WHERE username = ?;",
             ("Bob Eng: Bob secret preview", "wxid_bob0002", "room1@chatroom"),
