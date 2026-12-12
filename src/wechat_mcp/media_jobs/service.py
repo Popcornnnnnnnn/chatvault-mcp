@@ -8,23 +8,20 @@ from __future__ import annotations
 
 import base64
 import errno
-import os
-import re
 import sqlite3
-import tempfile
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Iterator
 
-from wechat_mcp.companion.profile import ConnectionProblem, checked_directory
-from wechat_mcp.media_jobs import artifacts
+from wechat_mcp.companion.profile import ConnectionProblem
+from wechat_mcp.media_jobs import materialize
 from wechat_mcp.media_jobs.library import Library
 from wechat_mcp.media_jobs.model import MAX_READ, Reference, Request, Rule
 from wechat_mcp.media_jobs.source import Sources
 from wechat_mcp.media_jobs.store import ACTIVE, PUBLISHED, Job, Store
 from wechat_mcp.messaging.model import Target, digest
 from wechat_mcp.privacy_scope import PrivacyMetadataError
-from wechat_mcp.private_files import cross_process_file_lock, private_output
+
+_OFFLINE = {"disconnected", "no_eligible_instance", "not_configured", "timeout", "executable_unavailable"}
 
 
 class Jobs:
@@ -114,6 +111,8 @@ class Jobs:
                         raise ConnectionProblem("rule_changed")
                     if advance:
                         outcome = self.run(job.id)
+                        if outcome.get("progress_only"):
+                            raise ConnectionProblem("disconnected")
                         result.update(job_id=job.id, state=outcome["state"], reason=outcome["reason"])
                     else:
                         result.update(job_id=job.id, state=job.state)
@@ -140,16 +139,35 @@ class Jobs:
     def start(self, request: Request) -> dict:
         return self.get(self._start(request).id)
 
-    def get(self, job_id: str, offset: int = 0, limit: int = 50) -> dict:
+    def _receipt(self, job_id: str, offset: int, limit: int, *, cancel: bool) -> dict:
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ConnectionProblem("invalid_page")
         job = self.store.get(job_id)
-        with self.library(job.request.target, job.plan.scope):
-            return self.store.describe(job.id, offset, limit)
+        try:
+            with self.library(job.request.target, job.plan.scope):
+                if cancel:
+                    self.store.stop(job, "caller", cancel=True)
+                return self.store.describe(job.id, offset, limit)
+        except ConnectionProblem as exc:
+            if exc.code not in _OFFLINE:
+                raise
+        with self.sources.progress(job.request.target, job.plan.scope):
+            current = self.store.stop(job, "caller", cancel=True) if cancel else self.store.get(job.id)
+            return {
+                "job_id": current.id,
+                "state": current.state,
+                "progress_only": True,
+                "processed": current.done,
+                "total": current.plan.total,
+                "deadline": current.deadline,
+                "items": [],
+            }
+
+    def get(self, job_id: str, offset: int = 0, limit: int = 50) -> dict:
+        return self._receipt(job_id, offset, limit, cancel=False)
 
     def cancel(self, job_id: str) -> dict:
-        job = self.store.get(job_id)
-        with self.library(job.request.target, job.plan.scope):
-            self.store.stop(job, "caller", cancel=True)
-            return self.store.describe(job.id)
+        return self._receipt(job_id, 0, 50, cancel=True)
 
     def _advance(self, job: Job) -> Job:
         try:
@@ -161,7 +179,7 @@ class Jobs:
                 batch = lib.batch(job)
             return self.store.commit(job, batch, revision=policy.revision, validate=lib.view.validate)
         except ConnectionProblem as exc:
-            if exc.code in ("awaiting_source", "disconnected", "no_eligible_instance", "companion_unavailable"):
+            if exc.code in _OFFLINE or exc.code == "awaiting_source":
                 return self.store.hold(job, exc.code)
             return self.store.stop(job, exc.code)
         except OSError as exc:
@@ -207,34 +225,15 @@ class Jobs:
     def save(self, job_id: str) -> dict:
         """Materialize a verified export only on a local owner request, into a fresh private directory."""
         job = self.store.get(job_id)
-        if job.state not in PUBLISHED or not re.fullmatch("media-[0-9a-f]{32}", job.id):
+        if job.state not in PUBLISHED:
             raise ConnectionProblem("not_published")
-        root = checked_directory(self.store.root)
-        dest = root / job.id
-        with cross_process_file_lock(dest):
-            if dest.exists() or dest.is_symlink():
-                raise ConnectionProblem("destination_exists")
-            with tempfile.TemporaryDirectory(dir=root, prefix=".export-") as stage:
-                count = 0
-                with self.library(job.request.target, job.plan.scope):
-                    offset = 0
-                    while True:
-                        page = self.store.describe(job_id, offset, 100)
-                        for row in page["items"]:
-                            if not row["available"]:
-                                continue
-                            name = row["name"]
-                            if not re.fullmatch("[a-z0-9-]+[.][a-z0-9]+", name):
-                                raise ConnectionProblem("invalid_artifact")
-                            with self.store.open() as db, private_output(Path(stage) / name, replace=False) as sink:
-                                source = artifacts.published(db, job_id, name)
-                                for block in artifacts.stream(db, source):
-                                    sink.write(block)
-                            count += 1
-                        if not page["has_more"]:
-                            break
-                        offset += len(page["items"])
-                os.rename(stage, dest)
+        # Require a full route before reclaiming a prior stage and check it
+        # again around the copy, before the directory can become visible.
+        with self.library(job.request.target, job.plan.scope):
+            pass
+        with materialize.destination(self.store, job) as (stage, dest):
+            with self.library(job.request.target, job.plan.scope):
+                count = materialize.copy(self.store, job, stage)
         return {"directory": str(dest), "files": count, "state": job.state}
 
 

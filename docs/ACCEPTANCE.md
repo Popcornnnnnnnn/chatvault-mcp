@@ -77,7 +77,7 @@ Run [the media tests](../tests/media_jobs) against private, generated profiles. 
 
 | ID | Exercise | Required result |
 | --- | --- | --- |
-| SYS10 | Race two workers, cancel with work in flight, interrupt a paged transcript, reopen the store | One committed batch per position. Restart continues or returns a terminal receipt. Cancellation and expiry leave no published or staged files |
+| SYS10 | Race two workers, cancel with work in flight, disconnect the helper, interrupt a paged transcript and a file save, reopen the store | One committed batch per position. Restart continues or returns a terminal receipt. Cancellation and expiry leave no published or staged files |
 | READ06 | Query text, an attachment name and a favorite across permitted rooms. Exclude the sender and narrow the profile | Every hit retains source identifiers. Suppressed items cannot affect returned pages |
 | READ07 | Parse TXT, JSONL and Markdown with tied timestamps, multiline text, private strings and optional media | Preserve the same chronological order, redact private fields and distinguish unavailable media from present bytes |
 | MED01 | Select normal, thumbnail, preview and original with missing or undersized HD candidates | Report the actual variant. Never certify a fallback as an original |

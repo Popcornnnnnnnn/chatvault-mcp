@@ -191,3 +191,91 @@ def test_missing_original_inbox_keeps_thumbnail_and_normal_images(jobs, target):
         data = lib.view.media.media_inbox(session=target.session)
         assert "5302" in {row["server_id"] for row in data["items"]}
         assert "5001" not in {row["server_id"] for row in data["items"]}
+
+
+def test_progress_and_cancel_survive_disconnection_without_exposing_files(jobs, target, profile):
+    from tests.media_jobs.test_stdio import cli
+
+    job_id = start(jobs, target, "chat", include_media=True)
+    assert jobs.run(job_id)["state"] == "running"
+    published = start(jobs, target, "media", sid="5300")
+    assert jobs.run(published)["state"] == "completed"
+    reg = rows(profile)[0]
+    publish(profile, {**reg, "connected": False})
+    info = jobs.get(job_id)
+    assert info["progress_only"] and info["processed"] == 8 and info["items"] == []
+    assert jobs.get(published)["items"] == []
+    with pytest.raises(ConnectionProblem, match="no_eligible_instance"):
+        jobs.read(published, "media.bin")
+    with pytest.raises(ConnectionProblem, match="no_eligible_instance"):
+        jobs.save(published)
+    assert jobs.run(job_id)["state"] == "paused"
+    assert jobs.cancel(job_id)["state"] == "cancelled"
+    offline = cli("companion", "media-job", "get", "--profile", profile.root, payload={"job_id": job_id})
+    assert offline["progress_only"] and offline["state"] == "cancelled"
+    publish(profile, reg)
+    assert jobs.get(job_id)["published_bytes"] == 0
+    assert jobs.get(published)["items"][0]["name"] == "media.bin"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"logged_in": False},
+        {"enabled": False},
+        {"generation": 2},
+        {"observed_at": 1},
+        {"grants": ["read"]},
+        {"conversations": []},
+    ],
+)
+def test_offline_progress_does_not_revive_revoked_registrations(jobs, profile, target, change):
+    job_id = start(jobs, target, "chat")
+    jobs.sources.manager.close()
+    publish(profile, {**rows(profile)[0], **change})
+    for read in (jobs.get, jobs.cancel):
+        with pytest.raises(ConnectionProblem):
+            read(job_id)
+    assert jobs.store.get(job_id).state == "queued"
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_only_its_own_interrupted_save_is_reclaimed(jobs, target, profile, replace):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    job = start(jobs, target, "media", sid="5300")
+    assert jobs.run(job)["state"] == "completed"
+    script = """
+import os,sys
+from pathlib import Path
+from wechat_mcp.companion.profile import Profile
+from wechat_mcp.media_jobs.store import Store
+from wechat_mcp.media_jobs.materialize import destination
+
+store=Store(Profile(Path(sys.argv[1])))
+with destination(store,store.get(sys.argv[2])) as (stage,dest):
+    with os.fdopen(os.open(stage/"media.bin", os.O_WRONLY | os.O_CREAT | os.O_EXCL,0o600),"wb") as output:
+        output.write(b"interrupted")
+    os._exit(77)
+"""
+    process = subprocess.run([sys.executable, "-c", script, str(profile.root), job], timeout=15, check=False)
+    assert process.returncode == 77
+    stage = jobs.store.root / (".export-" + job)
+    assert (stage / "media.bin").read_bytes() == b"interrupted"
+    assert not (jobs.store.root / job).exists()
+    if replace:
+        stage.rename(stage.with_name("old-copy"))
+        stage.mkdir(mode=0o700)
+        (stage / "media.bin").write_bytes(b"unrelated")
+        with pytest.raises(ConnectionProblem, match="unrecognized_stage"):
+            jobs.save(job)
+        assert (stage / "media.bin").read_bytes() == b"unrelated"
+        assert not (jobs.store.root / job).exists()
+    else:
+        materialized = jobs.save(job)
+        assert not stage.exists()
+        assert (Path(materialized["directory"]) / "media.bin").read_bytes() == b"local offline checklist\n"
+        with jobs.store.open() as db:
+            assert not db.execute("SELECT 1 FROM saving").fetchone()

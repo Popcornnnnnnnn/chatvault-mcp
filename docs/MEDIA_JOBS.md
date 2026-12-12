@@ -29,7 +29,7 @@ printf '{"job_id":"%s"}\n' "$job" | profile_media_job get
 printf '{"job_id":"%s"}\n' "$job" | profile_media_job save
 ```
 
-This sample reports `partial` because several attachments are missing. Look for `chat.md` and available files in the returned private directory. Each missing item has its own reason. Saving again refuses to overwrite the directory. To exercise cancellation, use a fresh key, run one step and call `cancel` before the remaining steps. Reopen the same profile and query `get` by job ID.
+This sample reports `partial` because several attachments are missing. Look for `chat.md` and available files in the returned private directory. Each missing item has its own reason. Saving again refuses to overwrite the directory. If the process exits during a copy, retrying `save` on that job reclaims only its recorded private staging directory. A replaced directory or an unexpected file stops recovery. After a completed rename the existing output always wins. To exercise cancellation, use a fresh key, run one step and call `cancel` before the remaining steps. Reopen the same profile and query `get` by job ID.
 
 For an existing **registered** profile, `wechat-mcp companion init-media --profile DIR` creates only the private store. Supply an owner-authorized, [account-bound snapshot](COMPANION.md) and a fresh registration with both `read` and `media` permission. No automatic discovery or client data import occurs. Run `wechat-mcp mcp --connection-profile DIR --companion /absolute/path/to/wechat-companion --media-tools`. The default profile still offers nine tools. The flag adds the two scoped message reads and these ten tools, for 21 total. Opting into the separate [action sandbox](MESSAGE_ACTIONS.md) on a synthetic profile gives 26.
 
@@ -51,6 +51,8 @@ Pass one JSON object on stdin to `companion media-job OPERATION`. The CLI operat
 | `wechat_media_job_read` | `read` | `job_id`, published `name`, optional byte `offset` and `limit`. Decode base64 and follow `next_offset` until null. Compare the full size and SHA-256 |
 
 Every result identifies `synthetic`, `network_used` and `native_verified`. An unavailable request reports a code. A job reports its own state. Use the original request to recover a lost start receipt. Changing the request under the same key is a conflict. A cancelled, failed or timed-out job keeps its original key. A new manual attempt requires a new key and fresh authorization for any acquisition. A worker can stop after any batch. The next explicit `run` continues from durable progress. No scheduler runs between calls. A paused or waiting job has a reason. The next worker rechecks eligibility and the deadline. Inspection also expires overdue jobs.
+
+During a temporary Companion outage, `get` and `cancel` can use a fresh, matching local registration and snapshot. The local CLI can omit `--companion` for these two operations. A `progress_only=true` response includes the stored state, counts and deadline. It omits file metadata and bytes. Recovery requires the same actor, instance, login generation, permissions and privacy scope. After logout, revocation or registration expiry, access stays closed. Running jobs or saving and reading artifacts requires the full connection.
 
 ## Choose a request
 

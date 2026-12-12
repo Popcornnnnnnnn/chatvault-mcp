@@ -64,6 +64,25 @@ def _identity(path: Path) -> tuple:
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
+def _scope(reader: HistoryReader, privacy: PrivacyPolicy, identities: list[tuple]) -> str:
+    db = Path(reader.db_dir)
+    privacy_sources = []
+    if not privacy.is_empty:
+        for folder in ("contact", "session"):
+            privacy_sources.extend(
+                (path.name, _identity(path))
+                for path in sorted((db / folder).glob("*.db*"))
+                if not path.name.endswith("-shm")
+            )
+    return digest(
+        _identity(db)[:2],
+        _identity(db / "binding.json"),
+        asdict(privacy),
+        privacy_sources,
+        identities,
+    )
+
+
 class View:
     def __init__(self, reader: HistoryReader, privacy: PrivacyPolicy, base: Path | None, routes: dict[str, Route]):
         self.reader = reader
@@ -71,21 +90,8 @@ class View:
         self.privacy = privacy
         self.meta = SessionMetaIndex.build(reader, policy=privacy)
         self.rooms = {session for session in routes if not is_session_excluded(privacy, session, self.meta)}
-        db = Path(reader.db_dir)
-        privacy_sources = []
-        if not privacy.is_empty:
-            for folder in ("contact", "session"):
-                privacy_sources.extend(
-                    (path.name, _identity(path))
-                    for path in sorted((db / folder).glob("*.db*"))
-                    if not path.name.endswith("-shm")
-                )
-        self.scope = digest(
-            _identity(db)[:2],
-            _identity(db / "binding.json"),
-            asdict(privacy),
-            privacy_sources,
-            sorted((s, r.stream, sorted(r.instance.grants)) for s, r in routes.items()),
+        self.scope = _scope(
+            reader, privacy, sorted((s, r.stream, sorted(r.instance.grants)) for s, r in routes.items())
         )
         self.revision = _revision(reader)
         self._inputs: dict[Path, tuple] = {}
@@ -204,6 +210,21 @@ class Sources:
         # Handles are process-bound. Only the persistent stream and grants go into the durable scope.
         if {s: r.handle for s, r in routes.items()} != {s: r.handle for s, r in self._routes(target).items()}:
             raise ConnectionProblem("scope_changed")
+
+    @contextmanager
+    def progress(self, target: Target, scope: str) -> Iterator[None]:
+        """Only authorize opaque progress and cancellation during a temporary transport outage."""
+
+        def identity():
+            return self.manager.progress_identity(target.session, target.instance, target.generation)
+
+        before = identity()
+        with self.snapshot.media_reader(target.session) as (reader, privacy, _):
+            if _scope(reader, privacy, [before]) != scope:
+                raise ConnectionProblem("scope_changed")
+            yield
+            if _scope(reader, privacy, [before]) != scope or before != identity():
+                raise ConnectionProblem("scope_changed")
 
     def search(self, login: Login, query: str, limit: int = 20, offset: int = 0) -> dict[str, Any]:
         needle = query.strip().casefold()

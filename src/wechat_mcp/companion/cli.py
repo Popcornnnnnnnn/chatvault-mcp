@@ -266,7 +266,7 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
     from wechat_mcp.media_jobs.source import Sources
     from wechat_mcp.privacy_scope import PrivacyMetadataError
 
-    if not companion:
+    if not companion and operation not in ("get", "cancel"):
         raise click.UsageError("Specify --companion and the selected profile.")
     raw = sys.stdin.buffer.read(65537)
     if not raw or len(raw) > 65536:
@@ -278,7 +278,8 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
     if not isinstance(payload, dict):
         raise click.UsageError("Expected a JSON argument object.")
     bound = Profile(profile)
-    with closing(ConnectionManager(bound, executable_path(companion))) as manager, closing(Snapshot(bound)) as snapshot:
+    executable = executable_path(companion) if companion else None
+    with closing(ConnectionManager(bound, executable)) as manager, closing(Snapshot(bound)) as snapshot:
         jobs = Jobs(Sources(manager, snapshot))
         methods = {
             "search": jobs.sources.search,

@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from wechat_mcp.companion.client import PROTOCOL, CompanionClient, Conversation, Instance
-from wechat_mcp.companion.profile import ConnectionProblem, Grant, Policy, Profile
+from wechat_mcp.companion.client import MAX_REGISTRY, PROTOCOL, CompanionClient, Conversation, Instance, Registration
+from wechat_mcp.companion.profile import ConnectionProblem, Grant, Policy, Profile, private_bytes
 
 
 def _digest(*parts: object) -> str:
@@ -195,6 +195,36 @@ class ConnectionManager:
                 policy, self._inventory(policy), session, grant, instance=instance, generation=generation, handle=handle
             )
 
+    def _stream(self, policy: Policy, item: Instance, session: str) -> str:
+        return _digest(self.profile.scope_id, policy.revision, item.id, item.generation, session)[:32]
+
+    def progress_identity(self, session: str, instance: str, generation: int) -> tuple[str, str, list[str]]:
+        """Check a local registration for progress only. Never mint a route or restore a handle."""
+        with self._lock:
+            policy = self.profile.policy()
+            policy.check("read", session)
+            policy.check("media", session)
+            registry = Registration.decode(private_bytes(self.profile.root / "instances.json", MAX_REGISTRY))
+            item = next((row for row in registry.instances if row.id == instance), None)
+            seen_generation, seen_time = self._seen.get(instance, (0, 0))
+            if (
+                not item
+                or item.account != policy.account
+                or item.build != policy.build
+                or policy.instance not in (None, instance)
+                or item.generation != generation
+                or not -5 <= time.time() - item.observed_at <= policy.max_age
+                or generation < seen_generation
+                or item.observed_at < seen_time
+                or instance in self._logged_out
+                or not item.enabled
+                or not item.logged_in
+                or not {"read", "media"}.issubset(item.grants)
+                or not any(room.id == session for room in item.conversations)
+            ):
+                raise ConnectionProblem("no_eligible_instance")
+            return session, self._stream(policy, item, session), sorted(item.grants)
+
     def media_routes(self, instance: str, generation: int) -> dict[str, Route]:
         """Intersect a single selected login's rooms with the current profile before a global search."""
         with self._lock:
@@ -233,7 +263,7 @@ class ConnectionManager:
             room = next((room for room in item.conversations if room.id == session), None)
             # A handle can explicitly select one of several eligible instances. Never
             # resolve ambiguity using inventory order or a matching generation alone.
-            stream = _digest(self.profile.scope_id, policy.revision, item.id, item.generation, session)[:32]
+            stream = self._stream(policy, item, session)
             if stream == previous:
                 prior_found = True
                 if (
