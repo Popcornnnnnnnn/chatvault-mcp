@@ -20,6 +20,8 @@ wechat-mcp companion client-config --profile "$profile" --companion "$helper"
 
 Check for `source=synthetic`, `protocol=1`, `state=ready`, `snapshot=available` and `native_send=false`. The final command prints a stdio client entry. It uses the current Python interpreter and absolute paths. Keep the directory and executable available as long as the client uses the entry. The entry contains private paths and no token. Copying the JSON is optional.
 
+For [private media jobs](MEDIA_JOBS.md), create a new demo with `--with-media` and use `--media-tools` on the stdio server or client-config command. The helper remains read-only. Python stores job output separately in the selected profile. Automatic acquisition limits start disabled.
+
 Run the server directly with `wechat-mcp mcp --connection-profile "$profile" --companion "$helper"`. Omit `--companion` to exercise local snapshot reads with discovery turned off. The one-time demo observation goes stale after an hour. Create a new profile to repeat the experiment. Stop the processes before removing their temporary directory.
 
 ## Streamable HTTP

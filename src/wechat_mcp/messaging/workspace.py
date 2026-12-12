@@ -6,15 +6,14 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
-import stat
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from wechat_mcp.companion.database import file_id, transaction
 from wechat_mcp.companion.profile import ConnectionProblem, Profile, checked_directory, read_json
-from wechat_mcp.private_files import cross_process_file_lock, private_output, reject_path_symlinks
+from wechat_mcp.private_files import private_output
 from wechat_mcp.reply.receipts import account_scope
 
 _OPERATIONS = """
@@ -92,14 +91,6 @@ def initialize_workspace(profile: Profile) -> None:
     profile.update(grants=["read", "events", "media", "write"])
 
 
-def _file(path: Path) -> tuple[int, int]:
-    reject_path_symlinks(path)
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
-        raise ConnectionProblem("unsafe_sandbox_store")
-    return info.st_dev, info.st_ino
-
-
 class Workspace:
     """Separate receipt and fixture databases. Never use a default path or a live queue."""
 
@@ -109,7 +100,7 @@ class Workspace:
         self.root = checked_directory(profile.root / "action-sandbox")
         self._identity = self._directory_id()
         try:
-            self._files = {name: _file(self.root / (name + ".sqlite")) for name in _STORES}
+            self._files = {name: file_id(self.root / (name + ".sqlite")) for name in _STORES}
         except OSError:
             raise ConnectionProblem("missing_sandbox_store") from None
         for name in _STORES:
@@ -128,23 +119,8 @@ class Workspace:
     def open(self, name: str, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         self.check()
         path = self.root / (name + ".sqlite")
-        # Keep the sidecar inspection and transaction under one local owner lock.
-        with cross_process_file_lock(path):
-            if _file(path) != self._files[name]:
-                raise ConnectionProblem("sandbox_changed")
-            for ending in ("-wal", "-shm", "-journal"):
-                try:
-                    _file(path.with_name(path.name + ending))
-                except FileNotFoundError:
-                    pass
-            mode = "rw" if write else "ro"
-            with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=5)) as db, db:
-                db.row_factory = sqlite3.Row
-                db.execute("PRAGMA trusted_schema=OFF")
-                if write:
-                    db.execute("PRAGMA synchronous=FULL")
-                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                row = db.execute("SELECT scope,role FROM owner").fetchall()
-                if len(row) != 1 or tuple(row[0]) != (self.profile.scope_id, name):
-                    raise ConnectionProblem("sandbox_owner_mismatch")
-                yield db
+        with transaction(path, self._files[name], write=write) as db:
+            row = db.execute("SELECT scope,role FROM owner").fetchall()
+            if len(row) != 1 or tuple(row[0]) != (self.profile.scope_id, name):
+                raise ConnectionProblem("sandbox_owner_mismatch")
+            yield db

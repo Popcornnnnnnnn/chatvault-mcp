@@ -36,7 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.crypto.image_keys import derive_v2_image_keys
@@ -135,6 +135,13 @@ def _read_file_safe(path: Path, max_bytes: int) -> bytes:
         data = fh.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise MediaDecodeError("Media file exceeds maximum allowed size")
+        after = os.fstat(fh.fileno())
+        if (
+            (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            != (len(data), after.st_mtime_ns, after.st_ctime_ns)
+            or not os.path.samestat(info, path.lstat())
+        ):
+            raise MediaDecodeError("Media changed during read")
         return data
 
 
@@ -344,6 +351,7 @@ class MediaManager:
                 "media_type": "image",
                 "md5_candidates": [md5] if md5 else [],
                 "expected_size": expected,
+                "hd_size": _int_attr(img, "hdlength"),
                 "title": "",
             }
 
@@ -519,6 +527,7 @@ class MediaManager:
                                     "size": actual_size,
                                     "encrypted_container": container,
                                     "_rank": rank,
+                                    "_indexed_size": _safe_int(r["file_size"]),
                                     "_path": disk_path,
                                 }
                             )
@@ -562,7 +571,8 @@ class MediaManager:
                             continue
                         for cand in sorted(img_dir.glob(f"{md5}*")):
                             if (
-                                cand.is_symlink()
+                                not re.fullmatch(re.escape(md5) + r"(?:_[ht])?\.dat", cand.name, re.IGNORECASE)
+                                or cand.is_symlink()
                                 or not cand.is_file()
                                 or str(cand) in seen_paths
                             ):
@@ -586,6 +596,7 @@ class MediaManager:
                                     "size": cand_size,
                                     "encrypted_container": container,
                                     "_rank": rank,
+                                    "_session_path": True,
                                     "_path": cand,
                                 }
                             )
@@ -697,32 +708,21 @@ class MediaManager:
                             "SELECT name FROM sqlite_master WHERE type='table';"
                         ).fetchall()
                     }
-                    if "VoiceInfo" not in tables:
+                    if not session or not {"VoiceInfo", "Name2Id"} <= tables:
                         continue
-                    if "Name2Id" in tables and session:
-                        rows = db.execute(
-                            """
-                            SELECT v.svr_id, v.local_id, v.create_time, v.data_index,
-                                   length(v.voice_data) AS vlen,
-                                   substr(v.voice_data, 1, 11) AS vhead
-                            FROM VoiceInfo v
-                            JOIN Name2Id n ON n.rowid = v.chat_name_id
-                            WHERE n.user_name = ?
-                              AND (v.svr_id = ? OR (v.local_id = ? AND v.create_time = ?));
-                            """,
-                            (session, server_id, local_id, create_time),
-                        ).fetchall()
-                    else:
-                        rows = db.execute(
-                            """
-                            SELECT svr_id, local_id, create_time, data_index,
-                                   length(voice_data) AS vlen,
-                                   substr(voice_data, 1, 11) AS vhead
-                            FROM VoiceInfo
-                            WHERE svr_id = ? OR (local_id = ? AND create_time = ?);
-                            """,
-                            (server_id, local_id, create_time),
-                        ).fetchall()
+                    rows = db.execute(
+                        """
+                        SELECT v.chat_name_id AS chat_id, v.svr_id, v.local_id, v.create_time, v.data_index,
+                               length(v.voice_data) AS vlen,
+                               substr(v.voice_data, 1, 11) AS vhead
+                        FROM VoiceInfo v
+                        JOIN Name2Id n ON n.rowid = v.chat_name_id
+                        WHERE n.user_name = ?
+                          AND (v.svr_id = ? OR (COALESCE(v.svr_id,0) = 0
+                                AND v.local_id = ? AND v.create_time = ?));
+                        """,
+                        (session, server_id, local_id, create_time),
+                    ).fetchall()
                     for r in rows:
                         vlen = _safe_int(r["vlen"], 0)
                         vhead = r["vhead"]
@@ -730,7 +730,7 @@ class MediaManager:
                             bytes(vhead)
                         )
                         idx = str(r["data_index"] or "0")
-                        svr = _safe_int(r["svr_id"], server_id)
+                        svr = _safe_int(r["svr_id"], 0)
                         variant = "opus" if is_opus else "silk"
                         ext = "opus" if is_opus else "silk"
                         container = ("opus_raw_v1" if is_opus else "silk_v3") if vlen > 0 else None
@@ -746,6 +746,8 @@ class MediaManager:
                                 "encrypted_container": container,
                                 "_rank": 0,
                                 "_db_path": db_path,
+                                "_chat_id": r["chat_id"],
+                                "_session": session,
                                 "_svr_id": svr,
                                 "_local_id": _safe_int(r["local_id"], local_id),
                                 "_create_time": _safe_int(r["create_time"], create_time),
@@ -754,7 +756,8 @@ class MediaManager:
                         )
             except sqlite3.Error as exc:
                 logger.debug("Error querying VoiceInfo in %s: %s", db_path, exc)
-        return resources
+        exact = [item for item in resources if item["_svr_id"] == server_id]
+        return exact or resources
 
     def _resolve_message_and_resources(
         self, session: str, source_server_id: str
@@ -782,6 +785,9 @@ class MediaManager:
                 create_time=_safe_int(msg.get("create_time"), 0),
                 file_title=str(ref.get("title") or ""),
             )
+        for item in resources:
+            if item["variant"] == "hd":
+                item["_hd_size"] = ref.get("hd_size", 0)
         return msg, ref, resources
 
     @staticmethod
@@ -810,8 +816,26 @@ class MediaManager:
                 f"No local media bytes available for session={session} server_id={source_server_id}"
             )
         rid = (resource_id or "").strip()
-        if rid in ("", "default", "original", "primary"):
+        if rid in ("", "default", "primary"):
             return available[0]
+        if rid == "original" and available[0]["kind"] != "image":
+            return available[0]
+        if available[0]["kind"] == "image":
+            if rid == "preview":
+                return max(available, key=lambda r: r["_rank"])
+            variant = {"normal": "standard", "thumbnail": "thumb", "original": "hd"}.get(rid, rid)
+            if variant in ("thumb", "standard", "hd"):
+                matches = [r for r in available if r["variant"] == variant]
+                if not matches:
+                    raise FileNotFoundError("Requested local image variant is unavailable")
+                if len(matches) != 1:
+                    raise MediaDecodeError("Ambiguous local image variant")
+                result = matches[0]
+                if rid == "original" and (
+                    not result.get("_hd_size") or result["size"] != result["_hd_size"]
+                ):
+                    raise MediaDecodeError("HD length cannot be confirmed from message metadata")
+                return result
         for res in available:
             if rid in (res["resource_id"], res["file_name"], res.get("md5", "")):
                 return res
@@ -829,7 +853,10 @@ class MediaManager:
                 base_resolved = self.wechat_base_dir.resolve()
                 if not path.resolve().is_relative_to(base_resolved):
                     raise MediaDecodeError("Media file path escapes WeChat base directory")
-            return _read_file_safe(path, max_bytes)
+            data = _read_file_safe(path, max_bytes)
+            if len(data) != res["size"]:
+                raise MediaDecodeError("Media changed after selection")
+            return data
         db_path = res.get("_db_path")
         if db_path is not None:
             db_p = Path(db_path)
@@ -838,32 +865,71 @@ class MediaManager:
             with contextlib.closing(
                 sqlite3.connect(f"{db_p.resolve().as_uri()}?mode=ro", uri=True)
             ) as db:
-                size_row = db.execute(
-                    """
-                    SELECT length(voice_data) FROM VoiceInfo
-                    WHERE svr_id = ? AND local_id = ? AND create_time = ? AND data_index = ?
-                    LIMIT 1;
-                    """,
-                    (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
-                ).fetchone()
-                if not size_row or not size_row[0]:
-                    raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
-                if _safe_int(size_row[0], 0) > max_bytes:
-                    raise MediaDecodeError("Audio payload exceeds maximum allowed size")
-                row = db.execute(
-                    """
-                    SELECT voice_data FROM VoiceInfo
-                    WHERE svr_id = ? AND local_id = ? AND create_time = ? AND data_index = ?
-                    LIMIT 1;
-                    """,
-                    (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
-                ).fetchone()
-                if row and row[0]:
-                    data = bytes(row[0])
-                    if len(data) > max_bytes:
-                        raise MediaDecodeError("Audio payload exceeds maximum allowed size")
-                    return data
+                where = "COALESCE(svr_id,0) = ? AND local_id = ? AND create_time = ? AND data_index = ?"
+                params = [res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]]
+                if res.get("_chat_id") is None or not res.get("_session"):
+                    raise MediaDecodeError("Unbound voice message")
+                where += " AND chat_name_id = ? AND chat_name_id IN (SELECT rowid FROM Name2Id WHERE user_name = ?)"
+                params.extend([res["_chat_id"], res["_session"]])
+                # Bound the blob in the same read that checks identity and size.
+                rows = db.execute(
+                    f"SELECT length(voice_data), substr(voice_data, 1, ?) FROM VoiceInfo WHERE {where} LIMIT 2",
+                    [max_bytes, *params],
+                ).fetchall()
+                if len(rows) > 1:
+                    raise MediaDecodeError("Ambiguous voice resource")
+                if rows and rows[0][0]:
+                    size, audio = rows[0]
+                    if size > max_bytes or size != res["size"]:
+                        raise MediaDecodeError("Audio payload changed or exceeds maximum allowed size")
+                    return bytes(audio)
         raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
+
+    def local_blob(
+        self,
+        session: str,
+        source_server_id: str,
+        variant: str = "default",
+        *,
+        observe: Callable[[Path], None] | None = None,
+    ) -> tuple[bytes, Dict[str, Any]]:
+        """Read a source-bound snapshot asset without creating files or resolving decoder keys."""
+        msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
+        if msg is None or not ref["is_media"]:
+            raise FileNotFoundError("Media reference unavailable")
+        kind = ref["media_type"]
+        if variant != "default" and kind != "image":
+            raise MediaDecodeError("An image variant requires an image")
+        chosen = self._pick_resource(resources, variant, session, source_server_id)
+        if sum(r["exists_locally"] and r["variant"] == chosen["variant"] for r in resources) != 1:
+            raise MediaDecodeError("Ambiguous local media")
+        if kind == "audio":
+            if chosen.get("_chat_id") is None or chosen["_svr_id"] != int(source_server_id):
+                raise MediaDecodeError("Unbound voice message")
+        elif "_indexed_size" not in chosen and not chosen.get("_session_path"):
+            raise MediaDecodeError("A filename alone does not identify a file")
+        if chosen.get("_indexed_size") and chosen["_indexed_size"] != chosen["size"]:
+            raise MediaDecodeError("Inconsistent local size")
+        if kind in ("file", "video") and ref["expected_size"] and ref["expected_size"] != chosen["size"]:
+            raise MediaDecodeError("Inconsistent attachment size")
+        if observe is not None and chosen.get("_path") is not None:
+            observe(chosen["_path"])
+        data = self._read_resource_bytes(chosen, MAX_AUDIO_BYTES if kind == "audio" else MAX_MEDIA_BYTES)
+        if not data:
+            raise MediaDecodeError("Empty local asset")
+        if kind in ("file", "video") and ref["md5_candidates"]:
+            expected = chosen["md5"].lower()
+            if not re.fullmatch("[a-f0-9]{32}", expected) or hashlib.md5(data).hexdigest() != expected:
+                raise MediaDecodeError("Attachment checksum mismatch")
+        return data, {
+            "kind": kind,
+            "variant": chosen["variant"],
+            "container": chosen["encrypted_container"],
+            "source": "voice_database" if kind == "audio" else "local_cache",
+            "source_id": str(source_server_id),
+            "original_verified": False,
+            "source_sha256": hashlib.sha256(data).hexdigest(),
+        }
 
     def media_status(
         self,
@@ -905,6 +971,8 @@ class MediaManager:
             "found_message": True,
             "media_type": ref["media_type"],
             "media_bytes_available": available_flag,
+            "primary_variant": available[0]["variant"] if available else None,
+            "original_verified": False,
             "encrypted_container": primary_container,
             "resources": [self._public_resource_view(r) for r in resources],
             "acquisition_plan": {"type": plan_type, "verified": available_flag},
@@ -942,7 +1010,14 @@ class MediaManager:
                     create_time=_safe_int(msg.get("create_time"), 0),
                     file_title=str(ref.get("title") or ""),
                 )
-            if any(r["exists_locally"] for r in resources):
+            present = [r for r in resources if r["exists_locally"] and r["size"] > 0]
+            if ref["media_type"] == "image":
+                # A thumbnail is always a fallback. An explicit HD size cannot
+                # be satisfied by a different variant with the same byte count.
+                present = [r for r in present if r["variant"] != "thumb"]
+                if ref.get("hd_size"):
+                    present = [r for r in present if r["variant"] == "hd" and r["size"] == ref["hd_size"]]
+            if present:
                 continue
             missing.append(
                 {
@@ -1052,6 +1127,8 @@ class MediaManager:
             "sha256": digest,
             "size": len(raw_bytes),
             "resource_id": chosen["resource_id"],
+            "variant": chosen["variant"],
+            "original_verified": False,
             "media_type": ref["media_type"],
         }
 
@@ -1108,6 +1185,8 @@ class MediaManager:
             "sha256": hashlib.sha256(decoded_bytes).hexdigest(),
             "source_container": container,
             "resource_id": chosen["resource_id"],
+            "variant": chosen["variant"],
+            "original_verified": False,
         }
 
     def derive_audio(
@@ -1136,6 +1215,8 @@ class MediaManager:
             "schema": "wechat.core.media.audio-derivation.v1",
             **result,
             "resource_id": chosen["resource_id"],
+            "variant": chosen["variant"],
+            "original_verified": False,
         }
 
     def extract_file_text(
@@ -1176,6 +1257,8 @@ class MediaManager:
         return {
             "schema": "wechat.core.media.document-text.v1",
             "resource_id": chosen["resource_id"],
+            "variant": chosen["variant"],
+            "original_verified": False,
             "file_name": chosen["file_name"],
             **doc_res,
         }

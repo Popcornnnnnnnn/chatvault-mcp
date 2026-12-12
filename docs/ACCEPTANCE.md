@@ -1,6 +1,6 @@
 # Offline acceptance
 
-These checks cover P0 through P3. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
+These checks cover P0 through P4. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
 
 ## P0 — research gates
 
@@ -71,6 +71,31 @@ Keep MSG01's stage and submission semantics. Verify one operation survives concu
 
 Only a separately authorized, supported integration could prove actual login identity, exact native quote selection, native attachments, member resolution, draft placement or a client-side mutation. Require a distinct observation for each outcome. Reject ambiguous targeting, missing evidence and unsupported builds. Never substitute a simulator receipt for any of these checks.
 
+## P4 — media jobs
+
+Run [the media tests](../tests/media_jobs) against private, generated profiles. The six L rows cover local behavior. For the eight C rows, the private publisher supplies deterministic evidence for the implementation contract. A client acquisition, saved collection or transcript needs separate native acceptance.
+
+| ID | Exercise | Required result |
+| --- | --- | --- |
+| SYS10 | Race two workers, cancel with work in flight, interrupt a paged transcript, reopen the store | One committed batch per position. Restart continues or returns a terminal receipt. Cancellation and expiry leave no published or staged files |
+| READ06 | Query text, an attachment name and a favorite across permitted rooms. Exclude the sender and narrow the profile | Every hit retains source identifiers. Suppressed items cannot affect returned pages |
+| READ07 | Parse TXT, JSONL and Markdown with tied timestamps, multiline text, private strings and optional media | Preserve the same chronological order, redact private fields and distinguish unavailable media from present bytes |
+| MED01 | Select normal, thumbnail, preview and original with missing or undersized HD candidates | Report the actual variant. Never certify a fallback as an original |
+| MED02 | Export a cached file and a video container | Compare unchanged bytes, size and SHA-256 with independent fixture expectations |
+| MED03 | Inspect a missing original or attachment, authorize its exact request once, reopen the new cache entry | Missing authority or stale identity fails. Only the authorized matching bytes become readable |
+| MED04 | Delay arrival, expire or cancel the job, change the source before commit | No publication after cancellation, timeout, changed message, mismatched bytes or late replacement |
+| MED05 | Assign distinct individual and group limits, constrain free space and race two budget consumers | Apply per-type rules and total budget. Retry paused work only while the original rule still permits it |
+| MED06 | Read a 200 ms synthetic voice as a WAV artifact and disable the decoder | Check 3,200 mono frames at 16 kHz. Report an unavailable codec without an artifact |
+| MED07 | Read supplied, locally produced and absent transcripts | Retain separate origins and avoid implicit transcription |
+| MED08 | Page a large sticker library and inspect a duplicate, missing item and animated preview | Mark duplicate content across pages. Keep missing bytes distinct from a usable preview |
+| MED09 | Export one, selected or all stickers. Corrupt or truncate a GIF | Verify frame data, preserve animation and report failures by item |
+| MED10 | Export a note and selected attachments, change the revision, supply ambiguous names or lengths | Bind the document, revision and item index. Refuse ambiguous or inconsistent hints |
+| MED11 | Give a note image and video different limits. Change disk or grant conditions between items | Evaluate each item independently and recheck the rule before committing bytes |
+
+### Native acceptance still required
+
+A supported adapter would need an independently observed new artifact with an exact actor, login, message or note revision, variant and byte proof. The live client must corroborate transcript and sticker origins and cancellation behavior. Keep native download tools unavailable until then. A fixture cache hit or a local HD filename cannot satisfy this gate.
+
 ## Runbook
 
 Use a pre-provisioned test environment with the project and development dependencies. Run commands from the checkout root. The full suite includes a debugger syntax test targeting the system `true` executable on macOS. It must never be pointed at the client.
@@ -78,6 +103,7 @@ Use a pre-provisioned test environment with the project and development dependen
 ```sh
 python -m pytest -q -W error tests/companion
 python -m pytest -q -W error tests/messaging
+python -m pytest -q -W error tests/media_jobs
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
 python -m pytest -q -W error tests

@@ -24,6 +24,16 @@ The three experiments constrain independent design. Local consistency is testabl
 
 The [quote checks](../tests/messaging/test_quote_proof.py) use synthetic database rows, independently of the [action rehearsal](MESSAGE_ACTIONS.md). They test accepted and rejected parent references, including group identity. A snapshot parser cannot establish whether a client exposes the action or generates this representation. Before any live test, require separate authorization and a supported way to prove the selected client, target and resulting record.
 
+## What the P4 experiment establishes
+
+The [private worker](MEDIA_JOBS.md) can prove a local read, an exact copy or a synthetic cache transition. The implementation separates three observations.
+
+1. A normal image or thumbnail can exist while an HD variant is absent. The ordinary local selector reports the bytes it chose. Even an HD name with a matching advertised length has no native verification.
+2. A test publisher can supply a new artifact whose conversation, message, variant, size, digest and timing all match the reviewed request. A missing permission, changed input, stale revision or interrupted transaction can be tested without a network. Registered profiles have no such publisher.
+3. The privacy-filtered history, attributed favorites and media index support local search and export independently of native writes. Attachment names alone cannot prove the identity of returned bytes. A voice transcript already in the fixture is labeled separately from any locally prepared text.
+
+The two-frame GIF fixture is independently decodable. The MP4 fixture tests container identity and byte preservation only. No playback compatibility, live sticker library, production note schema, real cache population or supported client cancellation has been established. The [P4 checks](ACCEPTANCE.md#p4--media-jobs) keep these gates separate.
+
 ## Options considered
 
 | Route | Evidence and value | Limit and fallback |

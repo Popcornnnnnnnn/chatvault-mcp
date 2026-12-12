@@ -195,6 +195,24 @@ class ConnectionManager:
                 policy, self._inventory(policy), session, grant, instance=instance, generation=generation, handle=handle
             )
 
+    def media_routes(self, instance: str, generation: int) -> dict[str, Route]:
+        """Intersect a single selected login's rooms with the current profile before a global search."""
+        with self._lock:
+            policy = self.profile.policy()
+            policy.check("read")
+            policy.check("media")
+            inventory = self._inventory(policy)
+            matches = [item for item, state in inventory if item.id == instance and state == "ready"]
+            if len(matches) != 1 or "media" not in matches[0].grants:
+                raise ConnectionProblem("no_eligible_instance")
+            if matches[0].generation != generation:
+                raise ConnectionProblem("stale_login")
+            return {
+                room.id: self._select(policy, inventory, room.id, "media", instance=instance, generation=generation)
+                for room in matches[0].conversations
+                if room.id in policy.conversations
+            }
+
     def _select(
         self,
         policy: Policy,

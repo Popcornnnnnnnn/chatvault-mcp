@@ -71,7 +71,7 @@ Source — 2.14, 2.15 and 2.18. Local evidence — [sender](../src/wechat_mcp/se
 
 ## Media and stickers
 
-Source — 2.11 to 2.18. Local evidence — [media manager](../src/wechat_mcp/db/media.py), [media tests](../tests/test_media.py) and [current unavailable tools](TOOLS.md).
+Source — 2.11 to 2.18. Local evidence — [media manager](../src/wechat_mcp/db/media.py), [media tests](../tests/test_media.py), [scoped media jobs](MEDIA_JOBS.md) and [the tool catalog](TOOLS.md).
 
 | ID | Outcome | Baseline | Path | Acceptance scenario |
 | --- | --- | --- | --- | --- |
@@ -187,19 +187,19 @@ The left column uses public vocabulary and static names from the [2.18 release](
 | `system.status`, `instances.list`, `accounts.list` | SYS03–06 | `health`, `stats` for the selected profile. No live roster |
 | `operations.get` | SYS08 | `operation_get`, `reconcile`, `queue_control`. Lookup requires the caller key. Upstream IDs serve as evidence only |
 | `events.read` | SYS09 | `events`, `refresh`, `sync_history` and scoped resources. No multi-instance event broker |
-| `jobs.get`, `jobs.cancel` | SYS10 | No general job API. `media_operation` is unavailable |
+| `jobs.get`, `jobs.cancel` | SYS10 | [Profile jobs](MEDIA_JOBS.md) persist progress, deadlines, cancellation and item receipts. Native `media_operation` remains unavailable |
 | `conversations.read`, `conversations.mark_read` | READ01–02, MSG09 | `sessions`, `resolve_session`, `unread`. No mark-read action |
 | `messages.query`, `messages.read`, `messages.count` | READ03, READ08 | `messages`, `context`, `timeline` with local counts. `import_zip` and `imported_search` cover a separate archive source |
-| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. Verify category coverage separately |
-| `messages.export`, `messages.export_media` | READ07 | CLI reports and exports plus `media_export`. No complete format or job parity |
+| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. `wechat_media_search` scopes chat text, attachment names and attributed favorites to one login |
+| `messages.export`, `messages.export_media` | READ07 | Private TXT, JSONL and Markdown jobs with optional cached media, plus existing CLI exports and `media_export` |
 | `messages.send_text`, `messages.reply` | MSG01–04 | `send_text` via configured adapter. `reply_quote` unavailable. No native mention guarantee |
 | `messages.send_image`, `messages.send_video`, `messages.send_file` | MSG03, MSG05–06 | No native attachment transport |
 | `messages.send_sticker`, `messages.send_contact_card`, `messages.send_note` | MSG07–08, NOTE05 | No verified write actions |
 | `messages.revoke`, `messages.favorite`, `groups.pin_message` | MSG10–12 | `recalls` and `recall_stats` are local records. No native mutation |
-| `messages.read_media`, `messages.read_file` | MED01–05 | `media_status`, `media_inbox`, `media_retention`, `image_derive`, `media_export`. `download_original` unavailable |
-| `messages.download_voice_wav`, `messages.get_voice_transcript` | MED06–07 | `audio_derive` from authorized local bytes, separate local STT |
-| `stickers.list`, `stickers.export`, `stickers.exportAll` | MED08–09 | Partial local media support. No saved-sticker catalog |
-| `messages.read_note_document`, `notes.read_media` | MED10–11 | Generic attachment export only |
+| `messages.read_media`, `messages.read_file` | MED01–05 | Local `media_status`, `media_inbox`, `media_retention`, `image_derive`, `media_export` plus private media jobs. Acquisition and rules have synthetic evidence only. Native `download_original` unavailable |
+| `messages.download_voice_wav`, `messages.get_voice_transcript` | MED06–07 | `audio_derive` and verified local WAV jobs. Synthetic transcript origins are separate from local transcription |
+| `stickers.list`, `stickers.export`, `stickers.exportAll` | MED08–09 | Synthetic paged catalog, frame-checked previews and per-item exports. No client inventory |
+| `messages.read_note_document`, `notes.read_media` | MED10–11 | Synthetic note revisions and indexed attachments with independent media rules. No client note access |
 | `contacts.read`, `contacts.get`, `tags.list`, `tags.members` | PPL01–03 | `contacts`, `dossier`, local privacy tags. No complete tag-management view |
 | `tags.create`, `tags.rename`, `tags.delete`, `tags.add_members`, `tags.remove_members` | PPL04–05 | No tag writes |
 | `contacts.set_remark`, `contacts.get_permissions`, `contacts.set_permissions` | PPL06–07 | No native preference readback or writes |

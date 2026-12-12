@@ -139,6 +139,39 @@ def _message_key(item: tuple[Any, str]) -> tuple[int, int, int, int, str]:
     return row[5] or 0, row[3] or 0, row[0] or 0, row[1] or 0, shard
 
 
+def _ordered_window(
+    sources: List[Tuple[sqlite3.Connection, str, Optional[str], str]],
+    position: tuple | None,
+    size: int,
+    *,
+    earlier: bool = False,
+) -> List[Tuple[Any, str]]:
+    """Globally ordered neighbours, with a shard tie-breaker and no OFFSET scan."""
+    if not size:
+        return []
+    pool: List[Tuple[Any, str]] = []
+    for db, table, forced, shard in sources:
+        where, params = "", ()
+        if position is not None:
+            fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced is None else "?"))
+            where = f"WHERE ({fields}) {'<' if earlier else '>'} (?, ?, ?, ?, ?)"
+            params = (() if forced is None else (forced,)) + position
+        order = _message_order(earlier, attached=forced is None)
+        rows = db.execute(
+            f"""
+            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+                   create_time, status, source, message_content, compress_content,
+                   WCDB_CT_message_content, {shard}
+            FROM {table} {where} {order} LIMIT ?;
+            """,
+            (*params, size),
+        ).fetchall()
+        pool.extend((row, forced or row[11] or "main") for row in rows)
+        pool.sort(key=_message_key)
+        pool = pool[-size:] if earlier else pool[:size]
+    return pool
+
+
 def _apply_compact_formatting(
     msg_dict: Dict[str, Any],
     raw_content: str,
@@ -1208,6 +1241,31 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    def export_page(
+        self, session: str, position: tuple | None, limit: int = 128
+    ) -> tuple[list[dict[str, Any]], tuple | None]:
+        """Read a bounded transcript page. Reject ties that would skip a row at a page boundary."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid export page size")
+        table = md5_table(session)
+        self.sender.reload_if_changed()
+        with self.shards.lock:
+            if not self.shards.inventory_complete():
+                raise sqlite3.DatabaseError("Incomplete snapshot")
+            sources = [(db, f'"{table}"', tag, "NULL") for tag, db in self.shards.get_overflow_tables().get(table, ())]
+            if self.shards.table_exists(table):
+                if not self.shards.ensure_table_view(table):
+                    raise sqlite3.DatabaseError("Unavailable message view")
+                sources.append((self.shards.get_connection(), f'"v_{table}"', None, "_shard"))
+            rows = _ordered_window(sources, position, limit + 1)
+            next_position = None
+            if len(rows) > limit:
+                next_position = _message_key(rows[limit - 1])
+                if next_position >= _message_key(rows[limit]):
+                    raise sqlite3.DatabaseError("Ambiguous export position")
+            messages, _ = self._rows_to_messages(rows[:limit], compact=False)
+            return messages, next_position
+
     def message_revision(self) -> tuple:
         """Detect shard replacement or journal changes across related reads."""
         shards = self.shards.discover_shards()
@@ -1337,36 +1395,12 @@ class HistoryReader:
             anchor_row, _ = anchor
             position = _message_key(anchor)
 
-            def neighbors(size: int, earlier: bool) -> List[Tuple[Any, str]] | None:
-                if not size:
-                    return []
-                pool: List[Tuple[Any, str]] = []
-                operator = "<" if earlier else ">"
-                for src_conn, tbl_expr, forced_shard, shard_col in sources:
-                    fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced_shard is None else "?"))
-                    tag = () if forced_shard is None else (forced_shard,)
-                    order = _message_order(earlier, attached=forced_shard is None)
-                    try:
-                        rows = src_conn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                                   create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, {shard_col}
-                            FROM {tbl_expr}
-                            WHERE ({fields}) {operator} (?, ?, ?, ?, ?)
-                            {order} LIMIT ?;
-                            """,
-                            (*tag, *position, size),
-                        ).fetchall()
-                    except sqlite3.DatabaseError:
-                        return None
-                    pool.extend((r, forced_shard or r[11] or "main") for r in rows)
-                pool.sort(key=_message_key)
-                return pool[-size:] if earlier else pool[:size]
-
-            before_pool = neighbors(before, True)
-            after_pool = neighbors(after, False)
-            if before_pool is None or after_pool is None or self.message_revision() != revision:
+            try:
+                before_pool = _ordered_window(sources, position, before, earlier=True)
+                after_pool = _ordered_window(sources, position, after)
+            except sqlite3.DatabaseError:
+                return {**empty_ctx, "incomplete": True}
+            if self.message_revision() != revision:
                 return {**empty_ctx, "incomplete": True}
             combined_tagged = [*before_pool, anchor, *after_pool]
             msgs, _ = self._rows_to_messages(combined_tagged, compact=compact)

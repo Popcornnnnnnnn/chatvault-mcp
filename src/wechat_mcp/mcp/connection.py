@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 from mcp.server.fastmcp import FastMCP
 
@@ -21,6 +22,7 @@ from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.mcp.errors import safe_error
 from wechat_mcp.mcp.push import install_event_push
 from wechat_mcp.mcp.server import create_mcp_server
+from wechat_mcp.privacy import PrivacyPolicy
 from wechat_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded, is_target_excluded
 from wechat_mcp.reply.receipts import account_scope
 from wechat_mcp.reply.receipts import server_id as parse_server_id
@@ -40,6 +42,7 @@ class Snapshot:
         self._server: FastMCP | None = None
         self._identity: tuple[int, int] | None = None
         self._privacy = PolicyProvider()
+        self._media_base: Path | None = None
 
     def _open(self, root: Path, synthetic: bool) -> FastMCP:
         db = checked_directory(root / "decrypted")
@@ -76,7 +79,27 @@ class Snapshot:
             raise
         self.reader, self._privacy, self._server = reader, privacy, server
         self._identity = identity
+        self._media_base = cfg.wechat_base_dir
         return self._server
+
+    @contextmanager
+    def media_reader(self, session: str | None) -> Iterator[tuple[HistoryReader, PrivacyPolicy, Path | None]]:
+        """Hold the snapshot lock for one bounded local read. The caller filters each row."""
+        with self._lock:
+            policy = self.profile.policy()
+            policy.check("read", session)
+            policy.check("media", session)
+            root = self.profile.snapshot()
+            self._open(root, policy.source == "synthetic")
+            reader, privacy = self.reader, self._privacy.get()
+            if reader is None or not reader.shards.inventory_complete():
+                raise ConnectionProblem("incomplete_snapshot")
+            yield reader, privacy, self._media_base
+            if policy != self.profile.policy() or privacy != self._privacy.get() or root != self.profile.snapshot():
+                raise ConnectionProblem("policy_changed")
+            db = (root / "decrypted").stat()
+            if self._identity != (db.st_dev, db.st_ino) or not reader.shards.inventory_complete():
+                raise ConnectionProblem("snapshot_changed")
 
     def _resolve(self, conversations: list[str], query: str, limit: int) -> dict[str, Any]:
         assert self.reader is not None

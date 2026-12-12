@@ -96,6 +96,17 @@ The [action sandbox](MESSAGE_ACTIONS.md) uses an additional, explicitly enabled 
 
 Each profile uses one private directory. Both databases carry a scope and role binding. Protect the synthetic fixture database as it contains the exercise inputs. The separate receipt store omits raw bodies, filenames, lookup keys and attachments.
 
+## Private media jobs
+
+[Media jobs](MEDIA_JOBS.md) use the same profile, instance, generation, conversation and snapshot checks as targeted reads. The login is selected explicitly. Read and media grants are both required. Global search intersects the selected login's rooms with the profile and applies privacy to records before matching text. A favorite with no attributable permitted origin is omitted. The plain history and compatibility catalogs stay separate.
+
+- [Source views](../src/wechat_mcp/media_jobs/source.py) filter authors and quoted material. A keyset cursor uses creation time, sort sequence, local ID, server ID and shard. Ambiguous page boundaries stop an export. Names from untrusted data never select an output path.
+- [The job store](../src/wechat_mcp/media_jobs/store.py) uses private SQLite transactions. A worker computes one batch outside the transaction, compares its step and scope with the durable row and checks the deadline again at publication. Concurrent readers can compute the same batch. Only the current position can commit. No native effects can occur in this worker.
+- [The synthetic publisher](../src/wechat_mcp/media_jobs/publisher.py) requires an exact source, size, digest and variant. Single-use owner approvals and rule versions are separate. A successful cache entry points at the verified job output. The cache key includes the target and, for notes, the revision and index. Each automatic job competes for the rule budget inside the commit. Eligibility is rechecked after a pause.
+- [Job commands](../src/wechat_mcp/media_jobs/service.py) release bytes only for published jobs. Completed and partial receipts distinguish successful artifacts from item failures. Cancellation, timeout and job-level failure discard staged data. Only a local owner save can materialize a directory. No standard send ledger, action receipt or native operation accepts a media job ID.
+
+The worker has no permanent process. Restart resumes by key or job ID after a fresh route check. The current design allows local batch recomputation because all writes are transactional and private. Any future client transfer needs its own dispatch fencing, independently observed destination bytes and an explicit uncertainty policy.
+
 ## Contract evolution beyond read-only discovery
 
 | Exchange | Request and expected outcome |

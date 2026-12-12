@@ -1,6 +1,6 @@
 # Independent WeChat capabilities
 
-Keep existing local history, media and search available without a desktop integration. Phases 0 through 3 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
+Keep existing local history, media and search available without a desktop integration. Phases 0 through 4 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
 
 - [Inventory](FEATURE_MATRIX.md) maps the public reference to independent outcomes.
 - [Feasibility](FEASIBILITY.md) separates local evidence from unanswered client questions.
@@ -10,6 +10,7 @@ Keep existing local history, media and search available without a desktop integr
 - [Progress](PROGRESS.md) records completed work, limitations and the next decision.
 - [Connection guide](COMPANION.md) covers the optional native helper, private profiles, permissions and event recovery.
 - [Message actions](MESSAGE_ACTIONS.md) covers local reads, synthetic operations, confirmation and recovery.
+- [Media jobs](MEDIA_JOBS.md) covers offline exports, deadlines, private output and synthetic acquisition limits.
 
 | Phase | Deliverable | Exit criterion |
 | --- | --- | --- |
@@ -33,7 +34,8 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 | P0–P1 | Define the launch boundary and bind ledger activity to a configured actor |
 | P2 | Discover already registered instances. Separate profiles, grants, credentials and event cursors. Refuse ambiguous routes |
 | P3 | Bind reviewed actions to the selected profile, instance, login generation, conversation and source. Test both overlapping profiles and two MCP workers on one profile |
-| P4–P5 | Reuse the same targeting checks for future media jobs and edits |
+| P4 | Isolate job stores, asset evidence, owner approvals and rules by profile, exact conversation, instance and generation. Recheck the scope before releasing bytes |
+| P5 | Reuse the targeting checks for future edits |
 | P6 | Desktop views can present an explicit instance choice. No second-client launcher is committed |
 | P7 | Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
 

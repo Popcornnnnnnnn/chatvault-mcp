@@ -24,6 +24,8 @@ The profile's opaque event cursors are separate from legacy numeric journal curs
 
 With `--message-tools`, the scoped server also offers `wechat_core_sessions` and `wechat_core_message_count`. The [offline action guide](MESSAGE_ACTIONS.md) describes these reads and the five extra `wechat_sandbox_*` tools on an explicitly configured synthetic stdio server. A standard server has no action sandbox.
 
+An initialized profile can enable [ten scoped media tools](MEDIA_JOBS.md#stdio-and-cli-arguments) with `--media-tools` over stdio. These add search, inspection, sticker previews, a rule scan and durable job management. The server exposes 21 tools including scoped message reads, or 26 with an explicitly configured action sandbox. The standard server keeps its existing catalog. Native downloads remain closed.
+
 ## Core FastMCP Tools (38 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).

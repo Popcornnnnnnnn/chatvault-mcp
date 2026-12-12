@@ -77,11 +77,16 @@ def register(profile: Path) -> dict:
 @companion.command("init-demo")
 @profile_option
 @click.option("--name", default="demo", show_default=True, help="Synthetic account label (letters and digits)")
+@click.option("--with-media", is_flag=True, help="Create a private job store and synthetic media fixtures")
 @click.option("--with-actions", is_flag=True, help="Create isolated action fixtures and grant synthetic write access")
 @_local
-def init_demo(profile: Path, name: str, with_actions: bool) -> dict:
+def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool) -> dict:
     """Create an isolated synthetic profile in a new directory. Existing paths are refused."""
     bound = initialize_demo(profile, name)
+    if with_media:
+        from wechat_mcp.media_jobs.store import initialize
+
+        initialize(bound)
     if with_actions:
         from wechat_mcp.messaging.workspace import initialize_workspace
 
@@ -89,6 +94,7 @@ def init_demo(profile: Path, name: str, with_actions: bool) -> dict:
     return {
         "source": "synthetic",
         "action_sandbox": with_actions,
+        "media_tools": with_media,
         "account": bound.tag(bound.account),
         "conversations": bound.policy().conversations,
         "native_send": False,
@@ -115,6 +121,7 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--host", type=click.Choice(["127.0.0.1", "::1", "localhost"]), default="127.0.0.1")
 @click.option("--port", type=click.IntRange(1, 65535), default=8302, show_default=True)
 @click.option("--message-tools", is_flag=True, help="Add session and count tools to the stdio server")
+@click.option("--media-tools", is_flag=True, help="Include private media jobs and message tools over stdio")
 @click.option("--action-sandbox", is_flag=True, help="Include synthetic stdio actions and message tools")
 @_local
 def client_config(
@@ -125,9 +132,16 @@ def client_config(
     port: int,
     message_tools: bool,
     action_sandbox: bool,
+    media_tools: bool,
 ) -> dict:
     """Print a client entry without writing client settings or including credentials."""
     bound = Profile(profile)
+    if media_tools:
+        from wechat_mcp.media_jobs.store import Store
+
+        if transport != "stdio" or companion is None:
+            raise click.UsageError("--media-tools requires --companion and stdio.")
+        Store(bound)
     if action_sandbox:
         from wechat_mcp.companion.profile import checked_directory
         from wechat_mcp.messaging.workspace import synthetic_actor
@@ -140,9 +154,11 @@ def client_config(
         args = ["-m", "wechat_mcp.cli", "mcp", "--connection-profile", str(bound.root)]
         if companion is not None:
             args.extend(["--companion", str(executable_path(companion))])
+        if media_tools:
+            args.append("--media-tools")
         if action_sandbox:
             args.append("--action-sandbox")
-        elif message_tools:
+        elif message_tools and not media_tools:
             args.append("--message-tools")
         entry = {"command": sys.executable, "args": args}
     else:
@@ -177,7 +193,16 @@ def policy(
     if instance is not None:
         changes["instance"] = instance or None
     result = bound.update(**changes) if changes else bound.policy()
-    return {**result.model_dump(), "account": bound.tag(bound.account), "native_send": False}
+    status = {**result.model_dump(), "account": bound.tag(bound.account), "native_send": False}
+    if changes and (bound.root / "media-jobs").is_dir():
+        from wechat_mcp.media_jobs.store import Store
+
+        try:
+            Store(bound).discard_stale()
+        except (ConnectionProblem, OSError, sqlite3.Error):
+            # The policy is already durable. Never imply a failed cleanup restored access.
+            status["media_cleanup"] = "unavailable"
+    return status
 
 
 @companion.command("rotate-token")
@@ -189,3 +214,88 @@ def rotate_token(profile: Path) -> dict:
     with private_output(bound.root / "http-token", "w") as output:
         output.write(secrets.token_urlsafe(32) + "\n")
     return {"account": bound.tag(bound.account), "rotated": True, "reconnect": True}
+
+
+@companion.command("init-media")
+@profile_option
+@_local
+def init_media(profile: Path) -> dict:
+    """Initialize local snapshot exports on an existing registered profile. No acquisition."""
+    from wechat_mcp.media_jobs.store import initialize
+
+    bound = Profile(profile)
+    if bound.policy().source != "registered":
+        raise click.UsageError("Use init-demo --with-media for synthetic media.")
+    initialize(bound)
+    return {"media_tools": True, "native_verified": False, "source": "registered"}
+
+
+@companion.command("media-job")
+@profile_option
+@executable_option
+@click.argument(
+    "operation",
+    type=click.Choice(
+        [
+            "search",
+            "info",
+            "stickers",
+            "preview",
+            "start",
+            "get",
+            "run",
+            "cancel",
+            "read",
+            "save",
+            "authorize",
+            "rule",
+            "scan",
+        ]
+    ),
+)
+@_local
+def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
+    """Read one JSON argument object from stdin. Only synthetic profiles accept rules or acquisition."""
+    from contextlib import closing
+
+    from pydantic import validate_call
+
+    from wechat_mcp.bridge_client import response_object
+    from wechat_mcp.mcp.connection import Snapshot
+    from wechat_mcp.media_jobs.service import Jobs, envelope
+    from wechat_mcp.media_jobs.source import Sources
+    from wechat_mcp.privacy_scope import PrivacyMetadataError
+
+    if not companion:
+        raise click.UsageError("Specify --companion and the selected profile.")
+    raw = sys.stdin.buffer.read(65537)
+    if not raw or len(raw) > 65536:
+        raise click.UsageError("Expected one JSON object of at most 65536 bytes.")
+    try:
+        payload = json.loads(raw, object_pairs_hook=response_object)
+    except (ValueError, RecursionError):
+        raise click.UsageError("Invalid JSON object.") from None
+    if not isinstance(payload, dict):
+        raise click.UsageError("Expected a JSON argument object.")
+    bound = Profile(profile)
+    with closing(ConnectionManager(bound, executable_path(companion))) as manager, closing(Snapshot(bound)) as snapshot:
+        jobs = Jobs(Sources(manager, snapshot))
+        methods = {
+            "search": jobs.sources.search,
+            "info": jobs.inspect,
+            "stickers": jobs.stickers,
+            "preview": jobs.preview,
+            "start": jobs.start,
+            "get": jobs.get,
+            "run": jobs.run,
+            "cancel": jobs.cancel,
+            "read": jobs.read,
+            "save": jobs.save,
+            "authorize": jobs.authorize,
+            "rule": jobs.configure,
+            "scan": jobs.scan,
+        }
+        try:
+            return envelope(jobs, validate_call(methods[operation], config={"strict": True})(**payload))
+        except (TypeError, ValueError, PrivacyMetadataError):
+            raise click.UsageError("Invalid or unavailable media request.") from None

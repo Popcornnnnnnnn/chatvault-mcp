@@ -57,3 +57,15 @@ A matching reply body does not identify its parent. Require both a unique outgoi
 ## D13 — Keep multi-account routing independent of application launch
 
 Two independent registrations may share contact IDs and message bodies. The owner selects one instance and login generation within one profile. A second MCP process can use another profile or contend for the same operation without launching a desktop client. Forced extra client launches remain outside the plan. See [the phase map](ROADMAP.md#multiple-accounts-and-client-launches).
+
+## D14 — Commit one local media batch at a time
+
+Keep a position, item metadata and private staged bytes in one durable store. A worker reads a bounded page outside the write transaction. It must still own the current step and have matching scope and source metadata when publishing. A late worker can repeat a local read but cannot publish over cancellation. A scheduled daemon would add lifetime, login and startup behavior that this worker does not require. Revisit worker scheduling if there is an approved long-lived event source.
+
+## D15 — Separate a local media result from an acquisition
+
+An existing cache entry, a verified fixture copy and a client-confirmed remote transfer have different evidence. Bind owner approval to the complete missing-item request and consume it in the same transaction that creates the job. Evaluate type limits independently for note media. Restrict the publisher to synthetic profiles and keep real adapters disabled. Only a supported native transfer with its own permission and independently verifiable postcondition can change this decision.
+
+## D16 — Keep export destinations under local owner control
+
+Use generated names, per-block checksums and a full digest for each published file. Return bounded ranges to the authorized profile. The owner can separately save a checked directory without overwriting prior exports. Conversation and sender exclusions run before matching and rendering. Raw attachments can contain private information. Revocation cannot erase copies the owner already saved.

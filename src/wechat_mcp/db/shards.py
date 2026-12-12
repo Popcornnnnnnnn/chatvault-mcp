@@ -120,8 +120,18 @@ class ShardManager:
         owner_schemas: List[str],
     ) -> None:
         safe_tname = tname.replace('"', '""')
+        # Align by name. SELECT * would either shift fields silently or fail the
+        # whole view when a shard adds an optional column.
+        layouts = [
+            [row[1] for row in conn.execute(f'PRAGMA {schema}.table_info("{safe_tname}")')] for schema in owner_schemas
+        ]
+        common = set.intersection(*({name.lower() for name in layout} for layout in layouts))
+        columns = [name for name in layouts[0] if name.lower() in common and name.lower() != "_shard"]
+        if not columns:
+            raise sqlite3.DatabaseError("Incompatible message shard columns")
+        projection = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
         selects = [
-            f'SELECT *, \'{self._shard_labels[s]}\' AS _shard FROM {s}."{safe_tname}"'
+            f"""SELECT {projection}, '{self._shard_labels[s]}' AS _shard FROM {s}."{safe_tname}" """
             for s in owner_schemas
         ]
         union_sql = " UNION ALL ".join(selects)
