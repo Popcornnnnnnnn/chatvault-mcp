@@ -1,6 +1,6 @@
 # Offline acceptance
 
-These checks cover P0 through P4. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
+These checks cover P0 through P5. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
 
 ## P0 — research gates
 
@@ -96,6 +96,54 @@ Run [the media tests](../tests/media_jobs) against private, generated profiles. 
 
 A supported adapter would need an independently observed new artifact with an exact actor, login, message or note revision, variant and byte proof. The live client must corroborate transcript and sticker origins and cancellation behavior. Keep native download tools unavailable until then. A fixture cache hit or a local HD filename cannot satisfy this gate.
 
+## P5 — social workspace
+
+The [social guide](SOCIAL.md) lists the read surface and the synthetic changes. The [coverage check](../tests/social/test_contract.py) ties the 33 IDs below to behavioral tests. L covers local projections, U covers the terminal picker, and W and C/W cover private rehearsals only.
+
+| ID | Offline exercise | Evidence required |
+| --- | --- | --- |
+| READ05 | Query typed and untyped directories | Separate people, groups, official and service accounts. Report unsupported sections explicitly |
+| MSG08 | Share a card with a friend and a group | Bind the contact and destination separately. Reject a changed recipient |
+| MSG12 | Pin and unpin a group message | Verify role and exact message. Reject another room’s ID and changed content |
+| PPL01 | Search and page homonyms in Chinese and English | Require a row choice and recheck the page. Keep empty groups and missing fields distinct |
+| PPL02 | Look up optional and sensitive fields | Return only requested, observed details. Keep phone and email out of default responses |
+| PPL03 | Page visible labels and members | Count distinct visible IDs, including empty labels. Respect exclusions before counting |
+| PPL04 | Create, rename and remove a label | Reject equivalent names and stale deletion. Verify the final absence |
+| PPL05 | Add or remove members, including a 100-person batch | Refuse duplicates and 101 entries. Preserve mixed and fully skipped outcomes |
+| PPL06 | Set and clear one remark | Verify the chosen identity and re-read the edited field |
+| PPL07 | Toggle chat-only and both Moments directions separately | Read back each policy and verify the others remain unchanged |
+| PPL08 | Star, unstar, block and unblock | Check each revision, conflict and visibility change |
+| PPL09 | Inspect incoming requests and accept one | Check subject, request, revision and expiry again at commit |
+| PPL10 | Rehearse a direct or group-based request | Confirm exact greeting and roster. Block a second key while an outcome remains uncertain |
+| PPL11 | Remove a friend with an explicit history choice | Check friendship, updated labels and a separately computed history digest |
+| GRP01 | Search members by name, ID, alias and pinyin | Preserve owner, admin, member and unknown roles. Filter aliases before paging |
+| GRP02 | Find shared groups with a non-friend | Require both members on the visible roster, then narrow the allowlist |
+| GRP03 | Invite or remove a mixed batch | Confirm the member set. Keep invitations pending and protect owners and self |
+| GRP04 | Read a sample code and rename a group | Require membership and media access. Reject expired samples and re-read the group name |
+| GRP05 | Edit a plain announcement | Refuse a rich announcement and a stale revision |
+| GRP06 | Change join approval and personal preferences | Repeat the role check. Preserve unrelated values and update the personal alias |
+| GRP07 | Leave an ordinary group | Protect the owner. Remove membership and independently verify retained history |
+| MOM01 | Read a timeline and an album | Identify the account, snapshot age and gaps. Apply the author filter before paging |
+| MOM02 | Read post details and media slots | Keep missing metadata distinct. Restrict location, like identities and entire reply chains |
+| MOM03 | Export by time or count with optional media | Check the manifest, ZIP entries, byte digests, incomplete items and revoked handle |
+| MOM04 | Like and unlike | Verify the actor’s membership and keep all other likes |
+| MOM05 | Comment and reply | Bind a visible parent and author. Stop if the parent disappears |
+| MOM06 | Rehearse text, photos and a video | Confirm resolved audience, labels and mentions. Refuse substitutions and mixed media |
+| MOM07 | Delete an owned post | Reject another author. Re-read absence and return the original receipt on replay |
+| NOTE01 | Combine favorite text, kind and label filters | Return only the intersection of visible results |
+| NOTE02 | Read a note with ordered slots | Preserve missing entries and reject a stale revision when reading bytes |
+| NOTE03 | Create a note, then edit the text | Retain file order and hashes. Stop if content or an attachment changed |
+| NOTE04 | Delete a note after an intervening edit | Reject the old confirmation and verify absence following fresh approval |
+| NOTE05 | Share one note with one friend | Check both identities and revision. Reject a group, multiple recipients or substitution |
+
+[Recovery tests](../tests/social/test_recovery.py) race independent connections and exit at three points around a commit. A reservation alone proves no success. Confirm only by reconstructing the expected state after commit. A timed-out reservation may be closed as rejected only with matching unchanged fixture proof and no outcome. Keep a changed or incomplete result in `unknown`. The same key is never applied a second time.
+
+[Stdio checks](../tests/social/test_stdio.py) start isolated workers from the generated configuration. Verify that the default profile still lists nine tools, read-only tools work on a generated registered copy, two accounts cannot exchange confirmations, the older catalogs work alongside the new one, and no MCP tool accepts a save path.
+
+### Native acceptance still required
+
+The QR image carries inert fixture text. All relationship changes, card and note sharing, pins, group edits, interactions and post publication stop at private fixture records. Until an exact client, identity, role, recipient set, user decision and independent readback can be established for each action, keep native capabilities unavailable. Desktop views remain in P6.
+
 ## Runbook
 
 Use a pre-provisioned test environment with the project and development dependencies. Run commands from the checkout root. The full suite includes a debugger syntax test targeting the system `true` executable on macOS. It must never be pointed at the client.
@@ -104,6 +152,7 @@ Use a pre-provisioned test environment with the project and development dependen
 python -m pytest -q -W error tests/companion
 python -m pytest -q -W error tests/messaging
 python -m pytest -q -W error tests/media_jobs
+python -m pytest -q -W error tests/social
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
 python -m pytest -q -W error tests

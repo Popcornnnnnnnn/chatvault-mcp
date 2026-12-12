@@ -107,6 +107,19 @@ Each profile uses one private directory. Both databases carry a scope and role b
 
 The worker has no permanent process. Restart resumes by key or job ID after a fresh route check. A disconnected helper can degrade to counts and cancellation only. The profile must still match a fresh local registration, login, grants and bound snapshot. This path cannot mint a route or fetch artifacts. Owner saves stage only the known filenames under a directory with a recorded device and inode. Retrying a copy refuses substituted directories and publishes only after a complete scope and byte check. The current design allows local batch recomputation because all writes are transactional and private. Any future client transfer needs its own dispatch fencing, independently observed destination bytes and an explicit uncertainty policy.
 
+## Social workspace
+
+[Access](../src/wechat_mcp/social/scope.py) reuses the selected login and snapshot lock. The allowed set starts with the intersection of the account’s registered conversations and local policy. The reader removes excluded and ambiguous identities before matching, counting and expanding nested references. Group aliases get an additional check. [Local projections](../src/wechat_mcp/social/local.py) read directory metadata and only the collection requested. A read cannot initialize a synthetic database.
+
+The [shared catalog](../src/wechat_mcp/social/api.py) binds individual method signatures to the CLI and optional stdio server. The picker and local ZIP destination remain CLI-only. Read-only registered profiles have no action methods. Only a newly initialized social demo can also bind [Actions](../src/wechat_mcp/social/actions.py). Message actions, media jobs, social receipts and deliverable operations have separate storage and IDs. A simulated post is visible in the private social view only.
+
+1. **Review.** Build a [plan](../src/wechat_mcp/social/plan.py) from the current fixture, original login, full request and expected change. Include the resolved audience, roles, current contact or note, selected files and message references as applicable. Bind a confirmation to this review for 120 seconds.
+2. **Reserve.** Under the profile store lock, check the fingerprint, approval and scope, then persist one reservation in `unknown`. A different key cannot reserve a second uncertain friend request to the same person.
+3. **Apply.** Only the reservation holder can rebuild and compare the plan. Update the fixture and evidence references together in one SQLite transaction. Every changed fixture advances its revision. Recheck permission inputs and expiry before commit. A wholly skipped batch records outcomes without advancing the fixture.
+4. **Read back.** Reopen the records, independently check affected objects, slots, message and history evidence, and compare the resulting digest. An unconfirmed record has no successful item claims. An explicit reconciliation never invokes the mutation path. [D18](DECISIONS.md#d18--resolve-only-provable-local-rollbacks) specifies the sole rollback proof.
+
+[Archives](../src/wechat_mcp/social/archive.py) validates a local ZIP against an ordered manifest. A random handle is valid for one server and one current scope, with a monotonic expiry. A new archive replaces it. The owner can also save a fresh ZIP under a private generated name. No destination, arbitrary input path, URL, native action or network adapter is available through the social tool registry.
+
 ## Contract evolution beyond read-only discovery
 
 | Exchange | Request and expected outcome |

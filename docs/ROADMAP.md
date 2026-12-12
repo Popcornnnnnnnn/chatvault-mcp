@@ -1,6 +1,6 @@
 # Independent WeChat capabilities
 
-Keep existing local history, media and search available without a desktop integration. Phases 0 through 4 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
+Keep existing local history, media and search available without a desktop integration. Phases 0 through 5 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
 
 - [Inventory](FEATURE_MATRIX.md) maps the public reference to independent outcomes.
 - [Feasibility](FEASIBILITY.md) separates local evidence from unanswered client questions.
@@ -11,6 +11,7 @@ Keep existing local history, media and search available without a desktop integr
 - [Connection guide](COMPANION.md) covers the optional native helper, private profiles, permissions and event recovery.
 - [Message actions](MESSAGE_ACTIONS.md) covers local reads, synthetic operations, confirmation and recovery.
 - [Media jobs](MEDIA_JOBS.md) covers offline exports, deadlines, private output and synthetic acquisition limits.
+- [Social workspace](SOCIAL.md) covers local directory and content reads, the interactive picker, private Moments exports and synthetic changes.
 
 | Phase | Deliverable | Exit criterion |
 | --- | --- | --- |
@@ -23,7 +24,7 @@ Keep existing local history, media and search available without a desktop integr
 | P6 | Independent desktop views, rules and alerts | Inspect plans before enabling them. Verify accessibility, localized UI, per-account isolation, quiet periods and no loops |
 | P7 | Maintenance, packaging and compatibility | Repeat offline and separately authorized client probes per build. Require distinct installation and distribution sign-off |
 
-P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 depends on those checks and durable individual results. P7 regression work starts with P1.
+P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 reuses the same profile and login checks, with durable operation and per-member outcomes. P7 regression work starts with P1.
 
 ## Multiple accounts and client launches
 
@@ -35,7 +36,7 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 | P2 | Discover already registered instances. Separate profiles, grants, credentials and event cursors. Refuse ambiguous routes |
 | P3 | Bind reviewed actions to the selected profile, instance, login generation, conversation and source. Test both overlapping profiles and two MCP workers on one profile |
 | P4 | Isolate job stores, asset evidence, owner approvals and rules by profile, exact conversation, instance and generation. Recheck the scope before releasing bytes |
-| P5 | Reuse the targeting checks for future edits |
+| P5 | Bind social reads, archive access, approvals and receipts to one profile and login. Verify that independent workers cannot exchange confirmations |
 | P6 | Desktop views can present an explicit instance choice. No second-client launcher is committed |
 | P7 | Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
 

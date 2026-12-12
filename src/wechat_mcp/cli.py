@@ -915,6 +915,8 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--message-tools", is_flag=True, help="Include allowed conversation summaries and counts for a profile")
 @click.option("--media-tools", is_flag=True, help="Enable scoped private media jobs for an initialized stdio profile")
 @click.option("--action-sandbox", is_flag=True, help="Simulate actions in an explicit synthetic stdio profile only")
+@click.option("--social-tools", is_flag=True, help="Read an authorized directory, groups, Moments and notes over stdio")
+@click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
 @click.option("--companion", type=click.Path(dir_okay=False, path_type=Path), help="Absolute path to a trusted Swift Companion")
 @click.option("--http-token-file", type=click.Path(dir_okay=False, path_type=Path), help="Private token file for demo HTTP. Profiles use their own http-token")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
@@ -939,6 +941,8 @@ def mcp(
     message_tools: bool,
     action_sandbox: bool,
     media_tools: bool,
+    social_tools: bool,
+    social_sandbox: bool,
 ) -> None:
     """Run FastMCP with 48 tools, 38 core tools or a read-only connection profile."""
     from wechat_mcp.companion.profile import ConnectionProblem, Profile
@@ -950,6 +954,8 @@ def mcp(
         raise click.UsageError("MCP HTTP transports require a loopback address.")
     if media_tools and (transport != "stdio" or connection_profile is None or companion is None):
         raise click.UsageError("--media-tools requires stdio, --connection-profile and --companion.")
+    if (social_tools or social_sandbox) and (transport != "stdio" or connection_profile is None or companion is None):
+        raise click.UsageError("Social tools require stdio, --connection-profile and --companion.")
     if action_sandbox and (transport != "stdio" or connection_profile is None or companion is None):
         raise click.UsageError("--action-sandbox requires stdio, --connection-profile and --companion.")
     if (companion is not None or message_tools) and connection_profile is None:
@@ -976,6 +982,21 @@ def mcp(
         server = create_connection_server(
             manager, snapshot, message_tools=message_tools or action_sandbox or media_tools
         )
+        if social_tools or social_sandbox:
+            import sqlite3
+
+            from wechat_mcp.companion.client import executable_path
+            from wechat_mcp.mcp.social import install_social
+            from wechat_mcp.media_jobs.source import Sources
+            from wechat_mcp.social.scope import Access
+
+            try:
+                executable_path(companion)
+                install_social(server, Access(Sources(manager, snapshot), sandbox=social_sandbox))
+            except ConnectionProblem as exc:
+                raise click.ClickException(exc.code) from None
+            except (OSError, sqlite3.Error, ValueError):
+                raise click.ClickException("Social workspace unavailable") from None
         if media_tools:
             import sqlite3
 

@@ -34,6 +34,12 @@ The [private worker](MEDIA_JOBS.md) can prove a local read, an exact copy or a s
 
 The two-frame GIF fixture is independently decodable. The MP4 fixture tests container identity and byte preservation only. No playback compatibility, live sticker library, production note schema, real cache population or supported client cancellation has been established. The [P4 checks](ACCEPTANCE.md#p4--media-jobs) keep these gates separate.
 
+## What the P5 experiment establishes
+
+A registered, generated snapshot supports typed identity search when the source supplies categories, explicit profile fields, scoped group rosters, partial timeline data and ordered favorite attachments. Missing roles, location, interactions or file provenance remain unknown. The [picker](SOCIAL.md#try-the-demo) exercises identity selection in a terminal. Desktop integration has its own P6 gate.
+
+The same scoped reader and disposable fixtures can verify audience expansion, parent comments, ownership, a 100-member limit and mixed item outcomes. An interrupted rehearsal can be checked against independent data after restart. This depends on an atomic private store. A remote client would require separate correlation and evidence of the exact effect. A code image containing inert text establishes no join capability. The [P5 checks](ACCEPTANCE.md#p5--social-workspace) provide no evidence of live friendship, membership, visibility to a recipient, post distribution or a native note schema.
+
 ## Options considered
 
 | Route | Evidence and value | Limit and fallback |

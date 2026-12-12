@@ -69,3 +69,15 @@ An existing cache entry, a verified fixture copy and a client-confirmed remote t
 ## D16 — Keep export destinations under local owner control
 
 Use generated names, per-block checksums and a full digest for each published file. Return bounded ranges to the authorized profile. The owner can separately save a checked directory without overwriting prior exports. Conversation and sender exclusions run before matching and rendering. Raw attachments can contain private information. Revocation cannot erase copies the owner already saved.
+
+## D17 — Separate social projections from synthetic changes
+
+Use the same profile and login selection for read-only snapshots, the picker and the demo. A synthetic-only registry, an explicit simulation flag, the current write grant and a matching confirmation are all required to apply a change. Keep the original snapshots and the outbound ledger untouched. Store materialized changes under the demo and reload those objects before accepting a result. The archive handle is short-lived and local to one server. Keep filesystem selection in the owner CLI.
+
+## D18 — Resolve only provable local rollbacks
+
+The social fixture and operation outcome commit together. A worker must reserve before that commit. If the worker disappears, the key stays consumed. After expiry, explicit reconciliation may prove that nothing committed by checking the exact pre-commit fixture revision and content digest and the absence of any outcome. Mark the reservation rejected under the same SQLite writer lock so a delayed worker cannot act. An intervening fixture change or conflicting evidence leaves the result uncertain. A committed operation can be confirmed only by reading back its effect. Never transfer this inference to the outbound ledger or any remote action.
+
+## D19 — Resolve complete audiences before approval
+
+Expand explicit people and labels to one visible set of eligible friends. A missing permission, hidden label member, changed roster or out-of-set mention blocks the change. Keep each affected identity, the destination and the retention choice in the approval. A pending invitation records a request only. Batches retain individual results, including skipped members. Profile display text never acts as an identifier.

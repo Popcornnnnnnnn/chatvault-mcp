@@ -200,7 +200,7 @@ class Profile:
             raise ConnectionProblem("snapshot_mismatch")
         # Reject a redirected shard or store, including a renamed directory link.
         try:
-            for name in ("message", "contact", "session", "hardlink", "favorite"):
+            for name in ("message", "contact", "session", "hardlink", "favorite", "sns"):
                 folder = db / name
                 if folder.is_symlink() or (folder.is_dir() and any(child.is_symlink() for child in folder.iterdir())):
                     raise ConnectionProblem("snapshot_mismatch")

@@ -84,17 +84,25 @@ class Snapshot:
 
     @contextmanager
     def media_reader(self, session: str | None) -> Iterator[tuple[HistoryReader, PrivacyPolicy, Path | None]]:
+        with self.scoped_reader(session, media=True) as result:
+            yield result
+
+    @contextmanager
+    def scoped_reader(
+        self, session: str | None, *, media: bool
+    ) -> Iterator[tuple[HistoryReader, PrivacyPolicy, Path | None]]:
         """Hold the snapshot lock for one bounded local read. The caller filters each row."""
         with self._lock:
             policy = self.profile.policy()
             policy.check("read", session)
-            policy.check("media", session)
+            if media:
+                policy.check("media", session)
             root = self.profile.snapshot()
             self._open(root, policy.source == "synthetic")
             reader, privacy = self.reader, self._privacy.get()
             if reader is None or not reader.shards.inventory_complete():
                 raise ConnectionProblem("incomplete_snapshot")
-            yield reader, privacy, self._media_base
+            yield reader, privacy, self._media_base if media else None
             if policy != self.profile.policy() or privacy != self._privacy.get() or root != self.profile.snapshot():
                 raise ConnectionProblem("policy_changed")
             db = (root / "decrypted").stat()

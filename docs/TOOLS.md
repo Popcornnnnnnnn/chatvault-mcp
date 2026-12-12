@@ -26,6 +26,8 @@ With `--message-tools`, the scoped server also offers `wechat_core_sessions` and
 
 An initialized profile can enable [ten scoped media tools](MEDIA_JOBS.md#stdio-and-cli-arguments) with `--media-tools` over stdio. These add search, inspection, sticker previews, a rule scan and durable job management. The server exposes 21 tools including scoped message reads, or 26 with an explicitly configured action sandbox. The standard server keeps its existing catalog. Native downloads remain closed.
 
+The [social tool reference](SOCIAL.md#tool-reference) lists the optional `wechat_social_*` tools. With `--social-tools` a registered profile lists 21 tools in total and an initialized synthetic profile lists 24. With `--social-sandbox` the demo lists 27, or 44 alongside both the message sandbox and media jobs. Each of these options requires an explicit Companion and stdio. The terminal picker and ZIP save command stay local to the owner.
+
 ## Core FastMCP Tools (38 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).

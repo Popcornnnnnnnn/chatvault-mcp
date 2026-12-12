@@ -2,7 +2,7 @@
 
 Use one private directory and one MCP process per account. Each profile has its own policy, registration, optional snapshot and HTTP token. The Swift Companion reads **explicit local registrations**. A publisher supplies the observations. The Companion never enumerates running applications, accesses a client session or asks for login credentials. An instance marked `ready` has usable metadata under the current policy. Desktop support still requires an independent test.
 
-Use the existing `wechat-mcp mcp` command without profile options to keep the standard 48 tools or 38 core tools. The connection profile exposes [nine read-only tools](TOOLS.md#connection-profile) by default. Add `--message-tools` for session summaries and counts. The scoped server has no send, sync, import, export, queue-control or permission-changing tool. Only a new synthetic demo with explicit flags can expose the [action rehearsal](MESSAGE_ACTIONS.md). See [multiple accounts and client launches](ROADMAP.md#multiple-accounts-and-client-launches) for the launch boundary.
+Use the existing `wechat-mcp mcp` command without profile options to keep the standard 48 tools or 38 core tools. The connection profile exposes [nine read-only tools](TOOLS.md#connection-profile) by default. Add `--message-tools` for session summaries and counts. The default profile catalog has no send, sync, import, export, queue-control or permission-changing tool. Only a new synthetic demo with explicit flags can expose the [action rehearsal](MESSAGE_ACTIONS.md). See [multiple accounts and client launches](ROADMAP.md#multiple-accounts-and-client-launches) for the launch boundary.
 
 ## Try it without a WeChat account
 
@@ -19,6 +19,8 @@ wechat-mcp companion client-config --profile "$profile" --companion "$helper"
 ```
 
 Check for `source=synthetic`, `protocol=1`, `state=ready`, `snapshot=available` and `native_send=false`. The final command prints a stdio client entry. It uses the current Python interpreter and absolute paths. Keep the directory and executable available as long as the client uses the entry. The entry contains private paths and no token. Copying the JSON is optional.
+
+For [contacts, groups, Moments and notes](SOCIAL.md), enable `--social-tools` on a registered copy or include `--with-social` when creating a new demo. The same demo can opt into `--social-sandbox` for synthetic changes with a separate ledger. It cannot reach the outbound queue. Use `companion social pick` to select exact IDs and `companion social save` for an owner-only Moments ZIP.
 
 For [private media jobs](MEDIA_JOBS.md), create a new demo with `--with-media` and use `--media-tools` on the stdio server or client-config command. The helper remains read-only. Python stores job output separately in the selected profile. Automatic acquisition limits start disabled.
 

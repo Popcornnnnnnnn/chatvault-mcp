@@ -226,19 +226,23 @@ class ConnectionManager:
             return session, self._stream(policy, item, session), sorted(item.grants)
 
     def media_routes(self, instance: str, generation: int) -> dict[str, Route]:
-        """Intersect a single selected login's rooms with the current profile before a global search."""
+        return self.login_routes(instance, generation, media=True)
+
+    def login_routes(self, instance: str, generation: int, *, media: bool) -> dict[str, Route]:
+        """Intersect one selected login with profile grants. Never issue a write route."""
+        capability: Grant = "media" if media else "read"
         with self._lock:
             policy = self.profile.policy()
             policy.check("read")
-            policy.check("media")
+            policy.check(capability)
             inventory = self._inventory(policy)
             matches = [item for item, state in inventory if item.id == instance and state == "ready"]
-            if len(matches) != 1 or "media" not in matches[0].grants:
+            if len(matches) != 1 or capability not in matches[0].grants:
                 raise ConnectionProblem("no_eligible_instance")
             if matches[0].generation != generation:
                 raise ConnectionProblem("stale_login")
             return {
-                room.id: self._select(policy, inventory, room.id, "media", instance=instance, generation=generation)
+                room.id: self._select(policy, inventory, room.id, capability, instance=instance, generation=generation)
                 for room in matches[0].conversations
                 if room.id in policy.conversations
             }

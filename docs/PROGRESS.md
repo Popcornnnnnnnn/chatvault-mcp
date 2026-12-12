@@ -125,6 +125,20 @@ Source runs on Python 3.10, 3.11, 3.12 and 3.14 passed 1,173 tests each. The onl
 
 Run the full repository suite against the source tree. A separate experiment running all repository tests against a standalone wheel on Python 3.10–3.12 failed the existing doctor test that expects a checkout-relative agent skill. The source distribution includes that file. The wheel packages the Python modules without the checkout's skill directory. The same test passed from source without changing its assertion. The P4 tools have separate installed-wheel checks.
 
+## Phase 5 — contacts, groups, Moments and notes
+
+The [social guide](SOCIAL.md) covers the new optional tools and owner commands. The [acceptance table](ACCEPTANCE.md#p5--social-workspace) covers ten local rows, the terminal picker, 21 synthetic change rows and one mixed code and rename row. Native client acceptance remains open.
+
+### What changed
+
+- The optional registered view reads allowed directory records, group roles, attributed favorites, local timeline entries and mapped attachments. The picker presents same-name contacts separately in Chinese and English. The scoped reader removes excluded contacts, group aliases and hidden reply ancestry before display.
+- The CLI can save a verified Moments ZIP. Stdio offers a time-limited handle for the latest archive. Receipts distinguish a requested page limit from missing media and incomplete metadata. The sample group code contains inert text and cannot admit a member.
+- A demo initialized with `--with-social` can rehearse 28 kinds of change. Each preview binds the actor, exact identities, revision, changed fields and applicable authority, audience, history or attachment evidence. The synthetic ledger reserves one attempt, checks the stored effect and retains mixed outcomes. It cannot dispatch through a send adapter.
+
+### Verification in progress
+
+The starting tree passed 1,174 tests on Python 3.13. The first combined connection, messaging, media and social run passed 409 tests. The [coverage check](../tests/social/test_contract.py) compares the frozen inventory, behavioral tests, guide and request schema.
+
 ## Next decision
 
-Keep client acceptance separate for messaging and media. A future approved native test would need exact actor, login, source and artifact evidence for the supported build. P5 covers contacts, groups, Moments and note edits. It has not started.
+P6 covers independent desktop views, rules and alerts. A future client test remains a separate decision for the exact build, account, capability, scope and effect. Launching a second client remains outside the plan.

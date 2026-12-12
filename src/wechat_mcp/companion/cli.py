@@ -79,8 +79,11 @@ def register(profile: Path) -> dict:
 @click.option("--name", default="demo", show_default=True, help="Synthetic account label (letters and digits)")
 @click.option("--with-media", is_flag=True, help="Create a private job store and synthetic media fixtures")
 @click.option("--with-actions", is_flag=True, help="Create isolated action fixtures and grant synthetic write access")
+@click.option(
+    "--with-social", is_flag=True, help="Add a synthetic directory, groups, Moments, notes and private receipts"
+)
 @_local
-def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool) -> dict:
+def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool, with_social: bool) -> dict:
     """Create an isolated synthetic profile in a new directory. Existing paths are refused."""
     bound = initialize_demo(profile, name)
     if with_media:
@@ -91,8 +94,13 @@ def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool) ->
         from wechat_mcp.messaging.workspace import initialize_workspace
 
         initialize_workspace(bound)
+    if with_social:
+        from wechat_mcp.social.workspace import initialize as initialize_social
+
+        initialize_social(bound)
     return {
         "source": "synthetic",
+        **({"social_sandbox": True} if with_social else {}),
         "action_sandbox": with_actions,
         "media_tools": with_media,
         "account": bound.tag(bound.account),
@@ -123,6 +131,8 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--message-tools", is_flag=True, help="Add session and count tools to the stdio server")
 @click.option("--media-tools", is_flag=True, help="Include private media jobs and message tools over stdio")
 @click.option("--action-sandbox", is_flag=True, help="Include synthetic stdio actions and message tools")
+@click.option("--social-tools", is_flag=True, help="Include scoped directory, groups, Moments and notes over stdio")
+@click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
 @_local
 def client_config(
     profile: Path,
@@ -133,9 +143,18 @@ def client_config(
     message_tools: bool,
     action_sandbox: bool,
     media_tools: bool,
+    social_tools: bool,
+    social_sandbox: bool,
 ) -> dict:
     """Print a client entry without writing client settings or including credentials."""
     bound = Profile(profile)
+    if social_tools or social_sandbox:
+        from wechat_mcp.social.workspace import Workspace
+
+        if transport != "stdio" or companion is None:
+            raise click.UsageError("--social-tools and --social-sandbox require --companion and stdio.")
+        if social_sandbox or bound.policy().source == "synthetic":
+            Workspace(bound)
     if media_tools:
         from wechat_mcp.media_jobs.store import Store
 
@@ -160,6 +179,8 @@ def client_config(
             args.append("--action-sandbox")
         elif message_tools and not media_tools:
             args.append("--message-tools")
+        if social_tools or social_sandbox:
+            args.append("--social-sandbox" if social_sandbox else "--social-tools")
         entry = {"command": sys.executable, "args": args}
     else:
         from wechat_mcp.mcp.http import http_address
@@ -230,6 +251,21 @@ def init_media(profile: Path) -> dict:
     return {"media_tools": True, "native_verified": False, "source": "registered"}
 
 
+def _arguments() -> dict:
+    from wechat_mcp.bridge_client import response_object
+
+    raw = sys.stdin.buffer.read(65537)
+    if not raw or len(raw) > 65536:
+        raise click.UsageError("Expected one JSON object of at most 65536 bytes.")
+    try:
+        payload = json.loads(raw, object_pairs_hook=response_object)
+    except (ValueError, RecursionError):
+        raise click.UsageError("Invalid JSON object.") from None
+    if not isinstance(payload, dict):
+        raise click.UsageError("Expected a JSON argument object.")
+    return payload
+
+
 @companion.command("media-job")
 @profile_option
 @executable_option
@@ -260,7 +296,6 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
 
     from pydantic import validate_call
 
-    from wechat_mcp.bridge_client import response_object
     from wechat_mcp.mcp.connection import Snapshot
     from wechat_mcp.media_jobs.service import Jobs, envelope
     from wechat_mcp.media_jobs.source import Sources
@@ -268,15 +303,7 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
 
     if not companion and operation not in ("get", "cancel"):
         raise click.UsageError("Specify --companion and the selected profile.")
-    raw = sys.stdin.buffer.read(65537)
-    if not raw or len(raw) > 65536:
-        raise click.UsageError("Expected one JSON object of at most 65536 bytes.")
-    try:
-        payload = json.loads(raw, object_pairs_hook=response_object)
-    except (ValueError, RecursionError):
-        raise click.UsageError("Invalid JSON object.") from None
-    if not isinstance(payload, dict):
-        raise click.UsageError("Expected a JSON argument object.")
+    payload = _arguments()
     bound = Profile(profile)
     executable = executable_path(companion) if companion else None
     with closing(ConnectionManager(bound, executable)) as manager, closing(Snapshot(bound)) as snapshot:
@@ -300,3 +327,75 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
             return envelope(jobs, validate_call(methods[operation], config={"strict": True})(**payload))
         except (TypeError, ValueError, PrivacyMetadataError):
             raise click.UsageError("Invalid or unavailable media request.") from None
+
+
+@companion.command("social")
+@profile_option
+@executable_option
+@click.argument("operation")
+@click.option("--sandbox", is_flag=True, help="Allow synthetic preview, simulate and operation_get in a demo")
+@click.option("--instance", help="Exact instance for the interactive picker")
+@click.option("--generation", type=click.IntRange(min=1), help="Exact login generation for the picker")
+@click.option("--language", type=click.Choice(["zh", "en"]), help="Picker language, defaults to the locale")
+@click.option("--query", default="", help="Initial picker search")
+@click.option("--kind", type=click.Choice(["person", "group", "official", "service", "unknown"]), help="Picker section")
+@click.option("--limit", type=click.IntRange(1, 100), help="Picker page size, defaults to 10")
+@_local
+def social(
+    profile: Path,
+    companion: Path | None,
+    operation: str,
+    sandbox: bool,
+    instance: str | None,
+    generation: int | None,
+    language: str | None,
+    query: str,
+    kind: str | None,
+    limit: int | None,
+) -> dict:
+    """Read a JSON object from stdin for search, profile, tags, group, shared,
+    timeline, post, favorites, note, attachment or save. Demo profiles also
+    provide requests, group_code and assets. Use pick for interactive selection.
+    """
+    from contextlib import closing
+
+    from pydantic import validate_call
+
+    from wechat_mcp.mcp.connection import Snapshot
+    from wechat_mcp.media_jobs.model import Login
+    from wechat_mcp.media_jobs.source import Sources
+    from wechat_mcp.privacy_scope import PrivacyMetadataError
+    from wechat_mcp.social.api import ACTIONS, envelope, methods
+    from wechat_mcp.social.directory import Directory
+    from wechat_mcp.social.picker import default_language, pick
+    from wechat_mcp.social.scope import Access
+
+    if not companion:
+        raise click.UsageError("Specify --companion and the selected profile.")
+    if operation in ACTIONS and not sandbox:
+        raise click.UsageError("Synthetic actions require --sandbox and a demo initialized with --with-social.")
+    if operation != "pick" and any((instance, generation, language, query, kind, limit)):
+        raise click.UsageError("Picker options only apply to pick. Supply one JSON object on stdin.")
+    bound = Profile(profile)
+    with closing(ConnectionManager(bound, executable_path(companion))) as manager, closing(Snapshot(bound)) as snapshot:
+        access = Access(Sources(manager, snapshot), sandbox=sandbox)
+        try:
+            if operation == "pick":
+                if not instance or not generation:
+                    raise click.UsageError("The picker requires --instance and --generation.")
+                result = pick(
+                    Directory(access),
+                    Login(instance=instance, generation=generation),
+                    language or default_language(),
+                    query,
+                    kind,
+                    limit or 10,
+                )
+            else:
+                method = methods(access, cli=True).get(operation)
+                if not method:
+                    raise click.UsageError("Unknown or unavailable social operation.")
+                result = validate_call(method, config={"strict": True})(**_arguments())
+            return envelope(access, result)
+        except (TypeError, ValueError, LookupError, OverflowError, RecursionError, PrivacyMetadataError):
+            raise click.UsageError("Invalid or unavailable social request.") from None

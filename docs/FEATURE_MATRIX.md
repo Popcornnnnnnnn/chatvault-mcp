@@ -180,7 +180,7 @@ The following extend the comparison. Retain all existing [tool contracts](TOOLS.
 
 ## MCP implementation cross-reference
 
-The left column uses public vocabulary and static names from the [2.18 release](https://github.com/X1a0He/X1a0HeWeChatPlugin/releases/tag/2.18.0). Some names describe permissions or internal routing groups. The index makes no claim about which names are externally callable. The right column uses our own public API, with the `wechat_core_` prefix omitted. A gap stays a gap even when a tool stub exists.
+The left column uses public vocabulary and static names from the [2.18 release](https://github.com/X1a0He/X1a0HeWeChatPlugin/releases/tag/2.18.0). Some names describe permissions or internal routing groups. The index makes no claim about which names are externally callable. The right column uses our own public API, with the `wechat_core_` prefix omitted. The baseline columns above stay frozen. The [social workspace](SOCIAL.md) implements scoped reads and private rehearsal records. Native W and C capabilities remain open even when an offline check passes.
 
 | Reference feature or observed label | Matrix | Current implementation and gap |
 | --- | --- | --- |
@@ -190,22 +190,22 @@ The left column uses public vocabulary and static names from the [2.18 release](
 | `jobs.get`, `jobs.cancel` | SYS10 | [Profile jobs](MEDIA_JOBS.md) persist progress, deadlines, cancellation and item receipts. Native `media_operation` remains unavailable |
 | `conversations.read`, `conversations.mark_read` | READ01–02, MSG09 | `sessions`, `resolve_session`, `unread`. No mark-read action |
 | `messages.query`, `messages.read`, `messages.count` | READ03, READ08 | `messages`, `context`, `timeline` with local counts. `import_zip` and `imported_search` cover a separate archive source |
-| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. `wechat_media_search` scopes chat text, attachment names and attributed favorites to one login |
+| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. `wechat_media_search` scopes chat text, attachment names and attributed favorites to one login. `wechat_social_search` adds typed people, groups and supported account categories |
 | `messages.export`, `messages.export_media` | READ07 | Private TXT, JSONL and Markdown jobs with optional cached media, plus existing CLI exports and `media_export` |
 | `messages.send_text`, `messages.reply` | MSG01–04 | `send_text` via configured adapter. `reply_quote` unavailable. No native mention guarantee |
 | `messages.send_image`, `messages.send_video`, `messages.send_file` | MSG03, MSG05–06 | No native attachment transport |
-| `messages.send_sticker`, `messages.send_contact_card`, `messages.send_note` | MSG07–08, NOTE05 | No verified write actions |
-| `messages.revoke`, `messages.favorite`, `groups.pin_message` | MSG10–12 | `recalls` and `recall_stats` are local records. No native mutation |
+| `messages.send_sticker`, `messages.send_contact_card`, `messages.send_note` | MSG07–08, NOTE05 | Synthetic sticker, card and one-friend note sharing. No native submission |
+| `messages.revoke`, `messages.favorite`, `groups.pin_message` | MSG10–12 | `recalls` and `recall_stats` are local records. Rehearse recall, favorites and exact group pins on fixtures only |
 | `messages.read_media`, `messages.read_file` | MED01–05 | Local `media_status`, `media_inbox`, `media_retention`, `image_derive`, `media_export` plus private media jobs. Acquisition and rules have synthetic evidence only. Native `download_original` unavailable |
 | `messages.download_voice_wav`, `messages.get_voice_transcript` | MED06–07 | `audio_derive` and verified local WAV jobs. Synthetic transcript origins are separate from local transcription |
 | `stickers.list`, `stickers.export`, `stickers.exportAll` | MED08–09 | Synthetic paged catalog, frame-checked previews and per-item exports. No client inventory |
 | `messages.read_note_document`, `notes.read_media` | MED10–11 | Synthetic note revisions and indexed attachments with independent media rules. No client note access |
-| `contacts.read`, `contacts.get`, `tags.list`, `tags.members` | PPL01–03 | `contacts`, `dossier`, local privacy tags. No complete tag-management view |
-| `tags.create`, `tags.rename`, `tags.delete`, `tags.add_members`, `tags.remove_members` | PPL04–05 | No tag writes |
-| `contacts.set_remark`, `contacts.get_permissions`, `contacts.set_permissions` | PPL06–07 | No native preference readback or writes |
-| `contacts.set_starred`, `contacts.set_blocked`, `contacts.delete` | PPL08, PPL11 | No relationship changes |
-| `friend_requests.list`, `friend_requests.accept`, `contacts.add`, `contacts.add_from_group` | PPL09–10 | No friend-request workflow |
-| `groups.members`, group settings and `groups.leave` | GRP01–09 | `group_members` and `dossier` for local reads only |
-| `moments.query`, `moments.get`, `moments.read_media`, `moments.export` | MOM01–03 | `moments`, `moments_search`, `moments_image_export`, `moments_cache_export` for available snapshot data |
-| `moments.like`, `moments.comment`, `moments.publish`, `moments.delete` | MOM04–07 | No interactions or publication |
-| `notes.get`, `notes.create`, `notes.update`, `notes.delete` | NOTE01–04 | `favorites` can read existing records. No versioned note editor |
+| `contacts.read`, `contacts.get`, `tags.list`, `tags.members` | PPL01–03 | `contacts`, `dossier` plus typed directory, picker, optional profile fields and scoped label counts |
+| `tags.create`, `tags.rename`, `tags.delete`, `tags.add_members`, `tags.remove_members` | PPL04–05 | Synthetic label CRUD and batches of up to 100 visible identities with individual outcomes |
+| `contacts.set_remark`, `contacts.get_permissions`, `contacts.set_permissions` | PPL06–07 | Scoped fields where supplied. Rehearse one change per revision on a demo |
+| `contacts.set_starred`, `contacts.set_blocked`, `contacts.delete` | PPL08, PPL11 | Synthetic star and block switches. Removing a friend requires explicit history retention and readback |
+| `friend_requests.list`, `friend_requests.accept`, `contacts.add`, `contacts.add_from_group` | PPL09–10 | Fixture inbox, expiry, reviewed greetings, exact group checks and duplicate protection. No client requests |
+| `groups.members`, group settings and `groups.leave` | GRP01–09 | Shared groups and roster reads. Synthetic membership, rename, notice, preferences, inert QR sample and non-owner exit. Departure alerts and role badges remain P6 |
+| `moments.query`, `moments.get`, `moments.read_media`, `moments.export` | MOM01–03 | `moments`, `moments_search`, `moments_image_export`, `moments_cache_export` and scoped post details, verified local ranges and a private ZIP with a manifest |
+| `moments.like`, `moments.comment`, `moments.publish`, `moments.delete` | MOM04–07 | Private rehearsal of likes, comment ancestry, selected audiences, media, mentions and owned deletion |
+| `notes.get`, `notes.create`, `notes.update`, `notes.delete` | NOTE01–04 | Scoped favorites, revision-bound notes and ordered attachments. Synthetic create, edit and delete with independent readback |

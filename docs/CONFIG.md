@@ -211,6 +211,8 @@ SSE still uses the standard tool catalog. Bind only to loopback. Use stdio or au
 
 `mcp --connection-profile DIR --message-tools` enables two more read-only tools. For stdio, `companion client-config` accepts the same flag. For HTTP, use it on the server.
 
+For [contacts, groups, Moments and notes](SOCIAL.md), use `--social-tools` with a registered snapshot or a new demo created with `companion init-demo --with-social`. Both `mcp` and `companion client-config` require a profile, explicit `--companion` and stdio. `--social-sandbox` includes these reads and enables private rehearsals on that demo only. The owner CLI uses `companion social` and requires `--sandbox` for rehearsals and operation lookup. Demo data and receipts stay under `social/` inside the profile. Saving a ZIP uses `social-exports/`. No global setting activates either surface.
+
 For local media jobs, initialize a new demo with `companion init-demo --with-media` or add an empty job store to a registered snapshot profile with `companion init-media`. Both `mcp` and `companion client-config` accept `--media-tools` only with a profile, explicit Companion and stdio. Read and media grants are required. Only synthetic profiles have a fixture publisher. See [media jobs](MEDIA_JOBS.md) for owner-only rules, authorization, output storage and examples.
 
 `companion init-demo --with-actions` creates a **new synthetic profile** with private exercise files. The separate `--action-sandbox` flag requires this profile, an explicit Swift Companion executable and stdio. It includes the additional read tools. No setting in a standard profile, environment variable or send adapter can activate the sandbox. See [the walkthrough](MESSAGE_ACTIONS.md).
