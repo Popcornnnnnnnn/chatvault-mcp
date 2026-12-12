@@ -97,6 +97,34 @@ Two independent static reviews covered selected snapshots of the new code. The f
 
 P2 isolates registered profiles. P3 checked concurrent targeting and receipts. [The roadmap](ROADMAP.md#multiple-accounts-and-client-launches) keeps forced launches outside the plan. No second WeChat client was launched.
 
+## Phase 4 — private media and export jobs
+
+**The offline gate passed for [all 14 outcomes](ACCEPTANCE.md#p4--media-jobs).** Six local behaviors and eight client-dependent contracts have separate evidence. The latter use an explicitly enabled synthetic publisher. Registered profiles can search and export an authorized local snapshot. No client download, transcript source, sticker inventory, shared note or live build was verified.
+
+### What changed
+
+- The [operator guide](MEDIA_JOBS.md) covers scoped search, three transcript formats, media selection, verified WAV files, note revisions, animated stickers, bounded rule scans and owner-controlled saving. The normal 48/38 tools and nine-tool connection profile remain unchanged. Opting in adds the message reads and ten media tools over stdio.
+- Each batch checks its saved position inside a SQLite transaction. Only one worker can advance it. The worker rechecks the snapshot, input identity, current permissions, quota and deadline before publication. A paused job can resume. Cancellation is final and clears staged bytes. Partial receipts identify failed batch items. An explicit rule cycle can advance eligible items together. No scheduled process runs.
+- The shared reader aligns mixed shard layouts by column name. Explicit original selection no longer returns a thumbnail or standard fallback. Voice lookup requires a verifiable conversation mapping. Legacy stores without that mapping report unavailable.
+
+### Acceptance record — 2026-12-13
+
+- **Regression.** The starting commit passed 1,097 tests. The full Python 3.13 suite passed 1,174 tests with warnings treated as errors. The [77 P4 tests](../tests/media_jobs) passed with installed wheels on Python 3.10–3.14, also treating warnings as errors. The [inventory check](../tests/media_jobs/test_contract.py) compares the six L and eight C rows with their behavioral tests. The stdio tests check all ten opt-in names.
+- **Recovery.** Two independent stdio processes exercised overlapping accounts and the same job after restart. Eight concurrent CLI starts followed by eight runs returned a single job, output and verified cache entry. No permit or staged page remained. SQLite passed its integrity check. A seeded run interleaved 1,440 operations across 120 jobs. Only complete outputs were readable after contention, and cancelling the remaining work cleared all staged pages. Exiting during a large write recovered the hot journal. Exiting just after commit preserved exactly one batch.
+- **Provenance and privacy.** Substituting bytes immediately before commit prevented publication. A corrupted cache failed independent readback. A revoked policy removed incomplete work. Excluded authors disappeared before matching, counting or scanning. Changing an acquisition rule cancelled old requests. A low-space pause preserved progress. Two workers could not overspend the same rule budget.
+- **Media and scale.** The SILK sample produced 3,200 mono frames at 16 kHz (200 ms). A clean installation without the optional decoder returned an explicit unavailable outcome. The installed wheel also decoded the sample using the existing pilk 0.2.4 module. The offline cache had no compatible binary wheel for that optional extra. ImageIO decoded both frames of the exported GIF. A 1,504-item sticker job reported every item, including a deliberate gap. Thirteen synthetic shards produced 36,012 exported rows and all 72 expected search hits. Separate cursor tests cover 15 sparse shards and ambiguous boundaries.
+- **Integration and packaging.** The eight isolated project checks passed. The one doctor warning indicated the sandbox intentionally hid the client app. All three fixture processes stopped and the run directory was removed. The source distribution built an optimized Swift helper with warnings treated as errors. All 113 installed Python modules matched the checkout and 35 runtime packages passed the dependency check. From a blank home, the printed client entry exercised scope, 21 tools, restart, authorization, save, cancellation, missing codec and revocation. The home remained empty.
+
+The first independent static review identified conditional voice binding and raised questions about interrupted work, read locks, counts and null sorting. Reproductions led to stricter voice binding, prompt disposal of invalidated work and a read-only path for current receipts. Quote redaction preserves visible reply counts, and SQL cursor comparison uses the same null normalization as ordering. A terminal key intentionally retains its original result. A new acquisition attempt needs both a new key and current approval.
+
+A second independent static review covered the revised transaction, chunking, cache and routing code. The proposed failure after a successful directory rename did not reproduce on any of the five Python versions. A separate crash before rename did leave a private staging directory. Owner save now recovers only its own recorded directory and refuses a replacement. A fresh matching registration and snapshot permit progress and cancellation during a temporary outage. Reconnecting after cancellation never resumed copying. These are local checks. Neither review certifies a live client.
+
+### Environment limits
+
+Source runs on Python 3.10, 3.11, 3.12 and 3.14 passed 1,173 tests each. The only skip in each run was the optional SILK round trip, which passed on 3.13. Python 3.14 reported one existing ctypes layout deprecation outside the media changes. Treating that warning as an error stops full-suite collection on 3.14. The normal full-suite run preserved the warning. No changes were made to the client inspection module.
+
+Run the full repository suite against the source tree. A separate experiment running all repository tests against a standalone wheel on Python 3.10–3.12 failed the existing doctor test that expects a checkout-relative agent skill. The source distribution includes that file. The wheel packages the Python modules without the checkout's skill directory. The same test passed from source without changing its assertion. The P4 tools have separate installed-wheel checks.
+
 ## Next decision
 
-Keep native P3 actions closed until separately authorized evidence establishes the actor, login generation, exact target, selected source and observable result for each supported build. The next roadmap phase covers media jobs. It has no authority to download anything from a real account.
+Keep client acceptance separate for messaging and media. A future approved native test would need exact actor, login, source and artifact evidence for the supported build. P5 covers contacts, groups, Moments and note edits. It has not started.
