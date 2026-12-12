@@ -307,6 +307,90 @@ def test_revocation_between_claim_and_dispatch_is_durable(profile, monkeypatch):
     transport.send.assert_not_called()
 
 
+@pytest.mark.parametrize("interruption", ["policy", "pause"])
+def test_interrupted_queue_preflight_rechecks_original_grant(profile, monkeypatch, interruption):
+    profile.update(grants=["read", "write"])
+    transport = Mock()
+    transport.send.return_value = SendResult(DeliveryState.SUBMITTED)
+    engine = queue(profile, transport)
+    ledger = engine.ledger
+    key = "reply:wxid_alice:7"
+    original = ledger.begin_dispatch
+    claimed = []
+
+    def interrupt(claim, req):
+        claimed.append((claim, req))
+        if interruption == "pause":
+            engine.pause()
+        else:
+            (profile.root / "policy.json").rename(profile.root / "interrupted")
+        return original(claim, req)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "begin_dispatch", interrupt)
+        stats = engine.flush()
+    transport.send.assert_not_called()
+    assert stats["deferred"] == 1 and stats["attempted"] == 0
+    row = ledger.get(key)
+    assert row["state"] == "pending" and row["lease_until"] is None
+    assert row["attempts"] == 0 and row["attempt_id"] is None
+    saved = ledger.attempt_history(row["operation_id"])
+    assert len(saved) == 1 and saved[0]["finished_at"]
+    assert saved[0]["receipt"]["phase"] == "before_dispatch"
+    assert saved[0]["receipt"]["reason"] == ("profile_unavailable" if interruption == "policy" else "queue_paused")
+    with pytest.raises(ValueError):
+        original(*claimed[0])
+    if interruption == "pause":
+        assert stats["paused"] and engine.flush()["paused"]
+        engine.resume()
+    else:
+        assert stats["scope_held"] and engine.flush()["scope_held"]
+        (profile.root / "interrupted").rename(profile.root / "policy.json")
+    assert engine.flush()["submitted"] == 1
+    transport.send.assert_called_once()
+    assert not engine.flush()["attempted"]
+    assert ledger.get(key)["operation_id"] == row["operation_id"]
+
+
+def test_expired_claim_stays_unknown_on_interrupted_queue_preflight(profile, monkeypatch):
+    import sqlite3
+
+    profile.update(grants=["read", "write"])
+    transport = Mock()
+    engine = queue(profile, transport)
+    original = engine.ledger.begin_dispatch
+
+    def expire(claim, request):
+        assert original(claim, request)
+        with closing(sqlite3.connect(engine.ledger.db_path)) as conn, conn:
+            conn.execute("UPDATE outbound_ledger SET lease_until=0 WHERE attempt_id=?", (claim["attempt_id"],))
+        (profile.root / "policy.json").rename(profile.root / "interrupted")
+        return True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.ledger, "begin_dispatch", expire)
+        assert engine.flush()["unknown"] == 1
+    (profile.root / "interrupted").rename(profile.root / "policy.json")
+    assert engine.flush()["attempted"] == 0
+    row = engine.ledger.get("reply:wxid_alice:7")
+    assert row["state"] == "unknown" and json.loads(row["receipt"])["reason"] == "lease_expired"
+    transport.send.assert_not_called()
+
+
+def test_queue_pages_with_equal_timestamps_do_not_absorb_new_rows(profile, monkeypatch):
+    from wechat_mcp.reply import OutboundRequest
+
+    ledger = OutboundLedger(profile.root / "queue.sqlite")
+    monkeypatch.setattr("wechat_mcp.reply.ledger.time.time", lambda: 1700000000.0)
+    for i in range(5):
+        ledger.enqueue(OutboundRequest(str(i), ALICE, "fixture", account_id=ACTOR))
+    iterator = ledger.iter_deliverable(2, account_id=ACTOR)
+    assert next(iterator)["idempotency_key"] == "0"
+    ledger.enqueue(OutboundRequest("later", ALICE, "fixture", account_id=ACTOR))
+    assert [item["idempotency_key"] for item in iterator] == ["1", "2", "3", "4"]
+    assert len(ledger.deliverable()) == 6
+
+
 def test_extra_profile_never_grants_sends_on_its_own(profile):
     profile.update(grants=["read", "write"])
     transport = Mock()

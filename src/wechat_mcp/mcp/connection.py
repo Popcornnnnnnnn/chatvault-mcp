@@ -62,9 +62,14 @@ class Snapshot:
                 keys_file=root / "unused",
                 wxid="",
             )
-        self.reader = HistoryReader(db)
-        self._privacy = PolicyProvider(cfg)
-        self._server = create_mcp_server(cfg, reader=self.reader, core_only=True, demo_mode=synthetic)
+        reader = HistoryReader(db)
+        try:
+            privacy = PolicyProvider(cfg)
+            server = create_mcp_server(cfg, reader=reader, core_only=True, demo_mode=synthetic)
+        except BaseException:
+            reader.close()
+            raise
+        self.reader, self._privacy, self._server = reader, privacy, server
         self._identity = identity
         return self._server
 
@@ -127,7 +132,7 @@ class Snapshot:
     def close(self) -> None:
         with self._lock:
             if self.reader is not None:
-                self.reader.shards.close()
+                self.reader.close()
                 self.reader = self._server = None
 
 

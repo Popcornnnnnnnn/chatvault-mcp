@@ -159,22 +159,30 @@ class ReplyEngine:
     def _deliver_one(
         self, req: OutboundRequest, row: dict[str, Any], stats: Dict[str, int], *, cb_threshold: int = 0
     ) -> DeliveryState:
-        saved, _ = dispatch(
+        saved, detail = dispatch(
             self.ledger,
             row,
             req,
             self.transport,
             circuit_breaker_threshold=cb_threshold,
             profile=self.profile,
+            from_queue=True,
         )
-        stats["attempted"] += 1
         state = DeliveryState(saved["state"])
+        if state == DeliveryState.PENDING:
+            stats["deferred"] = stats.get("deferred", 0) + 1
+            if detail == "queue_paused":
+                stats["paused"] = 1
+            else:
+                stats["scope_held"] = stats.get("scope_held", 0) + 1
+            return state
+        stats["attempted"] += 1
         stats[state.value] = stats.get(state.value, 0) + 1
         return state
 
     def _candidates(self, stats: Dict[str, int]) -> list[OutboundRequest]:
         candidates = []
-        for row in self.ledger.iter_deliverable(self.max_delivery_per_flush, account_id=self.self_wxid):
+        for row in self.ledger.iter_deliverable(max(100, self.max_delivery_per_flush), account_id=self.self_wxid):
             meta = self._parse_metadata(row.get("metadata"))
             req = OutboundRequest(
                 idempotency_key=row["idempotency_key"],

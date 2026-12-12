@@ -21,7 +21,7 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager, suppress
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, unquote
 
 import anyio
@@ -113,22 +113,33 @@ class EventPush:
         try:
             if self.journal and hasattr(self.journal, "head"):
                 head = await asyncio.to_thread(self.journal.head, group)
-                return ("available", head.get("change_token", "default"), head.get("subscription_scope", ""))
+                return self._head_token(head)
             return ("available", "static_token", "")
         except Exception as error:
-            if isinstance(error, (OSError, TimeoutError)) or getattr(error, "code", None) in (
+            return self._head_token(error)
+
+    @staticmethod
+    def _head_token(head: dict[str, str] | Exception) -> Tuple[str, str, str]:
+        if isinstance(head, Exception):
+            if isinstance(head, (OSError, TimeoutError)) or getattr(head, "code", None) in (
                 "disconnected",
                 "timeout",
                 "input_unavailable",
                 "profile_unavailable",
+                "no_eligible_instance",
+                "ambiguous_instance",
+                "stale_registration",
             ):
-                return ("interrupted", type(error).__name__, "")
-            return ("unavailable", type(error).__name__, "")
+                return ("interrupted", type(head).__name__, "")
+            return ("unavailable", type(head).__name__, "")
+        return ("available", head.get("change_token", "default"), head.get("subscription_scope", ""))
 
-    async def subscribe(self, session: Any, uri: Union[str, AnyUrl]) -> None:
+    async def subscribe(
+        self, session: Any, uri: Union[str, AnyUrl], *, active: Callable[[], bool] | None = None
+    ) -> None:
         """Subscribe session to URI notifications."""
         group = self.group(uri)
-        if self._closed:
+        if session is None or self._closed:
             raise ValueError("Subscription manager is closed")
 
         value = str(uri)
@@ -140,8 +151,8 @@ class EventPush:
         token = await self._token(group)
         if self.scoped and not token[2]:
             raise ValueError("Resource outside configured event scope")
-        if self._closed:
-            raise ValueError("Subscription manager is closed")
+        if self._closed or (active is not None and not active()):
+            raise ValueError("No active event session")
 
         state = self._sessions.get(key)
         if state is not None and value in state["subscriptions"]:
@@ -181,8 +192,20 @@ class EventPush:
         try:
             while not self._closed and state["subscriptions"]:
                 await asyncio.sleep(self.interval)
-                for uri, subscription in list(state["subscriptions"].items()):
-                    token = await self._token(subscription["group"])
+                subscriptions = list(state["subscriptions"].items())
+                batch = None
+                if self.scoped and hasattr(self.journal, "poll_heads"):
+                    previous = [(sub["group"], sub["token"][2]) for _, sub in subscriptions]
+                    try:
+                        batch = await asyncio.to_thread(self.journal.poll_heads, previous)
+                    except Exception as exc:
+                        batch = [exc] * len(previous)
+                for index, (uri, subscription) in enumerate(subscriptions):
+                    token = (
+                        self._head_token(batch[index])
+                        if batch is not None
+                        else await self._token(subscription["group"])
+                    )
                     if state["subscriptions"].get(uri) is not subscription:
                         continue
                     if self.scoped and token[0] == "interrupted":
@@ -200,6 +223,9 @@ class EventPush:
                     try:
                         session = state["session"]
                         if hasattr(session, "send_resource_updated"):
+                            # A slow receiver can outlive a revocation. Refresh remaining
+                            # resources individually after the first notification awaits I/O.
+                            batch = None
                             await asyncio.wait_for(
                                 session.send_resource_updated(AnyUrl(uri)),
                                 timeout=self.send_timeout,
@@ -270,22 +296,27 @@ def install_event_push(
 
     if low and hasattr(low, "subscribe_resource"):
 
-        @low.subscribe_resource()
-        async def subscribe(uri: AnyUrl) -> None:
+        def session_owner() -> tuple[Any, Callable[[], bool]]:
             context = low.request_context
             session = getattr(context, "session", None)
-            owned = owners.get(id(getattr(context, "lifespan_context", None)))
+            key = id(getattr(context, "lifespan_context", None))
+            owned = owners.get(key)
             if session is None or owned is None or (owned and owned[0] is not session):
                 raise ValueError("No active event session")
             if not owned:
                 owned.append(session)
-            await push.subscribe(session, uri)
+            return session, lambda: owners.get(key) is owned
+
+        @low.subscribe_resource()
+        async def subscribe(uri: AnyUrl) -> None:
+            session, active = session_owner()
+            # Reading the initial head can outlive teardown. Check ownership again
+            # immediately before publishing the subscription into the task map.
+            await push.subscribe(session, uri, active=active)
 
         @low.unsubscribe_resource()
         async def unsubscribe(uri: AnyUrl) -> None:
-            session = getattr(low.request_context, "session", None)
-            if session is None:
-                raise ValueError("No active event session")
+            session, _ = session_owner()
             await push.unsubscribe(session, uri)
 
         if hasattr(low, "get_capabilities"):

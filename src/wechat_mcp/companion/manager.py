@@ -191,30 +191,57 @@ class ConnectionManager:
             policy.check(grant, session)
             if grant == "write":
                 raise ConnectionProblem("unsupported_capability")
-            inventory = self._inventory(policy)
-            matches: list[Route] = []
-            for item, state in inventory:
-                if instance is not None and instance != item.id:
-                    continue
-                if state != "ready" or grant not in item.grants or "read" not in item.grants:
-                    continue
-                room = next((room for room in item.conversations if room.id == session), None)
-                if room is None:
-                    continue
-                # A handle can explicitly select one of several eligible instances. Never
-                # resolve ambiguity using inventory order or a matching generation alone.
-                stream = _digest(self.profile.scope_id, policy.revision, item.id, item.generation, session)[:32]
-                binding = _digest(stream, self._epochs[item.id], grant)
-                expected = hmac.new(self._key, binding.encode(), "sha256").hexdigest()
-                if handle is None or hmac.compare_digest(handle.encode(), expected.encode()):
-                    matches.append(Route(item, room, expected, stream))
-            if not matches and handle is not None:
-                raise ConnectionProblem("stale_handle")
-            if len(matches) != 1:
-                raise ConnectionProblem("ambiguous_instance" if matches else "no_eligible_instance")
-            if generation is not None and matches[0].instance.generation != generation:
-                raise ConnectionProblem("stale_login")
-            return matches[0]
+            return self._select(
+                policy, self._inventory(policy), session, grant, instance=instance, generation=generation, handle=handle
+            )
+
+    def _select(
+        self,
+        policy: Policy,
+        inventory: list[tuple[Instance, str]],
+        session: str,
+        grant: Grant,
+        *,
+        instance: str | None = None,
+        generation: int | None = None,
+        handle: str | None = None,
+        previous: str | None = None,
+    ) -> Route:
+        matches: list[Route] = []
+        prior_found = False
+        for item, state in inventory:
+            if instance is not None and instance != item.id:
+                continue
+            room = next((room for room in item.conversations if room.id == session), None)
+            # A handle can explicitly select one of several eligible instances. Never
+            # resolve ambiguity using inventory order or a matching generation alone.
+            stream = _digest(self.profile.scope_id, policy.revision, item.id, item.generation, session)[:32]
+            if stream == previous:
+                prior_found = True
+                if (
+                    state not in ("ready", "disconnected", "stale_registration")
+                    or not item.logged_in
+                    or not item.enabled
+                    or grant not in item.grants
+                    or "read" not in item.grants
+                    or room is None
+                ):
+                    raise ConnectionProblem("scope_changed")
+            if state != "ready" or grant not in item.grants or "read" not in item.grants or room is None:
+                continue
+            binding = _digest(stream, self._epochs[item.id], grant)
+            expected = hmac.new(self._key, binding.encode(), "sha256").hexdigest()
+            if handle is None or hmac.compare_digest(handle.encode(), expected.encode()):
+                matches.append(Route(item, room, expected, stream))
+        if previous and inventory and not prior_found:
+            raise ConnectionProblem("scope_changed")
+        if not matches and handle is not None:
+            raise ConnectionProblem("stale_handle")
+        if len(matches) != 1:
+            raise ConnectionProblem("ambiguous_instance" if matches else "no_eligible_instance")
+        if generation is not None and matches[0].instance.generation != generation:
+            raise ConnectionProblem("stale_login")
+        return matches[0]
 
     def events(
         self, session: str, cursor: str | None, limit: int = 100, *, handle: str | None = None
@@ -251,6 +278,26 @@ class ConnectionManager:
         }
 
     def head(self, chatroom_id: str) -> dict[str, str]:
-        route = self.resolve(chatroom_id, "events")
+        return self._head(self.resolve(chatroom_id, "events"))
+
+    @staticmethod
+    def _head(route: Route) -> dict[str, str]:
         cursor = route.cursor(route.room.head)
         return {"head_cursor": cursor, "change_token": cursor, "subscription_scope": route.stream}
+
+    def poll_heads(self, subscriptions: list[tuple[str, str]]) -> list[dict[str, str] | ConnectionProblem]:
+        """Check one session's resource hints against a single, current inventory."""
+        with self._lock:
+            policy = self.profile.policy()
+            policy.check("read")
+            policy.check("events")
+            inventory = self._inventory(policy)
+            result: list[dict[str, str] | ConnectionProblem] = []
+            for session, previous in subscriptions:
+                try:
+                    policy.check("events", session)
+                    route = self._select(policy, inventory, session, "events", previous=previous)
+                    result.append(self._head(route))
+                except ConnectionProblem as exc:
+                    result.append(exc)
+            return result

@@ -2168,15 +2168,16 @@ def reply(
         return
 
     click.echo(f"Polling every {interval}s (Ctrl+C to stop)...")
+    previous_held = 0
     try:
         while True:
             summary = engine.run_once()
-            if any(
-                value
-                for key, value in summary.items()
-                if key.startswith("in_queued") or key.startswith("out_sent")
+            held = summary.get("out_scope_held", 0)
+            if held != previous_held or any(
+                summary.get(key) for key in ("in_queued", "out_sent", "in_skipped_scope", "out_scope_revoked")
             ):
                 click.echo(json.dumps(summary, ensure_ascii=False))
+            previous_held = held
             _time.sleep(interval)
     except KeyboardInterrupt:
         click.echo("\nStopping reply pipeline.")

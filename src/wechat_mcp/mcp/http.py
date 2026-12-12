@@ -10,7 +10,9 @@ import hashlib
 import hmac
 import logging
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import anyio
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
@@ -75,19 +77,68 @@ def restrict_demo_tools(server: FastMCP) -> None:
             "wechat_moments_search",
         }
     )
-    for name in server.TOOL_REQUIRED:
-        if name not in allowed:
-            server.remove_tool(name)
+    # Filter a snapshot of the SDK registry, including tools with no argument metadata.
+    for tool in server._tool_manager.list_tools():
+        if tool.name not in allowed:
+            server.remove_tool(tool.name)
 
 
 class LocalHTTP:
     """Validate every HTTP request, including GET streams and DELETE session teardown."""
 
-    def __init__(self, app: ASGIApp, authority: str, token_file: Path):
-        self.app = app
+    def __init__(self, server: FastMCP, authority: str, token_file: Path):
         self.authority = authority
         self.token_file = token_file
+        self._rotation = anyio.Lock()
+        self._principal: str | None = None
         self._streams: dict[tuple[str, str], tuple[anyio.CancelScope, anyio.Event]] = {}
+        self._requests: dict[anyio.CancelScope, anyio.Event] = {}
+        self._sessions: dict[anyio.CancelScope, anyio.Event] = {}
+        lifespan = server._mcp_server.lifespan
+
+        @asynccontextmanager
+        async def owned_session(app: Any):
+            # One SDK lifespan per session, including idle sessions with no open GET.
+            # Let the SDK release its own slots and run resource teardown on cancellation.
+            done = anyio.Event()
+            with anyio.CancelScope() as cancel:
+                self._sessions[cancel] = done
+                try:
+                    async with lifespan(app) as context:
+                        yield context
+                finally:
+                    self._sessions.pop(cancel, None)
+                    done.set()
+
+        server._mcp_server.lifespan = owned_session
+        self.app = server.streamable_http_app()
+
+    async def _refresh(self, token: bytes | None = None) -> bool:
+        # Only one credential is valid for this profile. Block admission while draining
+        # the previous credential's requests, then its SDK sessions (including idle ones).
+        async with self._rotation:
+            try:
+                expected = await anyio.to_thread.run_sync(read_token, self.token_file)
+            except ConnectionProblem:
+                expected = None
+            principal = hashlib.sha256(expected).hexdigest() if expected else None
+            if principal != self._principal:
+                self._principal = principal
+                with anyio.CancelScope(shield=True):
+                    for active in (self._requests, self._sessions):
+                        pending = list(active.items())
+                        for cancel, _ in pending:
+                            cancel.cancel()
+                        with anyio.move_on_after(6):
+                            for _, done in pending:
+                                await done.wait()
+            return bool(token and expected and hmac.compare_digest(token, expected))
+
+    async def _watch_credential(self) -> None:
+        while True:
+            await anyio.sleep(1)
+            if self._requests or self._sessions:
+                await self._refresh()
 
     async def _valid(self, token: bytes) -> bool:
         try:
@@ -98,7 +149,12 @@ class LocalHTTP:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            await self.app(scope, receive, send)
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(self._watch_credential)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    tasks.cancel_scope.cancel()
             return
         if scope["type"] != "http":
             await send({"type": "websocket.close", "code": 1008})
@@ -125,7 +181,7 @@ class LocalHTTP:
         match = (
             re.fullmatch(r"(?i:Bearer) ([a-zA-Z0-9_-]{32,128})", authorization[0]) if len(authorization) == 1 else None
         )
-        if not match or not await self._valid(match[1].encode()):
+        if not match or not await self._refresh(match[1].encode()):
             await deny(401)
             return
         token = match[1].encode()
@@ -133,15 +189,6 @@ class LocalHTTP:
         # Its context gets a non-secret fingerprint. Never forward the credential to a tool.
         principal = hashlib.sha256(token).hexdigest()
         key = principal, headers.get("mcp-session-id", "")
-        if scope["method"] == "DELETE" and key in self._streams:
-            version = headers.get("mcp-protocol-version")
-            if version is None or version in SUPPORTED_PROTOCOL_VERSIONS:
-                # Finish the credential owner's GET before the SDK tears down its queues.
-                # Other sessions and invalid DELETE requests cannot cancel this stream.
-                stream, drained = self._streams[key]
-                stream.cancel()
-                with anyio.move_on_after(1):
-                    await drained.wait()
         scope = {
             **scope,
             "user": AuthenticatedUser(AccessToken(token="", client_id=principal, scopes=["read"])),
@@ -155,6 +202,7 @@ class LocalHTTP:
             if revoked or not await self._valid(token):
                 revoked = True
                 cancel.cancel()
+                await anyio.lowlevel.checkpoint()
                 return
             # Complete the current ASGI frame before stream cancellation takes effect.
             with anyio.fail_after(5, shield=True):
@@ -168,30 +216,25 @@ class LocalHTTP:
                 elif message["type"] == "http.response.body":
                     finished = not message.get("more_body")
 
-        async def watch_credential() -> None:
-            nonlocal revoked
-            while True:
-                await anyio.sleep(1)
-                if not await self._valid(token):
-                    revoked = True
-                    cancel.cancel()
-                    return
-
-        # Rotation also closes an idle notification stream without waiting for another request.
         try:
             with anyio.CancelScope() as cancel:
-                async with anyio.create_task_group() as group:
-                    group.start_soon(watch_credential)
-                    try:
-                        await self.app(scope, receive, guarded_send)
-                    finally:
-                        group.cancel_scope.cancel()
+                self._requests[cancel] = done
+                if scope["method"] == "DELETE" and key in self._streams:
+                    version = headers.get("mcp-protocol-version")
+                    if version is None or version in SUPPORTED_PROTOCOL_VERSIONS:
+                        # Drain only this principal's GET before SDK teardown.
+                        stream, drained = self._streams[key]
+                        stream.cancel()
+                        with anyio.move_on_after(1):
+                            await drained.wait()
+                await self.app(scope, receive, guarded_send)
             if cancel.cancel_called and not finished:
                 if not started:
-                    await deny(401)
+                    await deny(401 if revoked or principal != self._principal else 404)
                 else:
                     await send({"type": "http.response.body", "body": b""})
         finally:
+            self._requests.pop(cancel, None)
             if self._streams.get(key) == (cancel, done):
                 self._streams.pop(key)
             done.set()
@@ -210,7 +253,7 @@ def http_app(server: FastMCP, host: str, port: int, token_file: Path) -> LocalHT
     server.settings.max_request_body_size = 1024 * 1024
     server.settings.max_sessions = 32
     server.settings.session_idle_timeout = 300.0
-    return LocalHTTP(server.streamable_http_app(), authority, token_file)
+    return LocalHTTP(server, authority, token_file)
 
 
 def run_http(server: FastMCP, host: str, port: int, token_file: Path) -> None:

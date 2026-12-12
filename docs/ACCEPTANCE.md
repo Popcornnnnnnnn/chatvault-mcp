@@ -37,13 +37,13 @@ The [profile and queue tests](../tests/companion/test_connections.py), [SDK tran
 | Matrix | Reproduction | Required observation |
 | --- | --- | --- |
 | READ01 | Create two contacts with the same name. Request one candidate, then revoke one conversation and apply the privacy filter | Ties remain ambiguous despite pagination. Only permitted stable identifiers are returned. Exact IDs distinguish the two contacts |
-| SYS02 | Initialize with the SDK, cancel an in-flight event wait, reconnect, rotate the token and issue DELETE | The session stays usable after cancellation. Wrong origin, host, token and credential changes are rejected. No session IDs in server logs |
+| SYS02 | Initialize with the SDK, cancel an in-flight event wait, reconnect, fill all 32 session slots, rotate the token and issue DELETE | The session stays usable after cancellation. Rotation releases the old slots. Wrong origin, host, token and credential changes are rejected. No session IDs in server logs |
 | SYS03 | Launch the printed stdio configuration from a clean home. Try missing, unreadable and invalid profile options | No secret in the snippet. No fallback to a daily account. Distinguish missing helper, permission loss and incompatible version |
 | SYS04 | Start the Swift executable with a private directory descriptor. Exercise the handshake, wrong boot ID, unsupported version, inactive entries and an oversized frame | Accept only protocol 1, account-scoped observations and bounded frames. No write command |
 | SYS05 | Read the same session ID on two profiles. Exchange credentials and cursors. Revoke one profile and inspect both snapshots and logs | Only the owning marker is returned. Disabling one account leaves the other available. Swapped snapshots fail before a read |
 | SYS06 | Make two instances eligible, select one explicitly, then change login generation and interrupt the child process | No implicit switch. Old handles expire. Same-login cursors survive reconnection. Snapshot reads remain available during a companion outage |
-| SYS09 | Publish consecutive events and a trimmed tail. Close one of two subscribers, unsubscribe, interrupt and recover, then revoke | Resume at the next event or surface a gap. A transient outage never emits stale hints. A revoked stream cannot silently follow a new login |
-| SYS11 | Withhold write, change policy before claim and again after claim. Queue 101 obsolete intents before one permitted item. Revoke media separately | No write without current permission, no automatic release on regrant and no queue starvation. Permitted history reads continue |
+| SYS09 | Publish consecutive events and a trimmed tail. Close a subscriber during setup, unsubscribe, interrupt and recover, then revoke during a slow notification | Resume at the next event or surface a gap. No orphan subscriber or stale hint. A revoked stream cannot silently follow a new login |
+| SYS11 | Withhold write, change policy before and after claim, interrupt a policy read and expire a lease. Queue 101 obsolete intents before one permitted item. Revoke media separately | No write without permission. Only a current, unexpired preflight can defer. No automatic release on regrant or queue starvation. Permitted history reads continue |
 
 ## Runbook
 
@@ -53,7 +53,7 @@ Use a pre-provisioned test environment with the project and development dependen
 python -m pytest -q -W error tests/companion
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
-python -m pytest -q tests
+python -m pytest -q -W error tests
 uvx --offline ruff check src tests
 git diff --check
 uv build --offline --out-dir "$(mktemp -d)"

@@ -347,6 +347,26 @@ def test_conflicting_options_stop_before_loading_a_default_account(args, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_http_demo_filters_registry_even_when_tool_has_no_argument_metadata():
+    from mcp.server.fastmcp import FastMCP
+
+    from wechat_mcp.mcp.http import restrict_demo_tools
+
+    server = FastMCP("fixture")
+
+    @server.tool()
+    def wechat_core_health() -> dict:
+        return {}
+
+    @server.tool()
+    def future_capability() -> dict:
+        return {}
+
+    restrict_demo_tools(server)
+    assert [item.name for item in await server.list_tools()] == ["wechat_core_health"]
+
+
+@pytest.mark.asyncio
 async def test_streamable_demo_only_exposes_reads(tmp_path, profile):
     with running(
         tmp_path,
@@ -488,4 +508,17 @@ async def test_streamable_limits_and_capacity_recovery(tmp_path, profile):
             replacement = await start(34)
             assert replacement.status_code == 200
             ids.append(replacement.headers["mcp-session-id"])
-            await asyncio.gather(*(end(sid) for sid in ids))
+            # An expired token cannot issue DELETE. Its sessions must not consume
+            # every slot for the five-minute idle timeout after rotation.
+            rotated = CliRunner().invoke(main, ["companion", "rotate-token", "--profile", str(profile.root)])
+            assert rotated.exit_code == 0
+            client.headers.update(authorization(profile))
+            fresh = await start(35)
+            assert fresh.status_code == 200
+            fresh_id = fresh.headers["mcp-session-id"]
+            assert fresh_id not in ids
+            await end(fresh_id)
+            assert (await client.delete(url, headers={"mcp-session-id": ids[0]})).status_code == 404
+            reopened = await asyncio.gather(*(start(i) for i in range(32)))
+            assert all(record.status_code == 200 for record in reopened)
+            await asyncio.gather(*(end(record.headers["mcp-session-id"]) for record in reopened))

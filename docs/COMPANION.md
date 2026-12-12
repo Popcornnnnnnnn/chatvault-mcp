@@ -32,7 +32,8 @@ wechat-mcp mcp --connection-profile "$profile" --companion "$helper" --transport
 ```
 
 - Supply the contents of the private `http-token` file as a Bearer credential through your client's secret store. The printed HTTP configuration uses a `${WECHAT_MCP_HTTP_TOKEN}` placeholder. Use a client that supports substitution or configure a protected header directly. The server reads the file for each request. Never put the value in an argument, URL, repository or log.
-- `wechat-mcp companion rotate-token --profile "$profile"` replaces that file. Reconnect with the new credential. An existing session ID cannot be transferred to the new credential. Idle notification streams close on rotation.
+- `wechat-mcp companion rotate-token --profile "$profile"` replaces that file atomically. On detecting rotation the server drains active requests, closes notification streams and retires idle sessions before accepting the new credential. Reconnect and initialize a new session. An existing session ID cannot be transferred.
+- One token represents one trusted owner. Clients sharing that token have the same access and can terminate each other's sessions if they know the session ID. Use separate profiles and credentials for independent trust boundaries. Treat the session ID as private.
 - Bind to `127.0.0.1` or `::1` only. `localhost` selects `127.0.0.1`. The Host must match the bound authority including port. A supplied Origin must be the matching HTTP origin. Pass the same `--host` and `--port` to the server and `companion client-config`. No proxy headers are trusted.
 - The endpoint uses the Python MCP SDK's stateful transport. It accepts up to 32 sessions, a 1 MiB request and a five-minute idle period. Reinitialize on a missing or expired session. Use event cursors for application-level recovery.
 - For a standalone sandbox without a connection profile, use `mcp --demo --demo-dir DIR --transport streamable-http --http-token-file FILE` with an independently generated owner-only token. The HTTP demo limits the standard catalog to local reads. Profile mode uses its own credential and refuses a token override.
@@ -58,13 +59,15 @@ The conversation options replace the allowlist. Repeat the option for more than 
 | Disabled account, read permission removed or unreadable policy | No profile data, notification or queue dispatch. Check the selected owner's policy |
 | `not_configured`, `disconnected`, `timeout` | Discovery is unavailable. Authorized snapshot queries still work. A later observation may reconnect |
 | `unsupported_protocol`, `unsupported_build` | Keep native actions unavailable. Check the publisher contract and the exact expected build |
-| `logged_out`, `stale_login`, `stale_registration`, `stale_events` | Obtain a fresh observation from the correct login. A new login needs a higher generation |
+| `logged_out`, `stale_login`, `stale_registration`, `stale_events` | Obtain a fresh observation from the correct login. A new login needs a higher generation. If an event sequence went backwards, restore its continuity or establish a new generation and resynchronize |
 | `ambiguous_instance` | Resolve an exact instance explicitly or pin it locally. No selection by display name, list position or recency |
 | `stale_handle` | Resolve again after verifying scope. An old handle cannot follow another instance |
 | `snapshot_mismatch` or `snapshot_changed` | Stop using the snapshot. Verify its binding, location and provenance before restarting the reader |
 | `gap` | Retain the last processed cursor. Inspect the reason and resynchronize the affected conversation. Resume explicitly only after accepting the coverage gap |
 
 `read` is required for any data. `media` adds local availability inspection. `events` adds content-free notifications and cursor reads. `write` can only restrict an independently configured [reply adapter](REPLY.md#profile-gated-replies). The scoped MCP and Swift helper have no write instruction.
+
+Keep the last processed event cursor independently of the subscription. A temporary disconnect, expired observation or ambiguity suppresses hints. Recovery within the same scope prompts a fresh read, even when its head is unchanged. Logout, a new login or revoked access ends the old subscription. Resolve the intended instance and subscribe again after verifying permissions. A silent stream alone cannot establish that there were no changes.
 
 ## Local registration contract
 

@@ -29,7 +29,7 @@ The owner chooses a [private profile](COMPANION.md). The server pins the directo
 2. **Negotiate.** `hello` carries supported protocol versions, an account digest and a single-use request ID. The reply identifies protocol 1, macOS, discovery and event capabilities, a response bound and a process nonce. The parent validates these before requesting inventory. Every subsequent request checks its own ID and the same nonce. Failure closes the child. The next eligible read can renegotiate after a short delay.
 3. **Discover.** Each profile has one manager. The child filters observations to the negotiated account. Python independently checks schema, account, expected build, freshness, login generation, enabled state and grants. A cached inventory may be shared for one second while the child runs and the file identity, size, timestamps, permissions and owner stay unchanged. Policy and freshness are checked on every observation.
 4. **Resolve.** Require an exact conversation, the requested permission and one eligible instance. A local pin or an explicit selection may remove ambiguity. An HMAC handle includes the process lifetime, grant revision, account, instance, login generation, conversation and capability. New process, new login or changed authorization invalidates the handle.
-5. **Observe.** Notifications carry only a URI. The durable cursor scopes a sequence to the account, policy revision, instance, generation and conversation. It survives a process restart within that scope. Separate sessions own separate subscription tasks. Temporary pipe loss suppresses hints until safe recovery. An authorization change or new login ends the old subscription. Cursor gaps require explicit recovery.
+5. **Observe.** Notifications carry only a URI. The durable cursor scopes a sequence to the account, policy revision, instance, generation and conversation. It survives a process restart within that scope. Each session owns its subscription task and checks its resources against one inventory per poll. After waiting on a slow receiver, the task refreshes the remaining heads individually. Temporary pipe loss suppresses hints until safe recovery. An authorization change or new login ends the old subscription. Cursor gaps require explicit recovery.
 6. **Degrade.** Snapshot reads require their own matching account binding, granted conversation and current policy before and after the read. They remain available during a helper outage. A profile failure, disabled account or missing permission cannot enable a broader registry. Shutdown closes only this process's reader and child.
 
 Local publisher observations are trusted input for discovery. A real login, client readiness and an externally observable effect remain separate evidence requirements. Version matching is a necessary check for a registration. It cannot validate desktop support.
@@ -42,7 +42,7 @@ An operation represents one intent. An attempt represents one durable authorizat
 | --- | --- | --- |
 | `idempotency_key` | Caller | Stable public lookup key within a ledger. The MCP caller must supply one |
 | `operation_id` | Core | Random stable identity assigned when first recorded. Also supplied as an HTTP idempotency header |
-| `request_hash` | Core | Exact digest of version, configured account scope, target, text, draft mode and reference fields. Separate normalized body hash serves rate policy |
+| `request_hash` | Core | Exact digest of version, configured account scope, target, text, draft mode, reference fields and any connection stamp. A separate normalized body hash serves rate policy |
 | `account_scope` | Core | Digest of configured actor, or empty if unknown. This is an isolation check, never a login credential |
 | `source_msg_id`, `source_server_id`, `reply_to` | Inbound reader and rule | Source row identity, optional source server identity and requested quote. A local number cannot establish a native quote |
 | `attempt_id` | Ledger | Unique claim. Each recorded dispatch can consume it once |
@@ -68,13 +68,13 @@ A linked bridge decision needs its own claim before submission. New holds bind t
 | --- | --- | --- |
 | `pending`, `unwired` | Local work only | Apply policy and claim one eligible item |
 | `awaiting_approval` | Local gate or bridge hold | Only the corresponding decision path can release it |
-| `sending` | Durable reservation | Consume once, record outcome, or expire to `unknown` |
+| `sending` | Durable reservation | Consume once, record outcome, or expire to `unknown`. Only a worker stopped before calling the adapter may defer a still-valid queue claim |
 | `staged` | Draft confirmation | No delivery claim or automatic promotion |
 | `submitted` | Adapter accepted work | Hold for evidence. Never reclaim on a timer |
 | `unknown` | Possible side effect, lack of reliable evidence | Hold for evidence. Never automatically retry |
 | `sent` | Legacy success, explicit adapter acknowledgement or corroborated local message | Read evidence independently. Keep the adapter acknowledgement distinct from local proof |
 | `failed` | Explicit rejection or known failure | A fresh, deliberate request with the same identity must pass the guards again |
-| `rejected` | Operator or adapter explicitly declined | Stop. Preserve the rejection |
+| `rejected` | Operator or adapter declined, or the original grant was revoked | Stop. Preserve the rejection |
 
 Only queued work is eligible for automatic flush. Count potentially effective sends against quota and duplicate protection even while the outcome is uncertain. Keep drafts outside completed send counts. An uncertain write, no receipt, no history and a failed search are all insufficient grounds for another dispatch. A late reply is associated with the expired attempt as secondary evidence. The quarantine remains in place unless separate proof succeeds. The model does not provide distributed exactly-once delivery.
 

@@ -45,16 +45,21 @@ def dispatch(
     *,
     circuit_breaker_threshold: int = 0,
     profile: Profile | None = None,
+    from_queue: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Submit exactly once for this claim. Only persistence may be retried here."""
     key = request.idempotency_key
     if claimed["state"] != "sending" or claimed["idempotency_key"] != key or not claimed["attempt_id"]:
         raise ValueError("Expected an active outbound claim")
     if not ledger.begin_dispatch(claimed, request):
+        if from_queue:
+            return ledger._defer_queued_before_dispatch(claimed, "queue_paused"), "queue_paused"
         paused = SendResult(DeliveryState.FAILED, "Queue paused", "queue_paused", "before_dispatch")
         row = ledger.record_result(key, paused, attempt_id=claimed["attempt_id"], count_failure=False)
         return row, paused.detail
     access = profile_access(request, profile)
+    if from_queue and access == "held":
+        return ledger._defer_queued_before_dispatch(claimed, "profile_unavailable"), "profile_unavailable"
     if access != "allowed":
         reason = "permission_revoked" if access == "revoked" else "profile_unavailable"
         denied = SendResult(DeliveryState.REJECTED, reason, reason, "before_dispatch")

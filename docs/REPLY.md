@@ -81,7 +81,7 @@ Keep the original `idempotency_key` for the entire request. Use `wechat_core_ope
 | `unknown` | `unknown` | Stop and check independent evidence. Do not resend or use a fresh key |
 | `ok` | `sent` | Check `receipt.reason` and `state_confirmed_from_local_proof` to see what is known |
 | `failed` | `failed` | Inspect the rejection. Only retry a known failure deliberately |
-| `rejected` | `rejected` | The operator or adapter declined. The same key cannot be used again |
+| `rejected` | `rejected` | The operator or adapter declined, or the original permission was revoked. The same key cannot be used again |
 
 An unexpired lease blocks concurrent calls. On expiry (default 300 seconds) the operation becomes `unknown` and is excluded from flush. Result persistence can also fail. If the disk remains unavailable, a caller can see `unknown` while the last durable row is still `sending`. Reopen the same ledger and inspect it after storage recovers. Never clear a lease or delete the database to force a retry.
 
@@ -97,9 +97,10 @@ The optional `reply --connection-profile DIR --config FILE` adds restrictions to
 
 Polling is confined to permitted conversations. Enqueueing requires both read and write access. Each queued intent records a digest of the account, target and profile revision. The worker rechecks access before claiming and immediately before calling the selected adapter. Existing approval, pause, rate and target restrictions still apply. Changing or omitting the profile cannot reactivate an old intent.
 
-- A read-only rule match increments `skipped_scope` without creating work.
+- A message that lacks an active read and write grant at ingestion increments `skipped_scope` without creating work. There is no automatic backfill for messages already passed by the polling cursor.
 - A confirmed revocation before claim increments `scope_revoked` and records `rejected` with no new attempt. Loss of authorization between claim and dispatch also stops before any adapter call.
-- If the profile is missing, unreadable or belongs to another worker, `scope_held` records the skip. The correct owner may still inspect the row. Held work does not consume the current worker's batch limit.
+- If the profile is missing, unreadable or belongs to another worker, `scope_held` records the skip. The correct owner may still inspect the row. Held work does not consume the current worker's batch limit. The polling CLI reports changes to the held count. Large shared ledgers still incur a scan for skipped rows.
+- A worker that encounters a temporary policy read failure or queue pause after claim can defer the original item only before calling the adapter. The closed attempt records `before_dispatch`. The next flush must validate the original grant and obtain a new claim. Expired attempts stay `unknown` and cannot enter this path. An immediate, user-initiated send never becomes an automatic retry.
 
 The Python bridge-decision helper requires the original profile for approval of a profile-bound hold. It rechecks the grant after recording the decision claim. An unrelated or missing profile cannot approve it. Declining a hold remains possible after revocation.
 

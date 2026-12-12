@@ -397,6 +397,34 @@ class OutboundLedger:
                 raise ValueError("Dispatch claim expired, changed or already used")
             return not conn.execute("SELECT paused FROM queue_state WHERE id=1").fetchone()["paused"]
 
+    def _defer_queued_before_dispatch(self, claimed: dict[str, Any], reason: str) -> dict[str, Any]:
+        """Close a worker's preflight without a transport call. Never accept an adapter outcome here."""
+        if reason not in ("queue_paused", "profile_unavailable"):
+            raise ValueError("Expected a temporary local preflight failure")
+        key = claimed["idempotency_key"]
+        receipt = json.dumps(make_receipt(SendResult(DeliveryState.PENDING, reason, reason, "before_dispatch")))
+        with contextlib.closing(self._immediate_conn()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            self._expire(conn, now)
+            changed = conn.execute(
+                """UPDATE outbound_ledger SET state='pending', attempt_id=NULL, dispatch_at=NULL,
+                   lease_until=NULL, receipt=?, last_error=?, updated_at=?
+                   WHERE idempotency_key=? AND operation_id=? AND attempt_id=? AND state='sending'
+                   AND lease_until>?""",
+                (receipt, reason, now, key, claimed["operation_id"], claimed["attempt_id"], now),
+            )
+            if changed.rowcount:
+                finished = conn.execute(
+                    """UPDATE outbound_attempts SET finished_at=?, receipt=?
+                       WHERE attempt_id=? AND operation_id=? AND dispatch_started_at IS NOT NULL
+                       AND finished_at IS NULL""",
+                    (now, receipt, claimed["attempt_id"], claimed["operation_id"]),
+                )
+                if finished.rowcount != 1:
+                    raise ValueError("Expected a consumed preflight claim")
+            return dict(conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone())
+
     @staticmethod
     def _record_failure(conn: sqlite3.Connection, ts: float, threshold: int, reason: str) -> None:
         conn.execute(
