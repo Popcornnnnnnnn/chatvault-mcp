@@ -52,10 +52,10 @@ def _tag(plan: Plan) -> None:
     view = plan.before
     if change.kind in ("tag_create", "tag_rename"):
         require(not view.scope.view.privacy.is_excluded("", tags=[change.name]), "tag_unavailable")
-        for tag in view.data.tags.values():
-            if normalize(tag.name) == normalize(change.name):
-                view.tag(tag.id)
-                raise ConnectionProblem("tag_name_conflict")
+        # Global uniqueness needs every name. Checking a candidate first would disclose
+        # a hidden label through the difference between rejection and a valid preview.
+        names = {normalize(view.tag(key).name) for key in view.data.tags}
+        require(normalize(change.name) not in names, "tag_name_conflict")
     if change.kind == "tag_create":
         plan.put("tags", Tag(id=plan.new_id, name=change.name, members=[]))
         plan.result_id = plan.new_id

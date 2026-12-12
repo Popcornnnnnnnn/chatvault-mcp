@@ -131,6 +131,8 @@ Every existing object requires its exact `subject` ID and positive `revision`. R
 | `note_delete` | Confirm the current owned revision and check absence |
 | `note_share` | A single `destination` friend. A group or multiple recipients are refused |
 
+Creating or renaming a label requires a complete view of label names to check uniqueness. When a name is hidden, even indirectly because every member is excluded, both operations return `tag_unavailable` for all candidates. Membership changes still work on a fully visible label.
+
 Group management requires a verified owner or administrator. Personal preferences and leaving have separate rules. A fresh role check occurs when the change is applied. Membership and label batches report one outcome per selected identity. A mixed result is `partial`. If every entry is skipped the result is `rejected`, with no change to the fixture.
 
 For a post choose `self`, `friends` or `selected`. Only `selected` accepts `people` or `labels`, and at least one is required. The preview expands the union to visible, eligible friends. The actor is never an eligible friend. Use `self` for a private post. An incomplete label, unknown permission, missing recipient or changed selection prevents the operation. Mentions must be inside that exact audience. Supply up to nine distinct image IDs or a single video ID. The bundled demo provides nine generated images so the full selection and ordering can be rehearsed. No client upload occurs.

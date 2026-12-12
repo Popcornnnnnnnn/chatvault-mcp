@@ -194,3 +194,19 @@ def test_unsupported_approval_size_never_issues_a_preview(social):
         Actions(social).preview(request("friend_delete", BOB, retain_history=True))
     with social.workspace.open(LOGIN) as db:
         assert not db.execute("SELECT 1 FROM operations").fetchall()
+
+
+def test_names_with_no_visible_members_never_affect_the_preview_result(social, monkeypatch):
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", f"{ALICE},{BOB}")
+    names = Directory(social).tags(LOGIN)
+    assert [label["id"] for label in names["items"]] == ["tag-empty"]
+    actions = Actions(social)
+    for name in ("Work", "W O R K", "Unoccupied"):
+        for req in (request("tag_create", name=name), request("tag_rename", "tag-empty", name=name)):
+            with pytest.raises(ConnectionProblem, match="tag_unavailable"):
+                actions.preview(req)
+    with social.workspace.open(LOGIN) as db:
+        assert db.execute("SELECT count(*) FROM operations").fetchone()[0] == 0
+    # Membership in a visible, complete label is independent of global name uniqueness.
+    run(social, request("tag_add", "tag-empty", members=[PEER]))
+    assert Directory(social).tags(LOGIN, "tag-empty")["total"] == 1
