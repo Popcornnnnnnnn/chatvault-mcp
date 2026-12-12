@@ -1,6 +1,6 @@
 # Independent WeChat capabilities
 
-Keep existing local history, media and search available without a desktop integration. Phases 0 through 2 use synthetic accounts and local fixtures. Their acceptance covers no real client session, outbound delivery, installation or distribution.
+Keep existing local history, media and search available without a desktop integration. Phases 0 through 3 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
 
 - [Inventory](FEATURE_MATRIX.md) maps the public reference to independent outcomes.
 - [Feasibility](FEASIBILITY.md) separates local evidence from unanswered client questions.
@@ -9,6 +9,7 @@ Keep existing local history, media and search available without a desktop integr
 - [Acceptance](ACCEPTANCE.md) gives the checks and failure criteria.
 - [Progress](PROGRESS.md) records completed work, limitations and the next decision.
 - [Connection guide](COMPANION.md) covers the optional native helper, private profiles, permissions and event recovery.
+- [Message actions](MESSAGE_ACTIONS.md) covers local reads, synthetic operations, confirmation and recovery.
 
 | Phase | Deliverable | Exit criterion |
 | --- | --- | --- |
@@ -22,6 +23,21 @@ Keep existing local history, media and search available without a desktop integr
 | P7 | Maintenance, packaging and compatibility | Repeat offline and separately authorized client probes per build. Require distinct installation and distribution sign-off |
 
 P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 depends on those checks and durable individual results. P7 regression work starts with P1.
+
+## Multiple accounts and client launches
+
+Two accounts may use the same conversation ID. Two instances may also claim the same account. Treat these as separate cases. The project accepts explicit observations of independently started instances. **Forcing a second desktop client to launch is outside the plan** (SYS07). No phase clones the app, patches it or overrides its launch policy.
+
+| Phase | Responsibility |
+| --- | --- |
+| P0–P1 | Define the launch boundary and bind ledger activity to a configured actor |
+| P2 | Discover already registered instances. Separate profiles, grants, credentials and event cursors. Refuse ambiguous routes |
+| P3 | Bind reviewed actions to the selected profile, instance, login generation, conversation and source. Test both overlapping profiles and two MCP workers on one profile |
+| P4–P5 | Reuse the same targeting checks for future media jobs and edits |
+| P6 | Desktop views can present an explicit instance choice. No second-client launcher is committed |
+| P7 | Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
+
+Any future supported launch option would need a separate feasibility decision and acceptance plan.
 
 ## How to continue
 

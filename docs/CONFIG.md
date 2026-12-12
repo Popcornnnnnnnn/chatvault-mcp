@@ -206,6 +206,12 @@ The Swift helper is optional. Without it, authorized local snapshot queries stil
 ### Legacy SSE
 
 SSE still uses the standard tool catalog. Bind only to loopback. Use stdio or authenticated Streamable HTTP for a connection profile.
+
+### Optional scoped reads and action rehearsal
+
+`mcp --connection-profile DIR --message-tools` enables two more read-only tools. For stdio, `companion client-config` accepts the same flag. For HTTP, use it on the server.
+
+`companion init-demo --with-actions` creates a **new synthetic profile** with private exercise files. The separate `--action-sandbox` flag requires this profile, an explicit Swift Companion executable and stdio. It includes the additional read tools. No setting in a standard profile, environment variable or send adapter can activate the sandbox. See [the walkthrough](MESSAGE_ACTIONS.md).
 ```json
 {
   "mcpServers": {

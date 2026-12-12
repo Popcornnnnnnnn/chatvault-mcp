@@ -61,7 +61,9 @@ class ShardManager:
         self._shards: List[Path] = []
         self._shard_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
         self._attached_schemas: List[str] = []
+        self._shard_labels: Dict[str, str] = {}
         self._table_shards: Dict[str, List[str]] = {}
+        self._inventory_incomplete = False
         self._created_views: Set[str] = set()
         self._overflow_shards: List[Path] = []
         self._overflow_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
@@ -119,7 +121,7 @@ class ShardManager:
     ) -> None:
         safe_tname = tname.replace('"', '""')
         selects = [
-            f'SELECT *, \'{s}\' AS _shard FROM {s}."{safe_tname}"'
+            f'SELECT *, \'{self._shard_labels[s]}\' AS _shard FROM {s}."{safe_tname}"'
             for s in owner_schemas
         ]
         union_sql = " UNION ALL ".join(selects)
@@ -154,6 +156,9 @@ class ShardManager:
         conn.row_factory = sqlite3.Row
 
         schemas = ["main"]
+        # SQLite schema aliases follow attachment order. Sender dictionaries
+        # follow file numbers, which need not be contiguous or start at zero.
+        self._shard_labels = {"main": _shard_label(main_shard, 0)}
         for idx, shard_path in enumerate(shards[1:], start=1):
             schema_name = f"shard_{idx}"
             try:
@@ -162,10 +167,11 @@ class ShardManager:
                     (f"{shard_path.resolve().as_uri()}?mode=ro",),
                 )
                 schemas.append(schema_name)
+                self._shard_labels[schema_name] = _shard_label(shard_path, idx)
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                 err_msg = str(e).lower()
                 if "too many attached databases" in err_msg:
-                    logger.warning("Reached SQLite attached database limit at shard_%d: %s", idx, e)
+                    logger.debug("Using overflow readers from shard_%d", idx)
                     self._overflow_shards = list(shards[idx:])
                     break
                 if "file is not a database" in err_msg or "malformed" in err_msg or "corrupt" in err_msg:
@@ -186,6 +192,7 @@ class ShardManager:
                     tname = row[0]
                     table_owners.setdefault(tname, []).append(schema)
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+                self._inventory_incomplete = True
                 logger.warning("Error discovering tables in schema %s: %s", schema, e)
 
         self._table_shards = table_owners
@@ -235,6 +242,11 @@ class ShardManager:
                 return []
             self.get_connection()
             return list(self._attached_schemas)
+
+    def attached_labels(self) -> List[str]:
+        """Return the file-based labels projected by the attached message views."""
+        with self._lock:
+            return [self._shard_labels[name] for name in self.attached_schemas()]
 
     def ensure_table_view(self, table_name: str) -> bool:
         """Lazily materialize TEMP VIEWs for a conversation table in attached shards."""
@@ -330,9 +342,22 @@ class ShardManager:
                     for row in rows:
                         table_map.setdefault(row[0], []).append((label, oconn))
                 except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+                    self._inventory_incomplete = True
                     logger.warning("Error discovering tables in overflow shard %s: %s", label, e)
             self._overflow_tables = table_map
             return table_map
+
+    def inventory_complete(self) -> bool:
+        """A partial scan can display history but cannot establish a unique reference."""
+        with self._lock:
+            if not self.discover_shards():
+                return False
+            self.get_overflow_tables()
+            return (
+                not self._inventory_incomplete
+                and len(self._attached_schemas) + len(self._overflow_conns) == len(self._shards)
+                and self._shard_state == self._shard_fingerprints(self.discover_shards())
+            )
 
     def list_all_chat_tables(self) -> List[str]:
         """Return all distinct Msg_<hash> table names across attached and overflow shards."""
@@ -391,7 +416,9 @@ class ShardManager:
         self._shards = []
         self._shard_state = ()
         self._attached_schemas = []
+        self._shard_labels = {}
         self._table_shards = {}
+        self._inventory_incomplete = False
         self._created_views = set()
         self._overflow_shards = []
         self._overflow_tables = None

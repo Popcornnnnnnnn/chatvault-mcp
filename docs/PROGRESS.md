@@ -65,6 +65,38 @@ Two independent static reviews examined selected connection, queue and transport
 
 The experiment verified registration semantics and local control paths. No desktop process was inspected or modified. No real client build, native message selection, media download, recipient delivery or production deployment was tested.
 
+## Phase 3 — targeted messages and synthetic actions
+
+**The offline gate passed. Native client acceptance remains open.** [All 13 P3 rows](ACCEPTANCE.md#p3--targeted-messages) have behavioral coverage. The four read outcomes use the project reader. The nine write outcomes use a private, opt-in [action sandbox](MESSAGE_ACTIONS.md). No client action, delivery or build compatibility follows from these results.
+
+### What changed
+
+| Scope | Offline observation |
+| --- | --- |
+| READ02 | The scoped session list matched the snapshot's unread counts, previews and timestamps. Exclusions were applied before paging |
+| READ03–04 | Equal timestamps and local IDs across 12 shards produced stable pages and context. A 14-shard sparse fixture also agreed with an independent sort. A skipped or conflicting shard blocked unique selection. Privacy-aware counts read sender buckets without fetching bodies |
+| READ08 | Compact summaries preserved the selected ID and classified shared content, including music, Channels, quoted messages and merged forwards. Malformed input remained bounded |
+| MSG02–04 | Two accounts used identical chat IDs and duplicate text. Only the explicitly selected parent and account were eligible. Mentions used stable member IDs. Removing a member after preview blocked the change |
+| MSG05–07 | The fixture verified target, file identity, size, basic container structure and stored bytes. Changing an attachment or removing the exact sticker stopped the operation. No codec, upload or native media proof was claimed |
+| MSG09–11 | A read marker affected only its selected conversation and head. The recall exercise refused other authors and expired items. Favorites retained the source ID and reported missing resources |
+| MSG01 regression | Staging, simulated completion, an uncertain result and a known rejection remain distinct. No draft became a sent row |
+
+The [quote-proof tests](../tests/messaging/test_quote_proof.py) exercised ordinary ledger reconciliation independently of the simulator. A positive text-quote result needed two unique local records. Changing one of the parent, member, room, text, timestamp or source revision prevented confirmation. Recipient delivery remained unknown.
+
+### Acceptance record — 2026-12-13
+
+- **Regression.** The starting commit passed 946 tests. The final suite passed 1,097 tests on Python 3.13.15. All 151 [P3 tests](../tests/messaging/test_contract.py) passed on each of Python 3.10–3.14. Warnings were treated as errors. The full suite ran only on 3.13.
+- **Isolation.** [Independent SDK processes](../tests/messaging/test_action_stdio.py) could not exchange confirmations across profiles. Twelve requests from two MCP workers sharing one profile produced one modeled change. A worker exited before and after fixture commit in separate runs. Both attempts stayed quarantined until inspection, and only the committed result could be corroborated. No action ran twice.
+- **Scale.** A disposable 120,000-row history across 12 shards with one excluded sender and a type filter returned 48,000 matches. The reader used two grouped queries and 24 sender visibility decisions. SQL tracing found no body columns or offset paging in that count.
+- **Compatibility.** The existing isolated integration map passed all eight checks. The standard 48/38 and default scoped nine-tool catalogs remain intact. Explicit scoped reads expose 11 tools. Only the synthetic stdio exercise exposes 16. A profile with action files served over authenticated HTTP remained read-only.
+- **Packaging.** The wheel installed offline in a fresh environment with 35 compatible packages. All 98 installed Python modules matched the checkout. The Swift executable built from the source distribution with warnings treated as errors. The printed client entry exercised scoped reads, preview, simulated quote, restart, receipt lookup, reconciliation and revocation without an installed service.
+
+Two independent static reviews covered selected snapshots of the new code. The first identified uncertainty after known rollbacks, privacy and pagination edge cases. The follow-up flagged group prefixes and the cost of paged privacy counts. Reproductions led to explicit rollback handling, bounded error responses, exact author-prefix checks and SQL aggregation. Further regression cases cover grant changes during a transaction, backwards clock movement, sparse shard identities and cross-revision quote evidence. The reviews do not certify the final checkout or any live build.
+
+### Multiple accounts
+
+P2 isolates registered profiles. P3 checked concurrent targeting and receipts. [The roadmap](ROADMAP.md#multiple-accounts-and-client-launches) keeps forced launches outside the plan. No second WeChat client was launched.
+
 ## Next decision
 
-Keep P3 gated on independent evidence for the actual actor, login generation, conversation and exact source message. Start with identity validation and readback on explicitly permitted test data. Neither a synthetic registration nor a successful local read qualifies a real client for native actions. No real account operation, client modification, deployment or release is included in P2.
+Keep native P3 actions closed until separately authorized evidence establishes the actor, login generation, exact target, selected source and observable result for each supported build. The next roadmap phase covers media jobs. It has no authority to download anything from a real account.

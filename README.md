@@ -152,6 +152,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 ## Documentation & License
 
+- [Targeted messages and offline actions](docs/MESSAGE_ACTIONS.md) — scoped session summaries, counts and exact references. Rehearse replies, mentions, attachments, read state, recall and favorites in a synthetic stdio workspace. [Multiple accounts](docs/ROADMAP.md#multiple-accounts-and-client-launches) use independently registered instances.
 - [Read-only connection profiles](docs/COMPANION.md) — optional Swift Companion, per-account permissions, scoped event recovery and authenticated Streamable HTTP. Discovery reads explicit registrations. The quick start uses synthetic accounts and requires no client access.
 - [Operation receipts](docs/REPLY.md#operation-receipts) and [independent capability roadmap](docs/ROADMAP.md) — inspect uncertain submissions without resending. An adapter acknowledgement alone does not prove delivery.
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 48 MCP tools, Resources & Prompts, SSE push, and REST endpoints

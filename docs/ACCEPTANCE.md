@@ -1,6 +1,6 @@
 # Offline acceptance
 
-These checks cover P0 through P2. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
+These checks cover P0 through P3. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
 
 ## P0 — research gates
 
@@ -45,12 +45,39 @@ The [profile and queue tests](../tests/companion/test_connections.py), [SDK tran
 | SYS09 | Publish consecutive events and a trimmed tail. Close a subscriber during setup, unsubscribe, interrupt and recover, then revoke during a slow notification | Resume at the next event or surface a gap. No orphan subscriber or stale hint. A revoked stream cannot silently follow a new login |
 | SYS11 | Withhold write, change policy before and after claim, interrupt a policy read and expire a lease. Queue 101 obsolete intents before one permitted item. Revoke media separately | No write without permission. Only a current, unexpired preflight can defer. No automatic release on regrant or queue starvation. Permitted history reads continue |
 
+## P3 — targeted messages
+
+The four read checks exercise the actual reader. The nine write checks exercise the [action sandbox](MESSAGE_ACTIONS.md) only. They cannot establish native client support. The separate live gate below remains open.
+
+| ID | Offline test | Required observation |
+| --- | --- | --- |
+| READ02 | Compare the allowed session page against a fixture session table, then revoke one chat | Unread count, preview and last activity agree. Hidden rows do not affect pagination |
+| READ03 | Put equal timestamps, sort sequences and local IDs in 12 shards. Page in both directions and read a context. Try empty intervals and an unreadable shard | All IDs appear in order. An empty interval counts zero. Sparse file numbers preserve author identity. Incomplete or duplicate references fail closed |
+| READ04 | Combine keyword, conversation, sender, message type and inclusive time filters | Excluded contacts and nonmatching rows never appear. Filtered counts agree across shards and never load message bodies |
+| READ08 | Read cards, locations, links, apps, music, Channels, quotes, forwarded bundles and malformed input | Stable message and parent identifiers survive compact formatting. Unknown structures get a bounded fallback |
+| MSG02 | Quote the second of two identical messages on each of two synthetic profiles. Change the parent in independent local evidence | Only the chosen parent can pass. No downgrade to plain text. A different target, author or parent cannot confirm |
+| MSG03 | Quote the same parent with an image and video. Change the persisted attachment | Verify the selected source and the stored bytes separately. Incomplete evidence stays unknown |
+| MSG04 | Mention one of two equally named group members in plain text and a reply, then remove that member after preview | Only the exact member ID is eligible. Refresh membership before applying |
+| MSG05 | Apply PNG and MP4 fixtures. Try an audio-only container and mismatched media | Recheck the allowed local file and verify the stored media against the selected conversation |
+| MSG06 | Delete, link, replace, edit or enlarge the selected file after preview | Reject before persisting any simulated message |
+| MSG07 | Remove a saved sticker but keep identical bytes under another name | Require the exact saved item |
+| MSG09 | Mark one conversation read and separately advance its source snapshot | The second conversation stays unchanged. The new head invalidates the prior operation |
+| MSG10 | Recall one of two matching outgoing messages, try another author and expire the selected item | Only the selected, eligible synthetic message changes |
+| MSG11 | Favorite an exact local reference with missing attachment bytes | Read back the correct favorite and the resource gap. Do not fetch or claim the missing data |
+
+Keep MSG01's stage and submission semantics. Verify one operation survives concurrent MCP processes, a worker exit before or after fixture commit, lost acknowledgements and reopen. Confirm that profile changes cannot release a previous preview. Normal tools, HTTP transports and registered profiles must never expose the simulator.
+
+### Native acceptance still required
+
+Only a separately authorized, supported integration could prove actual login identity, exact native quote selection, native attachments, member resolution, draft placement or a client-side mutation. Require a distinct observation for each outcome. Reject ambiguous targeting, missing evidence and unsupported builds. Never substitute a simulator receipt for any of these checks.
+
 ## Runbook
 
 Use a pre-provisioned test environment with the project and development dependencies. Run commands from the checkout root. The full suite includes a debugger syntax test targeting the system `true` executable on macOS. It must never be pointed at the client.
 
 ```sh
 python -m pytest -q -W error tests/companion
+python -m pytest -q -W error tests/messaging
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
 python -m pytest -q -W error tests

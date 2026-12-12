@@ -23,7 +23,7 @@ CLI  /  MCP stdio and SSE  /  local rules           REST reads
 
 ## Connection lifecycle
 
-The owner chooses a [private profile](COMPANION.md). The server pins the directory identity, account digest, source kind and expected publisher build. Only the local owner CLI can change grants or replace the HTTP token. The scoped server starts with an allowlist of nine tools. It reuses account-bound reader methods without exposing the standard registry's global queries, prompts, aliases or write tools.
+The owner chooses a [private profile](COMPANION.md). The server pins the directory identity, account digest, source kind and expected publisher build. Only the local owner CLI can change grants or replace the HTTP token. The scoped server starts with an allowlist of nine tools. Two optional read methods add session summaries and counts. It reuses account-bound reader methods without exposing the standard registry's global queries, prompts, aliases or write tools.
 
 1. **Connect.** Python starts the explicitly selected owner-controlled executable with inherited pipes and an open profile directory descriptor. The helper opens only `instances.json` relative to that descriptor. It has no socket or user account discovery. The request limit is 4 KiB and the response limit is 512 KiB.
 2. **Negotiate.** `hello` carries supported protocol versions, an account digest and a single-use request ID. The reply identifies protocol 1, macOS, discovery and event capabilities, a response bound and a process nonce. The parent validates these before requesting inventory. Every subsequent request checks its own ID and the same nonce. Failure closes the child. The next eligible read can renegotiate after a short delay.
@@ -80,7 +80,21 @@ Only queued work is eligible for automatic flush. Count potentially effective se
 
 ### Evidence and privacy
 
-The local ledger already contains plaintext targets and message bodies. Protect its directory and database. Keep payloads out of attempt history and MCP receipt projections. Match only the active configured actor and permitted session. A successful local observation requires an exact positive outbound server ID, matching sender, target, text, message type and a plausible timestamp. Text-only matches can be useful to an operator, including multiple matches, without proving identity. The current text check cannot independently verify quoted content. No operation exposes recipient read status.
+The local ledger already contains plaintext targets and message bodies. Protect its directory and database. Keep payloads out of attempt history and MCP receipt projections. Match only the active configured actor and permitted session. A successful local observation requires an exact positive outbound server ID, matching sender, target, text, message type and a plausible timestamp. Text-only matches can be useful to an operator, including multiple matches, without proving identity. A separate [text-quote check](REPLY.md#operation-receipts) additionally resolves the parent record and validates the quote structure. No operation exposes recipient read status.
+
+## Targeted reads and synthetic actions
+
+The [query engine](../src/wechat_mcp/db/reader.py) orders by creation time, sort sequence, local ID, server ID and shard tag. Context boundaries compare the complete tuple. Search merges the sorted shard streams before applying its scan limit. Sender lookups use file numbers, even if the first file is missing or numbering is sparse. Filtered counts group by shard and local sender ID before applying privacy rules, with no body decoding or offset loop. An exact parent lookup refuses conflicting records and known shard gaps. Scoped reads retain a decimal string form of the server ID so JSON clients can select the intended row without integer rounding.
+
+The [action sandbox](MESSAGE_ACTIONS.md) uses an additional, explicitly enabled stdio tool set. It accepts one typed intent at a time. Only a freshly initialized synthetic workspace can supply both stores. The executable still understands discovery only. There is no operation that promotes a synthetic record into the real queue.
+
+1. **Preview.** Bind the request to the owner, profile, instance, generation, exact conversation, authorization revision and applicable source, roster, read head or file. Keep the request hash distinct from the expected result hash. Reserve a caller key and return a confirmation of that specific preview.
+2. **Claim.** Use a private [operation store](../src/wechat_mcp/messaging/ledger.py) and a single SQLite write transaction. An existing attempt cannot be claimed again. A preview lasts five minutes. Lease expiry or a backwards clock quarantines an active claim.
+3. **Revalidate.** Reopen the local inputs. Check author, exact membership and file identity where applicable. Do not select a different actor, chat, parent or lookalike attachment. Recheck scope before the private fixture transaction commits. An explicit rollback closes the operation as rejected.
+4. **Observe.** A separate [fixture store](../src/wechat_mcp/messaging/fixture.py) contains the modeled messages, drafts, read markers, recalls and favorites. Reopen it, recompute attachment digests and compare the persisted fields with the expected result. Only matching evidence establishes `simulated` or `staged`. No result establishes a native effect.
+5. **Recover.** If receipt storage fails after fixture commit, the original reservation survives. On expiry it becomes `unknown`. Reconciliation reads the original operation's effect without calling the action again. The receipt retains the initial uncertainty and the latest readback result and time. Read permission can record this evidence but cannot apply an action. Revoked access withholds results until the owner permits access again.
+
+Each profile uses one private directory. Both databases carry a scope and role binding. Protect the synthetic fixture database as it contains the exercise inputs. The separate receipt store omits raw bodies, filenames, lookup keys and attachments.
 
 ## Contract evolution beyond read-only discovery
 

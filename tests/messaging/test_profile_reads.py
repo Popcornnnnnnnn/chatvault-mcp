@@ -87,3 +87,40 @@ async def test_printed_stdio_profile_reads_before_and_after_revocation(tmp_path,
         profile.update(conversations=[BOB])
         assert (await call(sdk, "message_count", session=ALICE))["code"] == "permission_denied"
         assert (await call(sdk, "sessions"))["total"] == 1
+
+
+def test_privacy_exclusion_covers_direct_reads_and_counts(profile, monkeypatch):
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", ALICE)
+    with closing(Snapshot(profile)) as snap:
+        for name, options, result_key in (
+            ("messages", {}, "messages"),
+            ("search", {"query": "Coffee"}, "results"),
+            ("context", {"server_id": "5000"}, "messages"),
+            ("media_status", {"source_server_id": "5001"}, "resources"),
+        ):
+            result = snap.call(name, ALICE, **options)
+            assert result.get("excluded") and not result.get(result_key)
+        assert snap.call("message_count", ALICE)["count"] == 0
+        assert snap.call("message_count", GROUP, sender=ALICE)["count"] == 0
+        assert snap.call("message_count", GROUP)["count"] == 1
+
+
+def test_privacy_count_never_materializes_message_bodies(profile, monkeypatch):
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", BOB)
+    path = profile.snapshot() / "decrypted/message/message_0.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            f'INSERT INTO "{md5_table(GROUP)}" VALUES(?, ?, 1, ?, ?, ?, 2, "", "fixture", NULL, 0, 0)',
+            [(i, 50000 + i, i, 1 if i % 2 else 3, 1700000000) for i in range(1000, 2100)],
+        )
+    with closing(Snapshot(profile)) as snap:
+        assert snap.call("message_count", GROUP)["count"] == 552
+        assert snap.call("message_count", GROUP, type_=1)["count"] == 551
+        assert snap.call("message_count", GROUP, until=1)["count"] == 0
+
+        def no_pages(*_args, **_kwargs):
+            pytest.fail("Counts must not page or materialize message bodies")
+
+        monkeypatch.setattr(snap.reader, "get_messages", no_pages)
+        assert snap.call("message_count", GROUP, sender=ALICE, type_=1)["count"] == 551
+        assert snap.call("message_count", GROUP, sender=BOB)["count"] == 0

@@ -151,6 +151,7 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 
 ## 文档索引与协议
 
+- [精确消息查询与离线预演](docs/MESSAGE_ACTIONS.md) — 按授权会话查看摘要、统计消息和定位引用。在合成账号上预演回复、群成员提及、附件、已读、撤回和收藏。[多账号支持](docs/ROADMAP.md#multiple-accounts-and-client-launches)覆盖已登记实例的隔离与选择，不会启动第二个微信客户端。
 - [只读连接配置与演示](docs/COMPANION.md) — 可选 Swift Companion 按账号隔离权限、实例和事件游标，支持带身份校验的 Streamable HTTP。实例信息由本地提供方显式登记。演示使用合成账号，无需访问微信客户端。
 - [操作回执](docs/REPLY.md#operation-receipts)与[独立实现路线图](docs/ROADMAP.md) — 遇到 `submitted` 或 `unknown`，请用原请求键核查，避免重复发送。适配器确认无法证明对方已收到。
 - [旧队列迁移](docs/REPLY.md#migrating-an-existing-ledger) — 升级前停止旧写入进程并备份账本。用 `send-queue list --unbound` 查找缺少账号归属的项目。确认账号和目标后，可逐项绑定并重新审批。

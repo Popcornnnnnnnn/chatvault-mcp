@@ -2863,10 +2863,10 @@ def create_mcp_server(
     def wechat_core_reply_quote(
         body: str, idempotency_key: str, source_server_id: str, target: str
     ) -> dict:
-        """Not implemented in wechat-mcp; use wechat_core_send_text with an explicit send adapter."""
+        """A native quote requires independent proof of the exact parent. Plain text cannot substitute."""
         return safe_error(
             NotImplementedError(
-                "Native quote-reply sending is not implemented; use wechat_core_send_text with an explicit send adapter."
+                "Native quote replies are unavailable. Do not downgrade a quote to a plain-text send."
             ),
             error_type="NotImplementedError",
         )

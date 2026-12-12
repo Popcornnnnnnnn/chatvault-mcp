@@ -23,7 +23,7 @@ Source — 2.14, 2.15.2, 2.18 and static behavior of the 2.18 release. Local evi
 | SYS04 | List instances, builds, connection state, login state and MCP switches | Gap | P2 C | Logged-out and disconnected instances are visible but cannot act |
 | SYS05 | Per-account enablement, policy, settings and log separation | Partial | P2 C | Disable one account and prove no access or events leak to a second |
 | SYS06 | Multiple running instances and notification routing | Gap | P2 C | Route to one eligible instance and reject stale logins and ambiguous matches |
-| SYS07 | Force extra client launches | Boundary | X | Respect the supported launch model. Never alter the installed client |
+| SYS07 | Force extra client launches | Boundary | X | Respect the supported launch model. Never alter the installed client. See [multiple accounts](ROADMAP.md#multiple-accounts-and-client-launches) |
 | SYS08 | Operation identity, deduplication, receipts and recovery | Partial | P1 L | Crash after dispatch, reopen and inspect the same key without resending |
 | SYS09 | Event subscriptions, cancellation and gaps | Partial | P2 L | Resuming a cursor yields the next event or a visible gap, scoped per account |
 | SYS10 | Long-running export jobs, progress and cancellation | Gap | P4 L | A canceled job leaves no completed artifact and can be inspected after restart |
@@ -66,6 +66,8 @@ Source — 2.14, 2.15 and 2.18. Local evidence — [sender](../src/wechat_mcp/se
 | MSG12 | Pin and unpin a group message | Gap | P5 W | Check role, group and message, require confirmation and read back the pinned state |
 | MSG13 | Repeat in place, repeat voice or forward voice | Gap | P6 W | Show destination and supported representation. Do not substitute a file silently |
 | MSG14 | Remove client forwarding limits | Boundary | X | Report unsupported limits without splitting to evade them |
+
+**P3 evidence.** [The 13 offline checks](ACCEPTANCE.md#p3--targeted-messages) cover READ02–04, READ08, MSG02–07 and MSG09–11. Four checks exercise the reader. Nine operations run only in the [synthetic action workspace](MESSAGE_ACTIONS.md). Native actions still require authorized client evidence. The MSG01 draft boundary is also tested. The original baseline and the SYS07 launch boundary are unchanged.
 
 ## Media and stickers
 

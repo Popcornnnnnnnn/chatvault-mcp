@@ -16,7 +16,13 @@ Prior static inspection of the published release identified a service, a separat
 | Can we quote one message? | [Inbound conversion](../src/wechat_mcp/reply/sources.py) prefers a local row ID. [HistoryReader](../src/wechat_mcp/db/reader.py) also exposes positive server IDs and conversation-scoped lookup. [Reference tests](../tests/test_operation_receipts.py) distinguish same-body messages and conflicting quote IDs. A reply hint in a transport request proves intent only. | Require a supported quote action and verify the actual quoted parent in a separate readback. Refuse a stale, deleted, ambiguous or wrong-conversation source. Never downgrade to unquoted text. |
 | Can we fetch an original? | The [media fixture](../tests/test_media.py) supplies local, missing and derived resources. The [manager](../src/wechat_mcp/db/media.py) can re-read availability. Its preferred available resource can be a fallback. A fresh file and matching source, size, variant and content checks are needed before an original claim. | With a permitted test attachment, observe absence, explicitly authorize acquisition, and recheck the same source under a deadline. Report unavailable if the client exposes no supported action. Timeout, a changed source, a thumbnail or a partial file cannot prove an original. |
 
-The three experiments constrain independent design. Local consistency is testable now. Observability, native behavior, multi-account routing and remote acquisition remain unverified. The public quote and download tools continue to report unsupported until the corresponding experiments pass.
+The three experiments constrain independent design. Local consistency is testable now. P3 proves routing between synthetic profiles and detects a mismatched quoted parent in local fixtures. Live account identity, native behavior and remote acquisition remain unverified. The public quote and download tools continue to report unsupported until the corresponding experiments pass.
+
+## What the P3 experiment establishes
+
+[Two separate MCP servers](../tests/messaging/test_action_stdio.py) received synthetic profiles with identical conversation IDs, matching texts and overlapping server IDs. A confirmation from the first could not apply an action on the second. Two workers using a single profile also contended for one key without duplicating the modeled change. This verifies routing after registration. It cannot show whether an installed app supports more than one concurrent login.
+
+The [quote checks](../tests/messaging/test_quote_proof.py) use synthetic database rows, independently of the [action rehearsal](MESSAGE_ACTIONS.md). They test accepted and rejected parent references, including group identity. A snapshot parser cannot establish whether a client exposes the action or generates this representation. Before any live test, require separate authorization and a supported way to prove the selected client, target and resulting record.
 
 ## Options considered
 

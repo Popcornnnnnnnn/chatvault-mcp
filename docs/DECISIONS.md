@@ -24,7 +24,7 @@ A matching message body can appear twice or come from a manual send. Require an 
 
 ## D06 — Account and reference boundaries
 
-A configured identity is the strongest scope the local core can assert today. Bind it to requests and fail closed across account changes. A future companion must additionally prove the live instance and login generation. The local HTTP quote contract is opt-in for adapter tests only. No operator-facing native quote, download or multi-instance support is enabled by this work.
+A configured identity is the strongest scope the local core can assert today. Bind it to requests and fail closed across account changes. A future companion must additionally prove the live instance and login generation. The local HTTP quote contract is opt-in for adapter tests only. The profile can select among registered instances. Native quoting, remote downloads and desktop launch control remain unavailable.
 
 ## D07 — Keep account discovery separate from client access
 
@@ -45,3 +45,15 @@ Rule matching alone cannot authorize dispatch. Both read and write grants are re
 Use the [Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and the [request cancellation protocol](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation). Require the session-owner support in the project's locked Python MCP SDK. Authenticate GET, POST and DELETE with a dedicated owner-only credential. Strip the incoming Authorization header from the application context. Bind the SDK principal to the current credential. A rotation requires reinitialization and closes idle streams. Drain the matching GET before the SDK tears down its session.
 
 Loopback remains a deployment constraint. Do not run these endpoints on a public interface. A local token can authorize every permitted read for its profile. Clients with a shared token act as one owner. Rotation retires the old SDK session lifespans, including sessions without an active GET. Otherwise a full set of idle sessions could block the owner for five minutes after rotation. Keep credentials separate from the REST API and never place them in client configuration examples. The legacy SSE endpoint remains unauthenticated and is limited to loopback.
+
+## D11 — Keep rehearsals separate from deliverable work
+
+The action sandbox uses a dedicated pair of private stores. Sharing a deliverable table with the real queue would make a future worker capable of mistaking an exercise for authorized work. The simulator has no sender, bridge URL or external transport. It models the same one-claim and uncertainty rules, while preserving separate outcome labels and IDs. An accepted preview cannot authorize any action outside that synthetic workspace.
+
+## D12 — Require two records for a text quote
+
+A matching reply body does not identify its parent. Require both a unique outgoing record and a unique source record, with exact reference fields and sender checks. Preserve unsupported formats as unconfirmed. A malformed or skipped shard weakens the evidence and must block exact lookup. Retain numeric IDs for existing readers and expose decimal strings for exact selection in scoped JSON clients.
+
+## D13 — Keep multi-account routing independent of application launch
+
+Two independent registrations may share contact IDs and message bodies. The owner selects one instance and login generation within one profile. A second MCP process can use another profile or contend for the same operation without launching a desktop client. Forced extra client launches remain outside the plan. See [the phase map](ROADMAP.md#multiple-accounts-and-client-launches).

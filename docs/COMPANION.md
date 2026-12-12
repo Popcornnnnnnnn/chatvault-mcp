@@ -2,7 +2,7 @@
 
 Use one private directory and one MCP process per account. Each profile has its own policy, registration, optional snapshot and HTTP token. The Swift Companion reads **explicit local registrations**. A publisher supplies the observations. The Companion never enumerates running applications, accesses a client session or asks for login credentials. An instance marked `ready` has usable metadata under the current policy. Desktop support still requires an independent test.
 
-Use the existing `wechat-mcp mcp` command without profile options to keep the standard 48 tools or 38 core tools. The opt-in connection profile exposes [nine read-only tools](TOOLS.md#connection-profile). The scoped server has no send, sync, import, export, queue-control or permission-changing tool.
+Use the existing `wechat-mcp mcp` command without profile options to keep the standard 48 tools or 38 core tools. The connection profile exposes [nine read-only tools](TOOLS.md#connection-profile) by default. Add `--message-tools` for session summaries and counts. The scoped server has no send, sync, import, export, queue-control or permission-changing tool. Only a new synthetic demo with explicit flags can expose the [action rehearsal](MESSAGE_ACTIONS.md). See [multiple accounts and client launches](ROADMAP.md#multiple-accounts-and-client-launches) for the launch boundary.
 
 ## Try it without a WeChat account
 

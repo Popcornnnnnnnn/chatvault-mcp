@@ -886,7 +886,7 @@ class HistoryReader:
         if in_attached:
             or_clauses: List[str] = []
             or_params: List[Any] = []
-            for s_key in self.shards.attached_schemas():
+            for s_key in self.shards.attached_labels():
                 ids = self._matching_sender_ids_for_shard(s_key, sender_raw, sender_low)
                 if ids is None:
                     return False, None, {}, set()
@@ -911,6 +911,57 @@ class HistoryReader:
                 skip_shards.add(shard_tag)
 
         return True, att_pred, ovf_preds, skip_shards
+
+    def count_messages(
+        self,
+        username: str,
+        *,
+        since_time: int | None = None,
+        until_time: int | None = None,
+        type_: int | None = None,
+        sender: str | None = None,
+        include_sender: Callable[[str, str], bool] | None = None,
+    ) -> int:
+        """Count a session in one scan per source. Never load message bodies."""
+        raw = (sender or "").strip()
+        low = raw.lower()
+        filtered = bool(raw) or include_sender is not None
+        clauses, values = [], []
+        for clause, value in (
+            ("create_time >= ?", since_time),
+            ("create_time <= ?", until_time),
+            ("(local_type & 0xFFFFFFFF) = ?", type_),
+        ):
+            if value is not None:
+                clauses.append(clause)
+                values.append(value)
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        if filtered:
+            self.sender.reload_if_changed()
+        table = md5_table(username)
+        total = 0
+        with self.shards.lock:
+            if not self.shards.inventory_complete():
+                raise sqlite3.DatabaseError("Incomplete snapshot")
+            sources = [(db, f'"{table}"', label) for label, db in self.shards.get_overflow_tables().get(table, ())]
+            if self.shards.table_exists(table):
+                sources.append((self.shards.get_connection(), f'"v_{table}"', None))
+            for db, source, label in sources:
+                if not filtered:
+                    total += db.execute(f"SELECT COUNT(*) FROM {source} {where}", values).fetchone()[0]
+                    continue
+                # Name2Id numbers are local to a shard. Never aggregate them
+                # across databases before applying sender visibility.
+                columns = "real_sender_id, _shard" if label is None else "real_sender_id"
+                query = f"SELECT COUNT(*), {columns} FROM {source} {where} GROUP BY {columns}"
+                with contextlib.closing(db.execute(query, values)) as counts:
+                    for group in counts:
+                        actor, display = self.sender.resolve(label or group[2], group[1] or 0)
+                        if _sender_matches(raw, low, actor, display) and (
+                            include_sender is None or include_sender(actor, display)
+                        ):
+                            total += group[0]
+        return total
 
     def get_messages(
         self,
@@ -1157,11 +1208,17 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    def message_revision(self) -> tuple:
+        """Detect shard replacement or journal changes across related reads."""
+        shards = self.shards.discover_shards()
+        journals = [Path(str(path) + "-wal") for path in shards]
+        return self.shards._shard_fingerprints([*shards, *journals])
+
     def get_context(
         self,
         session: str,
         *,
-        server_id: Optional[int] = None,
+        server_id: int | str | None = None,
         around_time: Optional[int] = None,
         before: int = 10,
         after: int = 10,
@@ -1191,8 +1248,11 @@ class HistoryReader:
         }
 
         with self.shards._lock:
+            revision = self.message_revision()
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
+            if not self.shards.inventory_complete():
+                return {**empty_ctx, "incomplete": True}
             if not in_attached and not overflow_entries:
                 return empty_ctx
 
@@ -1209,6 +1269,11 @@ class HistoryReader:
 
             anchor: Optional[Tuple[Any, str]] = None
             if server_id is not None:
+                if isinstance(server_id, str):
+                    numeric = server_id.strip()
+                    if not numeric.isascii() or not numeric.isdigit() or len(numeric) > 19:
+                        return empty_ctx
+                    server_id = int(numeric)
                 if type(server_id) is not int or not 0 < server_id <= 2**63 - 1:
                     return empty_ctx
                 for src_conn, tbl_expr, forced_shard, shard_col in sources:
@@ -1254,8 +1319,8 @@ class HistoryReader:
                             ).fetchone()
                             if row is not None:
                                 anchor_candidates.append((row, forced_shard or row[11] or "main"))
-                        except sqlite3.OperationalError:
-                            continue
+                        except sqlite3.DatabaseError:
+                            return {**empty_ctx, "incomplete": True}
                 if anchor_candidates:
                     anchor = min(
                         anchor_candidates,
@@ -1272,7 +1337,7 @@ class HistoryReader:
             anchor_row, _ = anchor
             position = _message_key(anchor)
 
-            def neighbors(size: int, earlier: bool) -> List[Tuple[Any, str]]:
+            def neighbors(size: int, earlier: bool) -> List[Tuple[Any, str]] | None:
                 if not size:
                     return []
                 pool: List[Tuple[Any, str]] = []
@@ -1293,14 +1358,16 @@ class HistoryReader:
                             """,
                             (*tag, *position, size),
                         ).fetchall()
-                    except sqlite3.OperationalError:
-                        continue
+                    except sqlite3.DatabaseError:
+                        return None
                     pool.extend((r, forced_shard or r[11] or "main") for r in rows)
                 pool.sort(key=_message_key)
                 return pool[-size:] if earlier else pool[:size]
 
             before_pool = neighbors(before, True)
             after_pool = neighbors(after, False)
+            if before_pool is None or after_pool is None or self.message_revision() != revision:
+                return {**empty_ctx, "incomplete": True}
             combined_tagged = [*before_pool, anchor, *after_pool]
             msgs, _ = self._rows_to_messages(combined_tagged, compact=compact)
             anchor_idx = len(before_pool)

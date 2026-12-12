@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sqlite3
 import sys
 from functools import wraps
 from pathlib import Path
@@ -27,7 +28,7 @@ def _local(command):
             result = command(*args, **kwargs)
         except ConnectionProblem as exc:
             raise click.ClickException(exc.code) from None
-        except (OSError, ValueError, TimeoutError) as exc:
+        except (OSError, ValueError, TimeoutError, sqlite3.Error) as exc:
             raise click.ClickException(f"Profile operation failed ({type(exc).__name__})") from None
         click.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -76,12 +77,18 @@ def register(profile: Path) -> dict:
 @companion.command("init-demo")
 @profile_option
 @click.option("--name", default="demo", show_default=True, help="Synthetic account label (letters and digits)")
+@click.option("--with-actions", is_flag=True, help="Create isolated action fixtures and grant synthetic write access")
 @_local
-def init_demo(profile: Path, name: str) -> dict:
+def init_demo(profile: Path, name: str, with_actions: bool) -> dict:
     """Create an isolated synthetic profile in a new directory. Existing paths are refused."""
     bound = initialize_demo(profile, name)
+    if with_actions:
+        from wechat_mcp.messaging.workspace import initialize_workspace
+
+        initialize_workspace(bound)
     return {
         "source": "synthetic",
+        "action_sandbox": with_actions,
         "account": bound.tag(bound.account),
         "conversations": bound.policy().conversations,
         "native_send": False,
@@ -108,17 +115,34 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--host", type=click.Choice(["127.0.0.1", "::1", "localhost"]), default="127.0.0.1")
 @click.option("--port", type=click.IntRange(1, 65535), default=8302, show_default=True)
 @click.option("--message-tools", is_flag=True, help="Add session and count tools to the stdio server")
+@click.option("--action-sandbox", is_flag=True, help="Include synthetic stdio actions and message tools")
 @_local
 def client_config(
-    profile: Path, companion: Path | None, transport: str, host: str, port: int, message_tools: bool
+    profile: Path,
+    companion: Path | None,
+    transport: str,
+    host: str,
+    port: int,
+    message_tools: bool,
+    action_sandbox: bool,
 ) -> dict:
     """Print a client entry without writing client settings or including credentials."""
     bound = Profile(profile)
+    if action_sandbox:
+        from wechat_mcp.companion.profile import checked_directory
+        from wechat_mcp.messaging.workspace import synthetic_actor
+
+        if transport != "stdio" or companion is None:
+            raise click.UsageError("--action-sandbox requires --companion and stdio.")
+        synthetic_actor(bound)
+        checked_directory(bound.root / "action-sandbox")
     if transport == "stdio":
         args = ["-m", "wechat_mcp.cli", "mcp", "--connection-profile", str(bound.root)]
         if companion is not None:
             args.extend(["--companion", str(executable_path(companion))])
-        if message_tools:
+        if action_sandbox:
+            args.append("--action-sandbox")
+        elif message_tools:
             args.append("--message-tools")
         entry = {"command": sys.executable, "args": args}
     else:

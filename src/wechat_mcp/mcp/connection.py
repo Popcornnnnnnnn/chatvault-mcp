@@ -21,7 +21,7 @@ from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.mcp.errors import safe_error
 from wechat_mcp.mcp.push import install_event_push
 from wechat_mcp.mcp.server import create_mcp_server
-from wechat_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded
+from wechat_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded, is_target_excluded
 from wechat_mcp.reply.receipts import account_scope
 from wechat_mcp.reply.receipts import server_id as parse_server_id
 
@@ -125,22 +125,43 @@ class Snapshot:
             "has_more": offset + len(page) < len(rows),
         }
 
-    @staticmethod
-    def _count(core: FastMCP, args: dict[str, Any]) -> dict[str, Any]:
-        # The core reports an exact total in one query unless privacy filtering
-        # requires counting the visible rows. No body leaves the count endpoint.
-        offset = 0
-        while True:
-            page = core.call_tool_sync(
-                "wechat_core_messages", {**args, "offset": offset, "limit": 500 if offset else 1}
+    def _count(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Filter per-shard sender counts without decoding or paging history."""
+        assert self.reader is not None
+        session = args["session"]
+        sender = args.get("sender")
+        policy = self._privacy.get()
+        result = {"schema": "wechat.core.v1", "session": session, "count": 0}
+        index = None
+        if not policy.is_empty:
+            index = SessionMetaIndex.build(self.reader, include_chats=True, policy=policy)
+            if is_session_excluded(policy, session, index) or (
+                sender and is_target_excluded(policy, sender, index, is_group=False)
+            ):
+                return result
+
+        def include_sender(actor: str, display: str) -> bool:
+            # With no keyword, quote redaction can change text but only
+            # session and author visibility can remove an entire row.
+            assert index is not None
+            return (
+                policy.filter_message(
+                    {"sender_wxid": actor, "sender": display},
+                    session_meta_map=index.meta_map,
+                    _name_index=index.name_index,
+                )
+                is not None
             )
-            if page.get("error_type"):
-                return page
-            if page.get("total_is_exact", True):
-                return {"schema": "wechat.core.v1", "session": args["session"], "count": page["total"]}
-            if not page.get("count"):
-                raise ConnectionProblem("incomplete_snapshot")
-            offset += page["count"]
+
+        count = self.reader.count_messages(
+            session,
+            sender=sender,
+            type_=args.get("type_"),
+            since_time=args.get("since") or None,
+            until_time=args.get("until"),
+            include_sender=include_sender if index else None,
+        )
+        return {**result, "count": count}
 
     def call(self, name: str, session: str | None, **args: Any) -> dict[str, Any]:
         try:
@@ -175,12 +196,15 @@ class Snapshot:
                     raise ConnectionProblem("unsupported_capability")
                 root = self.profile.snapshot()
                 core = self._open(root, policy.source == "synthetic")
+                if name in ("messages", "message_count", "context", "search", "media_status"):
+                    if not self.reader or not self.reader.shards.inventory_complete():
+                        raise ConnectionProblem("incomplete_snapshot")
                 if name == "resolve_session":
                     result = self._resolve(policy.conversations, args["query"], args.get("limit", 10))
                 elif name == "sessions":
                     result = self._sessions(policy.conversations, **args)
                 elif name == "message_count":
-                    result = self._count(core, args)
+                    result = self._count(args)
                 else:
                     result = core.call_tool_sync("wechat_core_" + name, args)
                 # Do not release a result obtained while the owner revoked the scope.

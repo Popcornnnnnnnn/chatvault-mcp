@@ -23,7 +23,7 @@ def test_every_phase_two_outcome_has_an_acceptance_gate():
     plan = (DOCS / "ACCEPTANCE.md").read_text(encoding="utf8")
     rows = [line.split("|") for line in matrix.splitlines() if re.match(r"^\| [A-Z]+\d+ ", line)]
     expected = {row[1].strip() for row in rows if row[4].strip().startswith("P2 ")}
-    section = plan.split("## P2 — connection profiles")[1].split("## Runbook")[0]
+    section = plan.split("## P2 — connection profiles")[1].split("\n## ")[0]
     observed = re.findall(r"^\| ([A-Z]+\d+) ", section, re.MULTILINE)
     assert expected and len(observed) == len(set(observed))
     assert set(observed) == expected

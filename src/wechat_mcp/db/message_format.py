@@ -171,12 +171,14 @@ def _format_appmsg(
     depth: int,
 ) -> Dict[str, Any]:
     if root is None:
+        if len(body) > _MAX_XML_CHARS or _UNSAFE_XML_DECL_RE.search(body):
+            return {"text": "[应用消息]", "kind": "appmsg", "is_compact_summary": True}
         title_m = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", body, re.DOTALL)
         des_m = re.search(r"<des>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</des>", body, re.DOTALL)
         fallback_title = (title_m.group(1).strip() if title_m else "") or (
             des_m.group(1).strip() if des_m else ""
         )
-        if not fallback_title or _SENSITIVE_ATTR_RE.search(fallback_title):
+        if not fallback_title or "<" in fallback_title or _SENSITIVE_ATTR_RE.search(fallback_title):
             text = "[应用消息]"
         else:
             text = f"[应用消息] {_truncate_text(fallback_title, max_chars)}"

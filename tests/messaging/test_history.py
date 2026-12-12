@@ -117,3 +117,92 @@ def test_structured_messages_preserve_identity_and_compact_fallback(tmp_path):
         assert [m["content_kind"] for m in messages] == [k[0] for k in kinds]
         assert messages[-2]["quoted"]["server_id"] == 1234567890123456789
         assert "hidden" not in json.dumps(messages) and "<msg>" not in json.dumps(messages)
+
+
+@pytest.mark.parametrize("corrupted_index", [1, 11])
+def test_unreadable_shard_cannot_make_a_source_look_unique(tmp_path, corrupted_index):
+    for n in range(corrupted_index):
+        shard(tmp_path, n, [(1, 5000 + n, 1, 1, 1, STAMP, "text")])
+    (tmp_path / "message" / f"message_{corrupted_index}.db").write_bytes(b"invalid snapshot")
+    with HistoryReader(tmp_path) as reader:
+        assert reader.get_message_by_server_id(CHAT, 5000) is None
+        result = reader.get_context(CHAT, server_id=5000)
+        assert not result["found"] and result["incomplete"]
+
+
+@pytest.mark.parametrize("indices", [(0, 11), (4, 7, 21), (0, 2, 3, 8, 10, 12, 14, 16, 17, 18, 21, 25)])
+def test_sparse_shard_numbers_preserve_sender_identity_and_exact_filter(tmp_path, indices):
+    for i in indices:
+        shard(tmp_path, i, [(1, 1000 + i, 1, 1, 1, STAMP, "same text")])
+        with closing(sqlite3.connect(tmp_path / f"message/message_{i}.db")) as db, db:
+            db.execute("UPDATE Name2Id SET user_name=? WHERE rowid=1", (f"actor-{i:03}",))
+    with HistoryReader(tmp_path) as reader:
+        messages = reader.get_messages(CHAT)["messages"]
+        assert [m["sender_wxid"] for m in messages] == [f"actor-{i:03}" for i in indices]
+        assert [m["shard"] for m in messages] == ["main" if i == 0 else f"shard_{i}" for i in indices]
+        for i in indices:
+            actor = f"actor-{i:03}"
+            assert ids(reader.get_messages(CHAT, sender=actor)["messages"]) == [1000 + i]
+            assert reader.count_messages(CHAT, sender=actor) == 1
+            assert reader.count_messages(CHAT, include_sender=lambda user, display: user == actor) == 1
+            assert ids(reader.search_messages("same", session=CHAT, sender=actor)) == [1000 + i]
+            assert reader.get_message_by_server_id(CHAT, 1000 + i)["sender_wxid"] == actor
+
+
+def test_scrambled_sparse_pages_match_a_reference_sort(tmp_path):
+    import random
+
+    rng = random.Random(314159)
+    expected = []
+    for index in range(2, 29, 2):
+        rows = []
+        for i in range(17):
+            local = i + 1
+            sid = index * 100 + local
+            sort = rng.choice([None, 0, 1, 2])
+            timestamp = STAMP + rng.randint(0, 2)
+            kind = rng.choice([1, 1, 3])
+            sender = rng.choice([1, 2])
+            text = rng.choice(["alpha", "other"])
+            rows.append((local, sid, kind, sort, sender, timestamp, text))
+            expected.append(((timestamp, sort or 0, local, sid), kind, sender, text))
+        rng.shuffle(rows)
+        shard(tmp_path, index, rows)
+    expected.sort()
+    ordered = [r[0][-1] for r in expected]
+    with HistoryReader(tmp_path) as reader:
+        for size in (1, 7, 17, 100):
+            pages = [reader.get_messages(CHAT, offset=o, limit=size) for o in range(0, len(ordered), size)]
+            assert [i for page in pages for i in ids(page["messages"])] == ordered
+        hits = [r[0][-1] for r in expected[::-1] if r[0][0] >= STAMP + 1 and r[1:] == (1, 2, "alpha")]
+        assert hits
+        result = reader.search_messages("ALPHA", session=CHAT, sender="fixture-second", type_=1, since_time=STAMP + 1)
+        assert ids(result) == hits
+        for pos in [0, 1, 7, 17, 86, len(ordered) - 1]:
+            context = reader.get_context(CHAT, server_id=ordered[pos], before=5, after=4, compact=False)
+            assert ids(context["messages"]) == ordered[max(0, pos - 5) : pos + 5]
+
+
+def test_exact_context_accepts_legacy_decimal_string_and_retains_identity(tmp_path):
+    number = 2**63 - 1
+    shard(tmp_path, 0, [(1, number, 1, 1, 1, STAMP, "unique")])
+    with HistoryReader(tmp_path) as reader:
+        assert reader.get_context(CHAT, server_id=str(number))["anchor_server_id"] == number
+        for value in ("", "not-an-id", str(2**63), 0, True):
+            assert not reader.get_context(CHAT, server_id=value)["found"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<!DOCTYPE msg><msg><appmsg><title>hidden</title></appmsg></msg>",
+        "<msg><appmsg><title><nested>hidden</nested></title>",
+        "<msg><appmsg><title>hidden</title>" + "x" * 65537,
+    ],
+)
+def test_unparsed_shared_message_does_not_expose_raw_fields(content):
+    from wechat_mcp.db.message_format import format_message_for_agent
+
+    formatted = format_message_for_agent(content, 49)
+    assert formatted["kind"] == "appmsg" and formatted["is_compact_summary"]
+    assert "hidden" not in json.dumps(formatted)
