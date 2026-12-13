@@ -152,6 +152,34 @@ Full source runs on Python 3.10, 3.11, 3.12 and 3.14 each passed 1,269 tests and
 
 All registered snapshots used generated data. These checks establish no live relationship, membership, client-side setting, remote post audience, note synchronization or client build compatibility. No WeChat client was started or changed. No real account was used, no messages were sent and no build was deployed or published.
 
+## Phase 6 — desktop workspace, rules and alerts
+
+[Desktop guide](DESKTOP.md) · [25 acceptance cases](ACCEPTANCE.md#p6--desktop-workspace) · [Decision record](DECISIONS.md#d20--keep-desktop-ownership-out-of-the-mcp-read-registry)
+
+The independent macOS app supports English and Chinese, a selector for up to eight local profiles and a lockable owner view. It uses the same reviewed operations as `companion desk`. The eight optional `wechat_desktop_*` stdio tools expose reads only. Existing catalogs, the outbound queue and older reply settings remain separate.
+
+### What changed
+
+- **Rules.** Test a selected rule while it is disabled. Review the plan before activation. Shared edits, an independent clone or split, exact priority, exclusions, trigger combinations, per-chat cursors and timing all have explicit local behavior. A rehearsal advances manually. Its terminal evidence is a verified fixture effect.
+- **History.** Local observations distinguish a missing snapshot, a recall tip and retained content. A roster comparison requires adjacent complete observations. Alerts and redacted decisions stay inside the workspace. A payment arrival leaves the outcome unknown. Only evidence-backed receipts with amounts contribute to per-currency totals.
+- **Views.** Preview appearance, templates, navigation, badges and pinned placement. Hide only explicitly classified posts. The local players check the exact demo clip. The link router records a normalized domain only on request. Its readers display supplied text and the default-browser handoff is manual.
+
+### Acceptance record — 2026-12-13
+
+- **Coverage.** The [contract test](../tests/desk/test_contract.py) ties the original 25 rows to executable cases, documents all 19 reviewed change kinds and checks the eight-tool catalog. The 103 original inventory rows remained byte-identical. Eight P6 rows are local, twelve concern the interface, three use synthetic effects, one combines an interface with a synthetic effect and one retains an explicit client boundary.
+- **Regression.** The starting tree passed 1,270 Python tests. The implementation at `adee073` passed 1,327 on Python 3.13. The registered-roster regression at `ca87cdd` raised the total to 1,328 with warnings treated as errors. The [58 desktop cases](../tests/desk) passed with warnings treated as errors from installed wheels on Python 3.10, 3.11, 3.12, 3.13 and 3.14. All five installations passed dependency checks.
+- **Window.** Both Swift executables built in release mode from the source archive. The [eight Swift tests](../desktop/Tests/WeChatDeskTests) passed. The [offscreen check](../desktop/Sources/WeChatDesk/Verification.swift) rendered 26 views across two demo logins, including ten pages in each language. It invoked 20 menu actions and used each localized lock button’s accessibility action. Account switching and revocation cleared sensitive views. A separate run verified different chat and Moments mute states and decoded a frame from each player. The clip has no audio track.
+- **Owner round trip.** A temporary driver used the window's Swift model and inherited pipes with a runtime-only wheel, a compiled companion and two fresh synthetic profiles. It tested a disabled rule, confirmed activation, processed a combined event twice, advanced the text and file once each, refused a cross-account receipt, confirmed an appearance edit, checked masks, locked and reopened. Both private databases passed integrity checks. The guide’s four command blocks also ran with the isolated installation and left its home directory empty.
+- **Concurrency and recovery.** Four independent worker processes confirmed the same synthetic plan and submitted 96 observations for 24 unique events. They created 24 decisions, 12 selections of each candidate and 36 verified parts. Replaying all 24 events after clearing decisions added no effects. [Interruption tests](../tests/desk/test_operations.py) stopped a test worker before or after the fixture commit. Missing or inconsistent proof stayed uncertain. A hot rollback journal recovered on the first read.
+- **Review.** Two independent static reviews found no blocking issue. Additional [regressions](../tests/desk/test_guards.py) cover stale windows, confirmation expiry during commit, grant changes, re-enabling after disable, denied template echoes, unsafe rendered text, clock windows and explicit cleanup across grants. A separate [registered-copy check](../tests/desk/test_surfaces.py) reopened the reader between observations and rejected changed rosters at a fixed or declining sequence.
+- **Integration and packaging.** All eight isolated verification groups passed. The diagnostic's strict check exited successfully with the client intentionally unavailable. All three owned fixture processes stopped and their temporary run directory was removed. Packaging verified 152 Python sources and the original silent fixture in both artifacts, along with the Swift sources, tests and guides in the source distribution. The isolated build disabled nested Swift subprocess sandboxes while retaining the outer offline sandbox.
+
+### Review limits
+
+Additional full source runs of the implementation on Python 3.10, 3.11, 3.12 and 3.14 each passed 1,326 tests and skipped one optional SILK round trip because the offline cache lacked `pilk`. That round trip passed on 3.13. The full 3.14 run retained the pre-existing ctypes layout warning outside the workspace code. An additional Python 3.15 environment could not resolve the pinned `cryptography` wheel offline.
+
+These results cover generated snapshots and local simulations. No WeChat app was opened or altered, no real account or chat was used, no message or system alert was sent, no payment was made or claimed and nothing was installed into a client or published. Human VoiceOver use, audible playback, native action support, delivery and real-build compatibility remain unverified.
+
 ## Next decision
 
-P6 covers independent desktop views, rules and alerts. A future client test remains a separate decision for the exact build, account, capability, scope and effect. Launching a second client remains outside the plan.
+P7 covers maintenance, packaging and compatibility. Client testing, installation and distribution each require their own scope and authorization. The desktop selector uses independently registered instances. Forcing a second client launch remains outside the plan.
