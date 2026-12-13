@@ -100,7 +100,7 @@ def test_ambiguous_inputs_owner_only_controls_and_unreadable_policy(desk, social
     assert not list((profile.root / "desktop").glob("*-journal"))
 
 
-def test_registered_copy_only_records_local_decisions(registered, binary):
+def initialize_copy(registered, binary):
     profile = registered.profile
     marker = profile.snapshot() / ".demo-ready.json"
     assert not marker.exists()
@@ -117,6 +117,11 @@ def test_registered_copy_only_records_local_decisions(registered, binary):
     publish(profile, item)
     flags = ["--profile", str(profile.root), "--companion", str(binary)]
     assert cli("companion", "init-desktop", *flags, "--instance", LOGIN.instance, "--generation", 1)["desktop"]
+    return profile
+
+
+def test_registered_copy_only_records_local_decisions(registered, binary):
+    initialize_copy(registered, binary)
     local = Local(registered)
     desk = local.desk
     update(
@@ -147,3 +152,40 @@ def test_registered_copy_only_records_local_decisions(registered, binary):
         desk.examples(LOGIN)
     with pytest.raises(ConnectionProblem, match="synthetic_profile_required"):
         update(desk, "repeat", source=ALICE, record="anything", destination=ALICE, representation="text")
+
+
+def test_registered_roster_uses_published_sequence_across_restarts(registered, binary):
+    import sqlite3
+    from contextlib import closing
+
+    from wechat_mcp.desk.api import connect
+    from wechat_mcp.social.demo import BOB
+
+    profile = initialize_copy(registered, binary)
+    (item,) = rows(profile)
+    room = next(r for r in item["conversations"] if r["id"] == TEAM)
+    start = room["head"]
+    db_path = profile.snapshot() / "decrypted/contact/contact.db"
+    update(Local(registered).desk, "settings", departures={"enabled": True})
+
+    def refresh(sequence, member):
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DELETE FROM chatroom_member WHERE room_id=4 AND member_id=3")
+            if member:
+                db.execute("INSERT INTO chatroom_member(room_id,member_id) VALUES(4,3)")
+        room.update(head=sequence, events=[])
+        publish(profile, item)
+        # A new process has no in-memory event high-water mark.
+        with connect(profile.root, binary) as owner:
+            return Local(owner).desk.refresh(LOGIN, TEAM)
+
+    assert refresh(start, True)["baseline"]
+    assert not refresh(start, False)["complete"]  # content changed at a fixed sequence
+    assert refresh(start + 1, True)["baseline"]
+    assert refresh(start + 2, False)["notices"] == 1
+    assert not refresh(start, True)["complete"]  # rollback with a new reader
+    assert refresh(start + 3, True)["baseline"]
+    assert refresh(start + 4, False)["notices"] == 1
+    with connect(profile.root, binary) as owner:
+        notices = Local(owner).desk.dashboard(LOGIN)["notices"]
+        assert [n["profile"] for n in notices] == [BOB, BOB]

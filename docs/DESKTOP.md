@@ -41,7 +41,7 @@ The window defaults to Chinese for the China region and English elsewhere. Choos
 
 ## Rule behavior
 
-- The first enabled match with an enabled candidate wins. Drag-free arrow buttons set the exact execution order. A binding selects DMs, groups or both. An empty target list covers eligible chats of that class. Account exclusions, disabled chat overrides and self or automated origins take precedence.
+- The first enabled match with an enabled candidate wins. Use the arrows to set the execution order. A binding selects DMs, groups or both. An empty target list covers eligible chats of that class. Account exclusions, disabled chat overrides and self or automated origins take precedence.
 - Text, direct mentions, group-wide mentions and taps may describe one event. Give the complete trigger set on the first observation. Extra callbacks for the same occurrence cannot trigger another reply. Changed content under the same identity fails.
 - Choose any input, exact text, containment, prefix or a bounded regular expression. Combine up to 12 terms with any or all. Excluded terms win. Literal matching uses Unicode normalization, optional case folding and preserved, collapsed or removed whitespace. Each regex set runs in an isolated interpreter with a one-second timeout.
 - Share links the same rule. A clone is independent. Both start disabled. Splitting moves a strict subset of an explicit target list into an independent rule without changing its active state. Undo restores the most recent removal. Sequential choices remember the previous candidate per chat and shared recipe. Random choices and delays are stable for the same event and scope.
