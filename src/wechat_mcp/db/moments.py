@@ -102,12 +102,14 @@ def _validate_http_url(url: str) -> str:
 
 
 def _same_version(expected: os.stat_result, current: os.stat_result) -> bool:
-    return (
+    same = (
         os.path.samestat(expected, current)
         and expected.st_size == current.st_size
         and expected.st_mtime_ns == current.st_mtime_ns
-        and expected.st_ctime_ns == current.st_ctime_ns
     )
+    if os.name == "posix":
+        return same and expected.st_ctime_ns == current.st_ctime_ns
+    return same
 
 
 def _read_regular_bounded(path: Path, max_bytes: int, expected: os.stat_result) -> bytes:
@@ -133,7 +135,13 @@ def _read_regular_bounded(path: Path, max_bytes: int, expected: os.stat_result) 
         data = fh.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError("Moments cached media exceeds maximum size limit")
-        if len(data) != info.st_size or not _same_version(info, path.lstat()):
+        after_fd = os.fstat(fh.fileno())
+        if (
+            len(data) != info.st_size
+            or (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            != (after_fd.st_size, after_fd.st_mtime_ns, after_fd.st_ctime_ns)
+            or not _same_version(info, path.lstat())
+        ):
             raise OSError("Moments cached media changed during read")
         return data
 
