@@ -22,7 +22,9 @@ ACTIONS = {"maintenance_state", "maintenance_refresh", "maintenance_preview", "m
 class Controls:
     def __init__(self, *, online: bool = False, verification: bool = False):
         self._session = secrets.token_hex(24)
-        self.online = online and not verification
+        # Capabilities and refresh both run in the owner (Python parent). The
+        # native child cannot grant this permission via a request or its env.
+        self.online = online and not verification and releases.online_allowed()
         self.verification = verification
 
     def capabilities(self) -> dict:

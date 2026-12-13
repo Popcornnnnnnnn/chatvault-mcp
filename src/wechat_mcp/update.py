@@ -183,7 +183,9 @@ def refresh_cache(
 
 
 def _spawn_background_refresh(cache_path: Path) -> None:
-    if "unittest" in sys.modules or "pytest" in sys.modules:
+    from wechat_mcp.maintenance.releases import background_due
+
+    if "unittest" in sys.modules or "pytest" in sys.modules or not background_due(cache_path):
         return
     try:
         subprocess.Popen(
@@ -372,8 +374,12 @@ def _cli_entry() -> int:
     parser.add_argument("--cache-path", type=Path, default=None)
     args, _ = parser.parse_known_args()
     if args.refresh_cache:
+        from wechat_mcp.maintenance.releases import background_due
+
         try:
-            refresh_cache(cache_path=args.cache_path, timeout=5.0)
+            path = args.cache_path or default_cache_path()
+            if background_due(path):
+                refresh_cache(cache_path=path, timeout=5.0)
         except Exception:
             return 0
     return 0

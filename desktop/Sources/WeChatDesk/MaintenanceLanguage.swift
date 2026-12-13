@@ -41,7 +41,11 @@ extension DeskModel {
             return t("重新选择与此工作区绑定的登录代次。", "Choose the login generation bound to this workspace.")
         case "stale_registration", "disconnected", "logged_out", "stale_events":
             return t("需要新的完整本地登记信息。", "Supply a fresh, complete local registration.")
-        case "store_busy":
+        case "unsupported_store":
+            return t(
+                "此工作区的数据库版本不受支持。请核对应用版本并保留原始文件。",
+                "Unsupported database version. Check the app version and preserve the original files.")
+        case "store_busy", "store_changed":
             return t("请在本地写入完成后重试，保留数据库日志文件。", "Retry when local writes finish. Keep the database journals.")
         case "unsupported_protocol", "unsupported_build", "companion_unavailable":
             return t("核对本地辅助程序和登记的构建版本。", "Check the helper and registered build.")

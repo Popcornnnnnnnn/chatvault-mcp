@@ -185,3 +185,29 @@ def test_legacy_writer_and_prerelease_installation(fake, home, monkeypatch):
         assert releases.cached()["state"] == "available"
         assert releases.check("supplied", release=published("1.2.3"))["state"] == "available"
     assert not fake.opened
+
+
+def test_background_worker_skips_unrecognized_fresh_and_disabled_caches(home, fake, monkeypatch):
+    import sys
+
+    path = update.default_cache_path()
+    monkeypatch.setattr(sys, "argv", ["worker", "--refresh-cache", "--cache-path", str(path)])
+    calls = []
+
+    def refresh(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(update, "refresh_cache", refresh)
+    assert update._cli_entry() == 0 and len(calls) == 1
+    assert releases.check("github")["cached"]
+    assert update._cli_entry() == 0 and len(calls) == 1
+    data = json.loads(path.read_bytes())
+    path.write_text(json.dumps(dict(data, checked_at=10)))
+    assert update._cli_entry() == 0 and len(calls) == 2
+    for record in (b"not-json", b'{"latest_version":"1.2.3","checked_at":10}', b"{}"):
+        path.write_bytes(record)
+        assert update._cli_entry() == 0 and len(calls) == 2
+        assert path.read_bytes() == record
+    path.unlink()
+    monkeypatch.setenv(update.ENV_DISABLE, "1")
+    assert update._cli_entry() == 0 and len(calls) == 2

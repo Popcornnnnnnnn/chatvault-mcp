@@ -30,6 +30,7 @@ from tools.kit_contents import (
     artifacts,
     check,
     check_output,
+    check_scope,
     digest,
     extract,
     inventory,
@@ -57,6 +58,8 @@ def checkout(work: Path, commit: str) -> tuple[Path, set[str]]:
     tracked = {name for name in git("ls-tree", "-rz", "--name-only", commit).decode().split("\0") if name}
     members = {name for name in tracked if name in ROOT_FILES or name.startswith(ROOT_DIRS)}
     check(members >= ROOT_FILES, "Missing project inputs")
+    outside = tracked - members - {"CONTRIBUTING.md", "SECURITY.md", "reply-rules.example.json"}
+    check(all(name.startswith((".agents/", ".github/")) for name in outside), "Unclassified source files")
     data = work / "commit.tar"
     git("archive", "--format=tar", "-o", str(data), commit, "--", *sorted(members))
     source = work / "checkout"
@@ -170,6 +173,7 @@ def native(work: Path, source: Path, env: dict, isolated: bool) -> str:
 
 
 def store(folder: Path, output: Path, report: dict) -> str:
+    check_scope(report)
     raw = (json.dumps(report, sort_keys=True, indent=2) + "\n").encode()
     sha = digest(raw)
     # Claim the directory once. Never merge with, overwrite or recursively remove

@@ -12,6 +12,27 @@ enum Verification {
     static func assertThat(_ ok: Bool, _ code: String) throws {
         if !ok { throw DeskFailure(code: code) }
     }
+    /// Reject a uniform window, even when its backing PNG is large enough.
+    static func hasContrast(_ image: CGImage) -> Bool {
+        let width = 96
+        let height = 64
+        guard
+            let gray = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue),
+            let pixels = gray.data
+        else { return false }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        gray.setFillColor(gray: 1, alpha: 1)
+        gray.fill(rect)
+        gray.interpolationQuality = .medium
+        gray.draw(image, in: rect)
+        return withExtendedLifetime(gray) {
+            let bytes = UnsafeBufferPointer(start: pixels.assumingMemoryBound(to: UInt8.self), count: width * height)
+            return Int(bytes.max() ?? 0) - Int(bytes.min() ?? 0) >= 24
+        }
+    }
+
     static func run(directory: URL) async throws {
         let info = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         try assertThat(info.isDirectory == true && info.isSymbolicLink != true, "invalid_output")
@@ -24,12 +45,14 @@ enum Verification {
         var checkedPlayers = [String]()
         var shortcuts = 0
         var maintenanceChecks = 0
+        var lockPresses = 0
         var inputs = 0
         var actions = 0
         func capture(_ name: String, compact: Bool = false) async throws {
             let result = try await Offscreen.capture(model, directory: directory, name: name, compact: compact)
             inputs += result.inputs
             actions += result.actions
+            if result.lockPressed { lockPresses += 1 }
             frames.append(name)
         }
         let first = model.profiles[0]
@@ -128,11 +151,12 @@ enum Verification {
         let startupState = model.startup["state"]
         commands.lockView()
         try await capture("locked", compact: true)
-        try assertThat(inputs > 0 && actions > 0, "missing_controls")
+        try assertThat(inputs > 0 && actions > 0 && lockPresses == 2, "missing_controls")
         let report: Value = [
             "profiles": .number(seen.count), "views": .strings(frames), "menu_checks": .number(shortcuts),
             "maintenance_views": .number(maintenanceChecks), "startup": startupState,
-            "native_text_inputs": .number(inputs), "native_actions": .number(actions), "lock_accessibility_presses": 2,
+            "native_text_inputs": .number(inputs), "native_actions": .number(actions),
+            "lock_accessibility_presses": .number(lockPresses),
             "external_dispatch": false, "native_verified": false, "voiceover_tested": false,
             "players": .strings(checkedPlayers), "confirmed": false, "offscreen": true,
         ]
@@ -143,7 +167,7 @@ enum Verification {
 @MainActor
 private enum Offscreen {
     static func capture(_ model: DeskModel, directory: URL, name: String, compact: Bool) async throws -> (
-        inputs: Int, actions: Int
+        inputs: Int, actions: Int, lockPressed: Bool
     ) {
         let rect = NSRect(x: 0, y: 0, width: compact ? 1000 : 1120, height: compact ? 680 : 760)
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
@@ -164,6 +188,9 @@ private enum Offscreen {
             throw DeskFailure(code: "bitmap_unavailable")
         }
         view.cacheDisplay(in: rect, to: rep)
+        guard let image = rep.cgImage, Verification.hasContrast(image) else {
+            throw DeskFailure(code: "blank_view")
+        }
         guard let png = rep.representation(using: .png, properties: [:]), png.count > 6000 else {
             throw DeskFailure(code: "empty_view")
         }
@@ -184,13 +211,15 @@ private enum Offscreen {
             for child in node.subviews { try inspect(child) }
         }
         try inspect(view)
+        var pressed = false
         if name.hasSuffix("-rules") {
             guard let lockButton else { throw DeskFailure(code: "lock_button_missing") }
             try Verification.assertThat(
                 lockButton.accessibilityLabel() == model.t("锁定视图", "Lock view"), "lock_label_missing")
-            try Verification.assertThat(lockButton.accessibilityPerformPress(), "inaccessible_lock")
+            pressed = lockButton.accessibilityPerformPress()
+            try Verification.assertThat(pressed, "inaccessible_lock")
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        return (inputs, actions)
+        return (inputs, actions, pressed)
     }
 }

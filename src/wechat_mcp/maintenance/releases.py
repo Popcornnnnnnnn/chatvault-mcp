@@ -90,6 +90,19 @@ def capture(path: Path) -> bytes:
         return stream.read(storage.MAX_DATA + 1)
 
 
+def background_due(path: Path) -> bool:
+    """Only refresh missing or recognized stale records. A protected file cannot be updated."""
+    if not online_allowed():
+        return False
+    try:
+        value = validate_cache(capture(path))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, MaintenanceError):
+        return False
+    return time.time() - value["checked_at"] >= update.CHECK_INTERVAL_SECONDS
+
+
 def save(path: Path, payload: dict) -> bool:
     """Keep public metadata separate from profiles, receipts and unrelated files."""
     try:

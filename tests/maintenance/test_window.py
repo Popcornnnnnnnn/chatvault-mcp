@@ -120,3 +120,17 @@ def test_refresh_requires_local_opt_in_consent_and_current_policy(home, tmp_path
         assert check(online, approved=True)["release"]["cached"]
         access.profile.update(enabled=False)
         assert check(online, approved=True)["state"] == "unavailable" and calls == [True]
+
+
+@pytest.mark.parametrize("variable", ["CI", update.ENV_DISABLE])
+def test_parent_cannot_upgrade_a_disabled_window_later(variable, monkeypatch):
+    from wechat_mcp.maintenance.window import Controls
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv(update.ENV_DISABLE, raising=False)
+    monkeypatch.setenv(variable, "1")
+    controls = Controls(online=True)
+    assert not controls.capabilities()["can_check"]
+    monkeypatch.delenv(variable)
+    assert not controls.capabilities()["can_check"]
+    assert Controls(online=True).capabilities()["can_check"]

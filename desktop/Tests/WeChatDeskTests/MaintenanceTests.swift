@@ -1,6 +1,7 @@
 // Copyright (C) 2026 wechat-mcp contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CoreGraphics
 import XCTest
 
 @testable import WeChatDesk
@@ -74,6 +75,19 @@ private actor MaintenanceChannel: Channel {
 }
 
 final class MaintenanceTests: XCTestCase {
+    @MainActor func testOffscreenRejectsUniformImage() throws {
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil, width: 160, height: 100, bitsPerComponent: 8, bytesPerRow: 160,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
+        XCTAssertFalse(Verification.hasContrast(try XCTUnwrap(context.makeImage())))
+        context.setFillColor(gray: 0.25, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 80, height: 100))
+        XCTAssertTrue(Verification.hasContrast(try XCTUnwrap(context.makeImage())))
+    }
+
     @MainActor private func settle(_ model: DeskModel) async throws {
         for _ in 0..<500 where model.busy { try await Task.sleep(nanoseconds: 1_000_000) }
         XCTAssertFalse(model.busy)

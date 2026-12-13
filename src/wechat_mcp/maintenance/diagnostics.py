@@ -45,13 +45,16 @@ def _installed() -> str | None:
 
 
 def about() -> dict:
+    method = update.detect_install_method()
+    if method == "source" and {"site-packages", "dist-packages"}.intersection(Path(__file__).parts):
+        method = "environment"
     return {
         "schema": SCHEMA,
         "product": "WeChat MCP",
         "distribution": DIST,
         "version": __version__,
         "installed_version": _installed(),
-        "method": update.detect_install_method(),
+        "method": method,
         "license": "GPL-3.0-or-later",
         "repository": update.REPO,
         "system": platform.system(),
@@ -156,7 +159,8 @@ def _binding(profile: Profile) -> Login:
         )
         require(tables.fetchone()[0] == len(required), "invalid_store")
         row = db.execute("SELECT binding,login,version FROM owner WHERE id=1").fetchone()
-        require(bool(row) and row[0] == profile.scope_id and row[2] == 1, "wrong_workspace")
+        require(bool(row) and row[0] == profile.scope_id, "wrong_workspace")
+        require(row[2] == 1, "unsupported_store")
         login = Login.model_validate_json(row[1])
     require(_store_stamp(path) == identity, "store_changed")
     return login

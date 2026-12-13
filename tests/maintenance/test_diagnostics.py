@@ -132,3 +132,20 @@ def test_diagnostic_store_change_does_not_report_ready(profile, binary, monkeypa
     monkeypatch.setattr(diagnostics, "_store_stamp", race)
     report = diagnostics.diagnose(profile=profile.root, companion=binary)
     assert report["state"] == "blocked" and codes(report)["workspace"] == "store_changed"
+
+
+def test_store_schema_mismatch_is_distinct_from_a_crossed_workspace(profile, binary):
+    import sqlite3
+    from contextlib import closing
+
+    social(profile)
+    initialize(profile)
+    path = profile.root / "desktop/desk.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE owner SET version=2")
+        for i in range(75):
+            db.execute(f"CREATE TABLE extension_{i}(id INTEGER)")
+    before = path.read_bytes()
+    report = diagnostics.diagnose(profile=profile.root, companion=binary)
+    assert codes(report)["workspace"] == "unsupported_store" and report["state"] == "blocked"
+    assert path.read_bytes() == before

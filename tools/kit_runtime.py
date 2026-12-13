@@ -103,14 +103,26 @@ async def server(root: Path, helper: Path, flags: tuple[str, ...], count: int):
         catalog = (await client.list_tools()).tools
         names = {tool.name for tool in catalog}
         check(
-            len(catalog) == len(names) == count and not any("maintenance" in name for name in names),
+            len(catalog) == len(names) == count
+            and not any("maintenance" in name for name in names)
+            and not names.intersection(
+                {"wechat_core_send_text", "wechat_core_reply_quote", "wechat_core_queue_control"}
+            ),
             "Unexpected stdio catalog",
         )
-        check(
-            sum(name.startswith("wechat_desktop_") for name in names) == (8 if DESK[0] in flags else 0),
-            "Unexpected desktop tool count",
+        desktop = {name.removeprefix("wechat_desktop_") for name in names if name.startswith("wechat_desktop_")}
+        expected = (
+            {"status", "evaluate", "decisions", "recalls", "payments", "notices", "receipt", "route"}
+            if DESK[0] in flags
+            else set()
         )
-        yield client
+        check(desktop == expected, "Unexpected desktop access")
+        if FEATURES[0] in flags:
+            check(
+                {"wechat_social_timeline", "wechat_media_stickers", "wechat_sandbox_state"} <= names,
+                "Missing scoped tools",
+            )
+        yield client, names
 
 
 async def lookup(client, method: str, **args):
@@ -122,7 +134,7 @@ async def lookup(client, method: str, **args):
 async def sdk(roots: list[Path], helper: Path, profiles: list[dict]):
     a, b = roots
     first, second = profiles
-    async with server(a, helper, (), 9) as base:
+    async with server(a, helper, (), 9) as (base, base_names):
         info = await lookup(base, "wechat_core_instances")
         check(
             set(info) == {"schema", "state", "instances", "protocol"}
@@ -130,9 +142,16 @@ async def sdk(roots: list[Path], helper: Path, profiles: list[dict]):
             and info["state"] == "ready",
             "Unexpected instance projection",
         )
-    async with server(a, helper, FEATURES, 44) as combined:
+    async with server(a, helper, FEATURES, 44) as (combined, sandbox_names):
         check((await lookup(combined, "wechat_core_instances"))["state"] == "ready", "Combined profile not ready")
-    async with server(a, helper, DESK, 17) as left, server(b, helper, FEATURES + DESK, 52) as right:
+    async with (
+        server(a, helper, DESK, 17) as (left, desktop_names),
+        server(b, helper, FEATURES + DESK, 52) as (right, combined_names),
+    ):
+        check(
+            combined_names == desktop_names | sandbox_names and base_names == desktop_names & sandbox_names,
+            "Tool catalogs differ across registrations",
+        )
         for current, expected, other in ((left, first, second), (right, second, first)):
             login = expected["login"]
             info = await lookup(current, "wechat_core_instances")
@@ -163,9 +182,15 @@ async def sdk(roots: list[Path], helper: Path, profiles: list[dict]):
             denied["state"] == "unavailable" and denied["code"] == "disabled" and still_ready["state"] == "ok",
             "Revocation changed the wrong profile",
         )
+        return {
+            "base": len(base_names),
+            "desktop": len(desktop_names),
+            "sandboxes": len(sandbox_names),
+            "combined": len(combined_names),
+        }
 
 
-def frames(folder: Path) -> int:
+def frames(folder: Path) -> dict:
     data = json.loads((folder / "check.json").read_bytes())
     names = {f"{lang}-{page}" for lang in ("zh", "en") for page in PAGES} | {"accounts", "locked"}
     check(
@@ -177,13 +202,102 @@ def frames(folder: Path) -> int:
         and data["maintenance_views"] == 6
         and data["lock_accessibility_presses"] == 2
         and data["menu_checks"] == 20
+        and data["players"] == ["moments"]
+        and data["native_text_inputs"] > 0
+        and data["native_actions"] > 0
         and all(data[k] is False for k in ("external_dispatch", "confirmed", "native_verified", "voiceover_tested")),
         "Incomplete offscreen checks",
     )
     for name in names:
         file = folder / f"{name}.png"
         check(file.stat().st_size > 6000 and file.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n", "Missing offscreen image")
-    return len(names)
+    return {
+        "views": len(names),
+        **{
+            key: data[key]
+            for key in (
+                "lock_accessibility_presses",
+                "menu_checks",
+                "players",
+                "native_text_inputs",
+                "native_actions",
+                "maintenance_views",
+            )
+        },
+    }
+
+
+def maintenance(folder: Path, version: str) -> dict:
+    """Preserve a synthetic P1 receipt next to the checked cache across CLI restarts."""
+    from importlib import import_module
+
+    from wechat_mcp import update
+    from wechat_mcp.reply import DeliveryState, OutboundLedger, OutboundRequest, SendResult
+
+    home = folder / "home"
+    check(Path.home() == home and not list(home.iterdir()), "Expected an empty temporary home")
+    for name in ("dispatch", "engine", "ledger", "models", "receipts", "reconcile", "rules", "sources", "transport"):
+        module = import_module("wechat_mcp.reply." + name)
+        check(Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), "Unpackaged receipt module")
+    check(cli("maintenance", "about")["version"] == version, "Wrong installed version")
+    check(cli("maintenance", "diagnose", "--strict")["state"] == "ready", "Default diagnostics failed")
+    check(cli("maintenance", "updates")["state"] == "not_checked", "Unexpected ambient update result")
+    check(all(row["state"] == "missing" for row in cli("maintenance", "cache")["items"]), "Unexpected cache")
+    url = f"https://github.com/{update.REPO}/releases/tag/v{version}"
+    supplied = {"tag_name": "v" + version, "draft": False, "prerelease": False, "html_url": url}
+    comparison = cli("maintenance", "updates", "--from-stdin", payload=supplied)
+    check(
+        comparison["state"] == "current" and not comparison["network_used"] and not list(home.iterdir()),
+        "Local checks changed the empty home",
+    )
+    path = home / ".config/wechat-mcp/update-check.json"
+    check(update.default_cache_path() == path and not path.exists(), "Unexpected cache location")
+    release = update.ReleaseInfo("v" + version, version, url)
+    update.refresh_cache(path, fetch_fn=lambda **_: release)
+    target = path.with_name("outbound.sqlite")
+    ledger = OutboundLedger(target)
+    request = OutboundRequest("fixture", "synthetic-peer", "local evidence only", account_id="synthetic-actor")
+    state, row = ledger.claim_for_send(request)
+    check(state == "claimed", "Missing synthetic claim")
+    ledger.record_result("fixture", SendResult(DeliveryState.UNKNOWN), attempt_id=row["attempt_id"])
+    before = ledger.get("fixture")
+    attempts = ledger.attempt_history(row["operation_id"])
+    review = cli("maintenance", "preview", "release")
+    check(review["state"] == "previewed" and review["plan"]["files"] == 1 and path.is_file(), "Unexpected review")
+    clear = cli("maintenance", "clear", "--confirm", payload=review)
+    check(clear["state"] == "cleared" and not path.exists() and target.is_file(), "Incorrect cache result")
+    reopened = OutboundLedger(target)
+    check(
+        reopened.get("fixture") == before
+        and reopened.claim_for_send(request)[0] == "unknown"
+        and len(attempts) == 1
+        and reopened.attempt_history(row["operation_id"]) == attempts,
+        "Unknown receipt changed",
+    )
+    return {
+        "blank_home": "unchanged",
+        "comparison": "offline",
+        "cleanup": "release_only",
+        "receipt_after_restart": "unknown_held",
+    }
+
+
+def snapshot(root: Path, helper: Path, item: dict) -> dict:
+    status = cli("companion", "status", "--profile", root, "--companion", helper)
+    (selected,) = status["instances"]
+    check(
+        status["state"] == selected["state"] == "ready"
+        and status["source"] == "synthetic"
+        and status["native_send"] is False
+        and status["read_only"] is True
+        and status["account"] == item["account"]
+        and selected["id"] == item["login"]["instance"]
+        and selected["generation"] == item["login"]["generation"]
+        and selected["build"] == "demo-v1"
+        and {"read", "events"} <= set(selected["grants"]),
+        "Unexpected instance scope",
+    )
+    return status
 
 
 def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
@@ -203,8 +317,10 @@ def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
             and result.stdout.decode().strip() == f"wechat-mcp, version {version}",
             "Installed entry point version mismatch",
         )
+    checks = maintenance(folder, version)
     roots = [folder / "alpha", folder / "bravo"]
     profiles = []
+    observed = []
     for root in roots:
         item = cli(
             "companion",
@@ -219,14 +335,7 @@ def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
         )
         check(item["source"] == "synthetic" and item["native_send"] is False, "Unsafe demo profile")
         profiles.append(item)
-        observed = cli("companion", "status", "--profile", root, "--companion", helper)
-        check(
-            observed["source"] == "synthetic"
-            and observed["native_send"] is False
-            and observed["read_only"] is True
-            and observed["account"] == item["account"],
-            "Unexpected instance source",
-        )
+        observed.append(snapshot(root, helper, item))
         info = registration(root, helper, desk)
         examples = cli(
             "companion", "desk", "--profile", root, "--companion", helper, "examples", payload={"login": item["login"]}
@@ -257,11 +366,15 @@ def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
         "Desktop still open",
     )
     views = frames(destination)
-    for root in roots:
-        check(registration(root, helper, desk) == info, "Inconsistent restart")
-    asyncio.run(asyncio.wait_for(sdk(roots, helper, profiles), timeout=120))
+    for root, expected, prior in zip(roots, profiles, observed, strict=True):
+        check(
+            snapshot(root, helper, expected) == prior and registration(root, helper, desk) == info,
+            "Inconsistent restart",
+        )
+    tools = asyncio.run(asyncio.wait_for(sdk(roots, helper, profiles), timeout=120))
     registration(roots[0], helper, desk, denied=True)
     registration(roots[1], helper, desk)
+    check(snapshot(roots[1], helper, profiles[1]) == observed[1], "Unrelated registration changed")
     return {
         "runtime": {
             k: info[k]
@@ -277,10 +390,11 @@ def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
                 "desktop_protocol",
             )
         },
+        "maintenance": checks,
         "fixture_build": "demo-v1",
         "profiles": 2,
-        "offscreen_views": views,
-        "stdio_tools": {"base": 9, "desktop": 17, "sandboxes": 44, "combined": 52},
+        "window": views,
+        "stdio_tools": tools,
         "observations": [
             {"actor": actor, "capability": name, "result": result}
             for actor in ("synthetic_a", "synthetic_b")

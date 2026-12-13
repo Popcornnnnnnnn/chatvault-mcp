@@ -200,21 +200,69 @@ def inventory(folder: Path, version: str) -> dict:
     return files
 
 
+def check_scope(record: dict) -> None:
+    """A local attestation can never stand in for a client, install or publication gate."""
+    check(
+        record["schema"] == SCHEMA
+        and record["state"] == "offline_passed"
+        and record["gates"] == GATES
+        and record["distribution"] == "local_development_kit"
+        and record["configuration"] == "release"
+        and record["client_build"] is None
+        and record["external_dispatch"] is False
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", record["swift"])
+        and re.fullmatch(r"[a-f0-9]{40}", record["commit"]),
+        "Unexpected verification scope",
+    )
+    evidence = record["checks"]
+    runtime = evidence["runtime"]
+    window = evidence["window"]
+    check(
+        runtime["version"] == runtime["installed_version"] == record["version"]
+        and runtime["system"] == "Darwin"
+        and all(runtime[k] for k in ("system_version", "architecture", "python", "sqlite"))
+        and runtime["companion_protocol"] == runtime["desktop_protocol"] == 1
+        and evidence["profiles"] == 2
+        and evidence["fixture_build"] == "demo-v1"
+        and evidence["stdio_tools"] == {"base": 9, "desktop": 17, "sandboxes": 44, "combined": 52}
+        and evidence["maintenance"]
+        == {
+            "blank_home": "unchanged",
+            "comparison": "offline",
+            "cleanup": "release_only",
+            "receipt_after_restart": "unknown_held",
+        }
+        and window["views"] == 32
+        and window["maintenance_views"] == 6
+        and window["lock_accessibility_presses"] == 2
+        and window["players"] == ["moments"]
+        and window["native_actions"] > 0
+        and window["native_text_inputs"] > 0
+        and window["menu_checks"] == 20,
+        "Incomplete local evidence",
+    )
+    observed = {(r["actor"], r["capability"]): r["result"] for r in evidence["observations"]}
+    expected = {}
+    for role in ("synthetic_a", "synthetic_b"):
+        for name, result in {
+            "startup": "ready",
+            "restart": "ready",
+            "cross_profile": "denied",
+            "wrong_generation": "denied",
+            "desktop_status": "ok",
+            "after_a_revoked": "denied" if role == "synthetic_a" else "ready",
+        }.items():
+            expected[role, name] = result
+    check(len(evidence["observations"]) == len(expected) and observed == expected, "Missing scoped observation")
+
+
 def check_output(folder: Path, expected_sha: str) -> dict:
     """Recheck against a separately kept digest. Do not execute anything in a supplied kit."""
     check(os.name == "posix" and not folder.is_symlink() and folder.is_dir(), "Expected a local directory")
     raw = _read(folder / REPORT, 65536)
     check(digest(raw) == expected_sha, "Report digest mismatch")
     record = json.loads(raw)
-    check(
-        record["schema"] == SCHEMA
-        and record["state"] == "offline_passed"
-        and record["gates"] == GATES
-        and record["client_build"] is None
-        and record["external_dispatch"] is False
-        and re.fullmatch(r"[a-f0-9]{40}", record["commit"]),
-        "Unexpected verification scope",
-    )
+    check_scope(record)
     files = inventory(folder, record["version"])
     check(
         {p.name for p in folder.iterdir()} == set(files) | {REPORT} and record["files"] == files,

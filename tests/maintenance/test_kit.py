@@ -33,6 +33,52 @@ def sample(tmp_path):
         "version": VERSION,
         "commit": "a" * 40,
         "files": kit.inventory(source, VERSION),
+        "distribution": "local_development_kit",
+        "configuration": "release",
+        "swift": "6.2",
+        "checks": {
+            "runtime": {
+                "version": VERSION,
+                "installed_version": VERSION,
+                "system": "Darwin",
+                "system_version": "14.6",
+                "architecture": "arm64",
+                "python": "3.13.0",
+                "sqlite": "3.45.0",
+                "companion_protocol": 1,
+                "desktop_protocol": 1,
+            },
+            "fixture_build": "demo-v1",
+            "profiles": 2,
+            "window": {
+                "players": ["moments"],
+                "views": 32,
+                "menu_checks": 20,
+                "maintenance_views": 6,
+                "lock_accessibility_presses": 2,
+                "native_actions": 3,
+                "native_text_inputs": 2,
+            },
+            "stdio_tools": {"base": 9, "desktop": 17, "sandboxes": 44, "combined": 52},
+            "maintenance": {
+                "blank_home": "unchanged",
+                "comparison": "offline",
+                "cleanup": "release_only",
+                "receipt_after_restart": "unknown_held",
+            },
+            "observations": [
+                {"actor": actor, "capability": what, "result": result}
+                for actor, after in [("synthetic_a", "denied"), ("synthetic_b", "ready")]
+                for what, result in [
+                    ("startup", "ready"),
+                    ("restart", "ready"),
+                    ("cross_profile", "denied"),
+                    ("wrong_generation", "denied"),
+                    ("desktop_status", "ok"),
+                    ("after_a_revoked", after),
+                ]
+            ],
+        },
         "external_dispatch": False,
         "client_build": None,
         "gates": kit.GATES,
@@ -78,6 +124,9 @@ def test_integrity_check_is_read_only_requires_an_independent_digest_and_never_r
         {"external_dispatch": True},
         {"client_build": "other"},
         {"state": "verified"},
+        {"configuration": "debug"},
+        {"distribution": "public_release"},
+        {"swift": ""},
         {"schema": "unknown"},
     ],
 )
@@ -141,3 +190,32 @@ def test_clean_child_environment_excludes_ambient_settings(tmp_path, monkeypatch
     assert env["WECHAT_MCP_NO_UPDATE_CHECK"] == env["UV_OFFLINE"] == "1"
     assert Path(env["HOME"]).parent == Path(env["UV_PROJECT_ENVIRONMENT"]).parent == tmp_path
     assert env["UV_PYTHON_DOWNLOADS"] == "never"
+
+
+@pytest.mark.parametrize(
+    "scope,key,value",
+    [
+        ("runtime", "version", "2.3.4"),
+        ("runtime", "desktop_protocol", 2),
+        ("window", "players", []),
+        ("window", "native_actions", 0),
+        ("window", "lock_accessibility_presses", 0),
+        ("maintenance", "receipt_after_restart", "sent"),
+        ("stdio_tools", "combined", 53),
+    ],
+)
+def test_incomplete_kit_evidence_does_not_create_an_output(tmp_path, scope, key, value):
+    folder, report = sample(tmp_path)
+    target = tmp_path / "result"
+    report["checks"][scope][key] = value
+    with pytest.raises(kit.InvalidBuild, match="Incomplete"):
+        kit.store(folder, target, report)
+    assert not target.exists()
+
+
+def test_both_login_observations_are_required_and_distinct(tmp_path):
+    folder, report = sample(tmp_path)
+    rows = report["checks"]["observations"]
+    rows[-1] = rows[-2]
+    with pytest.raises(kit.InvalidBuild, match="Missing scoped"):
+        kit.store(folder, tmp_path / "result", report)
