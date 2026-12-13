@@ -178,6 +178,12 @@ The [desktop guide](DESKTOP.md) describes the two-account run and the owner revi
 
 Run the [window checks](DESKTOP.md#verify-the-window) in a private temporary directory. The Swift tests cover late replies, revoked views, activation review and numeric types. Use two accounts with overlapping contact IDs and verify that stale controls, login generations and confirmation values cannot cross between them. Screen-reader usability, native actions, a real message source, remote sites and client compatibility require separate evidence.
 
+## Local account isolation
+
+Run [the two-worker checks](../tests/test_media_isolation.py) and [configuration comparisons](../tests/maintenance/test_isolation.py) with a private temporary home. Start two stdio workers using synthetic accounts with identical media names. Repeat after restarting in reverse order. Check actual bytes and the stability of prior results, including when both workers inherit the same export override. A missing source cannot cause a search for another account. A changed file or directory after filtering must not be exported.
+
+For the optional [storage check](MAINTENANCE.md#compare-two-storage-configurations), explicit disjoint paths pass. Shared defaults, conflicting overrides, nested locations, existing aliases and inputs that change during validation must stop a strict check. Check that the command neither creates stores nor prints paths or account identifiers. This proves local behavior only. Native dual login requires separate evidence.
+
 ## P7 — maintenance and packaging
 
 | ID | Local owner outcome | Required observation |

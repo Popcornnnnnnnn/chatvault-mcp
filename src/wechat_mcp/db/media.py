@@ -50,10 +50,10 @@ from wechat_mcp.db.media_crypto import (
     detect_dat_container,
     parse_image_format_and_dimensions,
 )
+from wechat_mcp.db.media_output import MediaScope, publish_media
 from wechat_mcp.db.opus_audio import is_opus_raw_v1
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
-from wechat_mcp.private_files import private_output
 
 logger = logging.getLogger("wechat_mcp.db.media")
 
@@ -223,6 +223,8 @@ class MediaManager:
         image_aes_key: Optional[str] = None,
         image_xor_key: Optional[int] = None,
         keys_file: Optional[Path | str] = None,
+        *,
+        account_id: str | None = None,
     ) -> None:
         self.reader = reader
         raw_db_dir = getattr(reader, "db_dir", None)
@@ -234,6 +236,7 @@ class MediaManager:
         else:
             self.wechat_base_dir = None
 
+        self._output_scope = MediaScope(self.wechat_base_dir, self._db_dir, account_id)
         base_share = Path.home() / ".local/share/wechat-mcp"
         self.media_export_dir = Path(media_export_dir).expanduser() if media_export_dir else base_share / "media_export"
         self.decoded_image_dir = Path(decoded_image_dir).expanduser() if decoded_image_dir else base_share / "decoded_images"
@@ -1114,12 +1117,11 @@ class MediaManager:
         ext_safe = f".{ext_chars}" if ext_chars else ""
         orig_name = f"{stem_safe}{ext_safe}"
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{orig_name}"
-        dest = (self.media_export_dir / out_name).resolve()
-        if dest.parent != self.media_export_dir.resolve():
-            raise ValueError("Invalid media export destination path")
-
-        with private_output(dest, "wb") as sink:
-            sink.write(raw_bytes)
+        dest = self._output_scope.destination(
+            self.media_export_dir, out_name,
+            version="attachment-" + digest,
+        )
+        publish_media(dest, raw_bytes)
 
         return {
             "schema": "wechat.core.media.export.v1",
@@ -1168,12 +1170,12 @@ class MediaManager:
 
         stem = _safe_token(Path(chosen["file_name"]).stem or chosen["md5"] or "image", "image")
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{stem}{ext}"
-        dest = (self.decoded_image_dir / out_name).resolve()
-        if dest.parent != self.decoded_image_dir.resolve():
-            raise ValueError("Invalid decoded image destination path")
-
-        with private_output(dest, "wb") as sink:
-            sink.write(decoded_bytes)
+        digest = hashlib.sha256(decoded_bytes).hexdigest()
+        dest = self._output_scope.destination(
+            self.decoded_image_dir, out_name,
+            version="decoded-" + digest,
+        )
+        publish_media(dest, decoded_bytes)
 
         return {
             "schema": "wechat.core.media.image-derivation.v1",
@@ -1182,7 +1184,7 @@ class MediaManager:
             "width": width,
             "height": height,
             "size": len(decoded_bytes),
-            "sha256": hashlib.sha256(decoded_bytes).hexdigest(),
+            "sha256": digest,
             "source_container": container,
             "resource_id": chosen["resource_id"],
             "variant": chosen["variant"],
@@ -1206,14 +1208,20 @@ class MediaManager:
         audio_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
 
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{_safe_token(chosen.get('_data_index', '0'), '0')}.wav"
-        dest = (self.audio_export_dir / out_name).resolve()
-        if dest.parent != self.audio_export_dir.resolve():
-            raise ValueError("Invalid audio destination path")
-
-        result = decode_audio_to_wav(audio_bytes, dest, sample_rate=sample_rate)
+        # The decoder computes the digest of the completed WAV, including its sample rate.
+        with tempfile.TemporaryDirectory(prefix="wechat-audio-") as tmp:
+            wav = Path(tmp) / "clip.wav"
+            result = decode_audio_to_wav(audio_bytes, wav, sample_rate=sample_rate)
+            dest = self._output_scope.destination(
+                self.audio_export_dir, out_name,
+                version="audio-" + result["sha256"],
+            )
+            with wav.open("rb") as source:
+                publish_media(dest, source)
         return {
             "schema": "wechat.core.media.audio-derivation.v1",
             **result,
+            "wav_path": str(dest),
             "resource_id": chosen["resource_id"],
             "variant": chosen["variant"],
             "original_verified": False,

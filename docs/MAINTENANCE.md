@@ -34,6 +34,20 @@ Only supply project programs you trust. The check runs the selected executables 
 
 `--strict` returns exit code 1 for warnings and blocked results while retaining the JSON report. The window checks the selected workspace before loading its dashboard. It permits a metadata warning and blocks an incompatible desktop version. **Retry** rechecks the selection. The JSON report omits account IDs, paths and raw exception text.
 
+## Compare two storage configurations
+
+Before starting two legacy MCP workers on a POSIX host, run the check in the directory and shell environment you intend to use for both. Pass two private JSON files owned by the current user (mode `0600`, no links). Each file needs an explicit `db_dir`.
+
+```sh
+wechat-mcp maintenance isolation "$config_a" "$config_b" --strict
+```
+
+The command reads the two configurations and compares resolved paths and filesystem metadata. It does not open databases, key files or media, start a client, or create stores. It reports field names only. With `--strict`, a conflict or an unreadable input exits with code 1. A blocked result might pair `runtime_dir` on one side with `media_export_dir` on the other. Move these settings to disjoint roots and check for inherited environment overrides before repeating the check. No files are moved for you.
+
+The comparison includes the two configuration files, source account directories, snapshots, key file locations, runtime and export directories, archives and outbound ledgers. It detects equal paths, parent/child overlap and existing aliases. On macOS it conservatively treats case and Unicode spelling variants as equivalent, including on case-sensitive volumes. It does not scan descendants for individual links. A global `WECHAT_WXID` that would require account discovery stops the check.
+
+`ready` applies only to the selected paths at the time of the check. Changing the working directory, environment, command-line overrides or files can change the result. The report cannot establish login identity, native client isolation or delivery. Prefer a separate [connection profile](COMPANION.md) per account for scoped reads.
+
 ## Compare a project release
 
 `maintenance updates` uses only the existing cache. A missing check reports `not_checked`. An expired or future-dated check reports `stale`. An unverifiable record reports `invalid_cache`. These outcomes have `update_available: null`. A fresh record can report `available`, `current` or `ahead`.

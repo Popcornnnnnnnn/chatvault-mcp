@@ -16,6 +16,7 @@
 """Read Moments (朋友圈) from the decrypted ``sns/sns.db`` snapshot."""
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
@@ -30,7 +31,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import sns_crypto
-from ..private_files import private_output
+from .media_output import ExportConflict, MediaScope, publish_media
+from ..private_files import reject_path_symlinks
 
 _MEDIA_TYPES = {"1": "image", "2": "image", "6": "video"}
 MAX_MOMENTS_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit for Moments media fetch
@@ -99,9 +101,17 @@ def _validate_http_url(url: str) -> str:
     )
 
 
-def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
-    if path.is_symlink():
-        raise OSError("Symlink not permitted for Moments media cache")
+def _same_version(expected: os.stat_result, current: os.stat_result) -> bool:
+    return (
+        os.path.samestat(expected, current)
+        and expected.st_size == current.st_size
+        and expected.st_mtime_ns == current.st_mtime_ns
+        and expected.st_ctime_ns == current.st_ctime_ns
+    )
+
+
+def _read_regular_bounded(path: Path, max_bytes: int, expected: os.stat_result) -> bytes:
+    reject_path_symlinks(path)
     fd = os.open(
         path,
         os.O_RDONLY
@@ -116,13 +126,15 @@ def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
         raise
     with fh:
         info = os.fstat(fh.fileno())
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or not _same_version(expected, info):
             raise OSError("Expected a regular file in Moments media cache")
         if info.st_size > max_bytes:
             raise ValueError("Moments cached media exceeds maximum size limit")
         data = fh.read(max_bytes + 1)
         if len(data) > max_bytes:
             raise ValueError("Moments cached media exceeds maximum size limit")
+        if len(data) != info.st_size or not _same_version(info, path.lstat()):
+            raise OSError("Moments cached media changed during read")
         return data
 
 
@@ -136,10 +148,17 @@ def _text(element: Optional[ET.Element], tag: str) -> str:
 class MomentsReader:
     """Query the decrypted SnsTimeLine table."""
 
-    def __init__(self, decrypted_dir: Optional[Path | str], container_dir: Optional[Path | str] = None) -> None:
+    def __init__(
+        self,
+        decrypted_dir: Optional[Path | str],
+        container_dir: Optional[Path | str] = None,
+        *,
+        account_id: str | None = None,
+    ) -> None:
         base = Path(decrypted_dir) if decrypted_dir else Path("decrypted")
         self.db_path = base / "sns" / "sns.db"
         self.container_dir = Path(container_dir) if container_dir is not None else None
+        self._output_scope = MediaScope(self.container_dir, base, account_id)
 
     def _connect(self) -> Optional[sqlite3.Connection]:
         if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
@@ -304,20 +323,14 @@ class MomentsReader:
     # Media export
     # ------------------------------------------------------------------
     def _container_root(self) -> Optional[Path]:
-        if self.container_dir is not None:
-            if self.container_dir.is_symlink() or not self.container_dir.is_dir():
-                return None
-            return self.container_dir
-        base = Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+        # A snapshot by itself gives no authority to pick a local account.
+        if self.container_dir is None:
+            return None
         try:
-            for candidate in base.iterdir():
-                if candidate.is_symlink():
-                    continue
-                if (candidate / "business" / "sns").is_dir() and not (candidate / "business" / "sns").is_symlink():
-                    return candidate
+            root = reject_path_symlinks(self.container_dir)
+            return root if root.is_dir() else None
         except OSError:
             return None
-        return None
 
     def cache_media(self) -> List[Dict[str, Any]]:
         """Plain (already decoded) media the client cached locally."""
@@ -401,34 +414,61 @@ class MomentsReader:
         out_raw = Path(output_dir)
         if out_raw.is_symlink():
             raise ValueError("Symlink output directory not permitted")
-        out = out_raw.resolve()
+        out = reject_path_symlinks(out_raw)
         eff_limit = max(1, int(limit))
         exported: List[Dict[str, Any]] = []
+        failures = 0
+        root = self._container_root()
+        if root is None:
+            return {
+                "schema": "wechat.core.v1", "exported": [], "count": 0,
+                "status": "unavailable", "reason": "cache_source_unavailable",
+            }
+        origin = root.lstat()
         for item in self.cache_media():
             if len(exported) >= eff_limit:
                 break
-            if item_filter is not None and not item_filter(item):
-                continue
             source = Path(item["path"])
-            if source.is_symlink() or not source.is_file():
+            if not source.is_relative_to(root):
+                continue
+            try:
+                selected = reject_path_symlinks(source).lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(selected.st_mode) or selected.st_size != item["bytes"]:
+                continue
+            if item_filter is not None and not item_filter(item):
                 continue
             safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", source.name).lstrip(".")
             if not safe_name:
-                continue
-            destination = (out / safe_name).resolve()
-            if destination.parent != out or destination.is_symlink():
+                failures += 1
                 continue
             try:
-                if not destination.exists():
-                    payload = _read_regular_bounded(source, MAX_MOMENTS_BYTES)
-                    with private_output(destination, "wb") as sink:
-                        sink.write(payload)
+                if not os.path.samestat(origin, root.lstat()):
+                    failures += 1
+                    break
+                payload = _read_regular_bounded(source, MAX_MOMENTS_BYTES, selected)
+                if not os.path.samestat(origin, reject_path_symlinks(root).lstat()):
+                    failures += 1
+                    break
+                destination = self._output_scope.destination(
+                    out, safe_name,
+                    version="cache-" + hashlib.sha256(payload).hexdigest(),
+                )
+                publish_media(destination, payload)
                 exported.append(
-                    {"kind": item["kind"], "path": str(destination), "bytes": destination.stat().st_size}
+                    {"kind": item["kind"], "path": str(destination), "bytes": len(payload)}
                 )
             except (OSError, ValueError):
-                continue
-        return {"schema": "wechat.core.v1", "exported": exported, "count": len(exported)}
+                failures += 1
+        result = {"schema": "wechat.core.v1", "exported": exported, "count": len(exported)}
+        if failures:
+            result.update(
+                status="partial" if exported else "unavailable",
+                reason="cache_export_failed",
+                failed_count=failures,
+            )
+        return result
 
     @staticmethod
     def _strip_url_query(url: str) -> str:
@@ -576,14 +616,22 @@ class MomentsReader:
         raw_out = Path(output_dir or (Path.home() / ".local/share/wechat-mcp/moments_export"))
         if raw_out.is_symlink():
             raise ValueError("Symlink Moments media export directory not permitted")
-        out = raw_out.resolve()
+        out = reject_path_symlinks(raw_out)
         raw_ident = str(media.get("id") or "0")
         ident = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_ident).strip("._") or "0"
-        destination = (out / f"moment_{int(tid)}_{ident}{suffix}").resolve()
-        if destination.parent != out:
-            raise ValueError("Invalid Moments media export destination")
-        with private_output(destination, "wb") as sink:
-            sink.write(data)
+        name = f"moment_{int(tid)}_{ident}{suffix}"
+        if self.container_dir is None and output_dir is not None:
+            # Preserve the explicit standalone image-export location.
+            destination = out / name
+        else:
+            destination = self._output_scope.destination(
+                out, name,
+                version="image-" + hashlib.sha256(data).hexdigest(),
+            )
+        try:
+            publish_media(destination, data)
+        except ExportConflict:
+            return {"schema": "wechat.core.v1", "status": "conflict", "tid": tid, "reason": "existing_export_changed"}
         return {
             "schema": "wechat.core.v1",
             "status": "exported",

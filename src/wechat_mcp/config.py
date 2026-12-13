@@ -837,8 +837,22 @@ def load_config(
     decrypted_dir: Optional[Union[Path, str]] = None,
 ) -> Config:
     """Load configuration with full precedence hierarchy: args > env > file > discovery."""
+    return resolve_config(
+        *_read_config_file(config_file), db_dir=db_dir, wxid=wxid, keys_file=keys_file, decrypted_dir=decrypted_dir
+    )
+
+
+def resolve_config(
+    target_config: Path,
+    json_cfg: Dict[str, Any],
+    *,
+    db_dir: Optional[Union[Path, str]] = None,
+    wxid: Optional[str] = None,
+    keys_file: Optional[Union[Path, str]] = None,
+    decrypted_dir: Optional[Union[Path, str]] = None,
+) -> Config:
+    """Resolve an already read document so preflight and startup use the same path rules."""
     dirs = get_app_dirs(home=get_user_home())
-    target_config, json_cfg = _read_config_file(config_file)
 
     resolved_db_dir: Optional[Path] = None
     resolved_wxid: str = ""

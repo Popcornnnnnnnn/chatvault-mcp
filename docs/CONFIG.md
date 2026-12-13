@@ -4,6 +4,12 @@
 
 Use a separate `WECHAT_SEND_LEDGER` for each account. Stop older writers before opening a ledger with the new code. Missing account bindings are never inferred from the active profile. Use [the explicit migration workflow](REPLY.md#migrating-an-existing-ledger) for eligible queued work. No new send permission is enabled by migration.
 
+## Separate local accounts
+
+Use one [connection profile](COMPANION.md) per account for read-only access. For two legacy `--config` workers, choosing different `db_dir` values leaves other defaults shared. Set distinct `keys_file`, `decrypted_dir`, `runtime_dir`, `decoded_image_dir`, `media_export_dir` and `audio_export_dir` values. Keep optional archives and any explicit outbound ledger separate. Check both files with [maintenance isolation](MAINTENANCE.md#compare-two-storage-configurations) before starting either worker. The check is optional and cannot change your settings.
+
+Media tools return the actual output path. Configured exports use private subdirectories based on local source paths, the configured account when available, media type and content. Do not construct the path from the original filename or assume an old file was updated in place. Embedders passing both a history reader and a configuration must use the same snapshot directory for both.
+
 ## Configuration Precedence
 
 **Explicit CLI Flags > Environment Variables > JSON Config File > Auto-Discovery Defaults**

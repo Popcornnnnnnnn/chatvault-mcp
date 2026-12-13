@@ -219,7 +219,13 @@ def create_mcp_server(
 
             auto_sync_core = _auto_sync_core
 
-    recall_dir = getattr(reader, "db_dir", None) or (config.decrypted_dir if config else None)
+    # An injected snapshot must not silently borrow a different account's
+    # configured cache, privacy rules or ledger.
+    reader_dir = getattr(reader, "db_dir", None)
+    if config is not None and isinstance(reader_dir, (str, Path)):
+        if Path(reader_dir).resolve() != Path(config.decrypted_dir).resolve():
+            raise WeChatConfigError("MCP snapshot does not match the configured data directory")
+    recall_dir = reader_dir or (config.decrypted_dir if config else None)
     if reader is None:
         reader = HistoryReader(
             recall_dir if recall_dir is not None else Path("decrypted"),
@@ -228,6 +234,7 @@ def create_mcp_server(
     moments_reader = MomentsReader(
         recall_dir if recall_dir is not None else Path("decrypted"),
         container_dir=config.wechat_base_dir if config else None,
+        account_id=config.wxid if config else None,
     )
     active_media = media_manager or MediaManager(
         reader=reader,
@@ -238,6 +245,7 @@ def create_mcp_server(
         image_aes_key=config.image_aes_key if config else None,
         image_xor_key=config.image_xor_key if config else None,
         keys_file=config.keys_file if config else None,
+        account_id=config.wxid if config else None,
     )
 
     # The default reader can look for legacy data without opting into an archive write.

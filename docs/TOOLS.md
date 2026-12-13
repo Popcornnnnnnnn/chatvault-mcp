@@ -40,6 +40,8 @@ See the [desktop catalog](DESKTOP.md#read-only-stdio-tools) for the eight option
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
 
+For media, decoded images, WAV files and Moments exports, follow the path in the result. The exporter separates different sources and content versions under the configured output directory. It checks existing bytes before reuse and preserves earlier files. A snapshot with no bound media directory cannot search the user's other account caches. These output protections do not isolate shared databases. Use the [local storage check](MAINTENANCE.md#compare-two-storage-configurations) for that comparison.
+
 | Tool Name | Parameters | Description | Output Schema |
 |---|---|---|---|
 | `wechat_core_health` | None | Reports live DB availability, active capabilities, send adapter scope, and outbound queue counts. | `wechat.core.v1` health dictionary |
@@ -64,7 +66,7 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 | `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads paged Moments posts from decrypted snapshot. | `posts: list[dict]`, `total`, `has_more` |
 | `wechat_core_moments_search` | `query: str` (req), `limit: int = 20`, `offset: int = 0`, `user: str?`, `refresh: bool = False` | Searches Moments posts by text or author. | `posts: list[dict]`, `matches`, `has_more` |
 | `wechat_core_moments_image_export` | `tid: int` (req), `media_id: str?`, `quality: str = "full"`, `refresh: bool = False` | Exports or ISAAC-64 decrypts a Moments photo/video to a private (`0600`) file. | `wechat.core.v1` (`status`, `path`, `format`) |
-| `wechat_core_moments_cache_export` | `limit: int = 10`, `refresh: bool = False` | Exports recently cached Moments photos/videos to private files on disk. | `exported: list[dict]`, `count` |
+| `wechat_core_moments_cache_export` | `limit: int = 10`, `refresh: bool = False` | Exports recent photos/videos from the selected account's local cache. | `exported: list[dict]`, `count`. Missing source gives `status=unavailable`. Publication failures include `failed_count` and `partial` or `unavailable`. |
 | `wechat_core_refresh` | None | Refreshes group history and discovery journal without sending. | `refreshed: True`, `new_events`, `status: "synced"` |
 | `wechat_core_events` | `group: str` (req), `cursor: str?`, `limit: int = 100`, `refresh: bool = False` | Polls durable events from `EventJournal` with resumable cursor. | `wechat.core.events.v1`, `events: list`, `next_cursor` |
 | `wechat_core_media_status` | `group: str` (req), `source_server_id: str` (req), `refresh: bool = False`, `verify_after_open: bool = False` | Resolves local `hardlink.db` / `VoiceInfo` / disk availability and container encryption type. | `media_bytes_available`, `encrypted_container`, `resources`, `acquisition_plan` |

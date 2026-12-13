@@ -213,6 +213,16 @@ The planned offline stages through P7 used no real WeChat account, process, mess
 
 The new [read-only window status command](COMPANION.md#native-window-check) and its isolated MCP tool observed the same signed application and window classes. Neither reads window content, exports account identities nor starts the client. The one-time launch experiment is separate from the product. No login, logout, message action, client modification or change to system permissions was performed by the project.
 
-## Next decision
+## Same-desktop isolation
+
+**Local isolation checks passed on 2026-12-13. Native dual login remains unverified.** An unlaunched test copy of build 270604 retained the original application identifier, designated requirement and application group. Its executable was a separate file. The copy was removed. The original client was left in place. No account data was inspected to infer a login from those facts.
+
+In a separate experiment with project-owned sample programs, two identical sandbox identities used the same container even with different launch locations and home variables. Distinct identities kept synthetic file, cache and preference markers separate across restart. A helper inheriting its parent's sandbox followed that parent. A separately launched sample service with shared storage still returned the last writer's marker. This experiment cannot certify the behavior of WeChat's extensions, services or login storage.
+
+**Two-worker regression.** Two local MCP stdio workers exported identically named synthetic Moments files in both orders. Each run restarted both workers and reversed the order. Eight readbacks per configuration covered shared defaults, disjoint paths, and a global export override. The earlier implementation returned the wrong bytes in 4, 0 and 4 cases respectively. The updated implementation returned the requested bytes in all 24 cases and preserved the old files. The [path check](MAINTENANCE.md#compare-two-storage-configurations) still blocks the two overlapping configurations because media separation alone cannot protect shared databases, credentials or ledgers.
+
+The [regressions](../tests/test_media_isolation.py) also exercise source replacement, conflicting existing files, concurrent publication and a mismatched reader. No tool can resume a native login or gain permission to send from the results of these tests.
+
+## Native acceptance still required
 
 A second native Mac login on the same desktop must be independently supported and verified before the dual-account read test can proceed. Window counts cannot establish a login. Message tests, installation and distribution require separate authorization.

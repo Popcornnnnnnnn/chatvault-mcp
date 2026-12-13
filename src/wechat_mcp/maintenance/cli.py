@@ -64,6 +64,18 @@ def diagnose(profile: Path | None, companion: Path | None, app: Path | None, str
     return diagnostics.diagnose(profile=profile, companion=companion, app=app)
 
 
+@maintenance.command("isolation")
+@click.argument("left", type=click.Path(path_type=Path))
+@click.argument("right", type=click.Path(path_type=Path))
+@click.option("--strict", is_flag=True, help="Exit 1 if the configured storage locations overlap.")
+@_command
+def isolation(left: Path, right: Path, strict: bool):
+    """Compare private config files on POSIX without opening their stores or starting a client."""
+    from wechat_mcp.maintenance.isolation import compare_storage
+
+    return compare_storage(left, right)
+
+
 @maintenance.command()
 @click.option("--github", is_flag=True, help="Explicitly check this project's public release metadata once.")
 @click.option("--from-stdin", is_flag=True, help="Compare a supplied release JSON object offline without saving it.")
