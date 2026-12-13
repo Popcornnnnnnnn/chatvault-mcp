@@ -246,6 +246,17 @@ On 2026-12-13 the owner authorized a separate network test on build 270604. The 
 
 Over three minutes, all 37 observations at five-second intervals found the same two processes with visible main windows. Separate spot checks found established TCP connections for both. Both exposed an enabled new-chat command. The check never invoked it. No QR image, account identifier, conversation or network payload was collected. Neither client was restarted after login, so session recovery remains untested.
 
+## Two-account MCP read check
+
+**Account metadata and route isolation passed on 2026-12-13. Reading real conversations remains unverified.** The check used two disposable [registered profiles](COMPANION.md#local-registration-contract), two Swift Companion processes and two concurrent MCP stdio clients. It left the configured MCP server and both running desktop clients unchanged.
+
+An independent local observer checked the two running application signatures, launch identities, window state, network connections and active storage locations. Each process held files under exactly one account directory inside its own container. The account identifiers still differed after removing the storage suffix. The observer used file ownership metadata without opening the databases. The MCP servers read these observations through their registrations. The desktop clients did not authenticate the registrations.
+
+- Each server exposed nine read tools and returned only its own account tag and instance. Crossed registration documents were rejected in both directions without changing either registration.
+- Empty test conversation labels exercised routing without granting access to actual chats. All 128 concurrent requests matched the intended scope, 64 per account. Foreign instances, handles and resource reads failed. Crossed cursors returned a scope gap with no events.
+- Reversing MCP startup order preserved the account mapping and invalidated previous handles. Disabling one temporary profile left the other usable. When one registration went unrefreshed for 63 seconds, its routes expired. A fresh observation restored access with a new handle.
+- Without a snapshot, both readers declined content requests. With only a foreign account binding in an empty test directory, all eight requests returned `snapshot_mismatch`. No history, credentials or messages were copied into the test profiles.
+
 ## Native acceptance still required
 
-The connected window check cannot establish which account owns each window. Verify both account bindings independently before routing MCP reads. Message tests, installation and distribution require separate authorization.
+Real conversation reads require a separately verified data source for each account. The metadata check did not start synchronization, establish a persistent publisher or switch the everyday MCP configuration. Message transmission, installation and distribution require separate authorization.

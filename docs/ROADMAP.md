@@ -44,7 +44,7 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 
 ### Native Mac feasibility check
 
-[Window observation](COMPANION.md#native-window-check) distinguishes applications, standard windows and dialogs for the original client. The [offline trial](PROGRESS.md#native-window-trials-on-2026-12-13) verified a second window after restart. A separate [connected trial](PROGRESS.md#connected-mac-window-check) observed two main windows after owner-managed login. MCP account binding and dual-account reads remain unverified. No shipping command creates another client instance.
+[Window observation](COMPANION.md#native-window-check) distinguishes applications, standard windows and dialogs for the original client. The [offline trial](PROGRESS.md#native-window-trials-on-2026-12-13) verified a second window after restart. A separate [connected trial](PROGRESS.md#connected-mac-window-check) observed two main windows after owner-managed login. The [two-account MCP check](PROGRESS.md#two-account-mcp-read-check) verified account metadata and read routing with temporary registrations. Reading actual conversations from both accounts remains unverified. No shipping command creates another client instance.
 
 Require an independently supported login entry on the same desktop, two persistent native windows and separately verifiable actors before routing. Preserve the first login. If the second window disappears or the accounts cannot be distinguished, stop. Any further launch or message test requires separate authorization.
 
