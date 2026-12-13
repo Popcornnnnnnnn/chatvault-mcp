@@ -177,6 +177,10 @@ class SessionCounts:
         source = _source(self.source)
         return source.st_dev, source.st_ino, folder.st_dev, folder.st_ino
 
+    def check_observation_binding(self, binding: tuple[int, ...]) -> None:
+        """Validate a separately supplied observation without opening snapshot contents."""
+        require(self.pinned and binding == self._identity == self._binding(), "binding_changed")
+
     def _check(self) -> tuple:
         require(self._binding() == self._identity, "binding_changed")
         db = self.snapshot

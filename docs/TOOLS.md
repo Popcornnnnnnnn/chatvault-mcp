@@ -14,6 +14,10 @@ The separate [session totals command](COMPANION.md#session-totals-for-one-accoun
 
 An unavailable read omits all totals and supplies an error code. A pinned source with an empty output directory returns `state=unavailable`, `code=awaiting_snapshot` and `source_updated_at`. This Unix timestamp is the latest file modification time of the selected database and its nonempty write-ahead log. It cannot establish a login, a new message or an empty account. A matching publication becomes readable on the next call after verification. Neither the tool nor its caller can select a different source, browse content or send messages. The server returns `native_verified=false` and `external_dispatch=false`.
 
+## Visible list observation
+
+The [one-time owner observation](COMPANION.md#one-time-visible-list-observation) exposes only `wechat_visible_sessions` with no parameters. It returns `wechat.visible-sessions.v1` with `scope=visible_rows_only`, `visible_rows`, `red_badges`, `observed_at` and `expires_at`. An expired or revoked observation omits the counts. Repeating the request cannot refresh the sample. No existing server catalog or session snapshot is changed.
+
 ## Connection profile
 
 Select one private profile with `mcp --connection-profile DIR`. The [operator guide](COMPANION.md) covers stdio, Streamable HTTP, registration and revocation. These nine tools form the default scoped registry. Resolve a name first, then supply the exact conversation ID to the other tools. Local results include `source=local_snapshot` and `live=false`. A policy denial returns a redacted error envelope with a stable `code`.

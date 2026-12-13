@@ -275,6 +275,14 @@ Two launches of the second stdio reader returned the correct source file timesta
 
 In a parallel check, the first reader returned verified local totals eight times. The second reader ran from the locally built wheel and returned `awaiting_snapshot` eight times. Neither the daily config nor the second workspace changed during these reads. The 247 companion, maintenance and sanitization tests passed on Python 3.13 with warnings as errors. The 32 count and isolation tests passed across Python 3.10–3.14.
 
+## One-time visible list check
+
+On 2026-12-13 a separate owner-authorized check matched the second running Mac application to its pinned session source. An in-memory observation covered only the avatar and badge strip of the selected window. Two consecutive measurements agreed. The observer used row geometry and red markers without recognizing text, saving images, scrolling or selecting a conversation.
+
+The separate [visible list tool](TOOLS.md#visible-list-observation) returned the same bounded observation twice and refused refresh, account and capture arguments. The live client test ended before expiration. A separate synthetic stdio test confirmed the reader withheld both counts after 30 seconds. The temporary sampler was removed. There is no standing authorization or automatic publisher.
+
+This establishes a source for visible list observations only. It cannot rule out offscreen or muted conversations. The second account still has no verified session snapshot.
+
 ## Native acceptance still required
 
 Real conversation reads require a separately verified data source for each account. The metadata check did not start synchronization, establish a persistent publisher or switch the everyday MCP configuration. Message transmission, installation and distribution require separate authorization.

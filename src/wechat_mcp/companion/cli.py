@@ -592,3 +592,33 @@ def session_counts(ctx: click.Context, config: Path, stdio: bool) -> None:
         asyncio.run(serve_observation(TOOL, description, observer.read))
     else:
         click.echo(json.dumps(observer.read(), indent=2))
+
+
+@companion.command("visible-sessions")
+@click.option("--config", required=True, type=click.Path(path_type=Path), help="Private pinned source config.")
+@click.option(
+    "--sample-fd", required=True, type=click.IntRange(min=3), help="Inherited pipe with one completed observation."
+)
+@click.option("--stdio", is_flag=True, help="Serve this sample only. Cannot request new observations.")
+@click.pass_context
+def visible_sessions(ctx: click.Context, config: Path, sample_fd: int, stdio: bool) -> None:
+    """Read a trusted owner's visible list counts. Does not capture the screen."""
+    import asyncio
+
+    from wechat_mcp.companion.observation import serve_observation
+    from wechat_mcp.companion.visible_sessions import TOOL, VisibleSessions
+    from wechat_mcp.maintenance.common import MaintenanceError
+
+    if (ctx.obj or {}).get("config_file"):
+        raise click.ClickException("ambiguous_source")
+    try:
+        observer = VisibleSessions(config, sample_fd)
+    except (ConnectionProblem, MaintenanceError) as exc:
+        raise click.ClickException(exc.code) from None
+    except (OSError, ValueError, RuntimeError, OverflowError):
+        raise click.ClickException("sample_unavailable") from None
+    if stdio:
+        description = "Read a single expiring observation of visible rows and red markers. Never infer account totals."
+        asyncio.run(serve_observation(TOOL, description, observer.read))
+    else:
+        click.echo(json.dumps(observer.read(), indent=2))

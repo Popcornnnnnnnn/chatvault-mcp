@@ -80,6 +80,24 @@ Only use this account-wide observation when authorized to count the entire table
 
 This check relies on a trusted local sync writer and its `session.db.syncstate.json`. The record describes the source file. It does not authenticate a live login or cryptographically attest to the output. Independently confirm which login owns the source before attributing counts.
 
+## One-time visible list observation
+
+An owner who has separately authorized and verified a local observation can share its aggregate for up to 30 seconds. This is a separate source from session totals. It cannot establish a login, account-wide unread count, message identity or delivery. The MCP process has no capture or refresh command.
+
+The owner starts `wechat-mcp companion visible-sessions --config "$account_config" --sample-fd "$fd" --stdio` with the read end of a prefilled POSIX pipe inherited at a descriptor above 2. Close the write end before starting the reader. Omit `--stdio` to check the result locally. Do not put sample data or private identifiers in command arguments.
+
+Supply exactly one UTF-8 JSON object of at most 1,024 bytes. All fields are required. Extra fields, text, booleans in numeric fields, future dates, expired observations and mismatched bindings are rejected.
+
+| Field | Contract |
+| --- | --- |
+| `version` | Integer 1 |
+| `session_binding` | The four integer device and inode values of the source file and output directory in the pinned configuration. Verify the window's ownership independently before supplying them |
+| `observed_at` | Unix seconds when the observation was taken |
+| `visible_rows` | Complete rows recognized in the visible list, between 0 and 512 |
+| `red_badges` | Rows with a red marker, at most one per visible row |
+
+The publisher is trusted to report the correct observation. File identities constrain routing and do not prove the counts. The reader rechecks the binding on each call. Use a new authorized observation for any further measurement. The package includes no desktop sampler for this interface.
+
 ## Streamable HTTP
 
 The same profile can serve authenticated MCP at `http://127.0.0.1:8302/mcp`. Use one free port per process. The REST API and legacy SSE endpoint remain separate.
