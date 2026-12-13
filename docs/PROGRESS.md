@@ -180,6 +180,31 @@ Additional full source runs of the implementation on Python 3.10, 3.11, 3.12 and
 
 These results cover generated snapshots and local simulations. No WeChat app was opened or altered, no real account or chat was used, no message or system alert was sent, no payment was made or claimed and nothing was installed into a client or published. Human VoiceOver use, audible playback, native action support, delivery and real-build compatibility remain unverified.
 
+## Phase 7 — project maintenance and offline builds
+
+**[UI07](ACCEPTANCE.md#p7--maintenance-and-packaging) passed offline acceptance.** The [maintenance guide](MAINTENANCE.md) covers the owner CLI, the bilingual desktop and the [local development kit](MAINTENANCE.md#verify-a-local-build). The 103 original matrix rows are unchanged. No MCP tool can clear these caches, refresh a release or authorize a client action.
+
+### What changed
+
+- The local startup report distinguishes package metadata drift, missing prerequisites, a disabled policy and an incorrect login generation. The window can show a blocked startup without displaying the workspace. An existing editable environment reported older metadata. The freshly built wheel reported matching package and component versions.
+- A release comparison reads the local cache or a supplied record. Only an explicit online check can refresh it from the maintenance surface. The desktop requires the launch option and a second choice. The Python owner process enforces CI and opt-out policy. Tests used an in-memory HTTPS double. No public request was made.
+- Cleanup previews are valid for 120 seconds and name one exact release cache or a current compiled OCR helper with a matching generation receipt. Confirming a different selection, replacing the file, revoking access or switching accounts blocks the old plan. Unrecognized data stays in place.
+- The [offline verifier](../tools/offline_kit.py) checks a clean committed tree, source distribution, wheel, Swift programs and installed behavior. The report records a synthetic build and scope for each observation. The separate readback command never executes the supplied kit.
+
+### Acceptance record — 2026-12-13
+
+- **Regression.** The starting tree at `7144f75` passed 1,328 tests. The implementation at `4c6746c` passed 1,398 on each of Python 3.10.21, 3.11.16, 3.12.13, 3.13.15 and 3.14.10 on macOS 27.3 arm64. No cases were skipped. SQLCipher operated only on generated fixtures. Cached source matching the locked `pilk` digest enabled the optional SILK round trip in each temporary environment.
+- **Packaging.** All five interpreters completed the independent build and installed-wheel probes. Python 3.10 exercised recovery from a missing offline parser index using a separate build environment. All 160 Python package files and the silent fixture matched the commit in both archives. The same wheel passed 141 targeted tests per interpreter. Substituting an artifact, adding a file or altering the scope or evidence failed the integrity checks.
+- **Isolation.** Simultaneous SDK sessions used overlapping fixture conversations. The default, desktop, sandbox and combined catalogs contained 9, 17, 44 and 52 tools. The exact registrations survived restart. Both sides refused the wrong account and login generation. Revoking one side left the other available.
+- **Recovery.** The release cleanup probe preserved an `unknown` ledger entry and its single attempt. Reopening the ledger did not permit a new claim. A separate private-home run compiled the actual project OCR helper, cleared the two reviewed files, preserved a sibling fixture, rebuilt the helper and rejected the old review.
+- **Window.** Thirteen Swift tests passed. The native check rendered 32 nonuniform views, including six maintenance views across Chinese and English. It checked 20 menu routes, observed two successful lock presses and decoded the silent Moments fixture. A private test driver also exercised the blocked startup, bilingual inventory, review, confirmation and lock against disposable data. Ordinary `--verify-ui` never reads owner caches or confirms cleanup.
+- **Review.** Two independent static reviews informed tests for interrupted receipt publication, unknown records, version drift, disabled windows and incomplete build evidence. The original five-field release record remains readable. Tests confirmed that the Python parent enforces the update policy even when the child receives no update environment variables.
+- **Integration.** All eight isolated groups passed. The only doctor warning was the intentionally unavailable WeChat application. The three owned fixture processes stopped and their run directory was removed. Swift checks ran inside the outer offline sandbox.
+
+### Limits
+
+Python 3.14 retained a pre-existing ctypes layout deprecation warning in a legacy module. Python 3.15.2 parsed the changed Python files, but the offline cache lacked compatible locked dependencies including `zstandard` and `pydantic-core`. No 3.15 runtime claim follows. The checks establish no Windows, Intel Mac, human VoiceOver, live GitHub or real client compatibility.
+
 ## Next decision
 
-P7 covers maintenance, packaging and compatibility. Client testing, installation and distribution each require their own scope and authorization. The desktop selector uses independently registered instances. Forcing a second client launch remains outside the plan.
+The planned offline stages are complete. Client experiments require separate authorization and build-specific evidence. The local kit carries no authority for system installation or distribution. No real WeChat account, process, message, credential or service was used. No client was launched or modified, no message was sent and nothing was published. Forced extra client launches remain outside the plan.
