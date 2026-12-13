@@ -895,16 +895,17 @@ def _record_key_for_salt(key_bytes, salt_bytes):
         return True
     return False
 
-def _scan_initial_memory(proc):
+def _scan_initial_memory(proc, max_seconds=30.0):
     if not db_pages or complete:
         return
     try:
+        deadline = time.monotonic() + max(0.5, float(max_seconds))
         regions = proc.GetMemoryRegions()
         count = regions.GetSize()
         region = lldb.SBMemoryRegionInfo()
         chunk_size = 2 * 1024 * 1024
         for idx in range(count):
-            if complete:
+            if complete or time.monotonic() >= deadline:
                 break
             if not regions.GetMemoryRegionAtIndex(idx, region):
                 continue
@@ -916,7 +917,7 @@ def _scan_initial_memory(proc):
                 continue
             curr = start_addr
             tail = b""
-            while curr < end_addr and not complete:
+            while curr < end_addr and not complete and time.monotonic() < deadline:
                 sz = min(chunk_size, end_addr - curr)
                 buf = _read_proc_mem(proc, curr, sz)
                 if buf:
@@ -973,7 +974,8 @@ def run_until(timeout_s):
     proc = tgt.GetProcess() if tgt else None
     if not proc or not proc.IsValid():
         return
-    _scan_initial_memory(proc)
+    scan_budget = min(max(2.0, float(timeout_s) * 0.5), 30.0)
+    _scan_initial_memory(proc, max_seconds=scan_budget)
     if complete:
         return
     dbg.SetAsync(True)

@@ -248,6 +248,17 @@ def test_bridge_url_validation_and_redirect_blocking() -> None:
         mock_srv.close()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ambient_wechat_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep CLI bridge-queue tests independent of any host WeChat installation or config."""
+    blank_home = tmp_path / "_home"
+    blank_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(blank_home))
+    monkeypatch.setenv("USERPROFILE", str(blank_home))
+    for key in ("WECHAT_CONFIG_FILE", "WECHAT_WXID", "WECHAT_DB_DIR", "WECHAT_DECRYPTED_DIR"):
+        monkeypatch.delenv(key, raising=False)
+
+
 def test_bridge_client_status_approvals_ilink_and_ledger_reconciliation(tmp_path: Path) -> None:
     mock_srv = _MockBridgeServer()
     try:
