@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import subprocess
 import threading
 from pathlib import Path
@@ -140,41 +138,10 @@ class Survey:
 
 
 async def serve(observer: Survey) -> None:
-    """Expose no profile, configuration, paths or general WeChat tools in this process."""
-    from mcp import types
-    from mcp.server.lowlevel import Server
-    from mcp.server.stdio import stdio_server
+    from wechat_mcp.companion.observation import serve_observation
 
-    server = Server("wechat-window-status")
-
-    @server.list_tools()
-    async def tools() -> list[types.Tool]:
-        return [
-            types.Tool(
-                name=TOOL,
-                description="Count signed native Mac WeChat instances and top-level windows. Cannot verify logins or access messages.",
-                inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
-                annotations=types.ToolAnnotations(
-                    readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
-                ),
-            )
-        ]
-
-    # Route this zero-argument request before the SDK logs unrecognized tool
-    # names or echoes rejected arguments. The peer cannot supply a command.
-    async def call(request: types.CallToolRequest) -> types.ServerResult:
-        params = request.params
-        if params.name != TOOL or params.arguments:
-            reply = types.CallToolResult(
-                content=[types.TextContent(type="text", text="invalid_observation_request")], isError=True
-            )
-        else:
-            data = await asyncio.to_thread(observer.read)
-            reply = types.CallToolResult(
-                content=[types.TextContent(type="text", text=json.dumps(data))], structuredContent=data
-            )
-        return types.ServerResult(reply)
-
-    server.request_handlers[types.CallToolRequest] = call
-    async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+    await serve_observation(
+        TOOL,
+        "Count signed native Mac WeChat instances and top-level windows. Cannot verify logins or access messages.",
+        observer.read,
+    )

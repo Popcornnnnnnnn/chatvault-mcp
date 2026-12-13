@@ -536,3 +536,32 @@ def window_status(app: Path, stdio: bool) -> None:
         raise click.ClickException(exc.code) from None
     except (OSError, ValueError):
         raise click.ClickException("desktop_unavailable") from None
+
+
+@companion.command("session-counts")
+@click.option(
+    "--config", required=True, type=click.Path(path_type=Path), help="Private config with both absolute paths."
+)
+@click.option("--stdio", is_flag=True, help="Serve only wechat_session_counts over stdio.")
+@click.pass_context
+def session_counts(ctx: click.Context, config: Path, stdio: bool) -> None:
+    """Read session and unread totals from one verified local sync output."""
+    import asyncio
+
+    from wechat_mcp.companion.observation import serve_observation
+    from wechat_mcp.companion.session_counts import TOOL, SessionCounts
+    from wechat_mcp.maintenance.common import MaintenanceError
+
+    if (ctx.obj or {}).get("config_file"):
+        raise click.ClickException("ambiguous_source")
+    try:
+        observer = SessionCounts(config)
+    except (ConnectionProblem, MaintenanceError) as exc:
+        raise click.ClickException(exc.code) from None
+    except (OSError, ValueError, RuntimeError):
+        raise click.ClickException("snapshot_unavailable") from None
+    if stdio:
+        description = "Count sessions, unread sessions and unread messages in one local snapshot. No message content."
+        asyncio.run(serve_observation(TOOL, description, observer.read))
+    else:
+        click.echo(json.dumps(observer.read(), indent=2))

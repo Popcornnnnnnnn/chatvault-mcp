@@ -257,6 +257,16 @@ An independent local observer checked the two running application signatures, la
 - Reversing MCP startup order preserved the account mapping and invalidated previous handles. Disabling one temporary profile left the other usable. When one registration went unrefreshed for 63 seconds, its routes expired. A fresh observation restored access with a new handle.
 - Without a snapshot, both readers declined content requests. With only a foreign account binding in an empty test directory, all eight requests returned `snapshot_mismatch`. No history, credentials or messages were copied into the test profiles.
 
+## Account-bound session totals
+
+On 2026-12-13 the [counts-only MCP tool](COMPANION.md#session-totals-for-one-account) read an existing session snapshot for the original Mac client. The sync record's device, inode, size and modification time matched the source active in that client. The test observed three snapshot versions without initiating synchronization. The clients stayed open, with one distinct active local source each.
+
+For each version, two temporary stdio processes exposed one read-only tool each. Sixteen reads on the matching side agreed with the CLI and a separate aggregate query. The other process deliberately paired the second source with the first output. All sixteen reads and its CLI check returned `snapshot_mismatch` without totals. Both servers rejected caller-supplied account choices. Changing a temporary config stopped its own reader. No conversation names, message previews, private paths or real counts belong in this record.
+
+The tested configuration had no independent session snapshot for the second client. Neither window exposed a usable row count or a numeric system badge. No conclusion about its unread count is possible. [Synthetic regression tests](../tests/companion/test_session_counts.py) cover two successful independent readers, unavailable and empty results, permission changes, untrusted files, writer contention and changed sources.
+
+The full suite passed 1,470 tests with warnings treated as errors on Python 3.13. The 48 counts and window tests passed on Python 3.10–3.14. Two temporary readers using the locally built wheel verified independent synthetic totals and denied access after removing the selected configuration. No user configuration, installation or release changed.
+
 ## Native acceptance still required
 
 Real conversation reads require a separately verified data source for each account. The metadata check did not start synchronization, establish a persistent publisher or switch the everyday MCP configuration. Message transmission, installation and distribution require separate authorization.

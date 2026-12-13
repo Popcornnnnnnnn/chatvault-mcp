@@ -48,6 +48,17 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 
 Require an independently supported login entry on the same desktop, two persistent native windows and separately verifiable actors before routing. Preserve the first login. If the second window disappears or the accounts cannot be distinguished, stop. Any further launch or message test requires separate authorization.
 
+### Remaining two-account checks
+
+| Outcome | Verification and boundary |
+| --- | --- |
+| Independent session totals | [The first source passed](PROGRESS.md#account-bound-session-totals). Obtain a separately authorized sync output for the second. Compare both with their own totals and swap the sources to check refusal in both directions |
+| Durable second login | With permission, restart only the test client. Verify the original login survives, the expected second account returns, and stale handles are rejected. A temporary copy has no installation guarantee |
+| Everyday read-only access | After approval, add two distinct named connections without replacing the existing entry. Reopen the consumer, verify the restricted tool lists and disable one connection without affecting the other |
+| Incoming messages | With explicit scope for a test conversation, correlate a known new item with its account, conversation and stable ID. Check continuity, deduplication and gaps across reconnect |
+| Outgoing messages | Require a supported transport and separate approval of the sender, recipient, content and count. Verify each direction independently against a recipient observation. Never replay an uncertain result |
+| Additional actions | Verify quote references, attachments, history search and account-specific automation individually. Keep unsupported actions disabled. Installation and publication remain separate decisions |
+
 ## How to continue
 
 Pick a matrix ID, specify its expected outcome and the smallest failing test. Record the exact evidence level, failures, fallback and remaining gate in the progress log. Re-run the relevant acceptance checks on the new candidate. Any build claim needs its own evidence. Future work requires a separate scope decision.

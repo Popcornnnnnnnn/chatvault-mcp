@@ -8,6 +8,12 @@ The default FastMCP server exposes 48 tools, or 38 with `--core-only`. The optio
 
 The [explicit desktop check](COMPANION.md#native-window-check) has a separate stdio entry point. `wechat-mcp companion window-status --app "$desk" --stdio` lists only `wechat_window_status`. It accepts `{}`, returns `wechat.window-survey.v1` and reports process and window counts only when the observations are consistent. Account count remains unknown. No standard, profile, REST or HTTP catalog gains this tool.
 
+## Session counts
+
+The separate [session totals command](COMPANION.md#session-totals-for-one-account) exposes one zero-argument stdio tool, `wechat_session_counts`. On success, `wechat.session-counts.v1` reports `state=observed`, the snapshot modification time in Unix seconds (`snapshot_at`), all `SessionTable` rows (`sessions`), rows with a positive unread count (`unread_sessions`) and the sum of unread counts (`unread_messages`). Counts may differ from a Dock badge or the number of visible chats.
+
+An unavailable read omits all totals and supplies an error code. Only a verified empty result has zero counts. Neither the tool nor its caller can select a different source, browse content or send messages. The server returns `native_verified=false` and `external_dispatch=false`.
+
 ## Connection profile
 
 Select one private profile with `mcp --connection-profile DIR`. The [operator guide](COMPANION.md) covers stdio, Streamable HTTP, registration and revocation. These nine tools form the default scoped registry. Resolve a name first, then supply the exact conversation ID to the other tools. Local results include `source=local_snapshot` and `live=false`. A policy denial returns a redacted error envelope with a stable `code`.

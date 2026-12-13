@@ -54,6 +54,21 @@ The command checks the Tencent Developer ID build at `/Applications/WeChat.app` 
 
 `verified_accounts` is always null. The observer provides no evidence of message delivery. A supported, independent account binding and separate read authorization are required before any registration or message access.
 
+## Session totals for one account
+
+Use this independent, owner-only reader to check an existing local sync output without exposing the session list. Start one process per account. The owner must already have an authorized session snapshot for each source. Use a private config file (mode `0600`) with absolute `db_dir` and `decrypted_dir` values. The first path ends in the account's `db_storage`. The second points to its own sync output. If the config includes `wxid`, it must match the source account directory name exactly.
+
+```sh
+wechat-mcp companion session-counts --config "$account_config"
+wechat-mcp companion session-counts --config "$account_config" --stdio
+```
+
+The stdio process exposes only [`wechat_session_counts`](TOOLS.md#session-counts). It has no arguments. The reader checks the selected config, source file identity, sync record, output directory, file permissions and outstanding journal changes before and after the query. It takes a shared lock on the sync writer's existing lock file. It uses SQLite 3.37 or later on POSIX, with read-only, immutable access to the published session table. It inspects the native source by file metadata only. It never initiates sync or selects the most recently active account.
+
+Only use this account-wide observation when authorized to count the entire table. It is independent of the conversation allowlist in a connection profile. Active privacy exclusions, ambiguous environment overrides, a missing receipt, an unmatched source and an uncommitted output all prevent a count. A changed config or replaced source requires a new process after verification. Wait for the authorized publisher to finish if the snapshot is stale or busy. Never reuse a different account's snapshot.
+
+This check relies on a trusted local sync writer and its `session.db.syncstate.json`. The record describes the source file. It does not authenticate a live login or cryptographically attest to the output. Independently confirm which login owns the source before attributing counts.
+
 ## Streamable HTTP
 
 The same profile can serve authenticated MCP at `http://127.0.0.1:8302/mcp`. Use one free port per process. The REST API and legacy SSE endpoint remain separate.
