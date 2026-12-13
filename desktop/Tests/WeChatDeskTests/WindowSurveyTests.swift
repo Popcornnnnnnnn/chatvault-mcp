@@ -15,6 +15,13 @@ final class WindowSurveyTests: XCTestCase {
         WindowSurvey.compare(first, second ?? first, access: access, version: "1.2.3", build: "1000")
     }
 
+    func testAccessibilityTimeBudgetIsSharedAndFinite() {
+        XCTAssertEqual(WindowSurvey.remaining(20, now: 10), 0.5)
+        XCTAssertEqual(WindowSurvey.remaining(20, now: 19.75), 0.25)
+        XCTAssertNil(WindowSurvey.remaining(20, now: 19.999))
+        XCTAssertNil(WindowSurvey.remaining(20, now: 21))
+    }
+
     func testMainWindowAndDialogRemainOneApplication() {
         let result = inspect([window(7, dialogs: 1)])
         XCTAssertEqual(result["state"], "observed")

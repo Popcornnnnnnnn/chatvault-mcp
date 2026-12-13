@@ -44,7 +44,8 @@ class Observed(StrictRecord):
     def consistent(self) -> Observed:
         if (self.windows is not None) != (self.window_access == "observed"):
             raise ValueError("Missing or unexpected counts")
-        if w := self.windows:
+        w = self.windows
+        if w is not None:
             hosts = w.instances_with_standard_windows
             if not (
                 hosts <= self.instances
@@ -64,6 +65,9 @@ class Unavailable(StrictRecord):
         "unverified_instance",
         "unverified_installation",
         "probe_unavailable",
+        "desktop_changed",
+        "desktop_unavailable",
+        "busy",
     ]
 
 
@@ -74,14 +78,14 @@ def _decode(raw: bytes) -> dict:
     report = document(raw, 4096)
     if report.pop("schema", None) != SCHEMA:
         raise ValueError("Unexpected schema")
-    return _report.validate_python(report).model_dump(exclude_none=True)
+    return report
 
 
 def _envelope(**details) -> dict:
     return {
         "schema": SCHEMA,
         "source": "macos_window_observation",
-        **details,
+        **_report.validate_python(details).model_dump(exclude_none=True),
         "verified_accounts": None,
         "message_access": False,
         "native_send": False,
@@ -118,8 +122,9 @@ class Survey:
             report = _decode(diagnostics.component_report(self._path, window_status=True, timeout=8))
             self._verify()
             return _envelope(**report)
-        except ConnectionProblem:
-            return _envelope(state="unavailable", code="desktop_changed")
+        except ConnectionProblem as exc:
+            code = "desktop_changed" if exc.code == "desktop_changed" else "desktop_unavailable"
+            return _envelope(state="unavailable", code=code)
         except (
             OSError,
             MaintenanceError,

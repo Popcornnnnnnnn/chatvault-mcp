@@ -112,6 +112,33 @@ def test_denied_access_and_unstable_observations_do_not_invent_windows(sample):
         assert sample(value).read()["code"] == "probe_unavailable"
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "access_changed",
+        "too_many_instances",
+        "unverified_instance",
+        "unverified_installation",
+        "probe_unavailable",
+        "process_or_windows_changed",
+    ],
+)
+def test_native_failures_carry_no_window_or_account_claim(sample, failure):
+    result = sample({"schema": SCHEMA, "state": "unavailable", "code": failure}).read()
+    assert result["code"] == failure and result["verified_accounts"] is None
+    assert "windows" not in result and "instances" not in result
+
+
+def test_untrusted_binary_and_replaced_binary_remain_distinct(sample, monkeypatch):
+    handler = sample(OBSERVED)
+
+    def reject(path):
+        raise ConnectionProblem("untrusted_executable")
+
+    monkeypatch.setattr("wechat_mcp.companion.window_status.executable_path", reject)
+    assert handler.read()["code"] == "desktop_unavailable"
+
+
 def test_replacement_and_concurrent_calls_fail_closed(sample, monkeypatch, tmp_path):
     handler = sample(OBSERVED)
     started = threading.Event()
@@ -196,7 +223,9 @@ async def test_real_stdio_protocol_has_one_observation_and_no_control(fixture_ap
     diagnostic = tmp_path / "stderr"
     with diagnostic.open("w") as errors:
         async with stdio_client(params, errlog=errors) as streams, ClientSession(*streams) as session:
-            await session.initialize()
+            hello = await session.initialize()
+            assert hello.capabilities.tools is not None
+            assert hello.capabilities.resources is None and hello.capabilities.prompts is None
             (tool,) = (await session.list_tools()).tools
             assert tool.name == TOOL and tool.inputSchema == {
                 "type": "object",

@@ -57,21 +57,35 @@ enum WindowSurvey {
         return result
     }
 
-    private static func counts(_ pid: pid_t) -> WindowSample.Counts? {
+    // Share a time budget across all instances in one sample. A slow or
+    // incomplete Accessibility response prevents reporting partial totals.
+    static func remaining(_ deadline: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Float?
+    {
+        let seconds = deadline - now
+        return seconds >= 0.01 ? Float(min(seconds, 0.5)) : nil
+    }
+
+    private static func counts(_ pid: pid_t, deadline: TimeInterval) -> WindowSample.Counts? {
         let process = AXUIElementCreateApplication(pid)
-        guard AXUIElementSetMessagingTimeout(process, 0.5) == .success else { return nil }
+        guard let timeout = remaining(deadline),
+            AXUIElementSetMessagingTimeout(process, timeout) == .success
+        else { return nil }
         var n: CFIndex = 0
         guard AXUIElementGetAttributeValueCount(process, kAXWindowsAttribute as CFString, &n) == .success,
             (0...64).contains(n)
         else { return nil }
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(process, kAXWindowsAttribute as CFString, &raw) == .success,
+        guard let windowTimeout = remaining(deadline),
+            AXUIElementSetMessagingTimeout(process, windowTimeout) == .success,
+            AXUIElementCopyAttributeValue(process, kAXWindowsAttribute as CFString, &raw) == .success,
             let windows = raw as? [AXUIElement], windows.count == n
         else { return nil }
         var tally = WindowSample.Counts()
         for win in windows {
             var sub: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &sub) == .success,
+            guard let itemTimeout = remaining(deadline),
+                AXUIElementSetMessagingTimeout(win, itemTimeout) == .success,
+                AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &sub) == .success,
                 let value = sub as? String
             else { return nil }
             switch value {
@@ -80,7 +94,7 @@ enum WindowSurvey {
             default: tally.other += 1
             }
         }
-        return tally
+        return remaining(deadline) == nil ? nil : tally
     }
 
     private static func sample(
@@ -89,6 +103,7 @@ enum WindowSurvey {
     ) throws -> [WindowSample] {
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
         guard apps.count <= 8 else { throw DeskFailure(code: "too_many_instances") }
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.5
         return try apps.map { app in
             guard app.bundleURL?.standardizedFileURL == location,
                 app.isFinishedLaunching, !app.isTerminated, app.processIdentifier > 0,
@@ -103,7 +118,7 @@ enum WindowSurvey {
                 SecCodeCopyStaticCode(guest, [], &file) == errSecSuccess, let file,
                 CFEqual(disk, file), !app.isTerminated
             else { throw DeskFailure(code: "unverified_instance") }
-            let result = access ? counts(pid) : nil
+            let result = access ? counts(pid, deadline: deadline) : nil
             guard !app.isTerminated else { throw DeskFailure(code: "process_or_windows_changed") }
             return WindowSample(pid: pid, launched: launch, counts: result)
         }.sorted { $0.pid < $1.pid }
