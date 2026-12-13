@@ -225,7 +225,7 @@ The [regressions](../tests/test_media_isolation.py) also exercise source replace
 
 ## Native window trials on 2026-12-13
 
-**Two native windows coexisted on the same Mac desktop. Dual login remains unverified.** The original Tencent-signed WeChat 4.2.1 (270604) kept its process and one standard window. A temporary, development-signed test copy of the same build reached a separate 280 × 380 standard window. WindowServer and Accessibility reported both windows on screen, neither hidden nor minimized. Only the test copy was relaunched. Its network warning was consistent with the sandbox restrictions.
+**The offline trial verified two native windows on the same Mac desktop.** The original Tencent-signed WeChat 4.2.1 (270604) kept its process and one standard window. A temporary, development-signed test copy of the same build reached a separate 280 × 380 standard window. WindowServer and Accessibility reported both windows on screen, neither hidden nor minimized. Only the test copy was relaunched. Its network warning was consistent with the sandbox restrictions.
 
 Both launches of the successful copy used the same dedicated data and group containers. The first run produced a window-close event and a normal exit after about 81 seconds. The cold start reached a ready window within four seconds. Both windows remained visible at the 180-second checkpoint and the last check at 188 seconds. The test process showed one unconnected UDP socket at the sampled times. These spot checks cannot establish network behavior over the full run.
 
@@ -238,8 +238,14 @@ Both launches of the successful copy used the same dedicated data and group cont
 
 Every copy kept App Sandbox, Hardened Runtime and library validation. No copy received network entitlements or membership in the original app's group. After cleanup, no test application was running and the newly created test containers were gone. The original process predated the experiment and the installed app passed fresh signature and file digest checks.
 
-No account was logged in through the test copy, no message was sent and no client was installed. The work added no launcher or new trusted signer to MCP. The shipped window check remains restricted to the original Tencent-signed application.
+No account was logged in during the offline trials. No message was sent and no client was installed. The work added no launcher or new trusted signer to MCP. The shipped window check remains restricted to the original Tencent-signed application.
+
+## Connected Mac window check
+
+On 2026-12-13 the owner authorized a separate network test on build 270604. The original process stayed running. A new temporary test copy used its own data container and App Group. The only additional entitlement was outgoing network access. The owner handled the QR login. The test window progressed from the scan and phone confirmation prompts to a main window alongside the original.
+
+Over three minutes, all 37 observations at five-second intervals found the same two processes with visible main windows. Separate spot checks found established TCP connections for both. Both exposed an enabled new-chat command. The check never invoked it. No QR image, account identifier, conversation or network payload was collected. Neither client was restarted after login, so session recovery remains untested.
 
 ## Native acceptance still required
 
-A second native Mac login on the same desktop must be independently supported and verified before the dual-account read test can proceed. Window counts cannot establish a login. Message tests, installation and distribution require separate authorization.
+The connected window check cannot establish which account owns each window. Verify both account bindings independently before routing MCP reads. Message tests, installation and distribution require separate authorization.
