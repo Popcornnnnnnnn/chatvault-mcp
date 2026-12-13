@@ -84,6 +84,8 @@ Use a clean Git checkout on macOS with Python 3.10+, an offline `uv` cache conta
 python -m tools.offline_kit build
 ```
 
+On Python 3.10, an offline cache can have the locked `tomli` wheel without its registry index. If this prevents backend resolution, the builder uses the locked `dev` dependencies to prepare a separate temporary build environment. It still tests the wheel in a fresh runtime environment with no development extras. In a macOS sandbox that disallows nested Swift build sandboxes, `--already-isolated` keeps the outer isolation in force.
+
 The default run discards its products. To keep a development kit, select a **new** child of an existing private directory. Keep the printed SHA-256 separately from the files. An existing output directory is never reused.
 
 ```sh

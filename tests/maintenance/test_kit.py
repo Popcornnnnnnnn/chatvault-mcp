@@ -219,3 +219,25 @@ def test_both_login_observations_are_required_and_distinct(tmp_path):
     rows[-1] = rows[-2]
     with pytest.raises(kit.InvalidBuild, match="Missing scoped"):
         kit.store(folder, tmp_path / "result", report)
+
+
+def test_backend_retry_only_handles_an_offline_parser_resolution_failure(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(kit, "sys", SimpleNamespace(version_info=(3, 10), stderr=sys.stderr))
+    error = b"missing tomli because the network was disabled"
+
+    def failure(cmd, **args):
+        return subprocess.CompletedProcess(cmd, 1, b"", error)
+
+    monkeypatch.setattr(subprocess, "run", failure)
+    command = ["uv", "--offline", "build"]
+    with pytest.raises(kit.MissingBuildParser):
+        kit.run("package", command, tmp_path, {})
+    for other in (command + ["--no-build-isolation"], ["uv", "--offline", "sync"]):
+        with pytest.raises(kit.InvalidBuild, match="Failed check"):
+            kit.run("package", other, tmp_path, {})
+    error = b"no wheel"
+    with pytest.raises(kit.InvalidBuild, match="Failed check"):
+        kit.run("package", command, tmp_path, {})

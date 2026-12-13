@@ -91,9 +91,22 @@ def environment(work: Path, uv: str) -> dict[str, str]:
     }
 
 
+class MissingBuildParser(InvalidBuild):
+    """The 3.10 cache may have the locked tomli wheel without a registry index."""
+
+
 def run(label: str, command: list, root: Path, env: dict, timeout: int = 240) -> bytes:
     print(label, file=sys.stderr, flush=True)
     result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    if (
+        result.returncode
+        and sys.version_info[:2] == (3, 10)
+        and command[1:3] == ["--offline", "build"]
+        and b"tomli" in result.stderr
+        and b"network was disabled" in result.stderr
+        and "--no-build-isolation" not in command
+    ):
+        raise MissingBuildParser("Offline Hatchling resolution needs tomli")
     # Only synthetic workspaces exist in this process. Keep raw diagnostics out of the kit.
     if result.returncode or re.search(rb"(?im)^(?:.*?: )?(?:warning|error|fatal):", result.stderr):
         print((result.stderr or result.stdout)[-2500:].decode(errors="replace"), file=sys.stderr)
@@ -106,12 +119,30 @@ def package(work: Path, uv: str, env: dict, source: Path, members: set[str], ver
     outputs.mkdir(mode=0o700)
     source_name, wheel_name, *_ = artifacts(version)
     run("Check the dependency lock", [uv, "--offline", "lock", "--check", "--python", sys.executable], source, env)
-    run(
-        "Build the source package and wheel",
-        [uv, "--offline", "build", "--python", sys.executable, "--out-dir", outputs],
-        source,
-        env,
-    )
+    bundle = [uv, "--offline", "build", "--out-dir", outputs, "--python"]
+    try:
+        run("Build the source package and wheel", [*bundle, sys.executable], source, env)
+    except MissingBuildParser:
+        # Restore the pinned parser in its own environment. No dev dependency
+        # is visible to the wheel installation or any runtime probe.
+        check(not any(p.name != ".gitignore" for p in outputs.iterdir()), "Partial backend build")
+        backend = work / "backend"
+        python = backend / "bin/python"
+        private = {**env, "UV_PROJECT_ENVIRONMENT": str(backend)}
+        run(
+            "Load the locked Python 3.10 parser into a separate build environment",
+            [uv, "--offline", "sync", "--frozen", "--no-install-project", "--extra", "dev", "--python", sys.executable],
+            source,
+            private,
+        )
+        run(
+            "Prepare the local build backend",
+            [uv, "--offline", "pip", "install", "--python", python, "hatchling"],
+            source,
+            private,
+        )
+        run("Check the build dependencies", [uv, "--offline", "pip", "check", "--python", python], source, private)
+        run("Build with the isolated backend", [*bundle, python, "--no-build-isolation"], source, private)
     # uv may leave its output-directory .gitignore alongside the distributions.
     ignored = outputs / ".gitignore"
     if ignored.exists():
