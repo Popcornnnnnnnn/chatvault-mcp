@@ -74,6 +74,8 @@ include = [
     "/desktop/Fixtures",
     "/docs/*.md",
     "/tests",
+    "/tools/*.py",
+    "/uv.lock",
     "/skills",
     "/README.md",
     "/README_CN.md",

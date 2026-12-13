@@ -1,0 +1,143 @@
+# Copyright (C) 2026 wechat-mcp contributors
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License, version 3 or later.
+
+"""Only synthetic archive bytes and local temporary outputs. Never launch supplied files."""
+
+import io
+import json
+import os
+import subprocess
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from tools import kit_contents as contents
+from tools import offline_kit as kit
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="Native kits require POSIX")
+VERSION = "1.2.3"
+
+
+def sample(tmp_path):
+    source = tmp_path / "input"
+    source.mkdir(mode=0o700)
+    for name in contents.artifacts(VERSION):
+        artifact = source / name
+        artifact.write_bytes(name.encode())
+        artifact.chmod(0o700 if name in kit.NATIVE else 0o600)
+    report = {
+        "schema": kit.SCHEMA,
+        "state": "offline_passed",
+        "version": VERSION,
+        "commit": "a" * 40,
+        "files": kit.inventory(source, VERSION),
+        "external_dispatch": False,
+        "client_build": None,
+        "gates": kit.GATES,
+    }
+    return source, report
+
+
+def test_integrity_check_is_read_only_requires_an_independent_digest_and_never_replaces(tmp_path, monkeypatch):
+    source, report = sample(tmp_path)
+    output = tmp_path / "output"
+    marker = tmp_path / "asset"
+    marker.write_bytes(b"keep")
+    sha = kit.store(source, output, report)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("executed a supplied artifact"))
+    assert kit.check_output(output, sha) == report
+    with pytest.raises(FileExistsError):
+        kit.store(source, output, report)
+    for name in ("../file", "/an/absolute/file", "file//name", r"bad\name", "a/./b"):
+        with pytest.raises(kit.InvalidBuild):
+            contents.path_of(name)
+    with pytest.raises(kit.InvalidBuild, match="digest"):
+        kit.check_output(output, "0" * 64)
+    extra = output / "unexpected"
+    extra.write_bytes(b"other")
+    with pytest.raises(kit.InvalidBuild):
+        kit.check_output(output, sha)
+    extra.unlink()
+    selected = output / kit.NATIVE[0]
+    selected.write_bytes(b"replacement")
+    with pytest.raises(kit.InvalidBuild):
+        kit.check_output(output, sha)
+    selected.unlink()
+    selected.symlink_to(marker)
+    with pytest.raises(kit.InvalidBuild):
+        kit.check_output(output, sha)
+    assert marker.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"gates": {}},
+        {"external_dispatch": True},
+        {"client_build": "other"},
+        {"state": "verified"},
+        {"schema": "unknown"},
+    ],
+)
+def test_offline_report_cannot_assert_client_support(tmp_path, changed):
+    source, report = sample(tmp_path)
+    path = source / kit.REPORT
+    raw = json.dumps({**report, **changed}).encode()
+    path.write_bytes(raw)
+    with pytest.raises(kit.InvalidBuild, match="verification scope"):
+        kit.check_output(source, contents.digest(raw))
+
+
+def test_interrupted_or_changed_build_has_no_completion_record(tmp_path):
+    source, report = sample(tmp_path)
+    output = tmp_path / "out"
+    (source / kit.NATIVE[1]).write_text("different")
+    with pytest.raises(kit.InvalidBuild, match="changed"):
+        kit.store(source, output, report)
+    assert not (output / kit.REPORT).exists()
+    with pytest.raises(FileExistsError):
+        kit.store(source, output, report)
+
+
+@pytest.mark.parametrize("names", [["../outside"], ["one", "one"], ["other"], [], ["link"]])
+def test_unknown_duplicate_link_and_missing_source_files_are_rejected(tmp_path, names):
+    archive = tmp_path / "source.tar"
+    with tarfile.open(archive, "w") as out:
+        for name in names:
+            item = tarfile.TarInfo(name)
+            if name == "link":
+                item.type = tarfile.SYMTYPE
+                item.linkname = "outside"
+            else:
+                item.size = 1
+            out.addfile(item, io.BytesIO(b"a"))
+    with pytest.raises(kit.InvalidBuild):
+        contents.extract(archive, tmp_path / "dest", {"one"} if names != ["link"] else {"link"})
+    assert not (tmp_path / "outside").exists()
+
+
+def test_cannot_certify_a_dirty_checkout_or_mixed_versions(tmp_path, monkeypatch):
+    def dirty(*args):
+        if args[0] == "rev-parse":
+            return str(kit.ROOT).encode()
+        return b" M src/file"
+
+    monkeypatch.setattr(kit, "git", dirty)
+    with pytest.raises(kit.InvalidBuild, match="clean checkout"):
+        kit.revision()
+    manifest = {"version": VERSION, "packages": [{"identifier": contents.PROJECT, "version": "1.0.0"}]}
+    (tmp_path / "server.json").write_text(json.dumps(manifest))
+    with pytest.raises(kit.InvalidBuild, match="metadata mismatch"):
+        contents.version_of(tmp_path)
+
+
+def test_clean_child_environment_excludes_ambient_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: str(tmp_path / "cache"))
+    monkeypatch.setenv("SYNTHETIC_SENTINEL", "yes")
+    env = kit.environment(tmp_path, "uv")
+    assert "SYNTHETIC_SENTINEL" not in env and "PYTHONPATH" not in env
+    assert env["WECHAT_MCP_NO_UPDATE_CHECK"] == env["UV_OFFLINE"] == "1"
+    assert Path(env["HOME"]).parent == Path(env["UV_PROJECT_ENVIRONMENT"]).parent == tmp_path
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
