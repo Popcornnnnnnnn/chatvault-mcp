@@ -293,11 +293,13 @@ On 2026-12-13 the owner authorized advancing the second running Mac account thro
 - **Dual everyday MCP access.** Two concurrent `wechat-mcp mcp --core-only` stdio sessions served all 38 core tools independently for both accounts, resolving each other's conversation, reading messages/context, searching, and preserving `wechat_core_events` cursor deduplication across server reconnects. Adding and toggling the second named T3 MCP entry (`wechat-b`) left the existing `wechat` entry intact.
 - **Durable copy & zero-focus send readiness.** A signature-verified durable copy of the second bundle passed `codesign --verify --deep --strict` while leaving the live session untouched. Against a local loopback `wechat-send-bridge` instance, `wechat-mcp send` proved end-to-end `OutboundLedger` dispatch, duplicate-key deduplication (single upstream send), fail-closed allowlist blocking, and MCP `wechat_core_operation_get` / `wechat_core_reconcile` readback. Official Tencent iLink Bot (`https://ilinkai.weixin.qq.com/ilink/bot/get_bot_qrcode?bot_type=3`) was verified reachable (`HTTP 200` with live QR payload) as the zero-focus-stealing background transport for WeChat 4.2+.
 
+- **Zero-focus bidirectional live iLink send & receive (both accounts).** After the owner completed QR login for two distinct official Tencent iLink Bots, two isolated background `wechat-send-bridge` daemons (`BRIDGE_TRANSPORT=ilink`, `ILINK_POLL=1`, separate loopback ports, SQLite state stores, and per-account REST APIs) were launched with per-account allowlists. Both accounts answered `/stats` over official iLink with their own isolated local counts, cached `context_token`s, and then passed live proactive background `wechat-mcp send` deliveries (`state=sent`, `attempts=1`) with duplicate-key deduplication (no second send), bidirectional cross-account allowlist rejection, and decrypted local snapshot readback confirming arrival — all without GUI clicks or desktop focus stealing.
+
 ### Limits
 
-- Live outbound delivery to real WeChat accounts over GUI clicking (`wxsend`) was paused at the owner's request to avoid stealing desktop focus; real background sending via official iLink Bot remains ready pending one mobile QR confirmation per account.
 - Restarting the second desktop client from the durable bundle to verify post-restart session persistence was deferred so the active logged-in window is not interrupted or forced through phone re-confirmation.
+- Official iLink Bot covers 1:1 bot chat and owner commands without focus stealing; arbitrary personal friend-to-friend or group sends remain outside iLink's protocol scope.
 
 ## Native acceptance still required
 
-Real background message transmission via official iLink Bot requires one owner QR scan per account; post-restart login survival for the durable second copy remains to be checked at the next deliberate restart. Installation and distribution remain separate decisions.
+Post-restart login survival for the durable second copy remains to be checked at the next deliberate restart. Native quote references, attachments, installation and distribution remain separate decisions.

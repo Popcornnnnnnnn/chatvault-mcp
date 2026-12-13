@@ -55,8 +55,8 @@ Require an independently supported login entry on the same desktop, two persiste
 | Independent session totals | [Both sources passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness) with verified snapshots and bidirectional `snapshot_mismatch` refusal |
 | Durable second login | Signature-verified durable copy prepared; verify post-restart login survival and stale-handle rejection on the next deliberate restart of the second client |
 | Everyday read-only access | [Passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness): second named MCP entry added alongside the existing entry, concurrent 38-tool reads and independent disable/re-enable verified |
-| Incoming messages | [Sync & cursor continuity passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness) across both accounts and reconnects; correlate a live newly received external message on the second account once background transport is active |
-| Outgoing messages | Loopback `wechat-mcp` ↔ `wechat-send-bridge` dispatch, idempotency, allowlist and MCP reconcile passed; complete one-time mobile QR scan for official iLink Bot (zero focus stealing) to verify live background send/receive |
+| Incoming messages | [Passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness): both accounts receive live inbound updates over isolated `kqueue` sync and official iLink `getupdates`, with cursor deduplication across reconnects and decrypted snapshot readback |
+| Outgoing messages | [Passed over official iLink Bot](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness) for both accounts without focus stealing (`state=sent`, duplicate-key deduplication, bidirectional cross-account allowlist refusal, and local decrypted arrival proof). Arbitrary friend/group native sends remain outside iLink scope |
 | Additional actions | Verify quote references, attachments and account-specific automation individually. Keep unsupported actions disabled. Installation and publication remain separate decisions |
 
 ## How to continue
