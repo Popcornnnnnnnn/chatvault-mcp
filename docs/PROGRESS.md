@@ -95,7 +95,7 @@ Two independent static reviews covered selected snapshots of the new code. The f
 
 ### Multiple accounts
 
-P2 isolates registered profiles. P3 checked concurrent targeting and receipts. [The roadmap](ROADMAP.md#multiple-accounts-and-client-launches) keeps forced launches outside the plan. No second WeChat client was launched.
+P2 isolates registered profiles. P3 checked concurrent targeting and receipts. [The roadmap](ROADMAP.md#multiple-accounts-and-client-launches) keeps forced launches outside the plan. Phase 3 used no second WeChat client.
 
 ## Phase 4 — private media and export jobs
 
@@ -222,6 +222,23 @@ In a separate experiment with project-owned sample programs, two identical sandb
 **Two-worker regression.** Two local MCP stdio workers exported identically named synthetic Moments files in both orders. Each run restarted both workers and reversed the order. Eight readbacks per configuration covered shared defaults, disjoint paths, and a global export override. The earlier implementation returned the wrong bytes in 4, 0 and 4 cases respectively. The updated implementation returned the requested bytes in all 24 cases and preserved the old files. The [path check](MAINTENANCE.md#compare-two-storage-configurations) still blocks the two overlapping configurations because media separation alone cannot protect shared databases, credentials or ledgers.
 
 The [regressions](../tests/test_media_isolation.py) also exercise source replacement, conflicting existing files, concurrent publication and a mismatched reader. No tool can resume a native login or gain permission to send from the results of these tests.
+
+## Native window trials on 2026-12-13
+
+**Two native windows coexisted on the same Mac desktop. Dual login remains unverified.** The original Tencent-signed WeChat 4.2.1 (270604) kept its process and one standard window. A temporary, development-signed test copy of the same build reached a separate 280 × 380 standard window. WindowServer and Accessibility reported both windows on screen, neither hidden nor minimized. Only the test copy was relaunched. Its network warning was consistent with the sandbox restrictions.
+
+Both launches of the successful copy used the same dedicated data and group containers. The first run produced a window-close event and a normal exit after about 81 seconds. The cold start reached a ready window within four seconds. Both windows remained visible at the 180-second checkpoint and the last check at 188 seconds. The test process showed one unconnected UDP socket at the sampled times. These spot checks cannot establish network behavior over the full run.
+
+### Evidence and limits
+
+- The original app and Dock menus exposed no explicit second-login command. The status item did not support a menu-only request. Other UI paths remain unverified.
+- Four isolated test copies with no group membership exited before a ready window was observed. The three 270604 trials varied runtime capability and helper identity relationships. They recorded the same first eight crash frames. A [newer Tencent build](https://mac.weixin.qq.com/) (4.2.1.98, 270690) produced the same exception class. The downloaded app passed the Tencent signature check and declared the same app ID and group as the original.
+- A fifth test used an authorized personal development signature. macOS created a separate group container. The app still requested a null group identifier and crashed. All five failures recorded `EXC_BREAKPOINT` / `SIGTRAP` within three seconds.
+- In the successful 270604 trial, the test app's declared team information matched its own signing identity and [private group](https://developer.apple.com/documentation/xcode/accessing-app-group-containers). The null-group diagnostic disappeared. The test does not establish the internal cause of the crashes or verify the successful configuration on 270690.
+
+Every copy kept App Sandbox, Hardened Runtime and library validation. No copy received network entitlements or membership in the original app's group. After cleanup, no test application was running and the newly created test containers were gone. The original process predated the experiment and the installed app passed fresh signature and file digest checks.
+
+No account was logged in through the test copy, no message was sent and no client was installed. The work added no launcher or new trusted signer to MCP. The shipped window check remains restricted to the original Tencent-signed application.
 
 ## Native acceptance still required
 

@@ -44,7 +44,7 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 
 ### Native Mac feasibility check
 
-[Window observation](COMPANION.md#native-window-check) can distinguish applications, standard windows and dialogs in the active macOS login session. The [first authorized check](PROGRESS.md#native-mac-window-check) did not establish two simultaneous logins. This blocks dual-account read acceptance. No shipping command creates another client instance.
+[Window observation](COMPANION.md#native-window-check) can distinguish applications, standard windows and dialogs in the active macOS login session. The [isolated Mac test](PROGRESS.md#native-window-trials-on-2026-12-13) verified two visible native windows after restarting the test copy. The test withheld network entitlements. Two simultaneous logins and dual-account reads remain unverified. No shipping command creates another client instance.
 
 Require an independently supported login entry on the same desktop, two persistent native windows and separately verifiable actors before routing. Preserve the first login. If the second window disappears or the accounts cannot be distinguished, stop. Any further launch or message test requires separate authorization.
 
