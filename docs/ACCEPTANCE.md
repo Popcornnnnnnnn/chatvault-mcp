@@ -1,6 +1,6 @@
 # Offline acceptance
 
-These checks cover P0 through P6. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
+These checks cover P0 through P7. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
 
 ## P0 — research gates
 
@@ -178,6 +178,24 @@ The [desktop guide](DESKTOP.md) describes the two-account run and the owner revi
 
 Run the [window checks](DESKTOP.md#verify-the-window) in a private temporary directory. The Swift tests cover late replies, revoked views, activation review and numeric types. Use two accounts with overlapping contact IDs and verify that stale controls, login generations and confirmation values cannot cross between them. Screen-reader usability, native actions, a real message source, remote sites and client compatibility require separate evidence.
 
+## P7 — maintenance and packaging
+
+| ID | Local owner outcome | Required observation |
+| --- | --- | --- |
+| UI07 | Inspect versions, compare a release, diagnose startup and review cleanup in the CLI and the bilingual desktop | A blank home remains blank. Distinguish a stale record, malformed input, failed check, metadata warning and blocked registration. Only exact, fresh approvals clear eligible files. Preserve the operation ledger and user assets. |
+
+Use the [maintenance guide](MAINTENANCE.md) and [offline checks](../tests/maintenance). The frozen matrix assigns one product outcome to P7. The build checks also exercise earlier contracts.
+
+| Gate | Reproduction | Required observation |
+| --- | --- | --- |
+| Local checks | Use no profile, then a desktop demo. Try a mismatched version, disabled policy, stale generation and wrong store | Report only the requested scope. Fail strict checks on any warning. Leave existing registrations, configurations and journals intact. Never substitute another login |
+| Release source | Compare supplied JSON, cached records and an in-memory HTTPS double. Deny the request in CI, offline mode and offscreen verification | The fixed project URL, draft flag, stable version and length must validate. Reject redirects and never install. Preserve an unrecognized record and suppress its background refresh |
+| Cache identity | Review once, replace the file, race two confirmations, switch windows, revoke access, interrupt publication and rebuild | Reject links, custom cleanup roots, stale plans and unmarked helpers. Confirm only the reviewed files. Reopen an unchanged `unknown` operation and its one attempt without dispatch |
+| Build inputs | Build from a clean Git commit. Check source members against Git, verify the wheel against the extracted sources and test both Swift components | No ignored files. Both CLI entry points, receipt imports, package metadata, project versions and protocol reports agree. Use only the temporary wheel environment |
+| Two registrations | Load the same logical contact on two generated accounts. Reopen both and compare the exact registrations. Test four SDK catalogs and revoke one profile | Catalogs contain 9, 17, 44 and 52 tools with the expected combinations. No maintenance tools. Reject both crossed identities and stale generations. The other profile stays ready |
+| Native window | Use only demo inputs with `--verify-ui` | Check 32 rendered windows across two languages, six maintenance views, contrast, menu routing, real lock control activations and a decodable silent sample. No clipboard, user cache, approval or live alert required |
+| Readback | Retain the printed report digest separately. Change a file, add an extra member, drop an observation or change a gate in a synthetic kit | Reject all altered kits. A successful check verifies the local bytes. Keep native client support unverified and installation and distribution unauthorized |
+
 ## Runbook
 
 Use a pre-provisioned test environment with the project and development dependencies. Run commands from the checkout root. The full suite includes a debugger syntax test targeting the system `true` executable on macOS. It must never be pointed at the client.
@@ -188,17 +206,19 @@ python -m pytest -q -W error tests/messaging
 python -m pytest -q -W error tests/media_jobs
 python -m pytest -q -W error tests/social
 python -m pytest -q -W error tests/desk
+python -m pytest -q -W error tests/maintenance
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
 python -m pytest -q -W error tests
-uvx --offline ruff check src tests
+uvx --offline ruff check src tests tools
 git diff --check
-uv build --offline --out-dir "$(mktemp -d)"
+uv lock --offline --check
+python -m tools.offline_kit build
 ```
 
 On macOS the P2 suite builds the local dependency-free Swift package under the pytest scratch directory. It uses temporary owner-only profiles and OS-assigned loopback ports. The [quick start](COMPANION.md#try-it-without-a-wechat-account) also covers a separate optimized build. With the helper absent, check a local conversation and verify that instance discovery remains unavailable. Native cases require the macOS toolchain. A platform skip is never acceptance for that platform.
 
-On macOS, follow the [project verification map](../.agents/skills/verify-wechat-mcp/features/README.md) in isolated mode. Run `launch`, `doctor`, `drive --feature all` and `cleanup` with one unique run ID, including cleanup on failure. Keep the separate host audit disabled. Confirm the ephemeral processes stopped, and keep only scrubbed proof outside the checkout. For packaging, verify all receipt modules load from the built wheel and the CLI leaves a blank home empty.
+On macOS, follow the [project verification map](../.agents/skills/verify-wechat-mcp/features/README.md) in isolated mode. Run `launch`, `doctor`, `drive --feature all` and `cleanup` with one unique run ID, including cleanup on failure. Keep the separate host audit disabled. Confirm the ephemeral processes stopped, and keep only scrubbed proof outside the checkout. For packaging, verify all receipt modules load from the built wheel and the CLI leaves a blank home empty. The macOS kit check needs a clean Git checkout. The source archive carries the local Swift programs, tests, guides, build scripts and dependency lock. Rechecking a saved kit needs only the [readback command](MAINTENANCE.md#verify-a-local-build).
 
 ## What a pass means
 

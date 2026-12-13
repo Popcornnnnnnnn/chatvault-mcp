@@ -152,6 +152,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 ## Documentation & License
 
+- [Maintenance and local builds](docs/MAINTENANCE.md) — run `wechat-mcp maintenance diagnose` without an account, check project versions and review eligible caches. The offline kit checks the installed wheel and both Swift programs with synthetic profiles.
 - [Desktop workspace](docs/DESKTOP.md) — select a local profile, review reply rules and inspect alerts in English or Chinese. Rehearsals use synthetic records only. The optional eight stdio tools are read-only.
 - [Contacts, groups, Moments and notes](docs/SOCIAL.md) — choose an exact contact in English or Chinese, inspect a scoped local snapshot and export a private Moments ZIP. Relationship changes, group edits, posts and note changes use a separate synthetic demo only.
 - [Private media jobs](docs/MEDIA_JOBS.md) — search across authorized chats, attachment names and favorites. Export chronological TXT, JSONL or Markdown with optional media, resume or cancel jobs and verify individual outputs. Missing originals, stickers and note attachments use synthetic fixtures only.

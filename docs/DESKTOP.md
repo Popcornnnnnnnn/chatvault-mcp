@@ -37,6 +37,10 @@ The last command prints a client entry. It leaves existing client settings untou
 4. Choose **Groups → Compare roster** to establish a baseline. Repeat after a membership change in the [social demo](SOCIAL.md). Incomplete observations interrupt the comparison. A departure links to the still-visible local profile.
 5. In **Settings**, preview language, theme, title and badge changes. Save with **Review changes → Confirm**. Reset restores appearance and discovery preferences independently of the rule book.
 
+6. Open **About and maintenance** from the app menu or the information button. Review **Startup checks** and the selected workspace before changing anything. **Cache cleanup** covers only the two project-generated caches. [Check eligibility and consequences](MAINTENANCE.md#review-cleanup) before confirming.
+
+The desktop reads local release metadata by default. An optional public version check needs `--allow-update-check` when launching and an explicit click in the window. The Python parent enforces the update policy. The command cannot be combined with `--verify-ui`.
+
 The window defaults to Chinese for the China region and English elsewhere. Choose either language explicitly. **⌘1** through **⌘9** select the nine main sections, **⌘,** opens Settings, **⌘0** changes workspace, **⌘R** refreshes and **⇧⌘L** locks. Escape closes a dialog. The menu bar title is visible outside the main window while active. Use a non-sensitive title and prefix. Locking, minimizing or leaving the app clears the content and restores a neutral title. Rechecking access validates the local grant. The operating system remains responsible for user authentication.
 
 ## Rule behavior
@@ -126,4 +130,4 @@ wechat-mcp companion desktop --profile "$profile" --profile "$other" \
   --companion "$helper" --app "$desk" --verify-ui "$work/check"
 ```
 
-Check the account choices, keyboard routing, lock actions, available players and both color schemes. Only an unmasked chat video appears in the player checks. The generated clip contains no audio track. These checks do not establish human VoiceOver usability, native client behavior, external delivery or deployment. See the [acceptance table](ACCEPTANCE.md#p6--desktop-workspace) and [engineering record](PROGRESS.md).
+With two profiles the check includes 32 views. Six cover the three maintenance tabs in both languages. Offscreen verification skips owner caches and cannot confirm a cleanup or check a release online. Check the account choices, keyboard routing, lock actions, available players and both color schemes. Only an unmasked chat video appears in the player checks. The generated clip contains no audio track. These checks do not establish human VoiceOver usability, native client behavior, external delivery or deployment. See the [acceptance table](ACCEPTANCE.md#p6--desktop-workspace) and [engineering record](PROGRESS.md).

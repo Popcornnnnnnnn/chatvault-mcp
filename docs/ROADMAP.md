@@ -1,6 +1,6 @@
 # Independent WeChat capabilities
 
-Keep existing local history, media and search available without a desktop integration. Phases 0 through 6 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
+Keep existing local history, media and search available without a desktop integration. Phases 0 through 7 use synthetic accounts and local fixtures for acceptance. A separate native gate remains open. No offline result proves a real client session, outbound delivery, installation or distribution.
 
 - [Inventory](FEATURE_MATRIX.md) maps the public reference to independent outcomes.
 - [Feasibility](FEASIBILITY.md) separates local evidence from unanswered client questions.
@@ -12,6 +12,7 @@ Keep existing local history, media and search available without a desktop integr
 - [Message actions](MESSAGE_ACTIONS.md) covers local reads, synthetic operations, confirmation and recovery.
 - [Media jobs](MEDIA_JOBS.md) covers offline exports, deadlines, private output and synthetic acquisition limits.
 - [Desktop workspace](DESKTOP.md) covers account selection, reviewed rules, private alerts and the optional read-only tools.
+- [Project maintenance](MAINTENANCE.md) covers release checks, startup diagnostics, cache review and per-build offline verification.
 - [Social workspace](SOCIAL.md) covers local directory and content reads, the interactive picker, private Moments exports and synthetic changes.
 
 | Phase | Deliverable | Exit criterion |
@@ -25,7 +26,7 @@ Keep existing local history, media and search available without a desktop integr
 | P6 | Independent desktop views, rules and alerts | Inspect plans before enabling them. Verify accessibility, localized UI, per-account isolation, quiet periods and no loops |
 | P7 | Maintenance, packaging and compatibility | Repeat offline and separately authorized client probes per build. Require distinct installation and distribution sign-off |
 
-P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 reuses the same profile and login checks, with durable operation and per-member outcomes. P7 regression work starts with P1.
+P2 exercises read-only discovery on explicitly registered test instances. Future client actions need separate authorization and reliable live evidence for the exact account, conversation and message. Do not work around a blocked capability by sending to a display name, changing the client or silently switching accounts. P3 and P4 share targeting and permission checks. P5 reuses the same profile and login checks, with durable operation and per-member outcomes. The [P7 offline gate](ACCEPTANCE.md#p7--maintenance-and-packaging) reopens an uncertain P1 receipt after cleanup and checks the installed wheel against two synthetic registrations. Live client, system installation and distribution decisions remain independent.
 
 ## Multiple accounts and client launches
 
@@ -39,7 +40,7 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 | P4 | Isolate job stores, asset evidence, owner approvals and rules by profile, exact conversation, instance and generation. Recheck the scope before releasing bytes |
 | P5 | Bind social reads, archive access, approvals and receipts to one profile and login. Verify that independent workers cannot exchange confirmations |
 | P6 | Select one of up to eight private workspaces by instance, account tag and generation. The selector never launches a WeChat client |
-| P7 | Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
+| P7 | Recheck both synthetic profiles after restart. Reject crossed login handles and prove that revoking one leaves the other ready. Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
 
 Any future supported launch option would need a separate feasibility decision and acceptance plan.
 

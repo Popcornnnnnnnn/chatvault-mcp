@@ -59,3 +59,7 @@ An explicit observation is enough to test decisions, receipt recovery, roster di
 ## Compatibility evidence
 
 Record OS, architecture, distribution, client build, companion protocol, actor scope, observed capability and result per action. A passing read probe enables only that read. Re-test after any change. Never infer desktop support from Windows read tests, remote delivery from a local entry, or client behavior from an offline fixture.
+
+The [offline kit](MAINTENANCE.md#verify-a-local-build) records the exact Git commit, artifact hashes, local toolchain, runtime, protocol versions, synthetic actor scopes and per-action observations. Its fixture build is `demo-v1`. Its client build remains null. Reopening two profiles, rejecting stale controls and revoking one account demonstrate local isolation. They cannot establish whether a particular WeChat build permits two concurrent logins.
+
+For each future, separately authorized client check, record the product distribution, platform, architecture, exact build, protocol, pseudonymous actor scope, capability, expected postcondition, observed outcome, evidence reference and date. Keep failures and unknowns. Verify installation and distribution independently. No client combination is approved by this document.

@@ -146,3 +146,11 @@ The optional [SwiftUI application](../desktop/Sources/WeChatDesk/Application.swi
 [Rehearsals](../src/wechat_mcp/desk/operations.py) reserve the next ordinal and mark it uncertain before any effect. A separate transaction checks grants and records one local effect under the matching attempt. Readback reconstructs the expected evidence from the destination, part, stored payload and bytes. Only a match permits progress. Receipt reads do not start work. These operations have no route into the outbound ledger, command helper or HTTP transport.
 
 The [window guide](DESKTOP.md) describes the independent native views, manual browser handoff and fixture player. No timer runs rules. A periodic access check only protects the active view.
+
+## Project maintenance and build evidence
+
+[Owner controls](../src/wechat_mcp/maintenance/window.py) run in the Python parent. The application child receives descriptive capabilities on its existing pipe. The parent enforces policy again on every request. Startup reads the package metadata, tests an in-memory index and checks the selected workspace's owner row, current policy and helper registration. The [CLI](MAINTENANCE.md) can also check both executable build reports. A version match never grants a capability.
+
+[Release comparison](../src/wechat_mcp/maintenance/releases.py) has three sources. A cache read or supplied JSON needs no network. An explicitly permitted request uses a fixed project endpoint. Only a successful request can persist a new checked timestamp. The [cleanup path](../src/wechat_mcp/maintenance/cache.py) limits the review to known generated files. Its approval digest binds the kind, sizes, content, filesystem identities, time window and caller scope. It does not rely on a cache directory being empty or disposable.
+
+[Build verification](../tools/offline_kit.py) uses a separate temporary home and an environment populated from the locked dependencies. A [wheel probe](../tools/kit_runtime.py) checks operation evidence, two local registrations, simultaneous SDK sessions and the offscreen desktop. The [file checker](../tools/kit_contents.py) reads back the four artifacts against the independently retained report digest. It runs no program in a supplied kit. The report has no code path to change runtime permissions, enable live work or authorize a release.

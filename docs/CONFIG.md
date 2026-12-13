@@ -230,6 +230,10 @@ For local media jobs, initialize a new demo with `companion init-demo --with-med
 
 > **REST Token Note:** Starting the REST service via `wechat-mcp serve --mode api` (as well as `wechat-mcp api` and `wechat-mcp serve --mode all`) creates `<runtime_dir>/api-token` (`0600`) on first launch.
 
+### Project maintenance
+
+[Owner commands](MAINTENANCE.md) need no new configuration file. `maintenance diagnose` accepts optional paths to trusted local programs and an initialized desktop profile. The desktop requires `--allow-update-check` and confirmation for each online check. CI and the disable switch take precedence. Offscreen verification reads no existing user cache.
+
 ### Additional Environment Variables
 
 | Variable | Default / Alias | Purpose |
@@ -243,8 +247,8 @@ For local media jobs, initialize a new demo with `companion init-demo --with-med
 | `WECHAT_SUMMARY_DEFAULT_TONE` | `analytical` (`Config`) / `technical` (`SummaryPipeline`) | Default editorial tone (`technical`, `executive`, `casual`, `bulletin`) |
 | `WECHAT_SUMMARY_DEFAULT_TEMPLATE` | `quick_brief` (`Config`) / `default_card` (`SummaryPipeline`) | Default visual card template for group link summaries |
 | `WECHAT_SUMMARY_TIMEOUT_SECONDS`, `WECHAT_SUMMARY_TIMEOUT` | `30` | Timeout in seconds for summary LLM HTTP calls |
-| `WECHAT_MCP_NO_UPDATE_CHECK` | Unset (`0`) | Set to `1` / `true` to disable daily GitHub Release update checks |
-| `WECHAT_MCP_CACHE_DIR` | `~/.config/wechat-mcp` | Directory where `update-check.json` is stored |
+| `WECHAT_MCP_NO_UPDATE_CHECK` | Unset (`0`) | Set to `1` / `true` to disable daily checks and explicit maintenance requests to GitHub |
+| `WECHAT_MCP_CACHE_DIR` | `~/.config/wechat-mcp` | Directory for `update-check.json`. Cleanup excludes custom locations |
 | `ONEBOT_SEND_API`, `ONEBOT_TOKEN`, `ONEBOT_SEND_TIMEOUT` | Fallback aliases | Legacy aliases for `WECHAT_SEND_API`, `WECHAT_SEND_TOKEN`, and `WECHAT_SEND_TIMEOUT` |
 
 ### Multimodal OCR & Voice Indexing Options

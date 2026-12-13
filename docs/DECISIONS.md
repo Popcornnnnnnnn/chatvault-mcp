@@ -93,3 +93,15 @@ Collapse callbacks by login, chat and stable event identity. Preserve priority o
 ## D22 — Separate observation from conclusions
 
 A missing snapshot, a recall notice and retained content describe different evidence. A packet arrival carries no amount. A sum requires a distinct proof, a received outcome and integer minor units. A departure requires two ordered, complete rosters. Keep these distinctions in the private history and default to masked displays. External alerts, client modifications and financial actions remain outside the desktop surface.
+
+## D23 — Confirm only reproducible project files
+
+A project cache directory can also contain user material. Select exact entries and verify their contents, provenance, ownership and link counts. Only the active OCR build with its generation receipt and a validated release record qualify. The window binds approval to the current process, login and view. A 120-second preview limits the time between inspection and confirmation. Recheck identity after moving each item to private staging. Preserve conflicts and report an incomplete cleanup. Never use recursive deletion on a user cache.
+
+## D24 — Keep maintenance under local owner control
+
+Use the CLI and the desktop owner pipe. The MCP tool catalogs have no maintenance methods. A desktop check requires an explicit launch option, a second confirmation and permission from the Python parent. The helper and the window have no network role. Offline comparisons never become evidence of a live check. Unknown release records remain protected from automatic refresh.
+
+## D25 — Require evidence from the packaged build
+
+Start with a clean Git commit. Compare the extracted source package and wheel to tracked inputs. Test the actual wheel in a temporary environment and compile both Swift targets from the verified source package. Compare two exact synthetic registrations after restart. Keep only aggregate outcomes and actor aliases in the report. An independent digest check can detect changed bytes. Client support, system installation and public distribution each require their own decision.

@@ -28,6 +28,10 @@ For [private media jobs](MEDIA_JOBS.md), create a new demo with `--with-media` a
 
 Run the server directly with `wechat-mcp mcp --connection-profile "$profile" --companion "$helper"`. Omit `--companion` to exercise local snapshot reads with discovery turned off. The one-time demo observation goes stale after an hour. Create a new profile to repeat the experiment. Stop the processes before removing their temporary directory.
 
+## Local startup check
+
+A trusted helper answers `--build-info` without attaching a profile. The [maintenance command](MAINTENANCE.md#check-this-installation) checks the installed package and selected binaries. Add a desktop profile to check its exact owner binding, negotiated protocol and read and event grants. A different ready registration cannot satisfy that check. Existing read-only discovery still works without the desktop workspace.
+
 ## Streamable HTTP
 
 The same profile can serve authenticated MCP at `http://127.0.0.1:8302/mcp`. Use one free port per process. The REST API and legacy SSE endpoint remain separate.

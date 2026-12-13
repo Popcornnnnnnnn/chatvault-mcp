@@ -176,6 +176,8 @@ Source — feature list and 2.10 to 2.18. Local evidence — [configuration](CON
 
 ## Project-specific acceptance
 
+[UI07](ACCEPTANCE.md#p7--maintenance-and-packaging) now has local [owner controls](MAINTENANCE.md) and a per-commit build check. The table above retains the original assessment. UI08 and SYS07 continue to exclude changes to client protections and forced extra launches.
+
 The following extend the comparison. Retain all existing [tool contracts](TOOLS.md) and offline workflows including archive import, privacy filtering, hybrid search, OCR, local transcription, reports, timelines, dossiers, open loops and triggers. Keep Windows read support independent of macOS. The [acceptance plan](ACCEPTANCE.md) tracks the requirements that cut across features.
 
 ## MCP implementation cross-reference
