@@ -655,3 +655,122 @@ def test_vm_scan_codec_contexts_handles_shifted_42_offsets(synthetic_key: bytes)
             found = scanner.scan_codec_contexts({salt})
 
     assert (synthetic_key.hex(), salt.hex()) in found
+
+
+def test_lldb_initial_memory_scan_recovers_masked_codec_key(tmp_path: Path, synthetic_key: bytes):
+    """Generated LLDB script scans RW regions for WCDB XOR-masked codec_ctx structs before breakpoints."""
+    import sys
+    import types
+    from wechat_mcp.crypto import lldb_keys
+
+    db_dir = tmp_path / "db_storage"
+    (db_dir / "session").mkdir(parents=True)
+    enc_db = db_dir / "session" / "session.db"
+    salt = os.urandom(16)
+    generate_synthetic_encrypted_db(
+        synthetic_key,
+        "CREATE TABLE SessionTable(id INTEGER PRIMARY KEY);",
+        enc_db,
+        salt=salt,
+    )
+    staged_keys = tmp_path / "staged-keys.json"
+
+    mask = bytes((i * 19 + 7) & 0xFF for i in range(32))
+    raw_key = bytes(synthetic_key[i] ^ mask[i] for i in range(32))
+    plain_ks = f"x'{synthetic_key.hex()}{salt.hex()}'".encode("ascii")
+    masked_ks = bytes(plain_ks[i] ^ mask[i % 32] for i in range(len(plain_ks)))
+
+    codec_buf = bytearray(256)
+    codec_buf[16:48] = struct.pack("<8I", 16, 32, 16, 16, 4096, 99, 80, 64)
+    struct.pack_into("<Q", codec_buf, 16 + 60, 0x300000000)
+    struct.pack_into("<Q", codec_buf, 16 + 92, 0x400000000)
+
+    cipher_ctx_buf = bytearray(48)
+    struct.pack_into("<Q", cipher_ctx_buf, 8, 0x500000000)
+    struct.pack_into("<Q", cipher_ctx_buf, 32, 0x600000000)
+
+    mem_map = {
+        0x200000000: bytes(codec_buf),
+        0x300000000: salt,
+        0x400000000: bytes(cipher_ctx_buf),
+        0x500000000: raw_key,
+        0x600000000: masked_ks,
+    }
+
+    captured_source = {}
+
+    def fake_run(cmd, **_kwargs):
+        for item in cmd:
+            if isinstance(item, str) and item.startswith("command script import "):
+                script_path = json.loads(item.split("command script import ", 1)[1])
+                captured_source["code"] = Path(script_path).read_text(encoding="utf-8")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    target_dbs = lldb_keys.collect_target_databases(db_dir)
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=fake_run):
+        lldb_keys._capture_lldb_keys(1234, db_dir, target_dbs, staged_keys, 5)
+
+    assert "code" in captured_source
+
+    class FakeError:
+        def __init__(self, ok=True):
+            self._ok = ok
+
+        def Success(self):
+            return self._ok
+
+    class FakeRegion:
+        def __init__(self):
+            self._base = 0
+            self._end = 0
+
+        def IsReadable(self):
+            return True
+
+        def IsWritable(self):
+            return True
+
+        def GetRegionBase(self):
+            return self._base
+
+        def GetRegionEnd(self):
+            return self._end
+
+    class FakeRegionList:
+        def GetSize(self):
+            return 1
+
+        def GetMemoryRegionAtIndex(self, idx, region):
+            if idx != 0:
+                return False
+            region._base = 0x200000000
+            region._end = 0x200000000 + len(codec_buf)
+            return True
+
+    class FakeProcess:
+        def IsValid(self):
+            return True
+
+        def GetMemoryRegions(self):
+            return FakeRegionList()
+
+        def ReadMemory(self, addr, size, err):
+            buf = mem_map.get(addr)
+            if buf is None:
+                err._ok = False
+                return b""
+            err._ok = True
+            return buf[:size]
+
+    fake_lldb = types.ModuleType("lldb")
+    fake_lldb.SBError = FakeError
+    fake_lldb.SBMemoryRegionInfo = FakeRegion
+
+    ns: dict = {}
+    with patch.dict(sys.modules, {"lldb": fake_lldb}):
+        exec(compile(captured_source["code"], "<lldb-scan-test>", "exec"), ns)
+        ns["_scan_initial_memory"](FakeProcess())
+
+    assert ns["complete"] is True
+    saved = json.loads(staged_keys.read_text(encoding="utf-8"))
+    assert saved["session/session.db"]["enc_key"] == synthetic_key.hex()

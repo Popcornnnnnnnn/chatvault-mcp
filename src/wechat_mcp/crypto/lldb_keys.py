@@ -461,6 +461,7 @@ def _capture_lldb_keys(
 import lldb
 import json
 import os
+import re
 import struct
 import hashlib
 import hmac as hmac_mod
@@ -831,11 +832,149 @@ def bp_mode_callback(frame, bp_loc, dict_):
     except Exception:
         return False
 
+_HEX_KEYSPEC_RE = re.compile(rb"x'([0-9a-fA-F]{{64}})([0-9a-fA-F]{{32}})'")
+_CODEC_CTX_SIG = struct.pack("<8I", 16, 32, 16, 16, 4096, 99, 80, 64)
+_MIN_USER_PTR = 0x10000
+_MAX_USER_PTR = 0x0000FFFFFFFFFFFF
+
+def _read_proc_mem(proc, addr, size):
+    if not addr or size <= 0 or addr < _MIN_USER_PTR or addr > _MAX_USER_PTR or size > _MAX_USER_PTR - addr:
+        return None
+    err = lldb.SBError()
+    data = proc.ReadMemory(addr, size, err)
+    if not err.Success() or not data:
+        return None
+    return bytes(data)
+
+def _recover_codec_candidates(raw_key, raw_keyspec, salt_bytes):
+    cands = []
+    seen = set()
+    def _add(b):
+        if isinstance(b, (bytes, bytearray)) and len(b) == KEY_SZ:
+            bb = bytes(b)
+            if bb not in seen:
+                seen.add(bb)
+                cands.append(bb)
+    _add(raw_key)
+    if raw_keyspec is not None and len(raw_keyspec) >= 99 and len(salt_bytes) == SALT_SZ:
+        ks_slice = raw_keyspec[:99]
+        salt_low = salt_bytes.hex().lower().encode("ascii")
+        for salt_ascii in (salt_low, salt_low.upper()):
+            mask = bytearray(KEY_SZ)
+            for i in range(KEY_SZ):
+                mask[(66 + i) % KEY_SZ] = ks_slice[66 + i] ^ salt_ascii[i]
+            unmasked = bytes(ks_slice[i] ^ mask[i % KEY_SZ] for i in range(99))
+            if unmasked.startswith(b"x'") and unmasked.endswith(b"'") and unmasked[66:98].lower() == salt_low:
+                if len(raw_key) == KEY_SZ:
+                    _add(bytes(raw_key[i] ^ mask[i] for i in range(KEY_SZ)))
+                try:
+                    _add(bytes.fromhex(unmasked[2:66].decode("ascii")))
+                except ValueError:
+                    pass
+    return cands
+
+def _record_key_for_salt(key_bytes, salt_bytes):
+    global complete
+    if len(key_bytes) != KEY_SZ:
+        return False
+    rels = salt_to_rels.get(salt_bytes)
+    if not rels:
+        return False
+    changed = False
+    for rel in rels:
+        if rel in discovered:
+            continue
+        p1 = db_pages.get(rel)
+        if p1 is not None and verify_page1(p1, key_bytes):
+            discovered[rel] = {{"enc_key": key_bytes.hex()}}
+            changed = True
+    if changed:
+        _persist_discovered()
+    if db_pages and len(discovered) >= len(db_pages):
+        complete = True
+        return True
+    return False
+
+def _scan_initial_memory(proc):
+    if not db_pages or complete:
+        return
+    try:
+        regions = proc.GetMemoryRegions()
+        count = regions.GetSize()
+        region = lldb.SBMemoryRegionInfo()
+        chunk_size = 2 * 1024 * 1024
+        for idx in range(count):
+            if complete:
+                break
+            if not regions.GetMemoryRegionAtIndex(idx, region):
+                continue
+            if not (region.IsReadable() and region.IsWritable()):
+                continue
+            start_addr = region.GetRegionBase()
+            end_addr = region.GetRegionEnd()
+            if end_addr <= start_addr or (end_addr - start_addr) > 256 * 1024 * 1024:
+                continue
+            curr = start_addr
+            tail = b""
+            while curr < end_addr and not complete:
+                sz = min(chunk_size, end_addr - curr)
+                buf = _read_proc_mem(proc, curr, sz)
+                if buf:
+                    sbuf = tail + buf
+                    for m in _HEX_KEYSPEC_RE.finditer(sbuf):
+                        try:
+                            kb = bytes.fromhex(m.group(1).decode("ascii"))
+                            sb = bytes.fromhex(m.group(2).decode("ascii"))
+                            _record_key_for_salt(kb, sb)
+                        except ValueError:
+                            pass
+                    pos = 0
+                    while not complete:
+                        pos = sbuf.find(_CODEC_CTX_SIG, pos)
+                        if pos < 0:
+                            break
+                        if pos + 112 <= len(sbuf):
+                            salt_bytes = None
+                            for salt_off in (60, 56, 64):
+                                if pos + salt_off + 8 > len(sbuf):
+                                    continue
+                                salt_ptr = struct.unpack_from("<Q", sbuf, pos + salt_off)[0]
+                                cand_salt = _read_proc_mem(proc, salt_ptr, SALT_SZ)
+                                if cand_salt and len(cand_salt) == SALT_SZ and cand_salt in salt_to_rels:
+                                    salt_bytes = cand_salt
+                                    break
+                            if salt_bytes is not None:
+                                for ctx_off in (92, 100, 88, 96, 104, 108):
+                                    if pos + ctx_off + 8 > len(sbuf):
+                                        continue
+                                    ctx_ptr = struct.unpack_from("<Q", sbuf, pos + ctx_off)[0]
+                                    cipher_ctx = _read_proc_mem(proc, ctx_ptr, 48)
+                                    if not cipher_ctx or len(cipher_ctx) < 40:
+                                        continue
+                                    key_ptr = struct.unpack_from("<Q", cipher_ctx, 8)[0]
+                                    ks_ptr = struct.unpack_from("<Q", cipher_ctx, 32)[0]
+                                    raw_key = _read_proc_mem(proc, key_ptr, KEY_SZ)
+                                    if not raw_key or len(raw_key) != KEY_SZ:
+                                        continue
+                                    raw_keyspec = _read_proc_mem(proc, ks_ptr, 99)
+                                    for cand in _recover_codec_candidates(raw_key, raw_keyspec, salt_bytes):
+                                        _record_key_for_salt(cand, salt_bytes)
+                        pos += 1
+                    tail = sbuf[-128:]
+                else:
+                    tail = b""
+                curr += sz
+    except Exception:
+        pass
+
 def run_until(timeout_s):
     dbg = lldb.debugger
     tgt = dbg.GetSelectedTarget() if dbg else None
     proc = tgt.GetProcess() if tgt else None
     if not proc or not proc.IsValid():
+        return
+    _scan_initial_memory(proc)
+    if complete:
         return
     dbg.SetAsync(True)
     try:

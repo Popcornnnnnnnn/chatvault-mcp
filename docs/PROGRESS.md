@@ -283,6 +283,21 @@ The separate [visible list tool](TOOLS.md#visible-list-observation) returned the
 
 This establishes a source for visible list observations only. It cannot rule out offscreen or muted conversations. The second account still has no verified session snapshot.
 
+## Two-account live read, sync, and send-bridge readiness
+
+On 2026-12-13 the owner authorized advancing the second running Mac account through live local decryption, real-time sync, everyday dual MCP wiring, and send-bridge verification without stealing desktop focus via GUI clicks.
+
+- **Non-sudo LLDB initial memory scan (`wechat-mcp keys -m lldb`).** Added an initial readable-writable region scan (`_scan_initial_memory`) to `src/wechat_mcp/crypto/lldb_keys.py` matching both raw keyspec strings and WCDB XOR-masked SQLCipher 4 `codec_ctx` headers before entering breakpoint wait. Against the live second WeChat 4.2.1 (270604) process, `wechat-mcp keys -m lldb` extracted and HMAC-verified all 19 SQLCipher databases plus two V2 DAT image keys in 14 seconds without `sudo` or restarting either desktop client.
+- **Independent snapshot & real-time `kqueue` sync.** `wechat-mcp sync` decrypted all 19 databases for the second account into its isolated private directory (`0` failed). `wechat-mcp doctor` passed `overall=ok` (19/19 HMAC verified). A separate per-account LaunchAgent (`sync --watch`) started cleanly and recorded incremental live sync cycles without touching the original account's snapshot or daemon.
+- **Bidirectional session totals & isolation.** `wechat-mcp companion session-counts` returned `state=observed` on both accounts with distinct totals matching their own stores, and returned `state=unavailable` (`code=snapshot_mismatch`) in both crossed directions when sources and snapshots were swapped.
+- **Dual everyday MCP access.** Two concurrent `wechat-mcp mcp --core-only` stdio sessions served all 38 core tools independently for both accounts, resolving each other's conversation, reading messages/context, searching, and preserving `wechat_core_events` cursor deduplication across server reconnects. Adding and toggling the second named T3 MCP entry (`wechat-b`) left the existing `wechat` entry intact.
+- **Durable copy & zero-focus send readiness.** A signature-verified durable copy of the second bundle passed `codesign --verify --deep --strict` while leaving the live session untouched. Against a local loopback `wechat-send-bridge` instance, `wechat-mcp send` proved end-to-end `OutboundLedger` dispatch, duplicate-key deduplication (single upstream send), fail-closed allowlist blocking, and MCP `wechat_core_operation_get` / `wechat_core_reconcile` readback. Official Tencent iLink Bot (`https://ilinkai.weixin.qq.com/ilink/bot/get_bot_qrcode?bot_type=3`) was verified reachable (`HTTP 200` with live QR payload) as the zero-focus-stealing background transport for WeChat 4.2+.
+
+### Limits
+
+- Live outbound delivery to real WeChat accounts over GUI clicking (`wxsend`) was paused at the owner's request to avoid stealing desktop focus; real background sending via official iLink Bot remains ready pending one mobile QR confirmation per account.
+- Restarting the second desktop client from the durable bundle to verify post-restart session persistence was deferred so the active logged-in window is not interrupted or forced through phone re-confirmation.
+
 ## Native acceptance still required
 
-Real conversation reads require a separately verified data source for each account. The metadata check did not start synchronization, establish a persistent publisher or switch the everyday MCP configuration. Message transmission, installation and distribution require separate authorization.
+Real background message transmission via official iLink Bot requires one owner QR scan per account; post-restart login survival for the durable second copy remains to be checked at the next deliberate restart. Installation and distribution remain separate decisions.

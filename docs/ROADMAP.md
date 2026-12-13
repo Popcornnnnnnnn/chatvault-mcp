@@ -52,12 +52,12 @@ Require an independently supported login entry on the same desktop, two persiste
 
 | Outcome | Verification and boundary |
 | --- | --- |
-| Independent session totals | [The first source passed](PROGRESS.md#account-bound-session-totals). The [second reader is bound](PROGRESS.md#independent-second-session-source) and needs its own authorized snapshot. Compare both with their own totals and swap sources to check refusal in both directions |
-| Durable second login | With permission, restart only the test client. Verify the original login survives, the expected second account returns, and stale handles are rejected. A temporary copy has no installation guarantee |
-| Everyday read-only access | After approval, add two distinct named connections without replacing the existing entry. Reopen the consumer, verify the restricted tool lists and disable one connection without affecting the other |
-| Incoming messages | With explicit scope for a test conversation, correlate a known new item with its account, conversation and stable ID. Check continuity, deduplication and gaps across reconnect |
-| Outgoing messages | Require a supported transport and separate approval of the sender, recipient, content and count. Verify each direction independently against a recipient observation. Never replay an uncertain result |
-| Additional actions | Verify quote references, attachments, history search and account-specific automation individually. Keep unsupported actions disabled. Installation and publication remain separate decisions |
+| Independent session totals | [Both sources passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness) with verified snapshots and bidirectional `snapshot_mismatch` refusal |
+| Durable second login | Signature-verified durable copy prepared; verify post-restart login survival and stale-handle rejection on the next deliberate restart of the second client |
+| Everyday read-only access | [Passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness): second named MCP entry added alongside the existing entry, concurrent 38-tool reads and independent disable/re-enable verified |
+| Incoming messages | [Sync & cursor continuity passed](PROGRESS.md#two-account-live-read-sync-and-send-bridge-readiness) across both accounts and reconnects; correlate a live newly received external message on the second account once background transport is active |
+| Outgoing messages | Loopback `wechat-mcp` ↔ `wechat-send-bridge` dispatch, idempotency, allowlist and MCP reconcile passed; complete one-time mobile QR scan for official iLink Bot (zero focus stealing) to verify live background send/receive |
+| Additional actions | Verify quote references, attachments and account-specific automation individually. Keep unsupported actions disabled. Installation and publication remain separate decisions |
 
 ## How to continue
 
