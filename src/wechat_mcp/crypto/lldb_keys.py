@@ -974,6 +974,7 @@ def run_until(timeout_s):
     proc = tgt.GetProcess() if tgt else None
     if not proc or not proc.IsValid():
         return
+    deadline = time.monotonic() + float(timeout_s)
     scan_budget = min(max(2.0, float(timeout_s) * 0.5), 30.0)
     _scan_initial_memory(proc, max_seconds=scan_budget)
     if complete:
@@ -981,7 +982,6 @@ def run_until(timeout_s):
     dbg.SetAsync(True)
     try:
         proc.Continue()
-        deadline = time.monotonic() + float(timeout_s)
         while time.monotonic() < deadline:
             if complete:
                 break
