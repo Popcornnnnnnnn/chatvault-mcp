@@ -12,7 +12,7 @@ The [explicit desktop check](COMPANION.md#native-window-check) has a separate st
 
 The separate [session totals command](COMPANION.md#session-totals-for-one-account) exposes one zero-argument stdio tool, `wechat_session_counts`. On success, `wechat.session-counts.v1` reports `state=observed`, the snapshot modification time in Unix seconds (`snapshot_at`), all `SessionTable` rows (`sessions`), rows with a positive unread count (`unread_sessions`) and the sum of unread counts (`unread_messages`). Counts may differ from a Dock badge or the number of visible chats.
 
-An unavailable read omits all totals and supplies an error code. Only a verified empty result has zero counts. Neither the tool nor its caller can select a different source, browse content or send messages. The server returns `native_verified=false` and `external_dispatch=false`.
+An unavailable read omits all totals and supplies an error code. A pinned source with an empty output directory returns `state=unavailable`, `code=awaiting_snapshot` and `source_updated_at`. This Unix timestamp is the latest file modification time of the selected database and its nonempty write-ahead log. It cannot establish a login, a new message or an empty account. A matching publication becomes readable on the next call after verification. Neither the tool nor its caller can select a different source, browse content or send messages. The server returns `native_verified=false` and `external_dispatch=false`.
 
 ## Connection profile
 

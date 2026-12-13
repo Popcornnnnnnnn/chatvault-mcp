@@ -52,7 +52,7 @@ Require an independently supported login entry on the same desktop, two persiste
 
 | Outcome | Verification and boundary |
 | --- | --- |
-| Independent session totals | [The first source passed](PROGRESS.md#account-bound-session-totals). Obtain a separately authorized sync output for the second. Compare both with their own totals and swap the sources to check refusal in both directions |
+| Independent session totals | [The first source passed](PROGRESS.md#account-bound-session-totals). The [second reader is bound](PROGRESS.md#independent-second-session-source) and needs its own authorized snapshot. Compare both with their own totals and swap sources to check refusal in both directions |
 | Durable second login | With permission, restart only the test client. Verify the original login survives, the expected second account returns, and stale handles are rejected. A temporary copy has no installation guarantee |
 | Everyday read-only access | After approval, add two distinct named connections without replacing the existing entry. Reopen the consumer, verify the restricted tool lists and disable one connection without affecting the other |
 | Incoming messages | With explicit scope for a test conversation, correlate a known new item with its account, conversation and stable ID. Check continuity, deduplication and gaps across reconnect |

@@ -56,7 +56,18 @@ The command checks the Tencent Developer ID build at `/Applications/WeChat.app` 
 
 ## Session totals for one account
 
-Use this independent, owner-only reader to check an existing local sync output without exposing the session list. Start one process per account. The owner must already have an authorized session snapshot for each source. Use a private config file (mode `0600`) with absolute `db_dir` and `decrypted_dir` values. The first path ends in the account's `db_storage`. The second points to its own sync output. If the config includes `wxid`, it must match the source account directory name exactly.
+Use this independent, owner-only reader to check an existing local sync output without exposing the session list. Start one process per account. A count requires an authorized session snapshot for that source.
+
+For a new account without a snapshot, choose a **new** reader directory under an existing owner-only parent outside the account's own storage. Run the following once and provide the independently verified absolute path ending in `db_storage` at the hidden prompt. The command also accepts one path on standard input. It takes no password, keys or message data.
+
+```sh
+wechat-mcp companion init-session-source --directory "$reader"
+account_config="$reader/source.json"
+```
+
+This creates a private config and an empty `decrypted/session` directory. The config contains private paths. Only the local owner should access it. It pins the source file and output directory identities across reader restarts and assigns separate locations for storage, exports and runtime files. It never creates credentials, starts synchronization, changes another config or installs an MCP entry. If the source or output is replaced, verify ownership again and prepare a new directory.
+
+For an existing sync output, use its private config file (mode `0600`) with absolute `db_dir` and `decrypted_dir` values. The first path ends in the account's `db_storage`. The second points to its own sync output. If the config includes `wxid`, it must match the source account directory name exactly.
 
 ```sh
 wechat-mcp companion session-counts --config "$account_config"

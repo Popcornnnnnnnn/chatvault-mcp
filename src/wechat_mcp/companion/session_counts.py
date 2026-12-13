@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, suppress
 import hashlib
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ import stat
 import time
 
 from wechat_mcp.companion.database import file_id
-from wechat_mcp.companion.profile import ConnectionProblem, checked_directory, private_bytes
+from wechat_mcp.companion.profile import ConnectionProblem, checked_directory, private_bytes, write_json
 from wechat_mcp.maintenance.common import MaintenanceError, document, require
 from wechat_mcp.private_files import reject_path_symlinks
 
@@ -36,6 +36,66 @@ def _source(path: Path) -> os.stat_result:
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_environment() -> None:
+    require(not any(k.startswith("WECHAT_EXCLUDED_") and v for k, v in os.environ.items()), "privacy_filter_required")
+    require(
+        not any(os.getenv(k) for k in ("WECHAT_CONFIG_FILE", "WECHAT_WXID", "WECHAT_DB_DIR", "WECHAT_DECRYPTED_DIR")),
+        "ambiguous_source",
+    )
+
+
+def _wal(source: Path) -> os.stat_result | None:
+    try:
+        return _source(source.with_name("session.db-wal"))
+    except FileNotFoundError:
+        return None
+
+
+def _latest(source: os.stat_result, wal: os.stat_result | None) -> int:
+    return max(source.st_mtime_ns, wal.st_mtime_ns if wal and wal.st_size else 0)
+
+
+def init_source(directory: Path, db_dir: Path) -> Path:
+    """Prepare an empty private destination. Never discover an account or run a sync."""
+    require(os.name == "posix", "unsupported_platform")
+    _check_environment()
+    require(db_dir.is_absolute() and db_dir.name == "db_storage", "invalid_source")
+    root = checked_directory(db_dir)
+    source = _source(checked_directory(root / "session") / "session.db")
+    require(directory.is_absolute() and directory.name not in ("", ".."), "invalid_destination")
+    target = checked_directory(directory.parent) / directory.name
+    require(not target.is_relative_to(root.parent), "overlapping_paths")
+    output = target / "decrypted" / "session"
+    created = []
+    try:
+        for folder in (target, output.parent, output):
+            folder.mkdir(mode=0o700)
+            created.append(folder)
+        dest = output.stat()
+        # Even an explicit later use of this file by the legacy config resolver
+        # must not select daily credentials, caches, archives or the send ledger.
+        config = {
+            "db_dir": str(root),
+            "decrypted_dir": str(output.parent),
+            "session_binding": [source.st_dev, source.st_ino, dest.st_dev, dest.st_ino],
+            "keys_file": str(target / "keys.json"),
+            "runtime_dir": str(target / "runtime"),
+            "decoded_image_dir": str(target / "decoded_images"),
+            "media_export_dir": str(target / "media_export"),
+            "audio_export_dir": str(target / "decoded_audio"),
+            "recall_archive_path": str(target / "recall-archive.sqlite"),
+            "imported_archive_path": str(target / "imported-archive.sqlite"),
+        }
+        path = target / "source.json"
+        write_json(path, config)
+        return path
+    except BaseException:
+        for folder in reversed(created):
+            with suppress(OSError):
+                folder.rmdir()
+        raise
 
 
 def _authorize(action, table, column, database, origin):
@@ -102,18 +162,17 @@ class SessionCounts:
         require(not self.output.is_relative_to(root) and not root.is_relative_to(self.output), "overlapping_paths")
         self.lock = self.output / ".session.db.lock"
         self._identity = self._binding()
+        self.pinned = "session_binding" in data
+        if self.pinned:
+            binding = data["session_binding"]
+            require(
+                isinstance(binding, list) and all(type(v) is int for v in binding) and tuple(binding) == self._identity,
+                "binding_changed",
+            )
 
     def _binding(self) -> tuple[int, ...]:
         require(hashlib.sha256(private_bytes(self.config, _LIMIT)).digest() == self._digest, "config_changed")
-        require(
-            not any(k.startswith("WECHAT_EXCLUDED_") and v for k, v in os.environ.items()), "privacy_filter_required"
-        )
-        require(
-            not any(
-                os.getenv(k) for k in ("WECHAT_CONFIG_FILE", "WECHAT_WXID", "WECHAT_DB_DIR", "WECHAT_DECRYPTED_DIR")
-            ),
-            "ambiguous_source",
-        )
+        _check_environment()
         folder = checked_directory(self.output).stat()
         source = _source(self.source)
         return source.st_dev, source.st_ino, folder.st_dev, folder.st_ino
@@ -139,16 +198,22 @@ class SessionCounts:
                 require(sidecar.lstat().st_size == 0, "snapshot_busy")
             except FileNotFoundError:
                 pass
-        try:
-            wal = _source(self.source.with_name("session.db-wal"))
-        except FileNotFoundError:
-            wal = None
-        latest = max(src.st_mtime_ns, wal.st_mtime_ns if wal and wal.st_size else 0)
+        wal = _wal(self.source)
+        latest = _latest(src, wal)
         require(latest <= dest.st_mtime_ns <= time.time_ns(), "snapshot_stale")
         return _stamp(dest), _stamp(receipt), _stamp(src), _stamp(wal) if wal else None
 
     def _read(self) -> dict:
         import fcntl
+
+        if self.pinned:
+            require(self._binding() == self._identity, "binding_changed")
+            if not any(self.output.iterdir()):
+                updated = _latest(_source(self.source), _wal(self.source))
+                require(0 < updated <= time.time_ns(), "source_unavailable")
+                require(self._binding() == self._identity, "binding_changed")
+                require(not any(self.output.iterdir()), "snapshot_changed")
+                return {"state": "unavailable", "code": "awaiting_snapshot", "source_updated_at": updated // 10**9}
 
         # Use the sync writer's existing lock without creating or chmod'ing it.
         identity = file_id(self.lock)

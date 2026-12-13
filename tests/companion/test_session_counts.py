@@ -229,3 +229,127 @@ def test_view_and_derived_columns_cannot_read_summary(tmp_path):
             db.executescript(sql)
         _write_syncstate(dest, src.stat(), b"S" * 16)
         assert reader.read()["code"] == "unsupported_snapshot"
+
+
+def prepare(tmp_path, src):
+    work = tmp_path / "second-reader"
+    args = ["companion", "init-session-source", "--directory", str(work)]
+    result = CliRunner().invoke(main, args, input=str(src.parents[1]) + "\n")
+    assert result.exit_code == 0, result.output
+    assert str(tmp_path) not in result.stdout + result.stderr
+    assert json.loads(result.stdout)["code"] == "awaiting_snapshot"
+    return work / "source.json"
+
+
+@pytest.mark.asyncio
+async def test_independent_reader_waits_for_own_publication(tmp_path):
+    from wechat_mcp.maintenance.isolation import compare_storage
+
+    a, _, _ = fixture(tmp_path / "first")
+    _, src, _ = fixture(tmp_path / "second", ())
+    cfg = prepare(tmp_path, src)
+    assert compare_storage(a, cfg)["state"] == "ready"
+    assert cfg.stat().st_mode & 0o777 == 0o600
+    assert cfg.parent.stat().st_mode & 0o777 == 0o700
+    out = cfg.parent / "decrypted/session"
+    assert list(out.iterdir()) == []
+    with (tmp_path / "stderr").open("w") as log:
+        async with serve(cfg, log) as session:
+
+            async def check():
+                reply = await session.call_tool(TOOL, {})
+                assert not reply.isError and str(tmp_path) not in reply.content[0].text
+                return reply.structuredContent
+
+            waiting = await check()
+            assert waiting == {
+                "state": "unavailable",
+                "code": "awaiting_snapshot",
+                "native_verified": False,
+                "schema": "wechat.session-counts.v1",
+                "external_dispatch": False,
+                "source_updated_at": src.stat().st_mtime_ns // 10**9,
+            }
+            assert not list(out.iterdir())
+            # Publish the other account first. Never interpret its rows as local.
+            foreign = json.loads(a.read_text())["decrypted_dir"]
+            for f in (Path(foreign) / "session").iterdir():
+                f.rename(out / f.name)
+            assert (await check())["code"] == "snapshot_mismatch"
+            dest = out / "session.db"
+            with closing(sqlite3.connect(dest)) as db, db:
+                db.execute("DELETE FROM SessionTable")
+            _write_syncstate(dest, src.stat(), b"S" * 16)
+            ready = await check()
+            assert ready["state"] == "observed" and ready["sessions"] == ready["unread_messages"] == 0
+
+
+def test_persistent_binding_refuses_reuse_or_substitution(tmp_path):
+    from wechat_mcp.companion.session_counts import SessionCounts
+    from wechat_mcp.maintenance.common import MaintenanceError
+
+    _, src, _ = fixture(tmp_path / "own")
+    _, other, _ = fixture(tmp_path / "foreign")
+    cfg = prepare(tmp_path, src)
+    initial = cfg.read_bytes()
+    command = ["companion", "init-session-source", "--directory"]
+    for target in (cfg.parent, src.parents[1] / "inside"):
+        result = CliRunner().invoke(
+            main,
+            [*command, str(target)],
+            input=str(other.parents[1] if target == cfg.parent else src.parents[1]) + "\n",
+        )
+        assert result.exit_code and cfg.read_bytes() == initial
+    assert not (src.parents[1] / "inside").exists()
+    active = SessionCounts(cfg)
+    os.replace(other, src)
+    assert active.read()["code"] == "binding_changed"
+    with pytest.raises(MaintenanceError, match="binding_changed"):
+        SessionCounts(cfg)
+
+
+def test_waiting_reader_uses_live_file_metadata_only_and_respects_revocation(tmp_path, monkeypatch):
+    from wechat_mcp.companion.session_counts import SessionCounts
+
+    _, src, _ = fixture(tmp_path / "account")
+    cfg = prepare(tmp_path, src)
+    reader = SessionCounts(cfg)
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: pytest.fail("empty output must not open SQLite"))
+    wal = src.with_name("session.db-wal")
+    original = src.stat().st_mtime_ns // 10**9
+    os.utime(src, (original - 100, original - 100))
+    wal.touch()
+    assert reader.read()["source_updated_at"] == original - 100
+    wal.write_bytes(b"activity")
+    os.utime(wal, (original - 5, original - 5))
+    assert reader.read()["source_updated_at"] == original - 5
+    wal.unlink()
+    wal.symlink_to(src)
+    assert reader.read()["code"] == "snapshot_unavailable"
+    wal.unlink()
+    cfg.unlink()
+    denied = reader.read()
+    assert denied["state"] == "unavailable" and "source_updated_at" not in denied
+
+
+def test_init_requires_unambiguous_input_and_rolls_back_empty_dirs(tmp_path, monkeypatch):
+    from wechat_mcp.companion import session_counts
+
+    _, src, _ = fixture(tmp_path / "source")
+    target = tmp_path / "profile"
+    args = ["companion", "init-session-source", "--directory", str(target)]
+    valid = str(src.parents[1]) + "\n"
+    for value in ("", "db_storage", valid * 2):
+        assert CliRunner().invoke(main, args, input=value).exit_code
+        assert not target.exists()
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "private")
+    assert "privacy_filter_required" in CliRunner().invoke(main, args, input=valid).output
+    assert not target.exists()
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS")
+
+    def fail(*a, **kw):
+        raise OSError("private input")
+
+    monkeypatch.setattr(session_counts, "write_json", fail)
+    result = CliRunner().invoke(main, args, input=valid)
+    assert result.exit_code and "private input" not in result.output and not target.exists()

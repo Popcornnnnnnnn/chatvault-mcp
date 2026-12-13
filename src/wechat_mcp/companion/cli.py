@@ -538,6 +538,33 @@ def window_status(app: Path, stdio: bool) -> None:
         raise click.ClickException("desktop_unavailable") from None
 
 
+@companion.command("init-session-source")
+@click.option("--directory", required=True, type=click.Path(path_type=Path), help="New private reader directory.")
+@click.pass_context
+def init_session_source(ctx: click.Context, directory: Path) -> None:
+    """Bind a new counts reader to one absolute db_storage path supplied on stdin."""
+    from wechat_mcp.companion.session_counts import SessionCounts, init_source
+    from wechat_mcp.maintenance.common import MaintenanceError
+
+    if (ctx.obj or {}).get("config_file"):
+        raise click.ClickException("ambiguous_source")
+    try:
+        if sys.stdin.isatty():
+            value = click.prompt("Absolute db_storage path", hide_input=True, err=True)
+        else:
+            value = sys.stdin.buffer.read(8193).decode("utf-8").removesuffix("\n")
+            if len(value.encode()) >= 8192 or "\n" in value or "\r" in value:
+                raise click.ClickException("invalid_source")
+        path = init_source(directory, Path(value))
+        click.echo(json.dumps(SessionCounts(path).read(), indent=2))
+    except (ConnectionProblem, MaintenanceError) as exc:
+        raise click.ClickException(exc.code) from None
+    except FileExistsError:
+        raise click.ClickException("destination_exists") from None
+    except (OSError, ValueError, RuntimeError):
+        raise click.ClickException("source_unavailable") from None
+
+
 @companion.command("session-counts")
 @click.option(
     "--config", required=True, type=click.Path(path_type=Path), help="Private config with both absolute paths."

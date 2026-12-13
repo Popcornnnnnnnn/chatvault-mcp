@@ -267,6 +267,14 @@ The tested configuration had no independent session snapshot for the second clie
 
 The full suite passed 1,470 tests with warnings treated as errors on Python 3.13. The 48 counts and window tests passed on Python 3.10–3.14. Two temporary readers using the locally built wheel verified independent synthetic totals and denied access after removing the selected configuration. No user configuration, installation or release changed.
 
+## Independent second session source
+
+On 2026-12-13 both original processes still held distinct session stores. Only the first source matched an existing local sync record. The second store lacked the standard plaintext SQLite header. The [owner command](COMPANION.md#session-totals-for-one-account) bound that source to a new private directory. The eleven configured storage locations were disjoint across accounts. No credential, message content or native database copy was imported.
+
+Two launches of the second stdio reader returned the correct source file timestamp on all 16 calls and refused six caller attempts to change accounts, override configuration or refresh. Its destination stayed empty. The reader correctly reported `awaiting_snapshot` with no totals. The [tests](../tests/companion/test_session_counts.py) verified a crossed publication is rejected and a subsequent matching empty publication produces real zeros without a reader restart. That transition has only been exercised with synthetic data.
+
+In a parallel check, the first reader returned verified local totals eight times. The second reader ran from the locally built wheel and returned `awaiting_snapshot` eight times. Neither the daily config nor the second workspace changed during these reads. The 247 companion, maintenance and sanitization tests passed on Python 3.13 with warnings as errors. The 32 count and isolation tests passed across Python 3.10–3.14.
+
 ## Native acceptance still required
 
 Real conversation reads require a separately verified data source for each account. The metadata check did not start synchronization, establish a persistent publisher or switch the everyday MCP configuration. Message transmission, installation and distribution require separate authorization.
