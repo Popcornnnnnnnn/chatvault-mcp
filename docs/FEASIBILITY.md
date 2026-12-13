@@ -40,6 +40,12 @@ A registered, generated snapshot supports typed identity search when the source 
 
 The same scoped reader and disposable fixtures can verify audience expansion, parent comments, ownership, a 100-member limit and mixed item outcomes. An interrupted rehearsal can be checked against independent data after restart. This depends on an atomic private store. A remote client would require separate correlation and evidence of the exact effect. A code image containing inert text establishes no join capability. The [P5 checks](ACCEPTANCE.md#p5--social-workspace) provide no evidence of live friendship, membership, visibility to a recipient, post distribution or a native note schema.
 
+## What the P6 experiment establishes
+
+A separate SwiftUI window can present a reviewed rule plan, switch exact login views, show local alerts and protect owners from stale replies. A real pair of Swift executables and a Python parent communicated over inherited pipes in the [offline window check](DESKTOP.md#verify-the-window). No UI scripting of another process is required. The check exercises keyboard menu targets and accessibility lock actions. A human screen-reader session remains untested.
+
+An explicit observation is enough to test decisions, receipt recovery, roster differences, masking and duplicate handling. It cannot prove that a client supplied a recall tip, a payment was settled, a membership change was authorized remotely or a reply reached another account. The player check decodes a fixture and inspects its mute state. No site or external alert service participates. See the [individual limits](ACCEPTANCE.md#p6--desktop-workspace).
+
 ## Options considered
 
 | Route | Evidence and value | Limit and fallback |

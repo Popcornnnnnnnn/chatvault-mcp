@@ -81,3 +81,15 @@ The social fixture and operation outcome commit together. A worker must reserve 
 ## D19 — Resolve complete audiences before approval
 
 Expand explicit people and labels to one visible set of eligible friends. A missing permission, hidden label member, changed roster or out-of-set mention blocks the change. Keep each affected identity, the destination and the retention choice in the approval. A pending invitation records a request only. Batches retain individual results, including skipped members. Profile display text never acts as an identifier.
+
+## D20 — Keep desktop ownership out of the MCP read registry
+
+The owner chooses a private workspace and trusted executables. Only eight read methods are registered over stdio. Settings, unmasked amounts, observations and rehearsals remain local. A selected window checks its snapshot stamp on each action and discards replies after lock or account switch. This keeps the existing connection tools and standard send policy independent.
+
+## D21 — Commit one decision per observation and one effect per part
+
+Collapse callbacks by login, chat and stable event identity. Preserve priority order and advance the selected peer cursor in the same transaction. A synthetic rehearsal reserves before applying and verifies each part before permitting the next. Leave missing evidence uncertain. Invalidate affected pending work on a rule or forwarding policy change so restoring settings cannot revive old authority.
+
+## D22 — Separate observation from conclusions
+
+A missing snapshot, a recall notice and retained content describe different evidence. A packet arrival carries no amount. A sum requires a distinct proof, a received outcome and integer minor units. A departure requires two ordered, complete rosters. Keep these distinctions in the private history and default to masked displays. External alerts, client modifications and financial actions remain outside the desktop surface.

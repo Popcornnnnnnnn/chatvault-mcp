@@ -33,7 +33,7 @@ CREATE UNIQUE INDEX one_pending_request ON operations(pending_subject) WHERE sta
 """
 
 
-def initialize(profile: Profile) -> None:
+def initialize(profile: Profile, *, clip: bytes | None = None) -> None:
     """Called only by init-demo on a new directory, with explicit owner opt-in."""
     from wechat_mcp.social.demo import seed
 
@@ -45,7 +45,7 @@ def initialize(profile: Profile) -> None:
     root = profile.root / "social"
     root.mkdir(mode=0o700)
     (root / "assets").mkdir(mode=0o700)
-    seed_data = seed(actor, root / "assets")
+    seed_data = seed(actor, root / "assets", clip=clip)
     db_path = root / "social.sqlite"
     with private_output(db_path, replace=False):
         pass

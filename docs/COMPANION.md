@@ -20,6 +20,8 @@ wechat-mcp companion client-config --profile "$profile" --companion "$helper"
 
 Check for `source=synthetic`, `protocol=1`, `state=ready`, `snapshot=available` and `native_send=false`. The final command prints a stdio client entry. It uses the current Python interpreter and absolute paths. Keep the directory and executable available as long as the client uses the entry. The entry contains private paths and no token. Copying the JSON is optional.
 
+The [independent desktop window](DESKTOP.md) accepts one to eight initialized profiles. Add `--with-desktop` to a new demo to include social fixtures, a silent test clip and a private desktop database. A registered copy needs explicit initialization. The optional `--desktop-tools` flag exposes eight scoped reads on stdio. All owner actions stay outside that registry.
+
 For [contacts, groups, Moments and notes](SOCIAL.md), enable `--social-tools` on a registered copy or include `--with-social` when creating a new demo. The same demo can opt into `--social-sandbox` for synthetic changes with a separate ledger. It cannot reach the outbound queue. Use `companion social pick` to select exact IDs and `companion social save` for an owner-only Moments ZIP.
 
 For [private media jobs](MEDIA_JOBS.md), create a new demo with `--with-media` and use `--media-tools` on the stdio server or client-config command. The helper remains read-only. Python stores job output separately in the selected profile. Automatic acquisition limits start disabled.

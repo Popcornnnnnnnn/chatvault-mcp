@@ -63,7 +63,7 @@ def sample_code() -> bytes:
     )
 
 
-def seed(actor: str, folder: Path) -> Data:
+def seed(actor: str, folder: Path, *, clip: bytes | None = None) -> Data:
     now = int(time.time())
     data = Data(supported=["person", "group", "official", "service"], observed=now, gaps=["synthetic_sample"])
     for who, name, alias, pinyin, friend in [
@@ -150,7 +150,7 @@ def seed(actor: str, folder: Path) -> Data:
         return Attachment(name=name, kind=kind, sha256=sha, size=len(content), variant="original")
 
     photo = asset("tile.png", "image", _make_demo_png(32, 32))
-    video = asset("clip.mp4", "video", _clip(b"synthetic-social"))
+    video = asset("clip.mp4", "video", clip or _clip(b"synthetic-social"))
     missing = asset("missing.png", "image", _make_demo_png(8, 8), False)
     note_file = asset("checklist.txt", "file", b"offline attachment\n")
     data.assets.update({"photo": photo, "video": video, "file": note_file})

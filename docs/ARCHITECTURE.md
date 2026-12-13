@@ -1,6 +1,6 @@
 # Capability architecture
 
-The local core owns the operation record. A transport can report what it accepted. A history reader can corroborate a local message. Neither can infer that the recipient saw it. Keep these claims separate across CLI, MCP, rules and the future desktop UI.
+The local core owns the operation record. A transport can report what it accepted. A history reader can corroborate a local message. Neither can infer that the recipient saw it. Keep these claims separate across CLI, MCP, rules and the independent desktop UI.
 
 ## Component boundaries
 
@@ -134,3 +134,15 @@ The [shared catalog](../src/wechat_mcp/social/api.py) binds individual method si
 Prefer a same-user authenticated local channel, explicit capability grants and bounded messages. Keep adapter credentials out of arguments, logs and receipts. Put media under a private job directory and pass handles with provenance and expiry. On restart, invalidate live handles and reconcile durable records without recreating effects. A failed handshake, stale scope or absent readback should degrade only the affected capability.
 
 Each new action needs its own postcondition. For example, a note edit must preserve attachment identity and a group change needs a member-level readback. A generic accepted response cannot satisfy either.
+
+## Desktop workspace
+
+The optional [SwiftUI application](../desktop/Sources/WeChatDesk/Application.swift) uses a private stdin/stdout exchange with the [owner CLI](../src/wechat_mcp/desk/window.py). Its parent owns the profiles and chooses both executables explicitly. Each request identifies an opaque profile selection. The parent supplies the bound login and rejects an additional login in the arguments. A window stamp identifies the current grant, actor, snapshot and settings revision. It is checked inside the same transaction as the requested operation. A second in-memory selection ID on the UI side drops replies that outlive a lock or selection change. Only the [eight read methods](../src/wechat_mcp/desk/api.py) enter the optional stdio catalog.
+
+[Store](../src/wechat_mcp/desk/store.py) checks the original database identity, policy, event permissions and published generation on each access. A write takes an immediate SQLite transaction under the private file lock. Grants separate visibility. Login-bound salted identifiers preserve duplicate suppression across grant changes. Settings and retention start disabled on a registered profile. A registered observation can update only local records. The private synthetic effect table is available only to demos.
+
+[Review](../src/wechat_mcp/desk/owner.py) binds the exact typed intent to its revision, selected identities, roster and asset evidence, affected pending operations and deletion set. The database keeps digests for the plan, intent and single-use approval value. [Intake](../src/wechat_mcp/desk/activity.py) records an event and commits the winning decision, cursor, schedule and optional synthetic parts together. Sources, alerts and payment evidence share this transaction boundary. Removing an archived item also removes dependent content, retaining consumed keys.
+
+[Rehearsals](../src/wechat_mcp/desk/operations.py) reserve the next ordinal and mark it uncertain before any effect. A separate transaction checks grants and records one local effect under the matching attempt. Readback reconstructs the expected evidence from the destination, part, stored payload and bytes. Only a match permits progress. Receipt reads do not start work. These operations have no route into the outbound ledger, command helper or HTTP transport.
+
+The [window guide](DESKTOP.md) describes the independent native views, manual browser handoff and fixture player. No timer runs rules. A periodic access check only protects the active view.

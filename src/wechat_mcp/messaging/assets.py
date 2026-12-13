@@ -81,9 +81,16 @@ def _boxes(data: memoryview):
         if len(data) < 8:
             raise ConnectionProblem("invalid_video")
         size, kind = struct.unpack_from(">I4s", data)
-        if not 8 <= size <= len(data):
+        # AVAssetWriter can use an extended header even for a tiny offline clip.
+        header = 8
+        if size == 1:
+            header = 16
+            if len(data) < header:
+                raise ConnectionProblem("invalid_video")
+            size = struct.unpack_from(">Q", data, 8)[0]
+        if not header <= size <= len(data):
             raise ConnectionProblem("invalid_video")
-        yield kind, data[8:size]
+        yield kind, data[header:size]
         data = data[size:]
 
 

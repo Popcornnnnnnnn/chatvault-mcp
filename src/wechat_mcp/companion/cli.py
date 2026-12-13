@@ -82,8 +82,11 @@ def register(profile: Path) -> dict:
 @click.option(
     "--with-social", is_flag=True, help="Add a synthetic directory, groups, Moments, notes and private receipts"
 )
+@click.option("--with-desktop", is_flag=True, help="Add local rules, history, alerts and the social fixtures")
 @_local
-def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool, with_social: bool) -> dict:
+def init_demo(
+    profile: Path, name: str, with_actions: bool, with_media: bool, with_social: bool, with_desktop: bool
+) -> dict:
     """Create an isolated synthetic profile in a new directory. Existing paths are refused."""
     bound = initialize_demo(profile, name)
     if with_media:
@@ -94,13 +97,23 @@ def init_demo(profile: Path, name: str, with_actions: bool, with_media: bool, wi
         from wechat_mcp.messaging.workspace import initialize_workspace
 
         initialize_workspace(bound)
-    if with_social:
+    if with_social or with_desktop:
         from wechat_mcp.social.workspace import initialize as initialize_social
 
-        initialize_social(bound)
+        clip = None
+        if with_desktop:
+            from wechat_mcp.desk.demo import preview_clip
+
+            clip = preview_clip()
+        initialize_social(bound, clip=clip)
+    if with_desktop:
+        from wechat_mcp.desk.store import initialize as initialize_desktop
+
+        initialize_desktop(bound)
     return {
         "source": "synthetic",
-        **({"social_sandbox": True} if with_social else {}),
+        **({"social_sandbox": True} if with_social or with_desktop else {}),
+        **({"desktop": True, "login": {"instance": "demo-" + name, "generation": 1}} if with_desktop else {}),
         "action_sandbox": with_actions,
         "media_tools": with_media,
         "account": bound.tag(bound.account),
@@ -133,6 +146,7 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--action-sandbox", is_flag=True, help="Include synthetic stdio actions and message tools")
 @click.option("--social-tools", is_flag=True, help="Include scoped directory, groups, Moments and notes over stdio")
 @click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
+@click.option("--desktop-tools", is_flag=True, help="Include read-only desktop projections over stdio")
 @_local
 def client_config(
     profile: Path,
@@ -145,9 +159,18 @@ def client_config(
     media_tools: bool,
     social_tools: bool,
     social_sandbox: bool,
+    desktop_tools: bool,
 ) -> dict:
     """Print a client entry without writing client settings or including credentials."""
     bound = Profile(profile)
+    if desktop_tools:
+        if transport != "stdio" or companion is None:
+            raise click.UsageError("--desktop-tools requires --companion and stdio.")
+        from wechat_mcp.desk.api import connect
+        from wechat_mcp.desk.store import Store as DesktopStore
+
+        with connect(profile, companion) as access:
+            DesktopStore(access)
     if social_tools or social_sandbox:
         from wechat_mcp.social.workspace import Workspace
 
@@ -181,6 +204,8 @@ def client_config(
             args.append("--message-tools")
         if social_tools or social_sandbox:
             args.append("--social-sandbox" if social_sandbox else "--social-tools")
+        if desktop_tools:
+            args.append("--desktop-tools")
         entry = {"command": sys.executable, "args": args}
     else:
         from wechat_mcp.mcp.http import http_address
@@ -400,3 +425,81 @@ def social(
             return envelope(access, result)
         except (TypeError, ValueError, LookupError, OverflowError, RecursionError, PrivacyMetadataError):
             raise click.UsageError("Invalid or unavailable social request.") from None
+
+
+@companion.command("init-desktop")
+@profile_option
+@executable_option
+@click.option("--instance", required=True)
+@click.option("--generation", type=click.IntRange(min=1), required=True)
+@_local
+def init_desktop(profile: Path, companion: Path | None, instance: str, generation: int) -> dict:
+    """Initialize a private local desktop store for an already registered snapshot."""
+    from wechat_mcp.desk.api import connect
+    from wechat_mcp.desk.store import initialize
+    from wechat_mcp.media_jobs.model import Login
+    from wechat_mcp.social.scope import require
+
+    if companion is None:
+        raise click.UsageError("Specify --companion.")
+    login = Login(instance=instance, generation=generation)
+    with connect(profile, companion) as access:
+        require(not access.synthetic, "registered_profile_required")
+        access.profile.policy().check("events")
+        with access.read(login) as view:
+            require(view.actor in view.allowed and view.actor in view.data.contacts, "actor_unavailable")
+            access.sources.manager.resolve(view.actor, "events", instance=instance, generation=generation)
+        initialize(access.profile, login)
+    return {"source": "registered", "desktop": True, "login": login.model_dump(), "native_send": False}
+
+
+@companion.command("desk")
+@profile_option
+@executable_option
+@click.argument("operation")
+@_local
+def desk_command(profile: Path, companion: Path | None, operation: str) -> dict:
+    """Read a JSON argument object from stdin. See docs/DESKTOP.md for commands.
+
+    Inspect status, dashboard, settings, decisions, recalls, payments and notices.
+    Use review before confirm. Local observations never dispatch to an adapter.
+    """
+    from wechat_mcp.desk.api import Local, connect
+    from wechat_mcp.privacy_scope import PrivacyMetadataError
+
+    if companion is None:
+        raise click.UsageError("Specify --companion.")
+    args = _arguments()
+    try:
+        with connect(profile, companion) as access:
+            return Local(access).run(operation, args)
+    except (ValueError, TypeError, LookupError, OverflowError, RecursionError, PrivacyMetadataError):
+        raise click.UsageError("Invalid or unavailable desktop request.") from None
+
+
+@companion.command("desktop")
+@click.option(
+    "--profile",
+    "profiles",
+    type=click.Path(path_type=Path, file_okay=False),
+    multiple=True,
+    required=True,
+    help="One to eight initialized profiles. Repeat for each separate login.",
+)
+@executable_option
+@click.option(
+    "--app", type=click.Path(path_type=Path, dir_okay=False), required=True, help="Trusted wechat-desk executable"
+)
+@click.option(
+    "--verify-ui",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Render a demo-only check in a new private directory",
+)
+@_local
+def desktop_window(profiles: tuple[Path, ...], companion: Path | None, app: Path, verify_ui: Path | None) -> dict:
+    """Open the independent macOS window. All communication stays on inherited pipes."""
+    from wechat_mcp.desk.window import launch
+
+    if companion is None:
+        raise click.UsageError("Specify --companion.")
+    return launch(profiles, companion, app, verify_ui)

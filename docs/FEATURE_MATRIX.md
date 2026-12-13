@@ -180,7 +180,7 @@ The following extend the comparison. Retain all existing [tool contracts](TOOLS.
 
 ## MCP implementation cross-reference
 
-The left column uses public vocabulary and static names from the [2.18 release](https://github.com/X1a0He/X1a0HeWeChatPlugin/releases/tag/2.18.0). Some names describe permissions or internal routing groups. The index makes no claim about which names are externally callable. The right column uses our own public API, with the `wechat_core_` prefix omitted. The baseline columns above stay frozen. The [social workspace](SOCIAL.md) implements scoped reads and private rehearsal records. Native W and C capabilities remain open even when an offline check passes.
+The left column uses public vocabulary and static names from the [2.18 release](https://github.com/X1a0He/X1a0HeWeChatPlugin/releases/tag/2.18.0). Some names describe permissions or internal routing groups. The index makes no claim about which names are externally callable. The right column uses our own public API, with the `wechat_core_` prefix omitted. The baseline columns above stay frozen. The [social workspace](SOCIAL.md) implements scoped reads and private rehearsal records. The [desktop guide](DESKTOP.md) covers the optional local views and the [25 acceptance cases](ACCEPTANCE.md#p6--desktop-workspace). Native W and C capabilities remain open even when an offline check passes.
 
 | Reference feature or observed label | Matrix | Current implementation and gap |
 | --- | --- | --- |
@@ -205,7 +205,12 @@ The left column uses public vocabulary and static names from the [2.18 release](
 | `contacts.set_remark`, `contacts.get_permissions`, `contacts.set_permissions` | PPL06–07 | Scoped fields where supplied. Rehearse one change per revision on a demo |
 | `contacts.set_starred`, `contacts.set_blocked`, `contacts.delete` | PPL08, PPL11 | Synthetic star and block switches. Removing a friend requires explicit history retention and readback |
 | `friend_requests.list`, `friend_requests.accept`, `contacts.add`, `contacts.add_from_group` | PPL09–10 | Fixture inbox, expiry, reviewed greetings, exact group checks and duplicate protection. No client requests |
-| `groups.members`, group settings and `groups.leave` | GRP01–09 | Shared groups and roster reads. Synthetic membership, rename, notice, preferences, inert QR sample and non-owner exit. Departure alerts and role badges remain P6 |
+| `groups.members`, group settings and `groups.leave` | GRP01–09 | Shared groups and roster reads. Synthetic membership, rename, notice, preferences, inert QR sample and non-owner exit. The desktop compares complete adjacent rosters and shows current role badges |
 | `moments.query`, `moments.get`, `moments.read_media`, `moments.export` | MOM01–03 | `moments`, `moments_search`, `moments_image_export`, `moments_cache_export` and scoped post details, verified local ranges and a private ZIP with a manifest |
 | `moments.like`, `moments.comment`, `moments.publish`, `moments.delete` | MOM04–07 | Private rehearsal of likes, comment ancestry, selected audiences, media, mentions and owned deletion |
 | `notes.get`, `notes.create`, `notes.update`, `notes.delete` | NOTE01–04 | Scoped favorites, revision-bound notes and ordered attachments. Synthetic create, edit and delete with independent readback |
+| Message repeat and voice forwarding | MSG13 | Preserve representation in local rehearsal receipts. No client action |
+| Reply rules, schedules and history | AUTO01–08 | Reviewed local bindings, tests, ordered effects and decision filters. No listener or transport |
+| Local recall evidence and alerts | REC01–06 | Authorized observations, masks, typed forwarding rehearsal and deletion. No recall interception |
+| Packet and transfer activity | PAY01–03 | Local outcome evidence, quiet periods and private totals. No payment, claim or external notification |
+| Appearance, navigation, content filters and links | UI01–04, UI06 | Independent macOS interface, verified synthetic players and offline readers. Manual browser handoff. No client modification |

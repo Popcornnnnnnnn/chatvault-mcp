@@ -1,6 +1,6 @@
 # Offline acceptance
 
-These checks cover P0 through P5. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
+These checks cover P0 through P6. They authorize no real client, account, external send, deployment or release. Run in a disposable home with no inherited credentials, no real WeChat data or configuration, and only fixture-owned loopback services. Never point a test at a daily bridge, account, client, runtime directory or ledger.
 
 ## P0 — research gates
 
@@ -142,7 +142,41 @@ The [social guide](SOCIAL.md) lists the read surface and the synthetic changes. 
 
 ### Native acceptance still required
 
-The QR image carries inert fixture text. All relationship changes, card and note sharing, pins, group edits, interactions and post publication stop at private fixture records. Until an exact client, identity, role, recipient set, user decision and independent readback can be established for each action, keep native capabilities unavailable. Desktop views remain in P6.
+The QR image carries inert fixture text. All relationship changes, card and note sharing, pins, group edits, interactions and post publication stop at private fixture records. Until an exact client, identity, role, recipient set, user decision and independent readback can be established for each action, keep native capabilities unavailable. The desktop surface has its own P6 checks.
+
+## P6 — desktop workspace
+
+The [desktop guide](DESKTOP.md) describes the two-account run and the owner review path. The [coverage test](../tests/desk/test_contract.py) binds each of the 25 frozen entries to a behavioral case. Local and user-interface cases cover this project's private workspace. W cases end at a synthetic receipt. X remains excluded.
+
+| ID | Exercise | Pass condition |
+| --- | --- | --- |
+| MSG13 | Repeat text or voice in place and forward voice | Show both identities and the representation. Reject changed content, a substitute file and a different repeat target |
+| GRP08 | Take two complete rosters, then introduce a gap, rollback or ambiguous order | Emit one local alert per departed visible member, support a custom message and profile lookup, and establish a new baseline after a gap |
+| GRP09 | Swap roles and change both badge colors | Show the current roles in text even with badges off |
+| AUTO01 | Apply DM, group, default, sender and peer rules | Exclusions, ownership and automated origins win. Each account has its own configuration and cursor |
+| AUTO02 | Share, clone, split, enable, reorder, remove and undo | Shared edits propagate. Copies diverge. The visible priority order determines the first match. Re-enabling cannot reopen prior work |
+| AUTO03 | Supply text, individual and group mentions and taps with overlapping callbacks | One event yields at most one operation and one decision. Reusing an ID for different content fails |
+| AUTO04 | Exercise every match mode, exclusions, Unicode, keyword combinations and invalid expressions | Reject invalid rules and stop on unavailable matching. Shell syntax and unapproved template fields never execute |
+| AUTO05 | Rotate independent peer cursors and randomly choose among enabled candidates | Skip disabled items and preserve positions across restart. Dry runs leave positions unchanged |
+| AUTO06 | Interleave three workers and interrupt an ordered two-part rehearsal | Verify one fixture effect per part. Hold the first uncertain part and inspect existing evidence only |
+| AUTO07 | Apply a peer override, random delay, midnight and daylight transitions | Check occurrence, intake, due time and execution. Enforce per-peer spacing and skip outside the permitted hours |
+| AUTO08 | Search and filter, then clear selected decisions | Exclude message text. Keep consumed event identities and rehearsal receipts isolated by login |
+| REC01 | Observe self and peer messages, recall tips and disappearance | Distinguish retained evidence, a lone tip and a missing snapshot. Never reconstruct from a later message |
+| REC02 | Exercise all 16 kinds independently | Retain only selected kinds. Keep unknown types distinct and prevent their forwarding |
+| REC03 | Deny a conversation or sender and replace the grant | Purge disallowed content and dependent drafts. Do not echo a denied source. Unreadable policy blocks collection |
+| REC04 | Mask, hide, unhide, expire and delete | Hidden content and related notices stay out of normal results. Restore only under current scope. Honor badge, color, template and hint choices |
+| REC05 | Inspect a recall alert and open the profile | Only the owner sees the visible subject. Locking clears the displayed content, reader and review |
+| REC06 | Forward retained content by source, target and type | Validate all three again. Keep links, videos, channels, quotes and bundles distinct |
+| PAY01 | Record arrivals and outcomes for packets and transfers | Keep missing outcomes unknown and amounts masked by default. No claim, payment, transfer or system notification |
+| PAY02 | Combine title and text templates, chat overrides, exclusions, quiet hours, account pause and forwarding | Apply the effective scope and account pause. Only a separately confirmed amount-free demo reminder may be rehearsed |
+| PAY03 | Receive two currencies, duplicate evidence and selective deletion | Require a documented receipt and integer minor units for each sum. Never reuse a retired transaction or proof |
+| UI01 | Switch English and Chinese, themes, prefix, menu and sender templates | Preview, review and reset appearance. Long and missing display names keep their exact identities. Verify menu actions and accessible lock controls |
+| UI02 | Change avatar style, time labels and pin placement | Apply to the workspace after confirmation. Preserve other settings on appearance reset |
+| UI03 | Toggle Search, Games, Channels and Mini programs | Update only the local sidebar and discovery filters. No client changes or external launches |
+| UI04 | Label posts and choose different chat and Moments mute preferences | Preserve unclassified items. Decode a silent demo clip in each local player and inspect its initial mute state independently |
+| UI06 | Import, enable and disable exact domains for articles and sites | Reject invalid links. Distinguish browser handoff, local text in a side panel and a separate reader. Count only explicit selections and store no URL path or query |
+
+Run the [window checks](DESKTOP.md#verify-the-window) in a private temporary directory. The Swift tests cover late replies, revoked views, activation review and numeric types. Use two accounts with overlapping contact IDs and verify that stale controls, login generations and confirmation values cannot cross between them. Screen-reader usability, native actions, a real message source, remote sites and client compatibility require separate evidence.
 
 ## Runbook
 
@@ -153,6 +187,7 @@ python -m pytest -q -W error tests/companion
 python -m pytest -q -W error tests/messaging
 python -m pytest -q -W error tests/media_jobs
 python -m pytest -q -W error tests/social
+python -m pytest -q -W error tests/desk
 python -m pytest -q tests/test_operation_receipts.py tests/test_receipt_stdio.py
 python -m pytest -q tests/test_send.py tests/test_send_policy.py tests/test_reply_pipeline.py tests/test_bridge_client_and_queue.py tests/test_mcp_tools.py tests/test_media.py
 python -m pytest -q -W error tests

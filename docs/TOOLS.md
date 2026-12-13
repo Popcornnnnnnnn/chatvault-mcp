@@ -28,6 +28,8 @@ An initialized profile can enable [ten scoped media tools](MEDIA_JOBS.md#stdio-a
 
 The [social tool reference](SOCIAL.md#tool-reference) lists the optional `wechat_social_*` tools. With `--social-tools` a registered profile lists 21 tools in total and an initialized synthetic profile lists 24. With `--social-sandbox` the demo lists 27, or 44 alongside both the message sandbox and media jobs. Each of these options requires an explicit Companion and stdio. The terminal picker and ZIP save command stay local to the owner.
 
+See the [desktop catalog](DESKTOP.md#read-only-stdio-tools) for the eight optional `wechat_desktop_*` reads. A connection profile with `--desktop-tools` alone lists 17 tools. Add this count independently of other optional catalogs. The flag requires stdio, an initialized workspace and a trusted companion. No tool here changes rules, reveals amounts or advances a rehearsal.
+
 ## Core FastMCP Tools (38 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
