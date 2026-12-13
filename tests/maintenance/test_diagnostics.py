@@ -89,7 +89,7 @@ def test_strict_diagnostics_for_invalid_binary_metadata(monkeypatch, tmp_path):
     ]:
         payload = {"product": "wechat-desk", "protocol": "1", "version": __version__, **change}
 
-        monkeypatch.setattr(diagnostics, "_build_info", lambda source, body=payload: json.dumps(body).encode())
+        monkeypatch.setattr(diagnostics, "component_report", lambda source, body=payload: json.dumps(body).encode())
         assert codes(diagnostics.diagnose(app=item))["desktop"] == reason
 
 
@@ -105,13 +105,13 @@ def test_component_size_and_timeout_are_bounded(tmp_path):
     item = tmp_path / "wechat-desk"
     item.write_text('#!/bin/sh\n[ "$1" = "--build-info" ] && [ -z "$HOME" ] && printf ready\n')
     item.chmod(0o700)
-    assert diagnostics._build_info(item) == b"ready"
+    assert diagnostics.component_report(item) == b"ready"
     item.write_text("#!/bin/sh\nprintf '%5000s' data\n")
     with pytest.raises(MaintenanceError, match="invalid_document"):
-        diagnostics._build_info(item)
+        diagnostics.component_report(item)
     item.write_text("#!/bin/sh\nexec /bin/sleep 3\n")
     with pytest.raises(MaintenanceError, match="component_unavailable"):
-        diagnostics._build_info(item, timeout=0.1)
+        diagnostics.component_report(item, timeout=0.1)
 
 
 def test_diagnostic_store_change_does_not_report_ready(profile, binary, monkeypatch):

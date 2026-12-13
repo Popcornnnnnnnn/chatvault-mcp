@@ -205,6 +205,14 @@ These results cover generated snapshots and local simulations. No WeChat app was
 
 Python 3.14 retained a pre-existing ctypes layout deprecation warning in a legacy module. Python 3.15.2 parsed the changed Python files, but the offline cache lacked compatible locked dependencies including `zstandard` and `pydantic-core`. No 3.15 runtime claim follows. The checks establish no Windows, Intel Mac, human VoiceOver, live GitHub or real client compatibility.
 
+The planned offline stages through P7 used no real WeChat account, process, message, credential or service. No client was launched or modified, no message was sent and nothing was published during those stages.
+
+## Native Mac window check
+
+**Dual login remains unverified.** On 2026-12-13 an owner-authorized observation of the original Tencent-signed Mac client (4.2.1, build 270604) found one application with one standard window and one dialog. One separately authorized system launch request briefly produced two registrations at approximately 0.3 seconds. By approximately one second only the original application remained. No independent login window persisted. These observations do not establish the cause or describe other builds.
+
+The new [read-only window status command](COMPANION.md#native-window-check) and its isolated MCP tool observed the same signed application and window classes. Neither reads window content, exports account identities nor starts the client. The one-time launch experiment is separate from the product. No login, logout, message action, client modification or change to system permissions was performed by the project.
+
 ## Next decision
 
-The planned offline stages are complete. Client experiments require separate authorization and build-specific evidence. The local kit carries no authority for system installation or distribution. No real WeChat account, process, message, credential or service was used. No client was launched or modified, no message was sent and nothing was published. Forced extra client launches remain outside the plan.
+A second native Mac login on the same desktop must be independently supported and verified before the dual-account read test can proceed. Window counts cannot establish a login. Message tests, installation and distribution require separate authorization.

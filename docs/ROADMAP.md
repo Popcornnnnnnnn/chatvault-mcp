@@ -42,7 +42,11 @@ Two accounts may use the same conversation ID. Two instances may also claim the 
 | P6 | Select one of up to eight private workspaces by instance, account tag and generation. The selector never launches a WeChat client |
 | P7 | Recheck both synthetic profiles after restart. Reject crossed login handles and prove that revoking one leaves the other ready. Revalidate separately authorized combinations by build. Two synthetic servers do not establish that a particular client supports concurrent logins |
 
-Any future supported launch option would need a separate feasibility decision and acceptance plan.
+### Native Mac feasibility check
+
+[Window observation](COMPANION.md#native-window-check) can distinguish applications, standard windows and dialogs in the active macOS login session. The [first authorized check](PROGRESS.md#native-mac-window-check) did not establish two simultaneous logins. This blocks dual-account read acceptance. No shipping command creates another client instance.
+
+Require an independently supported login entry on the same desktop, two persistent native windows and separately verifiable actors before routing. Preserve the first login. If the second window disappears or the accounts cannot be distinguished, stop. Any further launch or message test requires separate authorization.
 
 ## How to continue
 

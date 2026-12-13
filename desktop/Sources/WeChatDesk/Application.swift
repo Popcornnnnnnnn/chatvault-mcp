@@ -12,6 +12,10 @@ struct Workbench {
             FileHandle.standardOutput.write(Data(DeskBuild.info.pretty.utf8))
             return
         }
+        if args == ["--window-status"] {
+            FileHandle.standardOutput.write(Data(WindowSurvey.observe().pretty.utf8))
+            return
+        }
         let app = NSApplication.shared
         if args.count == 2 && args[0] == "--verify-ui" {
             app.setActivationPolicy(.prohibited)

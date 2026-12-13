@@ -32,6 +32,28 @@ Run the server directly with `wechat-mcp mcp --connection-profile "$profile" --c
 
 A trusted helper answers `--build-info` without attaching a profile. The [maintenance command](MAINTENANCE.md#check-this-installation) checks the installed package and selected binaries. Add a desktop profile to check its exact owner binding, negotiated protocol and read and event grants. A different ready registration cannot satisfy that check. Existing read-only discovery still works without the desktop workspace.
 
+## Native window check
+
+To check a Mac desktop without opening WeChat, use an owner-controlled build of [`wechat-desk`](DESKTOP.md#try-the-demo). Supply the absolute path of the project executable. No profile or existing server is required.
+
+```sh
+wechat-mcp companion window-status --app "$desk"
+```
+
+Add `--stdio` to start an isolated MCP server with exactly one zero-argument [observation tool](TOOLS.md#native-window-status). It cannot start the client, select a login, access conversations, register a profile or send. No login or Accessibility prompt appears. If the desktop program is replaced, restart the observer with the newly verified program.
+
+The command checks the Tencent Developer ID build at `/Applications/WeChat.app` and matching running code in the current macOS session. It samples twice at least 1.25 seconds apart. This catches short-lived second instances when they change between the two samples. It does not monitor continuously. It reads only top-level window types when Accessibility is already available. The report contains no process IDs, window titles, account names or message data.
+
+| Observation | Interpretation |
+| --- | --- |
+| `observed` with `instances` | Number of matching running applications at both samples. One application may own several windows. |
+| `windows.standard` and `windows.dialogs` | Separate window classes. A standard window could also be an independent chat or a login screen. |
+| `windows.instances_with_standard_windows` | Number of observed processes with at least one standard window. This does not count authenticated accounts. |
+| `window_access=permission_required` or `unavailable` | Window totals are omitted. No permission changes are attempted. |
+| `state=unavailable` | The installation, app identity or samples could not be verified. Check `code`. Never use a previously returned count as a fallback. |
+
+`verified_accounts` is always null. The observer provides no evidence of message delivery. A supported, independent account binding and separate read authorization are required before any registration or message access.
+
 ## Streamable HTTP
 
 The same profile can serve authenticated MCP at `http://127.0.0.1:8302/mcp`. Use one free port per process. The REST API and legacy SSE endpoint remain separate.

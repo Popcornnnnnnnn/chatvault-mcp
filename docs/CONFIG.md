@@ -230,6 +230,10 @@ For local media jobs, initialize a new demo with `companion init-demo --with-med
 
 > **REST Token Note:** Starting the REST service via `wechat-mcp serve --mode api` (as well as `wechat-mcp api` and `wechat-mcp serve --mode all`) creates `<runtime_dir>/api-token` (`0600`) on first launch.
 
+### Read-only window observation
+
+Run `wechat-mcp companion window-status --app "$desk"` with the absolute path to the trusted project desktop program. Add `--stdio` for the separate [one-tool server](TOOLS.md#native-window-status). These options are local to this command. No profile, login, listening port, client configuration or default tool catalog is changed. See [how to interpret the counts](COMPANION.md#native-window-check).
+
 ### Project maintenance
 
 [Owner commands](MAINTENANCE.md) need no new configuration file. `maintenance diagnose` accepts optional paths to trusted local programs and an initialized desktop profile. The desktop requires `--allow-update-check` and confirmation for each online check. CI and the disable switch take precedence. Offscreen verification reads no existing user cache.

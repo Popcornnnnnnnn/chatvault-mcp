@@ -196,6 +196,12 @@ Use the [maintenance guide](MAINTENANCE.md) and [offline checks](../tests/mainte
 | Native window | Use only demo inputs with `--verify-ui` | Check 32 rendered windows across two languages, six maintenance views, contrast, menu routing, real lock control activations and a decodable silent sample. No clipboard, user cache, approval or live alert required |
 | Readback | Retain the printed report digest separately. Change a file, add an extra member, drop an observation or change a gate in a synthetic kit | Reject all altered kits. A successful check verifies the local bytes. Keep native client support unverified and installation and distribution unauthorized |
 
+## Native window observation
+
+Keep the [window check](COMPANION.md#native-window-check) outside the offline kit's live scope. Use [synthetic Swift observations](../desktop/Tests/WeChatDeskTests/WindowSurveyTests.swift) and a [fake desktop on the real MCP protocol](../tests/companion/test_window_status.py) in automated tests. A main window plus a dialog must remain one instance. Missing permissions must omit window totals. A disappearing process, a reused process ID with a new launch time or changed window counts must prevent a stable report.
+
+Only on an explicitly authorized desktop, compare the owner CLI and the isolated one-tool MCP response. Neither source can mark an account logged in, change a registration or confirm receipt. A future dual-login check needs separate evidence of both signed-in actors, simultaneous operation on the same desktop and correct routing after account changes. Preserve any failed observation. Do not retry launches, request a login or send test messages as part of this check.
+
 ## Runbook
 
 Use a pre-provisioned test environment with the project and development dependencies. Run commands from the checkout root. The full suite includes a debugger syntax test targeting the system `true` executable on macOS. It must never be pointed at the client.

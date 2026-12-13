@@ -69,12 +69,12 @@ def about() -> dict:
     }
 
 
-def _build_info(source: Path, *, timeout: float = 5) -> bytes:
+def component_report(source: Path, *, window_status: bool = False, timeout: float = 5) -> bytes:
     # This is the same owner trust boundary as companion desktop. Do not pass a
     # profile, HOME or credentials. Bound both output and elapsed time.
     deadline = time.monotonic() + timeout
     with subprocess.Popen(
-        [str(source), "--build-info"],
+        [str(source), "--window-status" if window_status else "--build-info"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -105,7 +105,7 @@ def component(binary: Path, product: str) -> dict:
     source = executable_path(binary)
     require(source.name == product and product in PRODUCTS, "unexpected_binary")
     before = source.stat()
-    data = document(_build_info(source), 4096)
+    data = document(component_report(source), 4096)
     require(data.get("product") == product, "wrong_product")
     require(data.get("version") == __version__, "version_mismatch")
     require(data.get("protocol") == str(PRODUCTS[product]), "unsupported_protocol")

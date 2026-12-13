@@ -4,6 +4,10 @@ The default FastMCP server exposes 48 tools, or 38 with `--core-only`. The optio
 
 [Project maintenance](MAINTENANCE.md) is available through the owner CLI and native window only. No tool can use those controls to clear caches, perform version checks or grant itself permissions.
 
+## Native window status
+
+The [explicit desktop check](COMPANION.md#native-window-check) has a separate stdio entry point. `wechat-mcp companion window-status --app "$desk" --stdio` lists only `wechat_window_status`. It accepts `{}`, returns `wechat.window-survey.v1` and reports process and window counts only when the observations are consistent. Account count remains unknown. No standard, profile, REST or HTTP catalog gains this tool.
+
 ## Connection profile
 
 Select one private profile with `mcp --connection-profile DIR`. The [operator guide](COMPANION.md) covers stdio, Streamable HTTP, registration and revocation. These nine tools form the default scoped registry. Resolve a name first, then supply the exact conversation ID to the other tools. Local results include `source=local_snapshot` and `live=false`. A policy denial returns a redacted error envelope with a stable `code`.

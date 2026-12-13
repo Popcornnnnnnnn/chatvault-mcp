@@ -510,3 +510,29 @@ def desktop_window(
     if companion is None:
         raise click.UsageError("Specify --companion.")
     return launch(profiles, companion, app, verify_ui, online=allow_update_check)
+
+
+@companion.command("window-status")
+@click.option(
+    "--app",
+    required=True,
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Absolute path to a trusted wechat-desk with window observation support.",
+)
+@click.option("--stdio", is_flag=True, help="Serve only wechat_window_status over stdio.")
+def window_status(app: Path, stdio: bool) -> None:
+    """Observe signed Mac WeChat windows without opening a client, account or conversation."""
+    import asyncio
+
+    from wechat_mcp.companion.window_status import Survey, serve
+
+    try:
+        observer = Survey(app)
+        if stdio:
+            asyncio.run(serve(observer))
+        else:
+            click.echo(json.dumps(observer.read(), indent=2))
+    except ConnectionProblem as exc:
+        raise click.ClickException(exc.code) from None
+    except (OSError, ValueError):
+        raise click.ClickException("desktop_unavailable") from None
