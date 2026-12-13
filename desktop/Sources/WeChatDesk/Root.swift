@@ -23,7 +23,7 @@ struct DeskRoot: View {
                     }.buttonStyle(ActionStyle(primary: true))
                 }
             } else if model.selected.isEmpty || model.data == .null {
-                ProfilesPage()
+                ProfilesPage().disabled(model.servicePanel || model.busy).accessibilityHidden(model.servicePanel)
             } else {
                 HStack(spacing: 0) {
                     Sidebar().frame(width: 205).background(Ink.side)
@@ -42,6 +42,7 @@ struct DeskRoot: View {
                 }
                 if let review = model.reviewing { ConfirmationPanel(review: review) }
             }
+            if model.servicePanel && !model.locked { MaintenancePanel() }
             if !model.error.isEmpty || !model.note.isEmpty {
                 VStack {
                     Spacer()
@@ -223,6 +224,14 @@ private struct Toolbar: View {
             Spacer()
             Chip(m.demo ? m.t("离线演示", "Offline demo") : m.t("本地副本", "Local copy"), "jade", icon: "lock.shield")
             HStack(spacing: 1) {
+                if m.maintenanceOptions != .null {
+                    IconButton(
+                        m.startup["state"] == "warning" ? "exclamationmark.circle" : "info.circle",
+                        m.t("关于与维护", "About and maintenance")
+                    ) {
+                        m.showMaintenance()
+                    }
+                }
                 IconButton("arrow.clockwise", m.t("刷新", "Refresh")) { m.run { try await m.refresh() } }
                 IconButton("lock", m.t("锁定视图", "Lock view")) { m.lock() }
             }

@@ -20,6 +20,8 @@ from wechat_mcp.companion.client import executable_path
 from wechat_mcp.companion.profile import ConnectionProblem, Identifier, StrictRecord, checked_directory
 from wechat_mcp.desk.api import Local, connect
 from wechat_mcp.desk.store import encoded
+from wechat_mcp.maintenance.common import MaintenanceError
+from wechat_mcp.maintenance.window import ACTIONS, Controls
 from wechat_mcp.privacy_scope import PrivacyMetadataError
 from wechat_mcp.social.scope import require
 
@@ -35,16 +37,23 @@ class Query(StrictRecord):
 
 
 class Windows:
-    def __init__(self, locals_: list[Local]):
+    def __init__(self, locals_: list[Local], *, online: bool = False, verification: bool = False):
+        self.controls = Controls(online=online, verification=verification)
         self.clients = {entry.desk.store.id: entry for entry in locals_}
         require(0 < len(self.clients) == len(locals_) <= 8, "invalid_profiles")
 
     def answer(self, raw: bytes) -> bytes:
         try:
             req = Query.model_validate(json.loads(raw, object_pairs_hook=response_object))
+            if self.controls.verification:
+                require(
+                    req.op in {"profiles", "startup", "dashboard", "review", "status", "video", "maintenance_state"},
+                    "verification_read_only",
+                )
             if req.op == "profiles":
                 require(not req.args and not req.profile and not req.view, "invalid_profiles")
                 result = {
+                    "maintenance": self.controls.capabilities(),
                     "profiles": [
                         {
                             **item.desk.store.login.model_dump(),
@@ -53,19 +62,25 @@ class Windows:
                             "synthetic": item.desk.store.access.synthetic,
                         }
                         for key, item in self.clients.items()
-                    ]
+                    ],
                 }
             else:
                 active = require(self.clients.get(req.profile), "profile_required")
                 require("login" not in req.args, "login_already_bound")
                 store = active.desk.store
-                require(req.op == "dashboard" or req.view, "view_required")
+                require(req.op in ("dashboard", "startup") or req.view, "view_required")
                 with store.from_view(req.view):
-                    result = active.run(req.op, {"login": store.login.model_dump(), **req.args})
+                    if req.op == "startup":
+                        require(not req.args and req.view is None, "invalid_request")
+                        result = self.controls.startup(store)
+                    elif req.op in ACTIONS:
+                        result = self.controls.run(store, req.view, req.op, req.args)
+                    else:
+                        result = active.run(req.op, {"login": store.login.model_dump(), **req.args})
             payload = encoded(result).encode()
             require(len(payload) <= MAX_REPLY, "result_too_large")
             return payload
-        except ConnectionProblem as exc:
+        except (ConnectionProblem, MaintenanceError) as exc:
             return encoded({"state": "unavailable", "code": exc.code}).encode()
         except ValidationError:
             return b'{"state":"unavailable","code":"invalid_input"}'
@@ -82,12 +97,19 @@ class Windows:
             return b'{"state":"unavailable","code":"invalid_or_unavailable"}'
 
 
-def launch(profiles: tuple[Path, ...], companion: Path, app: Path, verify: Path | None) -> dict:
+def launch(
+    profiles: tuple[Path, ...], companion: Path, app: Path, verify: Path | None, *, online: bool = False
+) -> dict:
     binary = executable_path(app)
     require(binary.name == "wechat-desk", "untrusted_executable")
     require(1 <= len(profiles) <= 8, "invalid_profiles")
     with ExitStack() as stack:
-        window = Windows([Local(stack.enter_context(connect(p, companion))) for p in profiles])
+        require(not (verify and online), "verification_read_only")
+        window = Windows(
+            [Local(stack.enter_context(connect(p, companion))) for p in profiles],
+            online=online,
+            verification=verify is not None,
+        )
         args = [str(binary)]
         if verify:
             require(all(e.desk.store.access.synthetic for e in window.clients.values()), "synthetic_profile_required")

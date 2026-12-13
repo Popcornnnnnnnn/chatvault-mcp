@@ -54,7 +54,13 @@ final class DeskModel: ObservableObject {
     @Published var focusedRule = ""
     @Published var panel: Panel?
     @Published var reviewing: Value?
-    var modal: Bool { panel != nil || reviewing != nil }
+    @Published var maintenanceOptions = Value.null
+    @Published var startup = Value.null
+    @Published var servicePanel = false
+    @Published var serviceTab = MaintenanceTab.about
+    @Published var maintenanceState = Value.null
+    @Published var cachePlan = Value.null
+    var modal: Bool { panel != nil || reviewing != nil || servicePanel }
     @Published var busy = false
     @Published var locked = false
     @Published var error = ""
@@ -133,6 +139,8 @@ final class DeskModel: ObservableObject {
 
     func clearPrivateState() {
         session = UUID()
+        closeMaintenance()
+        startup = .null
         closeReader?()
         panel = nil
         reviewing = nil
@@ -169,7 +177,7 @@ final class DeskModel: ObservableObject {
         let epoch = session
         guard !locked, !selected.isEmpty else { throw DeskFailure(code: "profile_required") }
         var message: Value = ["op": .text(op), "profile": .text(selected), "args": args]
-        if op != "dashboard" {
+        if op != "dashboard" && op != "startup" {
             guard !data["view_stamp"].string.isEmpty else { throw DeskFailure(code: "view_required") }
             message["view"] = data["view_stamp"]
         }
@@ -206,6 +214,7 @@ final class DeskModel: ObservableObject {
                     && $0["generation"].int > 0
             })
         else { throw DeskFailure(code: "invalid_profiles") }
+        maintenanceOptions = list["maintenance"]
         profiles = entries
         locked = false
         if profiles.count == 1 { try await choose(profiles[0].id) }
@@ -217,6 +226,13 @@ final class DeskModel: ObservableObject {
         selected = id
         locked = false
         section = .rules
+        if maintenanceOptions != .null {
+            startup = try await preflight()
+            if startup["state"] == "blocked" {
+                servicePanel = true
+                return
+            }
+        }
         try await refresh()
     }
 
@@ -230,6 +246,7 @@ final class DeskModel: ObservableObject {
         if data != .null && data["view_stamp"] != answer["view_stamp"] {
             panel = nil
             reviewing = nil
+            closeMaintenance()
             draftAppearance = .null
             closeReader?()
         }

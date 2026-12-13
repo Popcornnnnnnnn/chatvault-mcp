@@ -229,7 +229,16 @@ class VisionOCRBackend:
                     )
                     return None
                 os.chmod(bin_path, 0o755)
-                os.replace(bin_path, target)
+                if self._cache_dir is None:
+                    from wechat_mcp.maintenance.cache import install_vision
+                    from wechat_mcp.maintenance.common import MaintenanceError
+
+                    try:
+                        install_vision(bin_path, target)
+                    except MaintenanceError:
+                        return None
+                else:
+                    os.replace(bin_path, target)
                 return target
         except (OSError, subprocess.SubprocessError) as exc:
             logger.debug("swiftc compile error, falling back to swift -: %s", exc)
@@ -247,7 +256,11 @@ class VisionOCRBackend:
             chunk = paths[start : start + self.batch_size]
             proc: Optional[subprocess.CompletedProcess[str]] = None
             if compiled is not None:
+                from wechat_mcp.maintenance.cache import discard_failed_vision
+
+                original = None
                 try:
+                    original = compiled.lstat()
                     proc = subprocess.run(
                         [str(compiled), *chunk],
                         text=True,
@@ -262,18 +275,13 @@ class VisionOCRBackend:
                             proc.stderr.strip()[:200],
                             self.swift_bin,
                         )
-                        try:
-                            compiled.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        discard_failed_vision(compiled, original, custom=self._cache_dir is not None)
                         compiled = None
                         proc = None
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("Compiled Vision OCR invocation failed, falling back: %s", exc)
-                    try:
-                        compiled.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if original is not None:
+                        discard_failed_vision(compiled, original, custom=self._cache_dir is not None)
                     compiled = None
                     proc = None
 

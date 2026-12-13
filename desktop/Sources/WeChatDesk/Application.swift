@@ -7,8 +7,12 @@ import SwiftUI
 @main
 struct Workbench {
     @MainActor static func main() {
-        let app = NSApplication.shared
         let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--build-info"] {
+            FileHandle.standardOutput.write(Data(DeskBuild.info.pretty.utf8))
+            return
+        }
+        let app = NSApplication.shared
         if args.count == 2 && args[0] == "--verify-ui" {
             app.setActivationPolicy(.prohibited)
             Task { @MainActor in
@@ -52,6 +56,10 @@ final class Commands: NSObject {
             return sub
         }
         let primary = submenu(title)
+        primary.addItem(
+            withTitle: m.t("关于与维护", "About and maintenance"), action: #selector(maintenance), keyEquivalent: ""
+        ).target = self
+        primary.addItem(.separator())
         let lock = primary.addItem(withTitle: m.t("锁定视图", "Lock view"), action: #selector(lockView), keyEquivalent: "l")
         lock.keyEquivalentModifierMask = [.command, .shift]
         lock.target = self
@@ -82,6 +90,7 @@ final class Commands: NSObject {
         window.addItem(withTitle: m.t("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         return menu
     }
+    @objc func maintenance() { model.showMaintenance() }
     @objc func lockView() { model.lock() }
     @objc func choose() {
         guard !model.busy, !model.locked, !model.modal, model.data != .null else { return }

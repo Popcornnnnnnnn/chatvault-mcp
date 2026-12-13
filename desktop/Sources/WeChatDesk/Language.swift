@@ -12,6 +12,15 @@ extension DeskModel {
     func issue(_ key: String) -> String {
         let message: String
         switch key {
+        case "updates_disabled":
+            message = t("当前未允许检查公开版本。", "Public update checks are disabled.")
+        case "update_unavailable", "invalid_release", "wrong_project":
+            message = t("无法核实新版本。先前记录已保留。", "The release could not be verified. Previous information was kept.")
+        case "confirmation_expired", "cache_changed", "protected", "missing", "busy":
+            message = t("缓存已变化、受保护或暂时忙。请重新检查并核对。", "The cache changed, is protected or is busy. Inspect it again.")
+        case "cleanup_incomplete":
+            message = t(
+                "清理未能完成，请保留缓存目录并检查本地状态。", "Cleanup was incomplete. Keep the cache folder and check local state.")
         case "invalid_sites":
             message = t("每行输入域名及处理方式，最多 128 个不同站点。", "Enter a domain and route per line for up to 128 distinct sites.")
         case "view_changed", "stale_revision", "stale_preview", "scope_changed", "stale_grant":

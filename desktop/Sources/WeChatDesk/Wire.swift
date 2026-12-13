@@ -92,6 +92,12 @@ enum Value: Equatable, Sendable, Codable, ExpressibleByStringLiteral, Expressibl
     static func strings(_ values: [String]) -> Value { .list(values.map(Value.text)) }
 }
 
+enum DeskBuild {
+    static let version = "0.7.0"
+    static let wire = "1"
+    static let info: Value = ["product": "wechat-desk", "version": .text(version), "protocol": .text(wire)]
+}
+
 struct DeskFailure: Error { let code: String }
 
 protocol Channel: Sendable {

@@ -35,7 +35,7 @@ REPO = "Popcornnnnnnnn/wechat-mcp"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 CHECK_INTERVAL_SECONDS = 86400
 ENV_DISABLE = "WECHAT_MCP_NO_UPDATE_CHECK"
-SKIP_SUBCOMMANDS = {None, "mcp", "serve", "upgrade", "doctor", "setup", "demo", "companion"}
+SKIP_SUBCOMMANDS = {None, "mcp", "serve", "upgrade", "doctor", "setup", "demo", "companion", "maintenance"}
 
 _VERSION_RE = re.compile(
     r"^v?(?P<core>\d+(?:\.\d+)*)(?:[.\-_]?(?P<pre>(?:dev|a|alpha|b|beta|rc)\d*.*))?$",
@@ -111,21 +111,19 @@ def should_check_updates(
 
 
 def read_cache(path: Path) -> dict | None:
+    from wechat_mcp.maintenance.common import MaintenanceError, document
+    from wechat_mcp.maintenance.releases import capture
+
     try:
-        if not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+        return document(capture(path))
+    except (OSError, ValueError, MaintenanceError):
         return None
 
 
 def write_cache(path: Path, payload: dict) -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    from wechat_mcp.maintenance.releases import save
+
+    save(path, payload)
 
 
 def fetch_latest_release(
@@ -220,10 +218,10 @@ def maybe_notify_update(
     stale = True
     if cached:
         checked_at = cached.get("checked_at")
-        if isinstance(checked_at, (int, float)) and (current_time - float(checked_at)) < CHECK_INTERVAL_SECONDS:
+        if type(checked_at) in (int, float) and 0 <= checked_at <= current_time < checked_at + CHECK_INTERVAL_SECONDS:
             stale = False
         latest = str(cached.get("latest_version") or "").strip()
-        if latest and is_newer_version(latest, current_version):
+        if re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", latest) and is_newer_version(latest, current_version):
             notice = (
                 f"\nUpdate available: wechat-mcp v{latest} "
                 f"(current v{normalize_version(current_version)}). "

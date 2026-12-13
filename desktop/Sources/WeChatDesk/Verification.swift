@@ -23,6 +23,7 @@ enum Verification {
         var frames = [String]()
         var checkedPlayers = [String]()
         var shortcuts = 0
+        var maintenanceChecks = 0
         var inputs = 0
         var actions = 0
         func capture(_ name: String, compact: Bool = false) async throws {
@@ -54,6 +55,18 @@ enum Verification {
             model.languageOverride = zh
             model.colorOverride = zh ? .light : .dark
             let menu = commands.build("WeChat MCP")
+            try assertThat(
+                model.startup["state"] != "blocked" && model.startup["state"] != .null
+                    && model.maintenanceOptions["verification"].bool && !model.maintenanceOptions["can_check"].bool,
+                "invalid_startup")
+            try await model.loadMaintenance()
+            model.servicePanel = true
+            for tab in MaintenanceTab.allCases {
+                model.serviceTab = tab
+                try await capture(lang + "-maintenance-" + tab.rawValue, compact: !zh)
+                maintenanceChecks += 1
+            }
+            model.closeMaintenance()
             guard let pages = menu.item(at: 2)?.submenu else { throw DeskFailure(code: "menu_unavailable") }
             for (index, page) in SectionID.allCases.enumerated() {
                 guard let item = pages.item(at: index) else { throw DeskFailure(code: "shortcut_missing") }
@@ -112,11 +125,13 @@ enum Verification {
         }
         let status = try await model.request("status")
         try assertThat(model.data["revision"] == status["revision"], "changed_configuration")
+        let startupState = model.startup["state"]
         commands.lockView()
         try await capture("locked", compact: true)
         try assertThat(inputs > 0 && actions > 0, "missing_controls")
         let report: Value = [
             "profiles": .number(seen.count), "views": .strings(frames), "menu_checks": .number(shortcuts),
+            "maintenance_views": .number(maintenanceChecks), "startup": startupState,
             "native_text_inputs": .number(inputs), "native_actions": .number(actions), "lock_accessibility_presses": 2,
             "external_dispatch": false, "native_verified": false, "voiceover_tested": false,
             "players": .strings(checkedPlayers), "confirmed": false, "offscreen": true,

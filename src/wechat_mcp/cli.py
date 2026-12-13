@@ -49,6 +49,7 @@ from wechat_mcp.crypto.sync import (
     write_sync_status_file,
 )
 from wechat_mcp.db.moments_refresh import refresh_moments
+from wechat_mcp.maintenance.cli import maintenance
 from wechat_mcp.private_files import (
     cross_process_file_lock,
     invoking_user_owner,
@@ -85,6 +86,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(maintenance)
 
 
 def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | None:

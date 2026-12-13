@@ -495,11 +495,18 @@ def desk_command(profile: Path, companion: Path | None, operation: str) -> dict:
     type=click.Path(path_type=Path, file_okay=False),
     help="Render a demo-only check in a new private directory",
 )
+@click.option(
+    "--allow-update-check",
+    is_flag=True,
+    help="Allow a manual GitHub release check from the window. No automatic network access.",
+)
 @_local
-def desktop_window(profiles: tuple[Path, ...], companion: Path | None, app: Path, verify_ui: Path | None) -> dict:
-    """Open the independent macOS window. All communication stays on inherited pipes."""
+def desktop_window(
+    profiles: tuple[Path, ...], companion: Path | None, app: Path, verify_ui: Path | None, allow_update_check: bool
+) -> dict:
+    """Open the independent macOS window. The owner and window use inherited pipes."""
     from wechat_mcp.desk.window import launch
 
     if companion is None:
         raise click.UsageError("Specify --companion.")
-    return launch(profiles, companion, app, verify_ui)
+    return launch(profiles, companion, app, verify_ui, online=allow_update_check)
