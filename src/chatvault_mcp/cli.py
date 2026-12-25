@@ -1011,11 +1011,11 @@ def mcp(
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
-    from chatvault_mcp.mcp.metadata import is_read_only_tool, parse_toolsets
+    from chatvault_mcp.mcp.metadata import is_read_only_tool, resolve_allowed_tools
 
     if toolsets is not None:
         try:
-            parse_toolsets(toolsets)
+            resolve_allowed_tools(toolsets, core_only=core_only, read_only=read_only)
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
 
@@ -2264,10 +2264,10 @@ def serve(
 ) -> None:
     """Unified service runner hosting REST API and MCP server."""
     if toolsets is not None:
-        from chatvault_mcp.mcp.metadata import parse_toolsets
+        from chatvault_mcp.mcp.metadata import resolve_allowed_tools
 
         try:
-            parse_toolsets(toolsets)
+            resolve_allowed_tools(toolsets, core_only=core_only, read_only=read_only)
         except ValueError as exc:
             raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
 

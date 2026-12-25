@@ -376,4 +376,9 @@ def resolve_allowed_tools(
 
     if read_only:
         selected = frozenset(name for name in selected if is_read_only_tool(name))
+    if not selected:
+        raise ValueError(
+            "The requested toolset and filter combination enables zero tools; "
+            "adjust --toolsets or remove --core-only."
+        )
     return selected

@@ -190,19 +190,29 @@ def create_mcp_server(
 ) -> FastMCP:
     """Create and configure the FastMCP server (48 tools by default, or filtered via core_only/toolsets/read_only)."""
     if core_only is None:
-        raw_core = (get_env_raw("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
+        raw_core = (get_env("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
         resolved_core_only = raw_core in ("1", "true", "yes", "on")
     else:
         resolved_core_only = bool(core_only)
 
     if read_only is None:
-        raw_read_only = (get_env_raw("CHATVAULT_MCP_READ_ONLY") or "").strip().lower()
-        resolved_read_only = raw_read_only in ("1", "true", "yes", "on")
+        raw_read_only = (get_env("CHATVAULT_MCP_READ_ONLY") or "").strip().lower()
+        if not raw_read_only:
+            resolved_read_only = False
+        elif raw_read_only in ("1", "true", "yes", "on"):
+            resolved_read_only = True
+        elif raw_read_only in ("0", "false", "no", "off"):
+            resolved_read_only = False
+        else:
+            raise ValueError(
+                f"Invalid CHATVAULT_MCP_READ_ONLY value: {raw_read_only!r}. "
+                "Expected one of 1/true/yes/on/0/false/no/off."
+            )
     else:
         resolved_read_only = bool(read_only)
 
     if toolsets is None:
-        raw_toolsets = get_env_raw("CHATVAULT_MCP_TOOLSETS")
+        raw_toolsets = get_env("CHATVAULT_MCP_TOOLSETS")
         resolved_toolsets: Optional[Union[str, Iterable[str]]] = (
             raw_toolsets.strip() if raw_toolsets is not None and raw_toolsets.strip() else None
         )

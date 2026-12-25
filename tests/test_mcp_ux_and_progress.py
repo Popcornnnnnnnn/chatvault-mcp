@@ -771,8 +771,33 @@ def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) ->
             compact_prop = by_name[tool_name].inputSchema["properties"]["compact"]
             assert compact_prop.get("default") is False, f"{tool_name} compact default drifted"
 
-        # resolve_allowed_tools respects core_only intersection
+        # resolve_allowed_tools respects core_only intersection and rejects 0-tool combinations
         assert len(resolve_allowed_tools("all", core_only=True)) == 38
         assert len(resolve_allowed_tools("all", core_only=True, read_only=True)) == 25
+        with pytest.raises(ValueError, match="enables zero tools"):
+            resolve_allowed_tools("legacy", core_only=True)
+    finally:
+        reader.close()
+
+
+def test_mcp_read_only_env_fallback_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Empty CHATVAULT_MCP_* falls back to WECHAT_MCP_*, and invalid read-only values fail closed."""
+    cfg, reader = _build_multi_session_reader(tmp_path)
+    try:
+        monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "")
+        monkeypatch.setenv("WECHAT_MCP_READ_ONLY", "1")
+        monkeypatch.delenv("CHATVAULT_MCP_TOOLSETS", raising=False)
+        monkeypatch.delenv("WECHAT_MCP_TOOLSETS", raising=False)
+        monkeypatch.delenv("CHATVAULT_MCP_CORE_ONLY", raising=False)
+        monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
+
+        srv = create_mcp_server(config=cfg, reader=reader)
+        tools = asyncio.run(srv.list_tools())
+        assert len(tools) == 32
+        assert all(t.annotations is not None and t.annotations.readOnlyHint is True for t in tools)
+
+        monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "garbage")
+        with pytest.raises(ValueError, match="Invalid CHATVAULT_MCP_READ_ONLY"):
+            create_mcp_server(config=cfg, reader=reader)
     finally:
         reader.close()

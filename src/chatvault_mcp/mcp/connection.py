@@ -74,7 +74,14 @@ class Snapshot:
         reader = HistoryReader(db)
         try:
             privacy = PolicyProvider(cfg)
-            server = create_mcp_server(cfg, reader=reader, core_only=True, demo_mode=synthetic)
+            server = create_mcp_server(
+                cfg,
+                reader=reader,
+                core_only=True,
+                toolsets="core",
+                read_only=False,
+                demo_mode=synthetic,
+            )
         except BaseException:
             reader.close()
             raise
