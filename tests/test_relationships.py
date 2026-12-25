@@ -1029,3 +1029,340 @@ def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
         assert dormant_ms < 500.0, f"Expected dormant <500ms, took {dormant_ms:.1f}ms"
     finally:
         reader.close()
+
+
+def test_shortlist_equivalence_across_all_sort_modes(tmp_path: Path) -> None:
+    """Small limit (shortlist path) must match full limit (non-shortlist path) across all 4 sort_by modes,
+    including 300+ contacts tied on shared_groups with older contacts having higher total_messages,
+    system-message count inflation, and 0-shared-group tie boundaries."""
+    now_ts = 1_760_000_000
+    day = 86400
+    db_dir = tmp_path / "shortlist_equiv"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    session_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, session_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # 310 contacts total (> shortlist_cap=60 and > shortlist_cap+200=260 for limit=10):
+    # - 2 contacts with 2 shared groups
+    # - 290 contacts tied on 1 shared group, where:
+    #   * 65 newest contacts have 40 system msgs + 1 real msg (est_count=41, total_messages=1)
+    #   * 220 middle contacts have 2..5 real msgs and recent timestamps
+    #   * 5 oldest contacts (120..200d ago) have the highest real total_messages (25..35)
+    # - 18 contacts with 0 shared groups
+    # Plus a separate 100-contact tag cohort ("ZeroPool") where 2 contacts have 1 shared group
+    # and 98 contacts tie on 0 shared groups (boundary_groups == 0), with oldest having highest volume.
+    contacts_spec = []
+    # 2 contacts with 2 shared groups
+    for j in range(2):
+        contacts_spec.append(
+            (f"wxid_user_g2_{j:03d}", "Main", 2, 12 + j * 5, 0, now_ts - (15 + j * 40) * day)
+        )
+
+    # 65 contacts with 1 shared group and heavy system-message inflation (est_count > total_messages)
+    for j in range(65):
+        contacts_spec.append(
+            (f"wxid_user_g1_sys_{j:03d}", "Main", 1, 1, 40, now_ts - (j + 1) * 3600)
+        )
+
+    # 220 contacts with 1 shared group, recent timestamps, small real message counts (2..5)
+    for j in range(220):
+        contacts_spec.append(
+            (f"wxid_user_g1_low_{j:03d}", "Main", 1, 2 + (j % 4), 0, now_ts - (70 + j) * 3600)
+        )
+
+    # 5 contacts with 1 shared group, VERY OLD timestamps, HIGHEST real message counts (25..35)
+    for j in range(5):
+        contacts_spec.append(
+            (
+                f"wxid_user_g1_high_{j:03d}",
+                "Main",
+                1,
+                25 + j * 2,
+                0,
+                now_ts - (120 + j * 20) * day,
+            )
+        )
+
+    # 18 contacts with 0 shared groups in Main
+    for j in range(18):
+        contacts_spec.append(
+            (f"wxid_user_g0_{j:03d}", "Main", 0, 1 + j, 0, now_ts - (10 + j * 5) * day)
+        )
+
+    # 100 contacts in ZeroPool: 2 with 1 group, 98 with 0 groups (oldest has highest count)
+    for j in range(2):
+        contacts_spec.append(
+            (f"wxid_user_zp_g1_{j:03d}", "ZeroPool", 1, 3 + j, 0, now_ts - (5 + j) * day)
+        )
+    for j in range(95):
+        contacts_spec.append(
+            (
+                f"wxid_user_zp_g0_low_{j:03d}",
+                "ZeroPool",
+                0,
+                1 + (j % 3),
+                0,
+                now_ts - (j + 1) * 1800,
+            )
+        )
+    for j in range(3):
+        contacts_spec.append(
+            (
+                f"wxid_user_zp_g0_high_{j:03d}",
+                "ZeroPool",
+                0,
+                30 + j * 3,
+                0,
+                now_ts - (150 + j * 10) * day,
+            )
+        )
+
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute("PRAGMA synchronous = OFF;")
+        cdb.execute("PRAGMA journal_mode = OFF;")
+        cdb.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, "
+            "remark TEXT, nick_name TEXT, tags TEXT, local_type INT);"
+        )
+        cdb.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
+        cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
+
+        c_rows = [
+            (1, "wxid_self", "", "Me", "Self", "", 1),
+            (2, "group_a@chatroom", "", "", "Group A", "", 2),
+            (3, "group_b@chatroom", "", "", "Group B", "", 2),
+        ]
+        m_rows = [(100, 1), (101, 1)]
+        for offset, (uname, tag, n_groups, _real, _sys, _ts) in enumerate(contacts_spec):
+            cid = 10 + offset
+            c_rows.append((cid, uname, "", uname, uname, tag, 1))
+            if n_groups >= 1:
+                m_rows.append((100, cid))
+            if n_groups >= 2:
+                m_rows.append((101, cid))
+
+        cdb.executemany("INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?, ?);", c_rows)
+        cdb.execute("INSERT INTO chat_room VALUES(100, 'group_a@chatroom', 'wxid_self');")
+        cdb.execute("INSERT INTO chat_room VALUES(101, 'group_b@chatroom', 'wxid_self');")
+        cdb.executemany("INSERT INTO chatroom_member VALUES(?, ?);", m_rows)
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute("PRAGMA synchronous = OFF;")
+        sdb.execute("PRAGMA journal_mode = OFF;")
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
+            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        s_rows = [
+            ("group_a@chatroom", 2, 0, "ok", now_ts - 100, "wxid_self"),
+            ("group_b@chatroom", 2, 0, "ok", now_ts - 200, "wxid_self"),
+        ] + [(u, 1, 0, "msg", ts, u) for u, _t, _g, _r, _s, ts in contacts_spec]
+        sdb.executemany("INSERT INTO SessionTable VALUES(?, ?, ?, ?, ?, ?);", s_rows)
+        sdb.commit()
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
+        mdb.execute("PRAGMA synchronous = OFF;")
+        mdb.execute("PRAGMA journal_mode = OFF;")
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now_ts - 300 * day,))
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        n2i = [(1, "wxid_self", 0)] + [
+            (10 + offset, spec[0], 0) for offset, spec in enumerate(contacts_spec)
+        ]
+        mdb.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, ?);", n2i
+        )
+        for offset, (uname, _tag, _g, real_cnt, sys_cnt, last_ts) in enumerate(contacts_spec):
+            tbl = md5_table(uname)
+            mdb.execute(_MSG_DDL.format(tbl=tbl))
+            rid = 10 + offset
+            rows = []
+            for m in range(real_cnt):
+                rows.append(
+                    (
+                        m + 1,
+                        offset * 1000 + m + 1,
+                        1,
+                        m + 1,
+                        rid if (m % 2 == 0) else 1,
+                        last_ts - m * 10,
+                        3 if (m % 2 == 0) else 2,
+                        "",
+                        "hello",
+                        None,
+                        0,
+                        0,
+                    )
+                )
+            for s in range(sys_cnt):
+                rows.append(
+                    (
+                        real_cnt + s + 1,
+                        offset * 1000 + 500 + s + 1,
+                        10000,
+                        real_cnt + s + 1,
+                        rid,
+                        last_ts - (real_cnt + s) * 10,
+                        4,
+                        "",
+                        "System notice",
+                        None,
+                        0,
+                        0,
+                    )
+                )
+            mdb.executemany(
+                f'INSERT INTO "{tbl}" VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);', rows
+            )
+        mdb.commit()
+
+    reader = HistoryReader(db_dir)
+    try:
+        analyzer = RelationshipAnalyzer(reader, self_wxid="wxid_self")
+
+        # Compare small limit (shortlist) vs full limit (no shortlist) across ALL FOUR sort_by modes
+        for mode in ("recency", "volume", "dormant", "shared_groups"):
+            short_res = analyzer.analyze(tag="Main", sort_by=mode, limit=10, now_ts=now_ts)
+            full_res = analyzer.analyze(tag="Main", sort_by=mode, limit=500, now_ts=now_ts)
+            assert short_res["total"] == full_res["total"] == 310
+            assert short_res["contacts"] == full_res["contacts"][:10], (
+                f"Shortlist mismatch for sort_by={mode!r}: "
+                f"{[c['username'] for c in short_res['contacts']]} != "
+                f"{[c['username'] for c in full_res['contacts'][:10]]}"
+            )
+
+        # Explicitly verify the oldest, highest-volume 1-group contacts appear right after the 2-group contacts
+        sg_res = analyzer.analyze(tag="Main", sort_by="shared_groups", limit=10, now_ts=now_ts)
+        sg_users = [c["username"] for c in sg_res["contacts"]]
+        assert sg_users[:7] == [
+            "wxid_user_g2_001",
+            "wxid_user_g2_000",
+            "wxid_user_g1_high_004",
+            "wxid_user_g1_high_003",
+            "wxid_user_g1_high_002",
+            "wxid_user_g1_high_001",
+            "wxid_user_g1_high_000",
+        ]
+
+        # Also verify boundary_groups == 0 tie-breaking on shared_groups (shortlist vs full)
+        zp_short = analyzer.analyze(tag="ZeroPool", sort_by="shared_groups", limit=10, now_ts=now_ts)
+        zp_full = analyzer.analyze(tag="ZeroPool", sort_by="shared_groups", limit=500, now_ts=now_ts)
+        assert zp_short["total"] == zp_full["total"] == 100
+        assert zp_short["contacts"] == zp_full["contacts"][:10]
+        assert [c["username"] for c in zp_short["contacts"][:5]] == [
+            "wxid_user_zp_g1_001",
+            "wxid_user_zp_g1_000",
+            "wxid_user_zp_g0_high_002",
+            "wxid_user_zp_g0_high_001",
+            "wxid_user_zp_g0_high_000",
+        ]
+    finally:
+        reader.close()
+
+
+def test_between_excludes_label_only_privacy_tag_comention_sender(tmp_path: Path) -> None:
+    """A third-party sender excluded solely via contact_label / label_id_list must not inflate co_mention_count."""
+    now_ts = 1_760_000_000
+    day = 86400
+    db_dir = tmp_path / "label_only_comention"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    session_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, session_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact_label(label_id_ INT PRIMARY KEY, label_name_ TEXT);")
+        cdb.execute("INSERT INTO contact_label VALUES(9, 'PrivateLabel');")
+        cdb.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, "
+            "remark TEXT, nick_name TEXT, tags TEXT, label_id_list TEXT, local_type INT);"
+        )
+        cdb.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
+        cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
+
+        cdb.executemany(
+            "INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?, ?, ?);",
+            [
+                (1, "wxid_self", "", "Me", "Self", "", "", 1),
+                (2, "wxid_alice", "", "Alice", "Alice", "", "", 1),
+                (3, "wxid_bob", "", "Bob", "Bob", "", "", 1),
+                # Excluded ONLY via label_id_list=9 (tags column is intentionally empty!)
+                (4, "wxid_user_label_priv", "", "Labeled Person", "Labeled", "", "9", 1),
+                (5, "group_pub@chatroom", "", "", "Public Group", "", "", 2),
+            ],
+        )
+        cdb.execute("INSERT INTO chat_room VALUES(100, 'group_pub@chatroom', 'wxid_self');")
+        for mid in (1, 2, 3, 4):
+            cdb.execute("INSERT INTO chatroom_member VALUES(100, ?);", (mid,))
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
+            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        sdb.execute(
+            "INSERT INTO SessionTable VALUES('group_pub@chatroom', 2, 0, 'hi', ?, 'wxid_alice');",
+            (now_ts - day,),
+        )
+        sdb.commit()
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now_ts - 10 * day,))
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 0);",
+            [(1, "wxid_self"), (2, "wxid_alice"), (3, "wxid_bob"), (4, "wxid_user_label_priv")],
+        )
+        tbl = md5_table("group_pub@chatroom")
+        mdb.execute(_MSG_DDL.format(tbl=tbl))
+        base_ts = (now_ts - day) // 3600 * 3600 + 60
+        mdb.executemany(
+            f'INSERT INTO "{tbl}" VALUES(?, ?, 1, ?, ?, ?, 3, ?, ?, NULL, 0, 0);',
+            [
+                (
+                    1,
+                    8001,
+                    1,
+                    2,
+                    base_ts,
+                    "<msgsource><atuserlist>wxid_bob</atuserlist></msgsource>",
+                    "@Bob sync?",
+                ),
+                (
+                    2,
+                    8002,
+                    2,
+                    4,
+                    base_ts + 60,
+                    "<msgsource><atuserlist>wxid_alice,wxid_bob</atuserlist></msgsource>",
+                    "@Alice @Bob private third-party mention",
+                ),
+            ],
+        )
+        mdb.commit()
+
+    reader = HistoryReader(db_dir)
+    try:
+        open_res = RelationshipAnalyzer(reader, self_wxid="wxid_self").analyze(
+            between=["wxid_alice", "wxid_bob"], now_ts=now_ts
+        )
+        assert open_res["found"] is True
+        assert open_res["co_mention_count"] == 2
+
+        policy = PrivacyPolicy(excluded_tags=("PrivateLabel",))
+        guarded_res = RelationshipAnalyzer(
+            reader, self_wxid="wxid_self", privacy_policy=policy
+        ).analyze(between=["wxid_alice", "wxid_bob"], now_ts=now_ts)
+        assert guarded_res["found"] is True
+        assert guarded_res["co_mention_count"] == 1
+        assert guarded_res["mutual_groups"][0]["co_mention_count"] == 1
+        # Also verify member_count excludes wxid_user_label_priv (4 -> 3)
+        assert guarded_res["mutual_groups"][0]["member_count"] == 3
+    finally:
+        reader.close()

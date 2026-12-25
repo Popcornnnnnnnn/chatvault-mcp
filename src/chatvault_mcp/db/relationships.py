@@ -846,6 +846,7 @@ class RelationshipAnalyzer:
         SessionMetaIndex,
         Dict[str, Dict[str, Any]],
         Dict[str, Dict[str, Any]],
+        Dict[str, Dict[str, Any]],
         Dict[str, Set[str]],
         Dict[str, List[str]],
         Dict[str, int],
@@ -960,6 +961,7 @@ class RelationshipAnalyzer:
 
         return (
             meta_index,
+            raw_contacts,
             visible_contacts,
             visible_rooms,
             visible_room_members,
@@ -1019,6 +1021,7 @@ class RelationshipAnalyzer:
         redact: bool,
         now_ts: int,
         meta_index: SessionMetaIndex,
+        raw_contacts: Mapping[str, Mapping[str, Any]],
         visible_contacts: Mapping[str, Mapping[str, Any]],
         visible_rooms: Mapping[str, Mapping[str, Any]],
         contact_to_rooms: Mapping[str, Sequence[str]],
@@ -1273,8 +1276,19 @@ class RelationshipAnalyzer:
                                 sender_id = _safe_int(mrow[0], 0)
                                 sender_wxid = shard_fwd.get(sender_id, "")
                                 if has_policy and policy is not None and sender_wxid:
+                                    sc = raw_contacts.get(sender_wxid, {})
                                     if is_session_excluded(
-                                        policy, sender_wxid, meta_index, is_group=False
+                                        policy,
+                                        sender_wxid,
+                                        meta_index,
+                                        extra_display=sc.get("display_name", ""),
+                                        extra_remark=sc.get("remark", ""),
+                                        extra_nick=sc.get("nick_name", ""),
+                                        extra_alias=sc.get("alias", ""),
+                                        extra_tags=_merged_privacy_tags(
+                                            meta_index, sender_wxid, sc.get("tags")
+                                        ),
+                                        is_group=False,
                                     ):
                                         continue
                                 at_users = {u.lower() for u in extract_at_userlist(mrow[1])}
@@ -1627,6 +1641,7 @@ class RelationshipAnalyzer:
 
         (
             meta_index,
+            raw_contacts,
             visible_contacts,
             visible_rooms,
             _visible_room_members,
@@ -1641,6 +1656,7 @@ class RelationshipAnalyzer:
                 redact=bool(redact),
                 now_ts=eff_now,
                 meta_index=meta_index,
+                raw_contacts=raw_contacts,
                 visible_contacts=visible_contacts,
                 visible_rooms=visible_rooms,
                 contact_to_rooms=contact_to_rooms,
@@ -1694,6 +1710,7 @@ class RelationshipAnalyzer:
             est_last_seen = self._estimate_dm_last_seen(
                 candidate_users, has_shards, dm_table_names, session_ts
             )
+            est_counts: Dict[str, int] = {}
             if can_shortlist_volume:
                 est_counts = self._estimate_dm_counts(
                     candidate_users, has_shards, dm_table_names
@@ -1738,19 +1755,24 @@ class RelationshipAnalyzer:
                     while k < max_k and _dormant_rank_key(ranked[k])[:2] == boundary_key:
                         k += 1
             else:  # shared_groups
-                ranked = sorted(
-                    candidate_users,
-                    key=lambda u: (
+                est_counts = self._estimate_dm_counts(
+                    candidate_users, has_shards, dm_table_names
+                )
+
+                def _shared_groups_rank_key(u: str) -> Tuple[int, int, int, str]:
+                    return (
                         -len(contact_to_rooms.get(u, ())),
+                        -est_counts.get(u, 0),
                         -est_last_seen.get(u, 0),
                         u,
-                    ),
-                )
-                boundary_cnt = len(contact_to_rooms.get(ranked[shortlist_cap - 1], ()))
+                    )
+
+                ranked = sorted(candidate_users, key=_shared_groups_rank_key)
+                boundary_sg = _shared_groups_rank_key(ranked[shortlist_cap - 1])[:2]
                 k = shortlist_cap
-                if boundary_cnt > 0:
+                if boundary_sg[1] < 0:
                     max_k = min(len(ranked), shortlist_cap + 200)
-                    while k < max_k and len(contact_to_rooms.get(ranked[k], ())) == boundary_cnt:
+                    while k < max_k and _shared_groups_rank_key(ranked[k])[:2] == boundary_sg:
                         k += 1
 
             scanned_until = 0
@@ -1783,9 +1805,61 @@ class RelationshipAnalyzer:
                         referenced_rooms.update(contact_to_rooms.get(uname, ()))
                         rows_out.append(row)
                 scanned_until = target_k
-                if eff_dormant_days is None or len(rows_out) >= eff_limit:
+                if scanned_until >= len(ranked):
                     break
-                target_k = min(len(ranked), scanned_until + max(eff_limit, _LOCK_BATCH_SIZE))
+                if eff_dormant_days is not None and len(rows_out) < eff_limit:
+                    target_k = min(len(ranked), scanned_until + max(eff_limit, _LOCK_BATCH_SIZE))
+                    continue
+                if eff_sort == "shared_groups" and len(rows_out) >= eff_limit:
+                    rows_out.sort(
+                        key=lambda c: (
+                            -c["shared_group_count"],
+                            -c["total_messages"],
+                            -(c["last_seen"] or 0),
+                            c["username"],
+                        )
+                    )
+                    nth = rows_out[eff_limit - 1]
+                    nxt = ranked[scanned_until]
+                    nxt_bound = (
+                        -len(contact_to_rooms.get(nxt, ())),
+                        -est_counts.get(nxt, 0),
+                        -est_last_seen.get(nxt, 0),
+                        nxt,
+                    )
+                    nth_key = (
+                        -nth["shared_group_count"],
+                        -nth["total_messages"],
+                        -(nth["last_seen"] or 0),
+                        nth["username"],
+                    )
+                    if nxt_bound < nth_key:
+                        target_k = min(
+                            len(ranked), scanned_until + max(eff_limit, _LOCK_BATCH_SIZE)
+                        )
+                        continue
+                elif can_shortlist_volume and len(rows_out) >= eff_limit:
+                    rows_out.sort(
+                        key=lambda c: (
+                            -c["total_messages"],
+                            -(c["last_seen"] or 0),
+                            c["username"],
+                        )
+                    )
+                    nth = rows_out[eff_limit - 1]
+                    nxt = ranked[scanned_until]
+                    nxt_bound = (-est_counts.get(nxt, 0), -est_last_seen.get(nxt, 0), nxt)
+                    nth_key = (
+                        -nth["total_messages"],
+                        -(nth["last_seen"] or 0),
+                        nth["username"],
+                    )
+                    if nxt_bound < nth_key:
+                        target_k = min(
+                            len(ranked), scanned_until + max(eff_limit, _LOCK_BATCH_SIZE)
+                        )
+                        continue
+                break
 
             # Roll up summary counters for the un-scanned tail using session/MAX metadata
             for uname in ranked[scanned_until:]:
