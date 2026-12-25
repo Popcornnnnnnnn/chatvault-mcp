@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import sys
 import threading
-import time
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -26,8 +25,6 @@ from tests.test_operation_receipts import ACTOR, PEER, history, profile
 @pytest.mark.parametrize("reply", ["submitted", "unknown", "dropped"])
 async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_path, reply):
     cfg = profile(tmp_path)
-    reader = history(cfg, [(701, 1, int(time.time()), "synthetic")])
-    reader.shards.close()
     requests = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -70,6 +67,7 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
             if reply != "dropped":
                 assert receipt["receipt"]["adapter_operation_id"] == "fixture-1"
             assert receipt["attempts"] == 1 and not receipt["state_confirmed_from_local_proof"]
+            assert isinstance(receipt["dispatch_at"], (int, float))
             if restart:
                 observed = await call(session, "reconcile", confirm=True)
                 assert observed["delivery"] == "unknown"
@@ -79,7 +77,7 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
                 final = await call(session, "operation_get")
                 assert final["status"] == ("sent" if reply == "submitted" else "unknown")
                 assert final["attempt_history"] == receipt["attempt_history"]
-            return receipt["operation_id"]
+            return receipt["operation_id"], receipt["dispatch_at"]
 
     with HTTPServer(("127.0.0.1", 0), Fixture) as adapter:
         thread = threading.Thread(target=adapter.serve_forever, daemon=True)
@@ -116,9 +114,13 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
                 args=["-m", "chatvault_mcp.cli", "mcp", "--config", str(config), "--core-only"],
                 env=env,
             )
-            first = await asyncio.wait_for(run(params, False), timeout=30)
-            second = await asyncio.wait_for(run(params, True), timeout=30)
-            assert first == second and len(requests) == 1
+            first, dispatch_at = await asyncio.wait_for(run(params, False), timeout=30)
+            # Populate local history after the first process dispatches and exits so slow
+            # subprocess startup cannot place create_time outside [dispatch_at - 5, dispatch_at + 300].
+            reader = history(cfg, [(701, 1, int(dispatch_at), "synthetic")])
+            reader.shards.close()
+            second, second_dispatch_at = await asyncio.wait_for(run(params, True), timeout=30)
+            assert first == second and second_dispatch_at == dispatch_at and len(requests) == 1
             path, operation, data = requests[0]
             assert (path, operation) == ("/send", first)
             assert json.loads(data) == {"target": PEER, "text": "synthetic", "draft_only": False, "is_group": False}
