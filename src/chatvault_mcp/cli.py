@@ -3525,9 +3525,21 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 @main.command("setup")
 @click.option(
     "--client",
-    type=click.Choice(["claude-desktop", "cursor", "claude-code", "codex", "antigravity"]),
+    type=click.Choice(["claude-desktop", "cursor", "claude-code", "codex", "antigravity", "windsurf", "openclaw"]),
     default=None,
     help="Target MCP client to generate or write config for",
+)
+@click.option(
+    "--transport",
+    type=click.Choice(["stdio", "streamable-http"]),
+    default="stdio",
+    show_default=True,
+    help="MCP transport for generated client config snippets",
+)
+@click.option(
+    "--http-url",
+    default=None,
+    help="Streamable HTTP endpoint URL when --transport streamable-http is used",
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
@@ -3559,6 +3571,8 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 def setup_cmd(
     ctx: click.Context,
     client: Optional[str],
+    transport: str,
+    http_url: Optional[str],
     demo: bool,
     demo_dir: Optional[str],
     core_only: bool,
@@ -3654,6 +3668,8 @@ def setup_cmd(
                 demo=demo,
                 core_only=use_core_only,
                 demo_dir=demo_dir,
+                transport=transport,
+                http_url=http_url,
             )
             if snip["writable"] and click.confirm(
                 f"Write config to {config_path or snip['config_path']} (creates .bak)?", default=True
@@ -3664,6 +3680,8 @@ def setup_cmd(
                     demo=demo,
                     core_only=use_core_only,
                     demo_dir=demo_dir,
+                    transport=transport,
+                    http_url=http_url,
                 )
                 click.secho(f"    Wrote {res['config_path']}", fg="green")
             else:
@@ -3793,13 +3811,22 @@ def setup_cmd(
                     demo=demo,
                     core_only=core_only,
                     demo_dir=demo_dir,
+                    transport=transport,
+                    http_url=http_url,
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
             if outbound_res is not None:
                 res["outbound"] = outbound_res
             if print_only:
-                snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
+                snip = build_client_snippet(
+                    client,
+                    demo=demo,
+                    core_only=core_only,
+                    demo_dir=demo_dir,
+                    transport=transport,
+                    http_url=http_url,
+                )
                 click.echo(snip["snippet"])
                 return
             if as_json:
@@ -3813,7 +3840,17 @@ def setup_cmd(
             click.echo("Restart your MCP client to load the server.")
             return
 
-        snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
+        try:
+            snip = build_client_snippet(
+                client,
+                demo=demo,
+                core_only=core_only,
+                demo_dir=demo_dir,
+                transport=transport,
+                http_url=http_url,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
         if outbound_res is not None:
             snip["outbound"] = outbound_res
         if print_only:

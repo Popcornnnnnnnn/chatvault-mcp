@@ -629,3 +629,162 @@ def test_media_manager_file_fallback_and_prepare_inline_image(
         assert r_resized is True
         assert r_bytes == out_jpg_bytes
 
+
+def test_prepare_inline_image_non_macos_pillow_fallback_and_degradation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On non-macOS, prepare_inline_image uses optional Pillow fallback and degrades safely without it."""
+    import asyncio
+    import builtins
+    import json
+    import types
+
+    from mcp.types import ImageContent, TextContent
+
+    from chatvault_mcp.mcp.server import create_mcp_server
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    # 1. Oversized image on Windows with Pillow available -> resized JPEG returned
+    oversized_png = tmp_path / "oversized.png"
+    oversized_png.write_bytes(_make_png(2400, 1600, body_size=600_000))
+    resized_jpg = _make_jpeg(640, 427, body_size=4096)
+
+    class _FakePILImageObj:
+        mode = "RGBA"
+        info: dict = {}
+
+        def __init__(self, size=(2400, 1600)):
+            self.size = size
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def convert(self, mode):
+            img = _FakePILImageObj(self.size)
+            img.mode = mode
+            return img
+
+        def split(self):
+            return (self, self, self, self)
+
+        def paste(self, _im, mask=None):
+            return None
+
+        def copy(self):
+            img = _FakePILImageObj(self.size)
+            img.mode = self.mode
+            return img
+
+        def thumbnail(self, max_size, _resample=None):
+            tw, th = max_size
+            self.size = (min(self.size[0], tw), min(self.size[1], int(th * 427 / 640)))
+
+        def save(self, buf, format="JPEG", quality=82, optimize=True):
+            buf.write(resized_jpg)
+
+    fake_image_mod = types.ModuleType("PIL.Image")
+    fake_image_mod.open = lambda _bio: _FakePILImageObj()
+    fake_image_mod.new = lambda mode, size, _color: _FakePILImageObj(size)
+    fake_image_mod.Resampling = types.SimpleNamespace(LANCZOS=1)
+
+    fake_imageops_mod = types.ModuleType("PIL.ImageOps")
+    fake_imageops_mod.exif_transpose = lambda img: img
+
+    fake_pil_pkg = types.ModuleType("PIL")
+    fake_pil_pkg.Image = fake_image_mod
+    fake_pil_pkg.ImageOps = fake_imageops_mod
+
+    monkeypatch.setitem(sys.modules, "PIL", fake_pil_pkg)
+    monkeypatch.setitem(sys.modules, "PIL.Image", fake_image_mod)
+    monkeypatch.setitem(sys.modules, "PIL.ImageOps", fake_imageops_mod)
+
+    out_bytes, out_mime, out_w, out_h, resized = prepare_inline_image(
+        oversized_png, max_dimension=640, max_bytes=100_000
+    )
+    assert out_bytes == resized_jpg
+    assert out_mime == "image/jpeg"
+    assert (out_w, out_h) == (640, 427)
+    assert resized is True
+
+    # 2. Simulate neither sips nor Pillow available on Windows
+    real_import = builtins.__import__
+
+    def _no_pil_import(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("No module named 'PIL'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "PIL", raising=False)
+    monkeypatch.delitem(sys.modules, "PIL.Image", raising=False)
+    monkeypatch.delitem(sys.modules, "PIL.ImageOps", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _no_pil_import)
+
+    # Small-byte PNG with large declared dimensions falls back to raw unresized payload
+    small_byte_large_dim = tmp_path / "small_bytes_large_dim.png"
+    small_byte_large_dim.write_bytes(_make_png(2400, 1600, body_size=1024))
+    raw_b, raw_m, raw_w, raw_h, raw_resized = prepare_inline_image(
+        small_byte_large_dim, max_dimension=640, max_bytes=100_000
+    )
+    assert raw_m == "image/png"
+    assert (raw_w, raw_h) == (2400, 1600)
+    assert raw_resized is False
+    assert raw_b == small_byte_large_dim.read_bytes()
+
+    # Oversized bytes without Pillow raises MediaDecodeError in prepare_inline_image
+    with pytest.raises(MediaDecodeError, match="Pillow"):
+        prepare_inline_image(oversized_png, max_dimension=640, max_bytes=100_000)
+
+    # 3. MCP wechat_core_image_derive(return_image=True) degrades cleanly to TextContent metadata without crashing
+    huge_png = tmp_path / "huge_unresizable.png"
+    huge_png.write_bytes(_make_png(2400, 1600, body_size=1_200_000))
+
+    class _FakeMediaMgr:
+        def derive_image(self, resource_id: str, session: str, source_server_id: str):
+            return {
+                "schema": "wechat.core.media.image-derivation.v1",
+                "image_path": str(huge_png),
+                "format": "PNG",
+                "width": 2400,
+                "height": 1600,
+                "source_container": "dat_v2",
+                "resource_id": resource_id,
+            }
+
+    class _MinReader:
+        shards = None
+        contact_db = None
+        session_db = None
+        db_dir = None
+
+        def list_chats(self, limit=100, offset=0):
+            return [{"username": "wxid_alice01", "display_name": "Alice"}]
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    server = create_mcp_server(reader=_MinReader(), media_manager=_FakeMediaMgr(), core_only=True)
+
+    async def _call_degraded() -> None:
+        res_list = await server.call_tool(
+            "wechat_core_image_derive",
+            {
+                "resource_id": "default",
+                "session": "wxid_alice01",
+                "source_server_id": "99",
+                "return_image": True,
+                "max_dimension": 640,
+            },
+        )
+        assert len(res_list) == 1
+        assert isinstance(res_list[0], TextContent)
+        assert not any(isinstance(item, ImageContent) for item in res_list)
+        meta = json.loads(res_list[0].text)
+        assert meta["image_path"] == str(huge_png)
+        assert meta["width"] == 2400
+        assert meta["inline_image"]["included"] is False
+        assert "Pillow" in meta["inline_image"]["reason"]
+
+    asyncio.run(_call_degraded())
+

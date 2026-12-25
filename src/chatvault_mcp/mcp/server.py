@@ -45,6 +45,7 @@ from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.db.media import MediaManager, prepare_inline_image
+from chatvault_mcp.db.media_crypto import MediaDecodeError
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
@@ -3339,10 +3340,22 @@ def create_mcp_server(
 
             report_progress(step, total=total_steps, message="Preparing inline MCP image...")
             eff_dim = max(128, min(int(max_dimension), 2048))
-            img_bytes, mime_type, out_w, out_h, resized = prepare_inline_image(
-                img_p,
-                max_dimension=eff_dim,
-            )
+            try:
+                img_bytes, mime_type, out_w, out_h, resized = prepare_inline_image(
+                    img_p,
+                    max_dimension=eff_dim,
+                )
+            except MediaDecodeError as exc:
+                out_res["inline_image"] = {
+                    "included": False,
+                    "reason": str(exc),
+                }
+                return [
+                    mcp_types.TextContent(
+                        type="text",
+                        text=json.dumps(out_res, ensure_ascii=False),
+                    )
+                ]
             check_cancelled()
             b64_data = base64.b64encode(img_bytes).decode("ascii")
             out_res["inline_image"] = {

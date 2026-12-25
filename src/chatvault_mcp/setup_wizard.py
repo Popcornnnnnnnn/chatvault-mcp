@@ -22,9 +22,10 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import sys
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from chatvault_mcp.bridge_client import validate_outbound_url
+from chatvault_mcp.bridge_client import _validate_http_url, validate_outbound_url
 from chatvault_mcp.config import (
     WeChatConfigError,
     get_user_home,
@@ -39,44 +40,88 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 OUTBOUND_MODES = ("ilink", "stage", "send")
 APPROVAL_MODES = ("non_allowlist", "all", "off")
 
-SUPPORTED_CLIENTS = ("claude-desktop", "cursor", "claude-code", "codex", "antigravity")
-_WRITABLE_JSON_CLIENTS = frozenset({"claude-desktop", "cursor", "antigravity"})
+SUPPORTED_CLIENTS = (
+    "claude-desktop",
+    "cursor",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "windsurf",
+    "openclaw",
+)
+_WRITABLE_JSON_CLIENTS = frozenset({"claude-desktop", "cursor", "antigravity", "windsurf", "openclaw"})
+SUPPORTED_TRANSPORTS = ("stdio", "streamable-http")
+DEFAULT_STREAMABLE_HTTP_URL = "http://127.0.0.1:8302/mcp"
 
 
-def resolve_cli_command() -> str:
+def resolve_cli_command(*, platform: Optional[str] = None) -> str:
     """Resolve the installed `chatvault-mcp` executable for client configs."""
-    for name in ("chatvault-mcp", "chatvault-mcp"):
-        brew_bin = Path(f"/opt/homebrew/bin/{name}")
+    plat = platform or sys.platform
+    if plat == "darwin":
+        brew_bin = Path("/opt/homebrew/bin/chatvault-mcp")
         if brew_bin.is_file() and os.access(brew_bin, os.X_OK):
             return str(brew_bin)
-        found = shutil.which(name)
-        if found:
-            return found
+    found = shutil.which("chatvault-mcp")
+    if found:
+        return found
     return "chatvault-mcp"
 
 
-def default_client_config_path(client: str, home: Optional[Path] = None) -> Optional[Path]:
+def default_client_config_path(
+    client: str,
+    home: Optional[Path] = None,
+    *,
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Path]:
     """Return the canonical host config file path for *client*, or None for CLI-only clients."""
     if client not in SUPPORTED_CLIENTS:
         raise ValueError(f"Unsupported MCP client: {client}")
-    user_home = home or get_user_home()
+    user_home = Path(home) if home is not None else get_user_home()
+    plat = platform or sys.platform
     if client == "claude-desktop":
-        return user_home / "Library/Application Support/Claude/claude_desktop_config.json"
+        if plat == "darwin":
+            return user_home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+        if plat == "win32":
+            appdata = (
+                env.get("APPDATA")
+                if env is not None
+                else (os.environ.get("APPDATA") if home is None else None)
+            )
+            if appdata and str(appdata).strip():
+                return Path(str(appdata).strip()) / "Claude" / "claude_desktop_config.json"
+            return user_home / "AppData" / "Roaming" / "Claude" / "claude_desktop_config.json"
+        xdg_config = (
+            env.get("XDG_CONFIG_HOME")
+            if env is not None
+            else (os.environ.get("XDG_CONFIG_HOME") if home is None else None)
+        )
+        if xdg_config and str(xdg_config).strip():
+            return Path(str(xdg_config).strip()) / "Claude" / "claude_desktop_config.json"
+        return user_home / ".config" / "Claude" / "claude_desktop_config.json"
     if client == "cursor":
-        return user_home / ".cursor/mcp.json"
+        return user_home / ".cursor" / "mcp.json"
     if client == "antigravity":
-        return user_home / ".gemini/config/mcp_config.json"
+        return user_home / ".gemini" / "config" / "mcp_config.json"
     if client == "codex":
-        return user_home / ".codex/config.toml"
+        return user_home / ".codex" / "config.toml"
+    if client == "windsurf":
+        return user_home / ".codeium" / "windsurf" / "mcp_config.json"
+    if client == "openclaw":
+        return user_home / ".openclaw" / "openclaw.json"
     return None
 
 
-def detect_installed_clients(home: Optional[Path] = None) -> List[Dict[str, Any]]:
+def detect_installed_clients(
+    home: Optional[Path] = None,
+    *,
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[Dict[str, Any]]:
     """Inspect host client locations read-only and report presence."""
-    user_home = home or get_user_home()
     out: List[Dict[str, Any]] = []
     for client in SUPPORTED_CLIENTS:
-        cfg_path = default_client_config_path(client, home=user_home)
+        cfg_path = default_client_config_path(client, home=home, platform=platform, env=env)
         if client == "claude-code":
             installed = shutil.which("claude") is not None
         else:
@@ -100,41 +145,86 @@ def build_client_snippet(
     demo: bool = False,
     core_only: bool = False,
     demo_dir: Optional[str] = None,
+    transport: str = "stdio",
+    http_url: Optional[str] = None,
     home: Optional[Path] = None,
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Generate a ready-to-use MCP configuration snippet for *client*."""
     if client not in SUPPORTED_CLIENTS:
         raise ValueError(f"Unsupported MCP client: {client}")
 
-    exe = command or resolve_cli_command()
+    norm_transport = str(transport or "stdio").strip().lower()
+    if norm_transport not in SUPPORTED_TRANSPORTS:
+        raise ValueError(
+            f"Unsupported MCP transport: {transport!r} (expected one of {SUPPORTED_TRANSPORTS})"
+        )
+
     server_name = "wechat-demo" if demo else "wechat"
-    args: List[str] = ["mcp", "--transport", "stdio"]
-    if core_only:
-        args.append("--core-only")
-    if demo:
-        args.append("--demo")
-        if demo_dir:
-            args.extend(["--demo-dir", str(demo_dir)])
+    cfg_path = default_client_config_path(client, home=home, platform=platform, env=env)
 
-    cfg_path = default_client_config_path(client, home=home)
-    entry = {"command": exe, "args": args}
-
-    if client in _WRITABLE_JSON_CLIENTS:
-        snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
-        fmt = "json"
-    elif client == "codex":
-        toml_args = json.dumps(args)
-        snippet = f"[mcp_servers.{server_name}]\ncommand = {json.dumps(exe)}\nargs = {toml_args}\n"
-        fmt = "toml"
+    if norm_transport == "streamable-http":
+        resolved_url = _validate_http_url(
+            http_url or DEFAULT_STREAMABLE_HTTP_URL,
+            label="http_url",
+            loopback_only=False,
+        )
+        if client in ("windsurf", "antigravity"):
+            entry: Dict[str, Any] = {"serverUrl": resolved_url}
+            snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
+            fmt = "json"
+        elif client == "openclaw":
+            entry = {"transport": "streamable-http", "url": resolved_url}
+            snippet = json.dumps({"mcp": {"servers": {server_name: entry}}}, indent=2)
+            fmt = "json"
+        elif client in ("claude-desktop", "cursor"):
+            entry = {"url": resolved_url}
+            snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
+            fmt = "json"
+        elif client == "codex":
+            entry = {"url": resolved_url}
+            snippet = f"[mcp_servers.{server_name}]\nurl = {json.dumps(resolved_url)}\n"
+            fmt = "toml"
+        else:
+            entry = {"transport": "streamable-http", "url": resolved_url}
+            snippet = (
+                f"claude mcp add --transport http {shlex.quote(server_name)} "
+                f"{shlex.quote(resolved_url)}"
+            )
+            fmt = "cli"
     else:
-        cmd_parts = [exe, *args]
-        joined = " ".join(shlex.quote(part) for part in cmd_parts)
-        snippet = f"claude mcp add {shlex.quote(server_name)} -- {joined}"
-        fmt = "cli"
+        exe = command or resolve_cli_command(platform=platform)
+        args: List[str] = ["mcp", "--transport", "stdio"]
+        if core_only:
+            args.append("--core-only")
+        if demo:
+            args.append("--demo")
+            if demo_dir:
+                args.extend(["--demo-dir", str(demo_dir)])
+
+        entry = {"command": exe, "args": args}
+
+        if client == "openclaw":
+            snippet = json.dumps({"mcp": {"servers": {server_name: entry}}}, indent=2)
+            fmt = "json"
+        elif client in _WRITABLE_JSON_CLIENTS:
+            snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
+            fmt = "json"
+        elif client == "codex":
+            toml_args = json.dumps(args)
+            snippet = f"[mcp_servers.{server_name}]\ncommand = {json.dumps(exe)}\nargs = {toml_args}\n"
+            fmt = "toml"
+        else:
+            cmd_parts = [exe, *args]
+            joined = " ".join(shlex.quote(part) for part in cmd_parts)
+            snippet = f"claude mcp add {shlex.quote(server_name)} -- {joined}"
+            fmt = "cli"
 
     return {
         "client": client,
         "server_name": server_name,
+        "transport": norm_transport,
         "format": fmt,
         "config_path": str(cfg_path) if cfg_path is not None else None,
         "writable": client in _WRITABLE_JSON_CLIENTS,
@@ -151,7 +241,11 @@ def write_client_config(
     demo: bool = False,
     core_only: bool = False,
     demo_dir: Optional[str] = None,
+    transport: str = "stdio",
+    http_url: Optional[str] = None,
     home: Optional[Path] = None,
+    platform: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Safely merge the `wechat` / `wechat-demo` server entry into a JSON client config."""
     if client not in _WRITABLE_JSON_CLIENTS:
@@ -166,12 +260,16 @@ def write_client_config(
         demo=demo,
         core_only=core_only,
         demo_dir=demo_dir,
+        transport=transport,
+        http_url=http_url,
         home=home,
+        platform=platform,
+        env=env,
     )
     target = (
         Path(config_path).expanduser().resolve()
         if config_path is not None
-        else default_client_config_path(client, home=home)
+        else default_client_config_path(client, home=home, platform=platform, env=env)
     )
     assert target is not None
 
@@ -190,12 +288,30 @@ def write_client_config(
             raise ValueError(f"Refusing to overwrite non-object JSON config: {target}")
         data = loaded
 
-    servers = data.get("mcpServers")
-    if servers is None:
-        servers = {}
-        data["mcpServers"] = servers
-    elif not isinstance(servers, dict):
-        raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
+    if client == "openclaw":
+        mcp_block = data.get("mcp")
+        if mcp_block is None:
+            mcp_block = {}
+            data["mcp"] = mcp_block
+        elif not isinstance(mcp_block, dict):
+            raise ValueError(
+                f"Refusing to overwrite config where `mcp` is not a JSON object: {target}"
+            )
+        servers = mcp_block.get("servers")
+        if servers is None:
+            servers = {}
+            mcp_block["servers"] = servers
+        elif not isinstance(servers, dict):
+            raise ValueError(
+                f"Refusing to overwrite config where `mcp.servers` is not a JSON object: {target}"
+            )
+    else:
+        servers = data.get("mcpServers")
+        if servers is None:
+            servers = {}
+            data["mcpServers"] = servers
+        elif not isinstance(servers, dict):
+            raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
 
     if raw_text is not None:
         backup_path = target.with_name(target.name + ".bak")
@@ -210,6 +326,7 @@ def write_client_config(
     return {
         "client": client,
         "server_name": info["server_name"],
+        "transport": info["transport"],
         "config_path": str(target),
         "backup_path": str(backup_path) if backup_path else None,
         "entry": info["entry"],

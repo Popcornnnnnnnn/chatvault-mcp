@@ -33,19 +33,23 @@ from chatvault_mcp.setup_wizard import (
 
 
 def test_build_client_snippet_for_all_supported_clients():
-    """Snippets generate valid JSON, TOML, or CLI commands across all 5 clients."""
+    """Snippets generate valid JSON, TOML, or CLI commands across all supported clients."""
     for client in SUPPORTED_CLIENTS:
         live = build_client_snippet(client, command="/opt/homebrew/bin/wechat-mcp")
         demo = build_client_snippet(client, command="/opt/homebrew/bin/wechat-mcp", demo=True, core_only=True)
 
         assert live["server_name"] == "wechat"
+        assert live["transport"] == "stdio"
         assert demo["server_name"] == "wechat-demo"
         assert "--demo" in demo["entry"]["args"]
         assert "--core-only" in demo["entry"]["args"]
 
         if live["format"] == "json":
             parsed = json.loads(live["snippet"])
-            assert "wechat" in parsed["mcpServers"]
+            if client == "openclaw":
+                assert "wechat" in parsed["mcp"]["servers"]
+            else:
+                assert "wechat" in parsed["mcpServers"]
         elif live["format"] == "toml":
             assert "[mcp_servers.wechat]" in live["snippet"]
             assert "[mcp_servers.wechat-demo]" in demo["snippet"]
@@ -457,3 +461,207 @@ def test_archive_ready_needs_no_debugger_or_sync():
     steps = " ".join(build_onboarding_steps(report))
     assert "wechat_core_imported_search" in steps
     assert "shadow-bootstrap" not in steps and "sync" not in steps
+
+
+def test_cross_platform_client_paths_and_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Client config paths resolve correctly across macOS, Windows (%APPDATA%), and Linux."""
+    from chatvault_mcp.setup_wizard import default_client_config_path, detect_installed_clients
+
+    fake_home = tmp_path / "user_home"
+    fake_home.mkdir()
+    win_appdata = tmp_path / "Roaming"
+    linux_xdg = tmp_path / "xdg_cfg"
+
+    # macOS Claude Desktop
+    assert default_client_config_path("claude-desktop", home=fake_home, platform="darwin") == (
+        fake_home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    )
+
+    # Windows Claude Desktop via explicit env APPDATA, os.environ APPDATA, and fallback
+    assert default_client_config_path(
+        "claude-desktop", home=fake_home, platform="win32", env={"APPDATA": str(win_appdata)}
+    ) == (win_appdata / "Claude" / "claude_desktop_config.json")
+
+    monkeypatch.setenv("APPDATA", str(win_appdata))
+    assert default_client_config_path("claude-desktop", platform="win32") == (
+        win_appdata / "Claude" / "claude_desktop_config.json"
+    )
+    assert default_client_config_path("claude-desktop", home=fake_home, platform="win32") == (
+        fake_home / "AppData" / "Roaming" / "Claude" / "claude_desktop_config.json"
+    )
+
+    # Linux Claude Desktop via XDG_CONFIG_HOME and ~/.config fallback
+    assert default_client_config_path(
+        "claude-desktop", home=fake_home, platform="linux", env={"XDG_CONFIG_HOME": str(linux_xdg)}
+    ) == (linux_xdg / "Claude" / "claude_desktop_config.json")
+    assert default_client_config_path("claude-desktop", home=fake_home, platform="linux") == (
+        fake_home / ".config" / "Claude" / "claude_desktop_config.json"
+    )
+
+    # Windsurf and OpenClaw paths across platforms
+    for plat in ("darwin", "win32", "linux"):
+        assert default_client_config_path("windsurf", home=fake_home, platform=plat) == (
+            fake_home / ".codeium" / "windsurf" / "mcp_config.json"
+        )
+        assert default_client_config_path("openclaw", home=fake_home, platform=plat) == (
+            fake_home / ".openclaw" / "openclaw.json"
+        )
+
+    # Detection picks up Windsurf, OpenClaw, and Windows APPDATA Claude Desktop
+    (win_appdata / "Claude").mkdir(parents=True)
+    (fake_home / ".codeium" / "windsurf").mkdir(parents=True)
+    (fake_home / ".openclaw").mkdir(parents=True)
+
+    detected = {
+        row["client"]: row
+        for row in detect_installed_clients(
+            home=fake_home, platform="win32", env={"APPDATA": str(win_appdata)}
+        )
+    }
+    assert detected["claude-desktop"]["installed"] is True
+    assert detected["claude-desktop"]["config_path"] == str(
+        win_appdata / "Claude" / "claude_desktop_config.json"
+    )
+    assert detected["windsurf"]["installed"] is True
+    assert detected["windsurf"]["writable"] is True
+    assert detected["openclaw"]["installed"] is True
+    assert detected["openclaw"]["writable"] is True
+
+
+def test_windsurf_openclaw_write_and_streamable_http_snippets(tmp_path: Path) -> None:
+    """Windsurf & OpenClaw merge cleanly, and streamable-http snippets follow client schemas."""
+    # Streamable HTTP across all clients
+    http_url = "http://127.0.0.1:8302/mcp"
+    ws_http = build_client_snippet("windsurf", transport="streamable-http", http_url=http_url)
+    assert ws_http["transport"] == "streamable-http"
+    assert json.loads(ws_http["snippet"]) == {
+        "mcpServers": {"wechat": {"serverUrl": http_url}}
+    }
+
+    oc_http = build_client_snippet("openclaw", transport="streamable-http", http_url=http_url)
+    assert json.loads(oc_http["snippet"]) == {
+        "mcp": {"servers": {"wechat": {"transport": "streamable-http", "url": http_url}}}
+    }
+
+    cur_http = build_client_snippet("cursor", transport="streamable-http")
+    assert json.loads(cur_http["snippet"]) == {
+        "mcpServers": {"wechat": {"url": "http://127.0.0.1:8302/mcp"}}
+    }
+
+    agy_http = build_client_snippet("antigravity", transport="streamable-http", http_url="https://mcp.example.com/mcp")
+    assert json.loads(agy_http["snippet"]) == {
+        "mcpServers": {"wechat": {"serverUrl": "https://mcp.example.com/mcp"}}
+    }
+
+    codex_http = build_client_snippet("codex", transport="streamable-http", http_url=http_url)
+    assert "[mcp_servers.wechat]" in codex_http["snippet"]
+    assert f'url = "{http_url}"' in codex_http["snippet"]
+
+    cc_http = build_client_snippet("claude-code", transport="streamable-http", http_url=http_url)
+    assert cc_http["snippet"] == f"claude mcp add --transport http wechat {http_url}"
+
+    # Rejects unsupported transport and non-loopback plaintext HTTP
+    with pytest.raises(ValueError, match="Unsupported MCP transport"):
+        build_client_snippet("windsurf", transport="grpc")
+    with pytest.raises(ValueError, match="https://"):
+        build_client_snippet("openclaw", transport="streamable-http", http_url="http://example.com/mcp")
+
+    # Windsurf safe merge + .bak + 0600
+    ws_cfg = tmp_path / "windsurf_mcp_config.json"
+    ws_cfg.write_text(
+        json.dumps({"mcpServers": {"existing": {"command": "foo", "args": []}}}),
+        encoding="utf-8",
+    )
+    ws_res = write_client_config(
+        "windsurf",
+        config_path=ws_cfg,
+        transport="streamable-http",
+        http_url=http_url,
+    )
+    assert Path(ws_res["backup_path"]).is_file()
+    ws_saved = json.loads(ws_cfg.read_text(encoding="utf-8"))
+    assert "existing" in ws_saved["mcpServers"]
+    assert ws_saved["mcpServers"]["wechat"] == {"serverUrl": http_url}
+    if sys.platform != "win32":
+        assert (ws_cfg.stat().st_mode & 0o777) == 0o600
+
+    # OpenClaw safe merge under mcp.servers preserving sibling keys + .bak + 0600
+    oc_cfg = tmp_path / "openclaw.json"
+    oc_cfg.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "mcp": {
+                    "enabled": True,
+                    "servers": {"other": {"transport": "streamable-http", "url": "http://127.0.0.1:9999/mcp"}},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    oc_res = write_client_config(
+        "openclaw",
+        config_path=oc_cfg,
+        transport="streamable-http",
+        http_url=http_url,
+        demo=True,
+    )
+    assert Path(oc_res["backup_path"]).is_file()
+    oc_saved = json.loads(oc_cfg.read_text(encoding="utf-8"))
+    assert oc_saved["theme"] == "dark"
+    assert oc_saved["mcp"]["enabled"] is True
+    assert "other" in oc_saved["mcp"]["servers"]
+    assert oc_saved["mcp"]["servers"]["wechat-demo"] == {
+        "transport": "streamable-http",
+        "url": http_url,
+    }
+    if sys.platform != "win32":
+        assert (oc_cfg.stat().st_mode & 0o777) == 0o600
+
+    # OpenClaw refuses invalid non-dict mcp / mcp.servers without writing stray .bak
+    bad_mcp = tmp_path / "bad_openclaw_mcp.json"
+    bad_mcp.write_text(json.dumps({"mcp": "invalid"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="`mcp`"):
+        write_client_config("openclaw", config_path=bad_mcp)
+    assert not (tmp_path / "bad_openclaw_mcp.json.bak").exists()
+
+    bad_servers = tmp_path / "bad_openclaw_servers.json"
+    bad_servers.write_text(json.dumps({"mcp": {"servers": []}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="`mcp.servers`"):
+        write_client_config("openclaw", config_path=bad_servers)
+    assert not (tmp_path / "bad_openclaw_servers.json.bak").exists()
+
+    # CLI setup supports --client windsurf/openclaw and --transport streamable-http
+    runner = CliRunner()
+    res_ws_print = runner.invoke(
+        main,
+        ["setup", "--client", "windsurf", "--transport", "streamable-http", "--print"],
+    )
+    assert res_ws_print.exit_code == 0, res_ws_print.output
+    assert json.loads(res_ws_print.output)["mcpServers"]["wechat"]["serverUrl"] == http_url
+
+    cli_oc_cfg = tmp_path / "cli_openclaw.json"
+    res_oc_write = runner.invoke(
+        main,
+        [
+            "setup",
+            "--client",
+            "openclaw",
+            "--transport",
+            "streamable-http",
+            "--http-url",
+            http_url,
+            "--write",
+            "--config-path",
+            str(cli_oc_cfg),
+            "--json",
+        ],
+    )
+    assert res_oc_write.exit_code == 0, res_oc_write.output
+    assert json.loads(cli_oc_cfg.read_text(encoding="utf-8"))["mcp"]["servers"]["wechat"] == {
+        "transport": "streamable-http",
+        "url": http_url,
+    }

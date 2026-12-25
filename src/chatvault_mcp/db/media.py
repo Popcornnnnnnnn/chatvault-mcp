@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import hashlib
+import io
 import json
 import logging
 import os
@@ -37,7 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 from chatvault_mcp.crypto.image_keys import derive_v2_image_keys
@@ -1283,6 +1284,60 @@ _INLINE_MIME_BY_FORMAT = {
 }
 
 
+def _resize_inline_image_with_pillow(
+    raw: bytes,
+    attempts: Sequence[Tuple[int, int]],
+    max_bytes: int,
+) -> Tuple[bool, Optional[Tuple[bytes, str, int, int]]]:
+    """Optional Pillow resize fallback for non-macOS (or when sips is unavailable).
+
+    Returns ``(pillow_available, resized_tuple_or_none)``.
+    """
+    try:
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+    except ImportError:
+        return False, None
+
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            try:
+                base = ImageOps.exif_transpose(opened)
+            except Exception:
+                base = opened
+            if base.mode in ("RGBA", "LA") or (base.mode == "P" and "transparency" in base.info):
+                rgba = base.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb_img = bg
+            elif base.mode != "RGB":
+                rgb_img = base.convert("RGB")
+            else:
+                rgb_img = base.copy()
+    except Exception:
+        return True, None
+
+    resampling = getattr(Image, "Resampling", Image)
+    lanczos = getattr(resampling, "LANCZOS", getattr(Image, "ANTIALIAS", 1))
+
+    for target_dim, quality in attempts:
+        candidate = rgb_img.copy()
+        candidate.thumbnail((target_dim, target_dim), lanczos)
+        buf = io.BytesIO()
+        try:
+            candidate.save(buf, format="JPEG", quality=quality, optimize=True)
+        except Exception:
+            continue
+        resized_bytes = buf.getvalue()
+        if len(resized_bytes) <= max_bytes:
+            out_fmt, out_w, out_h = parse_image_format_and_dimensions(resized_bytes)
+            if out_w <= 0 or out_h <= 0:
+                out_w, out_h = candidate.size
+            out_mime = _INLINE_MIME_BY_FORMAT.get(out_fmt, "image/jpeg")
+            return True, (resized_bytes, out_mime, out_w, out_h)
+
+    return True, None
+
+
 def prepare_inline_image(
     image_path: Path | str,
     *,
@@ -1308,52 +1363,60 @@ def prepare_inline_image(
     if not needs_resize and mime is not None:
         return raw, mime, width, height, False
 
-    if sys.platform != "darwin":
+    attempts = [
+        (eff_dim, 82),
+        (min(eff_dim, 800), 60),
+        (min(eff_dim, 512), 45),
+    ]
+    resizer_available = False
+
+    if sys.platform == "darwin":
+        sips_bin = "/usr/bin/sips" if Path("/usr/bin/sips").is_file() else (shutil.which("sips") or "")
+        if sips_bin:
+            resizer_available = True
+            with tempfile.TemporaryDirectory(prefix="wechat-sips-") as tmp_dir:
+                os.chmod(tmp_dir, 0o700)
+                for idx, (target_dim, quality) in enumerate(attempts):
+                    out_path = Path(tmp_dir) / f"inline_{idx}.jpg"
+                    proc = subprocess.run(
+                        [
+                            sips_bin,
+                            "-Z",
+                            str(target_dim),
+                            "-s",
+                            "format",
+                            "jpeg",
+                            "-s",
+                            "formatOptions",
+                            str(quality),
+                            str(p),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or out_path.is_symlink() or not out_path.is_file():
+                        continue
+                    resized_bytes = _read_file_safe(out_path, MAX_MEDIA_BYTES)
+                    if len(resized_bytes) <= eff_max_bytes:
+                        out_fmt, out_w, out_h = parse_image_format_and_dimensions(resized_bytes)
+                        out_mime = _INLINE_MIME_BY_FORMAT.get(out_fmt, "image/jpeg")
+                        return resized_bytes, out_mime, out_w, out_h, True
+
+    pillow_available, pillow_result = _resize_inline_image_with_pillow(raw, attempts, eff_max_bytes)
+    if pillow_result is not None:
+        resized_bytes, out_mime, out_w, out_h = pillow_result
+        return resized_bytes, out_mime, out_w, out_h, True
+    resizer_available = resizer_available or pillow_available
+
+    if not resizer_available:
         if mime is not None and len(raw) <= eff_max_bytes:
             return raw, mime, width, height, False
-        raise MediaDecodeError("Decoded image exceeds inline MCP limit and macOS sips resize is unavailable")
-
-    sips_bin = "/usr/bin/sips" if Path("/usr/bin/sips").is_file() else (shutil.which("sips") or "")
-    if not sips_bin:
-        if mime is not None and len(raw) <= eff_max_bytes:
-            return raw, mime, width, height, False
-        raise MediaDecodeError("macOS sips utility not found for inline image resizing")
-
-    with tempfile.TemporaryDirectory(prefix="wechat-sips-") as tmp_dir:
-        os.chmod(tmp_dir, 0o700)
-        attempts = [
-            (eff_dim, "82"),
-            (min(eff_dim, 800), "60"),
-            (min(eff_dim, 512), "45"),
-        ]
-        for idx, (target_dim, quality) in enumerate(attempts):
-            out_path = Path(tmp_dir) / f"inline_{idx}.jpg"
-            proc = subprocess.run(
-                [
-                    sips_bin,
-                    "-Z",
-                    str(target_dim),
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    quality,
-                    str(p),
-                    "--out",
-                    str(out_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode != 0 or out_path.is_symlink() or not out_path.is_file():
-                continue
-            resized_bytes = _read_file_safe(out_path, MAX_MEDIA_BYTES)
-            if len(resized_bytes) <= eff_max_bytes:
-                out_fmt, out_w, out_h = parse_image_format_and_dimensions(resized_bytes)
-                out_mime = _INLINE_MIME_BY_FORMAT.get(out_fmt, "image/jpeg")
-                return resized_bytes, out_mime, out_w, out_h, True
+        raise MediaDecodeError(
+            "Decoded image exceeds inline MCP limit and no image resizer (macOS sips or Pillow) is available"
+        )
 
     raise MediaDecodeError("Decoded image exceeds inline MCP byte cap even after resizing")

@@ -1,0 +1,91 @@
+{
+  "manifest_version": "0.3",
+  "name": "chatvault-mcp",
+  "display_name": "ChatVault MCP",
+  "version": "0.8.1",
+  "description": "On-device Desktop Chat 4.x archive, SQLCipher 4 decryption, hybrid search, and guarded retrieval MCP server.",
+  "long_description": "ChatVault MCP indexes and searches encrypted Desktop Chat 4.x databases on-device across macOS and Windows with SQLCipher 4 decryption, FTS5 and semantic retrieval, privacy exclusions, media decoding, and guarded outbound delivery.",
+  "author": {
+    "name": "ChatVault MCP Contributors",
+    "url": "https://github.com/Popcornnnnnnnn/chatvault-mcp"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Popcornnnnnnnn/chatvault-mcp"
+  },
+  "homepage": "https://github.com/Popcornnnnnnnn/chatvault-mcp",
+  "documentation": "https://github.com/Popcornnnnnnnn/chatvault-mcp#readme",
+  "support": "https://github.com/Popcornnnnnnnn/chatvault-mcp/issues",
+  "license": "GPL-3.0-or-later",
+  "keywords": [
+    "chatvault",
+    "desktop-chat",
+    "chat-archive",
+    "on-device",
+    "mcp",
+    "sqlcipher",
+    "fastmcp"
+  ],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "python": ">=3.10.0"
+    }
+  },
+  "server": {
+    "type": "python",
+    "entry_point": "chatvault-mcp",
+    "mcp_config": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "popcornnn-chatvault-mcp",
+        "chatvault-mcp",
+        "mcp",
+        "--transport",
+        "stdio",
+        "--core-only"
+      ],
+      "env": {
+        "CHATVAULT_CONFIG_FILE": "${user_config.config_path}",
+        "CHATVAULT_DEMO_MODE": "${user_config.demo}",
+        "CHATVAULT_TOOLSETS": "${user_config.toolsets}",
+        "CHATVAULT_EXCLUDED_CONTACTS": "${user_config.excluded_contacts}"
+      }
+    }
+  },
+  "user_config": {
+    "config_path": {
+      "type": "file",
+      "title": "Config File Path",
+      "description": "Optional path to your ChatVault MCP config.json file. Leave blank to use the default ~/.config/chatvault-mcp/config.json.",
+      "required": false
+    },
+    "demo": {
+      "type": "boolean",
+      "title": "Demo Mode",
+      "description": "Run against an isolated synthetic demo dataset instead of on-device chat archives.",
+      "default": false,
+      "required": false
+    },
+    "toolsets": {
+      "type": "string",
+      "title": "Toolsets",
+      "description": "Optional comma-separated toolset filter (for example: core, media, moments, favorites).",
+      "default": "core",
+      "required": false
+    },
+    "excluded_contacts": {
+      "type": "string",
+      "title": "Excluded Contacts",
+      "description": "Optional comma-separated contact or session identifiers excluded from retrieval and search results.",
+      "required": false,
+      "sensitive": true
+    }
+  }
+}
