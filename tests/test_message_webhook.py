@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import stat
 from typing import Any, Dict, List, Mapping, Optional
 import urllib.request
 
@@ -27,6 +28,14 @@ from chatvault_mcp.config import load_config
 from chatvault_mcp.db.message_format import format_message_for_agent
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.watcher.message_webhook import MessageWebhookDispatcher
+
+
+class _Clock:
+    def __init__(self, value: float):
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
 
 
 class _FakeReader:
@@ -249,6 +258,7 @@ def test_message_webhook_respects_privacy_self_filter_and_failure_retry(tmp_path
         requests,
         statuses=[500, 204],
         include_self=False,
+        retry_backoff_seconds=0.0,
         privacy_policy=PrivacyPolicy(excluded_contacts=("wxid_hidden",)),
     )
     dispatcher.poll_once()
@@ -289,6 +299,100 @@ def test_message_webhook_respects_privacy_self_filter_and_failure_retry(tmp_path
     assert all(_payload(r)["message"]["content"] != "outgoing" for r in requests)
 
 
+def test_message_webhook_retries_with_exponential_backoff_then_dead_letters(
+    tmp_path: Path,
+) -> None:
+    reader = _FakeReader(
+        [{"username": "wxid_alice", "display_name": "Alice", "is_group": False, "last_timestamp": 100}],
+        {"wxid_alice": []},
+    )
+    requests: List[urllib.request.Request] = []
+    clock = _Clock(1000.0)
+    dead_letter_path = tmp_path / "dead-letter.jsonl"
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        statuses=[500, 500, 500, 204],
+        max_attempts=3,
+        retry_backoff_seconds=10.0,
+        retry_backoff_max_seconds=25.0,
+        dead_letter_path=dead_letter_path,
+        clock=clock,
+    )
+    dispatcher.poll_once()
+
+    reader.add_message(
+        "wxid_alice",
+        _message(1, 5001, 200, "eventually dead"),
+        last_timestamp=200,
+    )
+
+    first = dispatcher.poll_once()
+    assert first["failed"] == 1
+    assert first["dead_lettered"] == 0
+    assert len(requests) == 1
+    state_path = tmp_path / "webhook-state.json"
+    state_after_first = json.loads(state_path.read_text(encoding="utf-8"))
+    assert len(state_after_first["retries"]) == 1
+    event_id = next(iter(state_after_first["retries"]))
+    assert json.loads(state_path.read_text(encoding="utf-8"))["retries"][event_id][
+        "next_attempt_at"
+    ] == 1010.0
+
+    clock.value = 1009.9
+    waiting = dispatcher.poll_once()
+    assert waiting["retry_waiting"] == 1
+    assert waiting["failed"] == 0
+    assert len(requests) == 1
+
+    clock.value = 1010.0
+    second = dispatcher.poll_once()
+    assert second["failed"] == 1
+    assert len(requests) == 2
+    retry_state = json.loads(state_path.read_text(encoding="utf-8"))["retries"][event_id]
+    assert retry_state["attempts"] == 2
+    assert retry_state["next_attempt_at"] == 1030.0
+
+    clock.value = 1029.9
+    assert dispatcher.poll_once()["retry_waiting"] == 1
+    assert len(requests) == 2
+
+    clock.value = 1030.0
+    third = dispatcher.poll_once()
+    assert third["failed"] == 1
+    assert third["dead_lettered"] == 1
+    assert len(requests) == 3
+    assert dead_letter_path.is_file()
+    assert stat.S_IMODE(dead_letter_path.stat().st_mode) == 0o600
+    records = [
+        json.loads(line)
+        for line in dead_letter_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record["schema"] == "wechat.core.message-webhook-dead-letter.v1"
+    assert record["event_id"] == event_id
+    assert record["attempts"] == 3
+    assert record["last_error"] == "http_500"
+    assert record["payload"]["message"]["content"] == "eventually dead"
+
+    state_after_dlq = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state_after_dlq["retries"] == {}
+    assert state_after_dlq["cursors"]["wxid_alice"]["create_time"] == 200
+
+    reader.add_message(
+        "wxid_alice",
+        _message(2, 5002, 300, "next message is not blocked"),
+        last_timestamp=300,
+    )
+    delivered = dispatcher.poll_once()
+    assert delivered["delivered"] == 1
+    assert len(requests) == 4
+    assert _payload(requests[-1])["message"]["content"] == "next message is not blocked"
+
+
 def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
     db_dir = tmp_path / "wxid_test" / "db_storage"
     db_dir.mkdir(parents=True)
@@ -307,6 +411,10 @@ def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
                     "timeout_seconds": 7.5,
                     "include_self": False,
                     "include_raw_content": True,
+                    "max_attempts": 7,
+                    "retry_backoff_seconds": 1.5,
+                    "retry_backoff_max_seconds": 30.0,
+                    "dead_letter_path": str(tmp_path / "dead-letter.jsonl"),
                 },
             }
         ),
@@ -320,6 +428,10 @@ def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
     assert cfg.webhook_timeout_seconds == 7.5
     assert cfg.webhook_include_self is False
     assert cfg.webhook_include_raw_content is True
+    assert cfg.webhook_max_attempts == 7
+    assert cfg.webhook_retry_backoff_seconds == 1.5
+    assert cfg.webhook_retry_backoff_max_seconds == 30.0
+    assert cfg.webhook_dead_letter_path == tmp_path / "dead-letter.jsonl"
 
     serialized = json.dumps(cfg.to_dict())
     assert "secret-token" not in serialized
@@ -327,6 +439,27 @@ def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
     assert cfg.to_dict()["webhook_configured"] is True
     assert cfg.to_dict()["webhook_token_configured"] is True
     assert cfg.to_dict()["webhook_secret_configured"] is True
+    assert cfg.to_dict()["webhook_max_attempts"] == 7
+    assert cfg.to_dict()["webhook_retry_backoff_seconds"] == 1.5
+    assert cfg.to_dict()["webhook_dead_letter_path"] == str(tmp_path / "dead-letter.jsonl")
+
+    defaults_path = tmp_path / "defaults.json"
+    defaults_path.write_text(
+        json.dumps(
+            {
+                "wxid": "wxid_test",
+                "db_dir": str(db_dir),
+                "keys_file": str(tmp_path / "keys.json"),
+                "decrypted_dir": str(tmp_path / "default-decrypted"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    defaults = load_config(config_file=defaults_path)
+    assert defaults.webhook_max_attempts == 5
+    assert defaults.webhook_retry_backoff_seconds == 2.0
+    assert defaults.webhook_retry_backoff_max_seconds == 60.0
+    assert defaults.webhook_dead_letter_path is None
 
 
 def test_mini_program_formatter_supports_type_44_and_weappinfo() -> None:

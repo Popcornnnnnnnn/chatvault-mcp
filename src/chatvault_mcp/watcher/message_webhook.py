@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -42,6 +43,7 @@ logger = logging.getLogger("chatvault_mcp.watcher.message_webhook")
 
 WEBHOOK_SCHEMA = "wechat.core.message-webhook.v1"
 STATE_SCHEMA = "wechat.core.message-webhook-state.v1"
+DEAD_LETTER_SCHEMA = "wechat.core.message-webhook-dead-letter.v1"
 WEBHOOK_EVENT = "message.created"
 _MAX_SESSIONS = 10_000
 _PAGE_SIZE = 1_000
@@ -113,10 +115,15 @@ class MessageWebhookDispatcher:
         timeout_seconds: float = 10.0,
         include_self: bool = True,
         include_raw_content: bool = False,
+        max_attempts: int = 5,
+        retry_backoff_seconds: float = 2.0,
+        retry_backoff_max_seconds: float = 60.0,
+        dead_letter_path: Optional[Path] = None,
         privacy_policy: Optional[PrivacyPolicy] = None,
         state_path: Optional[Path] = None,
         transport: Optional[Callable[[urllib.request.Request, float], int]] = None,
         account_label: Optional[str] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         cleaned_url = str(url or "").strip()
         if not cleaned_url:
@@ -130,8 +137,15 @@ class MessageWebhookDispatcher:
         self.timeout_seconds = min(max(float(timeout_seconds), 0.1), 120.0)
         self.include_self = bool(include_self)
         self.include_raw_content = bool(include_raw_content)
+        self.max_attempts = max(1, min(int(max_attempts), 100))
+        self.retry_backoff_seconds = max(0.0, min(float(retry_backoff_seconds), 3600.0))
+        self.retry_backoff_max_seconds = max(
+            self.retry_backoff_seconds,
+            min(float(retry_backoff_max_seconds), 86_400.0),
+        )
         self.privacy_policy = privacy_policy or PrivacyPolicy()
         self._state_lock = threading.RLock()
+        self._clock = clock or time.time
 
         if state_path is None:
             runtime_dir = getattr(getattr(reader, "config", None), "runtime_dir", None)
@@ -140,6 +154,13 @@ class MessageWebhookDispatcher:
         candidate_state = Path(state_path).expanduser()
         _reject_path_symlinks(candidate_state, check_leaf=True)
         self.state_path = candidate_state
+        candidate_dead_letter = (
+            Path(dead_letter_path).expanduser()
+            if dead_letter_path is not None
+            else self.state_path.parent / "message-webhook-dead-letter.jsonl"
+        )
+        _reject_path_symlinks(candidate_dead_letter, check_leaf=True)
+        self.dead_letter_path = candidate_dead_letter
         self._transport = transport
 
     @classmethod
@@ -156,6 +177,14 @@ class MessageWebhookDispatcher:
             timeout_seconds=float(getattr(config, "webhook_timeout_seconds", 10.0) or 10.0),
             include_self=bool(getattr(config, "webhook_include_self", True)),
             include_raw_content=bool(getattr(config, "webhook_include_raw_content", False)),
+            max_attempts=int(getattr(config, "webhook_max_attempts", 5) or 5),
+            retry_backoff_seconds=float(
+                getattr(config, "webhook_retry_backoff_seconds", 2.0) or 0.0
+            ),
+            retry_backoff_max_seconds=float(
+                getattr(config, "webhook_retry_backoff_max_seconds", 60.0) or 0.0
+            ),
+            dead_letter_path=getattr(config, "webhook_dead_letter_path", None),
             privacy_policy=PrivacyPolicy.from_env_and_config(config),
             state_path=Path(getattr(config, "runtime_dir")) / "message-webhook-state.json"
             if getattr(config, "runtime_dir", None)
@@ -188,7 +217,7 @@ class MessageWebhookDispatcher:
     def _save_state(self, state: Mapping[str, Any]) -> None:
         payload = dict(state)
         payload["schema"] = STATE_SCHEMA
-        payload["updated_at"] = int(time.time())
+        payload["updated_at"] = int(self._clock())
         with private_output(self.state_path, "w", replace=True) as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
@@ -237,11 +266,12 @@ class MessageWebhookDispatcher:
         }
 
     def _seed_state(self, chats: List[Dict[str, Any]]) -> Dict[str, Any]:
-        now_ts = int(time.time())
+        now_ts = int(self._clock())
         state = {
             "initialized": True,
             "started_at": now_ts,
             "cursors": {},
+            "retries": {},
         }
         for chat in chats:
             username = str(chat.get("username") or "").strip()
@@ -255,7 +285,9 @@ class MessageWebhookDispatcher:
             "scanned_sessions": len(chats),
             "delivered": 0,
             "failed": 0,
+            "dead_lettered": 0,
             "skipped": 0,
+            "retry_waiting": 0,
             "pending": 0,
         }
 
@@ -385,7 +417,7 @@ class MessageWebhookDispatcher:
         )
         return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
-    def _post(self, payload: Mapping[str, Any], event_id: str) -> bool:
+    def _post(self, payload: Mapping[str, Any], event_id: str) -> Tuple[bool, str]:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         timestamp = str(int(time.time()))
         headers = {
@@ -416,24 +448,95 @@ class MessageWebhookDispatcher:
                 event_id[:12],
                 type(exc).__name__,
             )
-            return False
+            return False, f"transport:{type(exc).__name__}"
         if not 200 <= status < 300:
             logger.warning(
                 "Message webhook returned HTTP %s for %s",
                 status,
                 event_id[:12],
             )
-            return False
-        return True
+            return False, f"http_{status}"
+        return True, ""
+
+    def _backoff_delay(self, attempts: int) -> float:
+        """Return exponential delay after the given failed-attempt count."""
+        if self.retry_backoff_seconds <= 0:
+            return 0.0
+        exponent = max(0, min(int(attempts) - 1, 30))
+        return min(
+            self.retry_backoff_max_seconds,
+            self.retry_backoff_seconds * (2 ** exponent),
+        )
+
+    def _append_dead_letter(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        event_id: str,
+        attempts: int,
+        last_error: str,
+        first_failed_at: float,
+        last_attempt_at: float,
+    ) -> None:
+        """Append one failed payload to the private owner-only dead-letter JSONL file."""
+        _reject_path_symlinks(self.dead_letter_path, check_leaf=True)
+        self.dead_letter_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _reject_path_symlinks(self.dead_letter_path, check_leaf=True)
+        record = {
+            "schema": DEAD_LETTER_SCHEMA,
+            "event_id": event_id,
+            "failed_at": _utc_iso(int(last_attempt_at)),
+            "first_failed_at": _utc_iso(int(first_failed_at)),
+            "attempts": int(attempts),
+            "last_error": str(last_error)[:200],
+            "payload": dict(payload),
+        }
+        raw_line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(self.dead_letter_path, flags, 0o600)
+        try:
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                try:
+                    fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            view = memoryview(raw_line)
+            written = 0
+            while written < len(view):
+                chunk = os.write(fd, view[written:])
+                if chunk <= 0:
+                    raise OSError("Short write appending dead-letter webhook record")
+                written += chunk
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def _deliver_new(self, state: Dict[str, Any], chats: List[Dict[str, Any]]) -> Dict[str, Any]:
         cursors: Dict[str, Any] = state.setdefault("cursors", {})
         if not isinstance(cursors, dict):
             cursors = {}
             state["cursors"] = cursors
-        cursors_before = json.dumps(cursors, ensure_ascii=False, sort_keys=True)
-        started_at = max(0, _as_int(state.get("started_at"), int(time.time())))
-        now_ts = int(time.time())
+        retries: Dict[str, Any] = state.setdefault("retries", {})
+        if not isinstance(retries, dict):
+            retries = {}
+            state["retries"] = retries
+        state_before = json.dumps(
+            {"cursors": cursors, "retries": retries},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        now = float(self._clock())
+        started_at = max(0, _as_int(state.get("started_at"), int(now)))
+        now_ts = int(now)
         meta_map = {
             str(chat.get("username") or ""): chat
             for chat in chats
@@ -484,6 +587,8 @@ class MessageWebhookDispatcher:
         delivered = 0
         failed = 0
         skipped = 0
+        dead_lettered = 0
+        retry_waiting = 0
         seen_ids: set[str] = set()
         for message in candidate_messages:
             username = str(message.get("session") or "")
@@ -503,19 +608,75 @@ class MessageWebhookDispatcher:
             if filtered is None:
                 should_skip = True
             if should_skip:
+                retries.pop(event_id, None)
                 cursors[username] = _position_to_cursor(message)
                 skipped += 1
                 continue
 
+            retry_entry = retries.get(event_id)
+            if isinstance(retry_entry, Mapping):
+                next_attempt_at = float(retry_entry.get("next_attempt_at") or 0.0)
+                if now < next_attempt_at:
+                    retry_waiting = 1
+                    break
+                first_failed_at = float(retry_entry.get("first_failed_at") or now)
+                previous_attempts = max(0, _as_int(retry_entry.get("attempts"), 0))
+            else:
+                first_failed_at = now
+                previous_attempts = 0
+
             payload = self._build_payload(filtered, event_id=event_id)
-            if not self._post(payload, event_id):
+            ok, error = self._post(payload, event_id)
+            if not ok:
                 failed += 1
+                attempts = previous_attempts + 1
+                if attempts >= self.max_attempts:
+                    try:
+                        self._append_dead_letter(
+                            payload,
+                            event_id=event_id,
+                            attempts=attempts,
+                            last_error=error,
+                            first_failed_at=first_failed_at,
+                            last_attempt_at=now,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "Message webhook dead-letter append failed for %s (%s)",
+                            event_id[:12],
+                            type(exc).__name__,
+                        )
+                        retries[event_id] = {
+                            "attempts": attempts,
+                            "first_failed_at": first_failed_at,
+                            "last_attempt_at": now,
+                            "next_attempt_at": now + self._backoff_delay(max(1, attempts - 1)),
+                            "last_error": f"dead_letter_write_failed:{type(exc).__name__}",
+                        }
+                        break
+                    retries.pop(event_id, None)
+                    cursors[username] = _position_to_cursor(message)
+                    dead_lettered += 1
+                    continue
+                retries[event_id] = {
+                    "attempts": attempts,
+                    "first_failed_at": first_failed_at,
+                    "last_attempt_at": now,
+                    "next_attempt_at": now + self._backoff_delay(attempts),
+                    "last_error": error,
+                }
                 break
 
+            retries.pop(event_id, None)
             cursors[username] = _position_to_cursor(message)
             delivered += 1
 
-        if json.dumps(cursors, ensure_ascii=False, sort_keys=True) != cursors_before:
+        state_after = json.dumps(
+            {"cursors": cursors, "retries": retries},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        if state_after != state_before:
             self._save_state(state)
         return {
             "schema": WEBHOOK_SCHEMA,
@@ -523,8 +684,10 @@ class MessageWebhookDispatcher:
             "scanned_sessions": len(chats),
             "delivered": delivered,
             "failed": failed,
+            "dead_lettered": dead_lettered,
             "skipped": skipped,
-            "pending": len(candidate_messages) - delivered - failed - skipped,
+            "retry_waiting": retry_waiting,
+            "pending": max(0, len(candidate_messages) - delivered - skipped - dead_lettered),
         }
 
     def poll_once(self) -> Dict[str, Any]:
@@ -539,6 +702,7 @@ class MessageWebhookDispatcher:
 
 
 __all__ = [
+    "DEAD_LETTER_SCHEMA",
     "MessageWebhookDispatcher",
     "WEBHOOK_EVENT",
     "WEBHOOK_SCHEMA",
