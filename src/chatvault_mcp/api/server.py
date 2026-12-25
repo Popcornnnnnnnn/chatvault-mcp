@@ -41,6 +41,7 @@ from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.relationships import RelationshipAnalyzer
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
 from chatvault_mcp.privacy_scope import (
@@ -844,6 +845,51 @@ def create_api_app(
         if policy.is_empty or not isinstance(built, dict):
             return built
         return filter_dossier_payload(policy, built, meta_index)
+
+    @app.get("/api/relationships")
+    def relationships_endpoint(
+        tag: Optional[str] = Query(None),
+        dormant_days: Optional[int] = Query(None, ge=1, le=36500),
+        min_messages: int = Query(0, ge=0, le=1000000),
+        sort_by: str = Query("recency", pattern="^(recency|volume|dormant|shared_groups)$"),
+        limit: int = Query(50, ge=1, le=500),
+        between: Optional[List[str]] = Query(None),
+        redact: bool = Query(False),
+    ) -> Dict[str, Any]:
+        """Compute local contact relationship graph and personal CRM signals."""
+        parsed_between: Optional[List[str]] = None
+        if between is not None:
+            expanded: List[str] = []
+            for item in between:
+                for part in str(item).split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        expanded.append(cleaned)
+            if len(expanded) != 2:
+                raise HTTPException(
+                    status_code=422,
+                    detail="`between` must provide exactly two non-empty contact identifiers",
+                )
+            parsed_between = expanded
+
+        policy = policy_provider.get()
+        analyzer = RelationshipAnalyzer(
+            reader,
+            self_wxid=config.wxid if config else None,
+            privacy_policy=policy,
+        )
+        try:
+            return analyzer.analyze(
+                tag=tag,
+                dormant_days=dormant_days,
+                min_messages=min_messages,
+                sort_by=sort_by,
+                limit=limit,
+                between=parsed_between,
+                redact=redact,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/favorites")
     def favorites_endpoint(

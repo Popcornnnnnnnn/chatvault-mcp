@@ -175,7 +175,7 @@ def _build_multi_session_reader(tmp_path: Path) -> tuple[Config, HistoryReader]:
 
 
 def test_core_server_annotations_instructions_and_schema_hygiene(tmp_path: Path) -> None:
-    """All 48 (and 38 core_only) tools carry exact ToolAnnotations, instructions, and clean schemas."""
+    """All 49 (and 39 core_only) tools carry exact ToolAnnotations, instructions, and clean schemas."""
     cfg, reader = _build_multi_session_reader(tmp_path)
     try:
         assert set(TOOL_REQUIRED.keys()).issubset(TOOL_ANNOTATIONS.keys())
@@ -484,7 +484,8 @@ async def test_progress_emission_with_fake_context_and_real_mcp_session(tmp_path
 
                 listed = await client.list_tools()
                 listed_map = {t.name: t for t in listed.tools}
-                assert len(listed_map) == 49
+                assert len(listed_map) == 50
+                assert listed_map["wechat_core_relationships"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_search_all"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_send_text"].annotations == EXTERNAL_ACTION
 

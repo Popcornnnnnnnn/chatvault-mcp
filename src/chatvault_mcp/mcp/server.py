@@ -51,6 +51,7 @@ from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.relationships import RelationshipAnalyzer
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
@@ -143,6 +144,7 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_core_context": ["session"],
     "wechat_core_unread": [],
     "wechat_core_dossier": ["contact"],
+    "wechat_core_relationships": [],
     "wechat_core_favorites": [],
     "wechat_core_timeline": [],
     "wechat_core_recalls": [],
@@ -200,7 +202,7 @@ def create_mcp_server(
     spotlighting_mode: Optional[str] = None,
     toxic_flow_guard: Optional[ToxicFlowGuard] = None,
 ) -> FastMCP:
-    """Create and configure the FastMCP server (49 tools by default, or filtered via core_only/toolsets/read_only)."""
+    """Create and configure the FastMCP server (50 tools by default, or filtered via core_only/toolsets/read_only)."""
     if core_only is None:
         raw_core = (get_env("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
         resolved_core_only = raw_core in ("1", "true", "yes", "on")
@@ -2162,6 +2164,37 @@ def create_mcp_server(
             start_message="Building contact dossier...",
             done_message="Contact dossier complete.",
         )
+
+    @_register_tool()
+    def wechat_core_relationships(
+        tag: Optional[str] = None,
+        dormant_days: Optional[int] = None,
+        min_messages: int = 0,
+        sort_by: str = "recency",
+        limit: int = 50,
+        between: Optional[List[str]] = None,
+        redact: bool = False,
+        refresh: bool = False,
+    ) -> dict:
+        """Analyze local contact relationship signals (cadence, dormancy, reciprocity, shared groups, and artifact rollups)."""
+        def _impl() -> dict:
+            _ensure_fresh(refresh)
+            policy = _get_privacy_policy()
+            analyzer = RelationshipAnalyzer(
+                reader,
+                self_wxid=config.wxid if config else None,
+                privacy_policy=policy,
+            )
+            return analyzer.analyze(
+                tag=tag,
+                dormant_days=dormant_days,
+                min_messages=min_messages,
+                sort_by=sort_by,
+                limit=limit,
+                between=between,
+                redact=redact,
+            )
+        return safe(_impl)
 
     @_register_tool()
     def wechat_core_favorites(

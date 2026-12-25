@@ -17,7 +17,7 @@
 Global pytest configuration and synthetic fixtures for wechat-mcp test suites.
 
 Provides synthetic encrypted and decrypted WeChat environments,
-FastAPI REST TestClient, FastMCP server emulator with 48 tools,
+FastAPI REST TestClient, FastMCP server emulator with 49 tools,
 kqueue event simulator, and mock LLM pipeline backend.
 """
 from __future__ import annotations

@@ -200,6 +200,7 @@ def test_cold_start_api_stats_on_empty_storage(tmp_path: Path):
         ("GET", "/api/contacts"),
         ("GET", "/api/search?q=hello"),
         ("GET", "/api/dossier/wxid_alice"),
+        ("GET", "/api/relationships"),
         ("GET", "/api/favorites"),
         ("GET", "/api/index/stats"),
         ("GET", "/api/index/search?q=hello"),

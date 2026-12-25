@@ -85,6 +85,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "wechat_core_context": READ_ONLY_LOCAL,
     "wechat_core_unread": READ_ONLY_LOCAL,
     "wechat_core_dossier": READ_ONLY_LOCAL,
+    "wechat_core_relationships": READ_ONLY_LOCAL,
     "wechat_core_favorites": READ_ONLY_LOCAL,
     "wechat_core_timeline": READ_ONLY_LOCAL,
     "wechat_core_recalls": READ_ONLY_LOCAL,
@@ -188,7 +189,7 @@ def is_read_only_tool(name: str) -> bool:
     return bool(annotation is not None and annotation.readOnlyHint is True)
 
 
-# Disjoint atomic toolsets partitioning 100% of the 49 main server tools (39 core + 10 legacy).
+# Disjoint atomic toolsets partitioning 100% of the 50 main server tools (40 core + 10 legacy).
 TOOLSETS: dict[str, frozenset[str]] = {
     "read": frozenset(
         {
@@ -203,6 +204,7 @@ TOOLSETS: dict[str, frozenset[str]] = {
             "wechat_core_context",
             "wechat_core_unread",
             "wechat_core_dossier",
+            "wechat_core_relationships",
             "wechat_core_timeline",
         }
     ),

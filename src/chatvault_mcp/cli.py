@@ -1021,7 +1021,7 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 49 tools, 39 core tools, composable --toolsets, or a read-only connection profile."""
+    """Run FastMCP with 50 tools, 40 core tools, composable --toolsets, or a read-only connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
@@ -2674,6 +2674,95 @@ def dossier_cmd(
         click.echo(format_dossier_markdown(res))
 
 
+@main.command("crm")
+@click.option("--dormant-days", type=int, default=None, help="Filter to contacts silent for at least N days")
+@click.option("--tag", default=None, help="Filter contacts by exact tag name (case-insensitive)")
+@click.option("--min-messages", type=int, default=0, show_default=True, help="Minimum direct message count")
+@click.option(
+    "--sort-by",
+    type=click.Choice(["recency", "volume", "dormant", "shared_groups"], case_sensitive=False),
+    default="recency",
+    show_default=True,
+    help="Sort order for portfolio CRM results",
+)
+@click.option(
+    "--between",
+    multiple=True,
+    help="Two contacts to compare (comma-separated or repeated --between A --between B)",
+)
+@click.option("--limit", type=int, default=50, show_default=True, help="Maximum contacts or mutual groups to return")
+@click.option("--redact", is_flag=True, default=False, help="Redact phone numbers, emails, IDs, tokens, and URLs")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def crm_cmd(
+    ctx: click.Context,
+    dormant_days: Optional[int],
+    tag: Optional[str],
+    min_messages: int,
+    sort_by: str,
+    between: tuple[str, ...],
+    limit: int,
+    redact: bool,
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Analyze local contact relationship signals (cadence, dormant contacts, shared groups & artifacts)."""
+    from chatvault_mcp.db.relationships import RelationshipAnalyzer, format_relationships_text
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+    parsed_between: Optional[list[str]] = None
+    if between:
+        expanded: list[str] = []
+        for item in between:
+            for part in str(item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    expanded.append(cleaned)
+        if len(expanded) != 2:
+            raise click.BadParameter(
+                "Expected exactly two non-empty contacts (e.g. --between a,b or --between a --between b)",
+                param_hint="--between",
+            )
+        parsed_between = expanded
+
+    if dormant_days is not None and dormant_days < 1:
+        raise click.BadParameter("Must be a positive integer", param_hint="--dormant-days")
+
+    cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        analyzer = RelationshipAnalyzer(
+            reader,
+            self_wxid=cfg.wxid if cfg else None,
+            privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
+        )
+        try:
+            res = analyzer.analyze(
+                tag=tag,
+                dormant_days=dormant_days,
+                min_messages=min_messages,
+                sort_by=sort_by.lower(),
+                limit=limit,
+                between=parsed_between,
+                redact=redact,
+            )
+        except PrivacyMetadataError as exc:
+            raise click.ClickException(f"Privacy metadata unavailable (fail-closed): {exc}") from exc
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        click.echo(format_relationships_text(res))
+
+
 @main.command("favorites")
 @click.option("--query", "-q", default="", help="Keyword to search in saved Favorites")
 @click.option("--type", "fav_type", default=None, help="Filter by type (link, file, image, location, note, ...)")
@@ -3795,7 +3884,7 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            use_core_only = click.confirm("Enable `--core-only` (38 tools, cleaner tool list)?", default=True)
+            use_core_only = click.confirm("Enable `--core-only` (39 tools, cleaner tool list)?", default=True)
             try:
                 snip = build_client_snippet(
                     chosen_client,

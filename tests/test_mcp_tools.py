@@ -125,8 +125,8 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     return HistoryReader(db_storage)
 
 
-def test_all_48_tools_registered(test_reader: HistoryReader):
-    """Test FastMCP server advertises exactly 48 tools (38 Core + 10 legacy aliases)."""
+def test_all_49_tools_registered(test_reader: HistoryReader):
+    """Test FastMCP server advertises exactly 49 tools (39 Core + 10 legacy aliases)."""
     server = create_mcp_server(reader=test_reader)
     tools = asyncio.run(server.list_tools())
     assert len(tools) == 49
@@ -144,6 +144,7 @@ def test_all_48_tools_registered(test_reader: HistoryReader):
     assert "wechat_core_context" in tool_names
     assert "wechat_core_unread" in tool_names
     assert "wechat_core_dossier" in tool_names
+    assert "wechat_core_relationships" in tool_names
     assert "wechat_core_favorites" in tool_names
     assert "wechat_core_timeline" in tool_names
     assert "wechat_core_search" in tool_names
@@ -395,8 +396,8 @@ async def test_stdio_reads_synced_messages_without_rest_token(
         assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
 
 
-def test_core_only_registers_38_tools(test_reader: HistoryReader):
-    """create_mcp_server(core_only=True) exposes only the 38 wechat_core_* tools."""
+def test_core_only_registers_39_tools(test_reader: HistoryReader):
+    """create_mcp_server(core_only=True) exposes only the 39 wechat_core_* tools."""
     server = create_mcp_server(reader=test_reader, core_only=True)
     tools = asyncio.run(server.list_tools())
     assert len(tools) == 39
@@ -687,8 +688,8 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     assert rec["status"] == "failed"
 
 
-def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Path):
-    """MCP Resources, Prompts, and search include_index work while preserving exact 48 tools."""
+def test_mcp_resources_prompts_and_include_index_preserve_49_tools(tmp_path: Path):
+    """MCP Resources, Prompts, and search include_index work while preserving exact 49 tools."""
     import time
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.multimodal_index import INDEX_FILENAME, MultimodalIndex
@@ -825,7 +826,7 @@ def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Pat
 def test_core_only_env_var_and_serve_flag_forwarding(
     tmp_path: Path, test_reader: HistoryReader, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WECHAT_MCP_CORE_ONLY env var and `serve --core-only` expose only the 38 core tools unless overridden."""
+    """WECHAT_MCP_CORE_ONLY env var and `serve --core-only` expose only the 39 core tools unless overridden."""
     from click.testing import CliRunner
 
     from chatvault_mcp.cli import main
