@@ -240,6 +240,8 @@ Use [the Companion guide](COMPANION.md) to create a private profile and generate
 
 Legacy SSE still uses the standard tool catalog, binds strictly to loopback (`127.0.0.1` or `::1`), enforces `TransportSecuritySettings` with exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, restricts routes to `/sse` and `/messages/?session_id=...`, and requires `Authorization: Bearer <token>` (`401`) by default (using `--http-token-file`, `CHATVAULT_MCP_HTTP_TOKEN_FILE`, or `<runtime_dir>/mcp-http-token`). Use stdio or authenticated Streamable HTTP for a connection profile.
 
+Existing legacy SSE client configs pointing at `http://localhost:8301/sse` must update `localhost` to `127.0.0.1` (to satisfy the exact loopback `Host` check) alongside adding `Authorization: Bearer <token>` (or migrating to `http://127.0.0.1:8302/mcp`).
+
 For legacy SSE clients that cannot send Bearer headers yet, pass `--insecure-no-auth` (only supported with `--transport sse`, never with `--transport streamable-http` or `--connection-profile`). This emits a loud security warning while keeping loopback binding and `Host`/`Origin` DNS-rebinding checks enforced.
 
 ### Optional scoped reads and action rehearsal

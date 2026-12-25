@@ -9,8 +9,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
+import stat
+import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -26,10 +30,10 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from chatvault_mcp.companion.profile import ConnectionProblem, private_bytes
+from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.env import get_env
 from chatvault_mcp.platform.paths import get_app_dirs, get_user_home
-from chatvault_mcp.private_files import private_output
+from chatvault_mcp.private_files import private_output, reject_path_symlinks
 
 _BEARER_RE = re.compile(r"(?i:Bearer) ([a-zA-Z0-9_-]{32,128})")
 
@@ -40,8 +44,41 @@ def http_address(host: str, port: int) -> str:
     return f"[::1]:{port}" if host == "::1" else f"{host}:{port}"
 
 
+def _read_private_token_bytes(path: Path, limit: int = 512) -> bytes:
+    """Read a bounded regular token file with POSIX ownership/mode checks when available."""
+    try:
+        reject_path_symlinks(path, check_leaf=True)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, open_flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ConnectionProblem("private_file_required")
+            geteuid = getattr(os, "geteuid", None)
+            if geteuid is not None and os.name != "nt" and sys.platform != "win32":
+                if info.st_uid != geteuid() or (info.st_mode & 0o077) or info.st_nlink != 1:
+                    raise ConnectionProblem("private_file_required")
+            if info.st_size > limit:
+                raise ConnectionProblem("input_too_large")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise ConnectionProblem("input_too_large")
+            return raw
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ConnectionProblem("input_unavailable") from None
+
+
 def read_token(path: Path) -> bytes:
-    value = private_bytes(path, 512).removesuffix(b"\n")
+    raw = _read_private_token_bytes(path, 512)
+    value = raw.removesuffix(b"\r\n") if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
     if not re.fullmatch(rb"[a-zA-Z0-9_-]{32,128}", value):
         raise ConnectionProblem("invalid_http_token")
     return value
@@ -65,14 +102,22 @@ def ensure_http_token_file(path: Path) -> Path:
     except ConnectionProblem as exc:
         if exc.code != "input_unavailable" or path.exists() or path.is_symlink():
             raise
+    existed = False
     try:
-        with private_output(path, "w", replace=False) as stream:
-            stream.write(secrets.token_urlsafe(32) + "\n")
+        with private_output(path, "wb", replace=False) as stream:
+            stream.write((secrets.token_urlsafe(32) + "\n").encode("ascii"))
     except FileExistsError:
-        pass  # Another process initialized the runtime token file first.
+        existed = True  # Another process initialized the runtime token file first.
     except OSError:
         raise ConnectionProblem("input_unavailable") from None
-    read_token(path)
+    for attempt in range(3 if existed else 1):
+        try:
+            read_token(path)
+            return path
+        except ConnectionProblem as exc:
+            if not existed or exc.code != "private_file_required" or attempt == 2:
+                raise
+            time.sleep(0.02 * (attempt + 1))
     return path
 
 

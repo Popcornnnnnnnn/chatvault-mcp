@@ -45,6 +45,7 @@ from chatvault_mcp.mcp.http import (
     LocalSSE,
     ensure_http_token_file,
     http_app,
+    read_token,
     sse_app,
 )
 from chatvault_mcp.private_files import private_output
@@ -559,3 +560,106 @@ def test_http_app_rejects_non_loopback_host(tmp_path: Path) -> None:
     token_file = ensure_http_token_file(tmp_path / "runtime" / "mcp-http-token")
     with pytest.raises(ConnectionProblem, match="loopback_address_required"):
         http_app(FastMCP("fixture"), "0.0.0.0", 8302, token_file)
+
+
+def test_token_file_works_on_simulated_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp.server.fastmcp import FastMCP
+
+    root = tmp_path.resolve()
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+    monkeypatch.delattr(os, "geteuid", raising=False)
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    monkeypatch.delattr(os, "fchown", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    token_path = root / "runtime" / "mcp-http-token"
+    assert ensure_http_token_file(token_path) == token_path
+    token = read_token(token_path)
+    assert len(token) >= 32
+    assert ensure_http_token_file(token_path) == token_path
+    assert read_token(token_path) == token
+
+    # Windows CRT stat synthesizes 0o666/0o644 modes and Windows editors may write CRLF.
+    crlf_path = root / "runtime" / "crlf-token"
+    crlf_token = secrets.token_urlsafe(32)
+    crlf_path.write_bytes((crlf_token + "\r\n").encode("ascii"))
+    crlf_path.chmod(0o644)
+    assert read_token(crlf_path) == crlf_token.encode("ascii")
+
+    # Both ASGI apps initialize cleanly with the token on Windows.
+    assert isinstance(sse_app(FastMCP("sse-win"), "127.0.0.1", 8301, token_path), LocalSSE)
+    assert isinstance(http_app(FastMCP("http-win"), "127.0.0.1", 8302, token_path), LocalHTTP)
+
+    # Symlinks, invalid tokens, and oversized files remain rejected on Windows.
+    link_path = root / "runtime" / "link-token"
+    link_path.symlink_to(token_path)
+    with pytest.raises(ConnectionProblem, match="input_unavailable"):
+        read_token(link_path)
+
+    bad_path = root / "runtime" / "bad-win-token"
+    bad_path.write_bytes(b"short\r\n")
+    with pytest.raises(ConnectionProblem, match="invalid_http_token"):
+        read_token(bad_path)
+
+    big_path = root / "runtime" / "big-win-token"
+    big_path.write_bytes(b"a" * 513)
+    with pytest.raises(ConnectionProblem, match="input_too_large"):
+        read_token(big_path)
+
+
+def test_ensure_http_token_file_retries_transient_race_after_file_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_path = tmp_path / "runtime" / "raced-token"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    valid_token = secrets.token_urlsafe(32).encode("ascii")
+
+    @contextmanager
+    def racing_private_output(*_args, **_kwargs):
+        raise FileExistsError(str(token_path))
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("chatvault_mcp.mcp.http.private_output", racing_private_output)
+    monkeypatch.setattr("chatvault_mcp.mcp.http.time.sleep", lambda _secs: None)
+
+    outcomes: list[bytes | ConnectionProblem] = [
+        ConnectionProblem("input_unavailable"),
+        ConnectionProblem("private_file_required"),
+        ConnectionProblem("private_file_required"),
+        valid_token,
+    ]
+    calls = 0
+
+    def flaky_read(_path: Path) -> bytes:
+        nonlocal calls
+        result = outcomes[calls]
+        calls += 1
+        if isinstance(result, ConnectionProblem):
+            raise result
+        return result
+
+    monkeypatch.setattr("chatvault_mcp.mcp.http.read_token", flaky_read)
+    assert ensure_http_token_file(token_path) == token_path
+    assert calls == 4
+
+    # Persistent private_file_required after FileExistsError still fails closed.
+    persistent_outcomes: list[ConnectionProblem] = [
+        ConnectionProblem("input_unavailable"),
+        ConnectionProblem("private_file_required"),
+        ConnectionProblem("private_file_required"),
+        ConnectionProblem("private_file_required"),
+    ]
+    persistent_calls = 0
+
+    def always_unprivate(_path: Path) -> bytes:
+        nonlocal persistent_calls
+        err = persistent_outcomes[persistent_calls]
+        persistent_calls += 1
+        raise err
+
+    monkeypatch.setattr("chatvault_mcp.mcp.http.read_token", always_unprivate)
+    with pytest.raises(ConnectionProblem, match="private_file_required"):
+        ensure_http_token_file(token_path)
+    assert persistent_calls == 4
