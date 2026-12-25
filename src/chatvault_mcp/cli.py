@@ -49,7 +49,7 @@ from chatvault_mcp.crypto.sync import (
     write_sync_status_file,
 )
 from chatvault_mcp.db.moments_refresh import refresh_moments
-from chatvault_mcp.env import click_envvars
+from chatvault_mcp.env import click_envvars, get_env
 from chatvault_mcp.maintenance.cli import maintenance
 from chatvault_mcp.private_files import (
     cross_process_file_lock,
@@ -910,6 +910,26 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
         sys.exit(1)
 
 
+def _emit_sse_deprecation_warning() -> None:
+    click.secho(
+        "Deprecation warning: Legacy SSE transport (/sse) is deprecated and will be removed in a future release. "
+        "Use --transport streamable-http (/mcp) or --transport stdio instead.",
+        fg="yellow",
+        err=True,
+    )
+
+
+def _emit_insecure_no_auth_warning() -> None:
+    click.secho(
+        "SECURITY WARNING: --insecure-no-auth disables Bearer authentication on legacy SSE! "
+        "Any local process can access this endpoint. Loopback binding and Host/Origin DNS-rebinding checks remain enforced. "
+        "Remove --insecure-no-auth and migrate to --transport streamable-http (/mcp) with Bearer auth.",
+        fg="red",
+        bold=True,
+        err=True,
+    )
+
+
 @main.command()
 @click.option("--transport", type=click.Choice(["stdio", "sse", "streamable-http"]), default="stdio", help="MCP transport mechanism")
 @click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
@@ -922,7 +942,17 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
 @click.option("--desktop-tools", is_flag=True, help="Include read-only desktop tools for an initialized stdio profile")
 @click.option("--companion", type=click.Path(dir_okay=False, path_type=Path), help="Absolute path to a trusted Swift Companion")
-@click.option("--http-token-file", type=click.Path(dir_okay=False, path_type=Path), help="Private token file for demo HTTP. Profiles use their own http-token")
+@click.option(
+    "--http-token-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Private (0600) Bearer token file for Streamable HTTP or legacy SSE (default: <runtime_dir>/mcp-http-token; profiles use their own http-token)",
+)
+@click.option(
+    "--insecure-no-auth",
+    is_flag=True,
+    default=False,
+    help="Disable Bearer authentication on legacy SSE only (loopback binding and Host/Origin checks remain enforced)",
+)
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option(
@@ -948,6 +978,7 @@ def mcp(
     connection_profile: Path | None,
     companion: Path | None,
     http_token_file: Path | None,
+    insecure_no_auth: bool,
     message_tools: bool,
     action_sandbox: bool,
     media_tools: bool,
@@ -960,7 +991,7 @@ def mcp(
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
 
-    address = "127.0.0.1" if host in (None, "localhost") else host
+    address = "127.0.0.1" if (host is None or host.lower() == "localhost") else host
     if transport != "stdio" and address not in ("127.0.0.1", "::1"):
         raise click.UsageError("MCP HTTP transports require a loopback address.")
     if media_tools and (transport != "stdio" or connection_profile is None or companion is None):
@@ -973,10 +1004,34 @@ def mcp(
         raise click.UsageError("--action-sandbox requires stdio, --connection-profile and --companion.")
     if (companion is not None or message_tools) and connection_profile is None:
         raise click.UsageError("--companion and --message-tools require --connection-profile.")
-    if http_token_file is not None and (transport != "streamable-http" or not demo):
-        raise click.UsageError("--http-token-file is only used with --demo --transport streamable-http.")
-    if transport == "streamable-http" and connection_profile is None and not (demo and http_token_file):
-        raise click.UsageError("Streamable HTTP requires --connection-profile or --demo with --http-token-file.")
+    if insecure_no_auth:
+        if transport != "sse" or connection_profile is not None:
+            raise click.UsageError(
+                "--insecure-no-auth is only supported with --transport sse and cannot be used with --connection-profile."
+            )
+        if http_token_file is not None:
+            raise click.UsageError("--insecure-no-auth cannot be combined with --http-token-file.")
+    if http_token_file is not None:
+        if transport == "stdio":
+            raise click.UsageError("--http-token-file is only used with --transport streamable-http or --transport sse.")
+        if connection_profile is not None:
+            raise click.UsageError(
+                "--http-token-file cannot be used with --connection-profile; profiles use their own http-token."
+            )
+
+    runtime_cfg: Any = None
+    if connection_profile is None and transport in ("streamable-http", "sse") and not insecure_no_auth:
+        if http_token_file is None:
+            env_token_file = get_env("CHATVAULT_MCP_HTTP_TOKEN_FILE")
+            if env_token_file:
+                http_token_file = Path(env_token_file).expanduser()
+        if http_token_file is not None:
+            from chatvault_mcp.mcp.http import read_token
+
+            try:
+                read_token(http_token_file)
+            except ConnectionProblem as exc:
+                raise click.ClickException(exc.code) from None
 
     if connection_profile is not None:
         from chatvault_mcp.companion.manager import ConnectionManager
@@ -1061,12 +1116,10 @@ def mcp(
         from chatvault_mcp.demo import create_demo_workspace
 
         try:
-            if http_token_file:
-                from chatvault_mcp.mcp.http import read_token
-                read_token(http_token_file)
             ws = create_demo_workspace(demo_dir)
         except (ValueError, OSError, ConnectionProblem) as exc:
             raise click.ClickException(str(exc)) from exc
+        runtime_cfg = ws.config
         click.echo(
             f"Starting FastMCP DEMO server (synthetic data only) at {ws.root_dir}...",
             err=True,
@@ -1084,6 +1137,7 @@ def mcp(
             db_dir=db_dir,
             allow_snapshot_fallback=True,
         )
+        runtime_cfg = cfg
 
         if snapshot_dir is not None and snapshot_dir.is_dir():
             logger.info("Using configured decrypted history because the WeChat source is unavailable")
@@ -1094,22 +1148,54 @@ def mcp(
             )
         else:
             server = create_mcp_server(cfg, core_only=core_only)
+
+    if connection_profile is None and transport in ("streamable-http", "sse") and not insecure_no_auth and http_token_file is None:
+        from chatvault_mcp.mcp.http import default_runtime_dir, ensure_http_token_file
+
+        try:
+            http_token_file = ensure_http_token_file(default_runtime_dir(runtime_cfg) / "mcp-http-token")
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
+
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")
     elif transport == "streamable-http":
-        from chatvault_mcp.mcp.http import restrict_demo_tools, run_http
+        from chatvault_mcp.mcp.http import http_address, restrict_demo_tools, run_http
 
+        bind_port = port or 8302
         try:
+            authority = http_address(address, bind_port)
             if demo:
                 restrict_demo_tools(server)
-            run_http(server, address, port or 8302, http_token_file)
+            assert http_token_file is not None
+            click.echo(
+                f"Streamable HTTP endpoint: http://{authority}/mcp (Bearer token file: {http_token_file})",
+                err=True,
+            )
+            run_http(server, address, bind_port, http_token_file)
         except ConnectionProblem as exc:
             raise click.ClickException(exc.code) from None
     else:
-        from chatvault_mcp.mcp.http import run_sse
+        from chatvault_mcp.mcp.http import http_address, run_sse
 
-        run_sse(server, address, port or 8301)
+        bind_port = port or 8301
+        _emit_sse_deprecation_warning()
+        try:
+            authority = http_address(address, bind_port)
+            if insecure_no_auth:
+                _emit_insecure_no_auth_warning()
+                click.echo(f"Legacy SSE endpoint: http://{authority}/sse (Bearer auth disabled)", err=True)
+                run_sse(server, address, bind_port, insecure_no_auth=True)
+            else:
+                assert http_token_file is not None
+                click.echo(
+                    f"Legacy SSE endpoint: http://{authority}/sse (Bearer token file: {http_token_file})",
+                    err=True,
+                )
+                run_sse(server, address, bind_port, http_token_file)
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
 
 
 @main.command()
@@ -2076,7 +2162,25 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
 @main.command()
 @click.option("--host", default=None, help="Host address to bind")
 @click.option("--port", type=int, default=None, help="Port to bind for REST API")
-@click.option("--mcp-port", type=int, default=None, help="Port to bind for FastMCP SSE server")
+@click.option("--mcp-port", type=click.IntRange(1, 65535), default=None, help="Port to bind for FastMCP HTTP/SSE server")
+@click.option(
+    "--mcp-transport",
+    type=click.Choice(["sse", "streamable-http"]),
+    default=None,
+    help="MCP HTTP transport (defaults to sse in --mode all for compatibility, or stdio in --mode mcp; streamable-http recommended)",
+)
+@click.option(
+    "--http-token-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Private (0600) Bearer token file for MCP HTTP/SSE transport (default: <runtime_dir>/mcp-http-token)",
+)
+@click.option(
+    "--insecure-no-auth",
+    is_flag=True,
+    default=False,
+    help="Disable Bearer authentication on legacy SSE only (loopback binding and Host/Origin checks remain enforced)",
+)
 @click.option("--mode", type=click.Choice(["all", "mcp", "api"]), default="all", help="Service mode to start")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option(
@@ -2088,17 +2192,57 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
 )
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
-def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int | None, mode: str, db_dir: str | None, core_only: bool, config: str | None) -> None:
+def serve(
+    ctx: click.Context,
+    host: str | None,
+    port: int | None,
+    mcp_port: int | None,
+    mcp_transport: str | None,
+    http_token_file: Path | None,
+    insecure_no_auth: bool,
+    mode: str,
+    db_dir: str | None,
+    core_only: bool,
+    config: str | None,
+) -> None:
     """Unified service runner hosting REST API and MCP server."""
     if mode == "mcp":
-        ctx.invoke(mcp, transport="stdio", host=host, port=mcp_port, db_dir=db_dir, config=config, core_only=core_only)
+        ctx.invoke(
+            mcp,
+            transport=mcp_transport or "stdio",
+            host=host,
+            port=mcp_port,
+            db_dir=db_dir,
+            config=config,
+            core_only=core_only,
+            http_token_file=http_token_file,
+            insecure_no_auth=insecure_no_auth,
+        )
     elif mode == "api":
+        if mcp_transport is not None or http_token_file is not None or insecure_no_auth:
+            raise click.UsageError("--mcp-transport, --http-token-file, and --insecure-no-auth are not used with --mode api.")
         ctx.invoke(api, host=host, port=port, db_dir=db_dir, config=config)
     else:
-        # mode == "all": run FastAPI on port 8300 and FastMCP on SSE port 8301
+        # mode == "all": run FastAPI on port 8300 and FastMCP on SSE (:8301) or Streamable HTTP (:8302)
         import uvicorn
         from chatvault_mcp.api import create_api_app
+        from chatvault_mcp.companion.profile import ConnectionProblem
         from chatvault_mcp.mcp import create_mcp_server
+        from chatvault_mcp.mcp.http import (
+            default_runtime_dir,
+            ensure_http_token_file,
+            http_address,
+            read_token,
+            run_http,
+            run_sse,
+        )
+
+        selected_transport = mcp_transport or "sse"
+        if insecure_no_auth:
+            if selected_transport != "sse":
+                raise click.UsageError("--insecure-no-auth is only supported with legacy SSE transport.")
+            if http_token_file is not None:
+                raise click.UsageError("--insecure-no-auth cannot be combined with --http-token-file.")
 
         config_file = _resolve_config_path(ctx, config)
         cfg = None
@@ -2109,14 +2253,43 @@ def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int 
 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
-        sse_p = mcp_port or 8301
+        mcp_p = mcp_port or (8302 if selected_transport == "streamable-http" else 8301)
         bind_host = _loopback_api_host(bind_host)
 
+        try:
+            mcp_authority = http_address(bind_host, mcp_p)
+            token_path = http_token_file
+            if not insecure_no_auth:
+                if token_path is None:
+                    env_token_file = get_env("CHATVAULT_MCP_HTTP_TOKEN_FILE")
+                    if env_token_file:
+                        token_path = Path(env_token_file).expanduser()
+                if token_path is not None:
+                    read_token(token_path)
+                else:
+                    token_path = ensure_http_token_file(default_runtime_dir(cfg) / "mcp-http-token")
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
+
+        api_authority = f"[{bind_host}]:{api_p}" if ":" in bind_host else f"{bind_host}:{api_p}"
         click.echo("=" * 60)
         click.echo("Starting unified chatvault-mcp services:")
-        click.echo(f"  REST API:    http://{bind_host}:{api_p}")
-        click.echo(f"  FastMCP SSE: http://{bind_host}:{sse_p}/sse")
+        click.echo(f"  REST API:    http://{api_authority}")
+        if selected_transport == "streamable-http":
+            click.echo(f"  FastMCP HTTP: http://{mcp_authority}/mcp")
+            click.echo(f"  MCP Token:    {token_path}")
+        else:
+            click.echo(f"  FastMCP SSE: http://{mcp_authority}/sse")
+            if insecure_no_auth:
+                click.echo("  MCP Auth:    DISABLED (--insecure-no-auth)")
+            else:
+                click.echo(f"  MCP Token:   {token_path}")
         click.echo("=" * 60)
+
+        if selected_transport == "sse":
+            _emit_sse_deprecation_warning()
+            if insecure_no_auth:
+                _emit_insecure_no_auth_warning()
 
         api_app = create_api_app(cfg)
         mcp_srv = create_mcp_server(cfg, core_only=core_only)
@@ -2126,9 +2299,14 @@ def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int 
             daemon=True,
         )
         api_thread.start()
-        from chatvault_mcp.mcp.http import run_sse
-
-        run_sse(mcp_srv, bind_host, sse_p)
+        try:
+            if selected_transport == "streamable-http":
+                assert token_path is not None
+                run_http(mcp_srv, bind_host, mcp_p, token_path)
+            else:
+                run_sse(mcp_srv, bind_host, mcp_p, token_path, insecure_no_auth=insecure_no_auth)
+        except ConnectionProblem as exc:
+            raise click.ClickException(exc.code) from None
 
 
 @main.command()

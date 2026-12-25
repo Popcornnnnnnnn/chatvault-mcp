@@ -89,7 +89,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_DB_DIR` | Auto-discovered | Path to Desktop Chat 4.x `db_storage` folder |
 | `CHATVAULT_KEYS_FILE` | `~/.config/chatvault-mcp/keys.json` | Path to extracted encryption keys |
 | `CHATVAULT_DECRYPTED_DIR` | `~/.local/share/chatvault-mcp/decrypted` | Path for decrypted SQLite shards |
-| `CHATVAULT_RUNTIME_DIR` | `~/.local/share/chatvault-mcp/runtime` | Runtime directory containing the REST token file |
+| `CHATVAULT_RUNTIME_DIR` | `~/.local/share/chatvault-mcp/runtime` | Runtime directory containing private token files (`api-token`, `mcp-http-token`) |
+| `CHATVAULT_MCP_HTTP_TOKEN_FILE` | `<runtime_dir>/mcp-http-token` | Optional private (`0600`) Bearer token file for single-account/demo MCP Streamable HTTP (`/mcp`) and legacy SSE (`/sse`); ignored by `--connection-profile` |
 | `CHATVAULT_API_HOST` | `127.0.0.1` | REST API bind host (loopback only) |
 | `CHATVAULT_API_PORT` | `8300` | REST API bind port |
 | `CHATVAULT_SYNC_INTERVAL` | `20` | Interval in seconds between WAL checks |
@@ -202,18 +203,44 @@ args = ["mcp", "--transport", "stdio"]
 
 ### Read-only connections and Streamable HTTP
 
-Use [the Companion guide](COMPANION.md) to create a private profile and generate a stdio entry. A connection profile has a dedicated, read-only registry and never falls back to default account discovery. Keep one profile and one token per account. The profile is selected only by an explicit CLI option.
+Streamable HTTP (`/mcp`) works in both single-account mode and isolated connection-profile mode. It binds strictly to loopback (`127.0.0.1` or `::1`), enforces exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, and requires `Authorization: Bearer <token>` (`401`) on every request.
 
 ```sh
+# Single-account persistent local Streamable HTTP server (auto-creates 0600 <runtime_dir>/mcp-http-token)
+chatvault-mcp mcp --transport streamable-http --port 8302
+
+# Unified REST (:8300) + Streamable HTTP (:8302/mcp)
+chatvault-mcp serve --mode all --mcp-transport streamable-http
+
+# Isolated read-only connection profile
 chatvault-mcp mcp --connection-profile DIR --companion /absolute/path/to/wechat-companion
 chatvault-mcp mcp --connection-profile DIR --transport streamable-http --port 8302
 ```
 
-The Swift helper is optional. Without it, authorized local snapshot queries still work. Streamable HTTP uses `/mcp`, the selected profile's private `http-token` file and the exact loopback authority. A standalone demo requires both `--demo` and a distinct `--http-token-file`. A regular `--config`, `--db-dir` or `--demo` cannot be combined with a connection profile. The CLI never reads REST credentials for this transport.
+In single-account or `--demo` mode, Streamable HTTP uses `--http-token-file`, `CHATVAULT_MCP_HTTP_TOKEN_FILE` (or legacy `WECHAT_MCP_HTTP_TOKEN_FILE`), or an auto-managed owner-only (`0600`) `<runtime_dir>/mcp-http-token` file created on first launch. The HTTP demo continues to restrict the standard catalog to local reads.
 
-### Legacy SSE
+Use [the Companion guide](COMPANION.md) to create a private profile and generate a stdio or HTTP entry. A connection profile has a dedicated, read-only registry and never falls back to default account discovery. Keep one profile and one token per account. The profile is selected only by an explicit CLI option. The Swift helper is optional; without it, authorized local snapshot queries still work. Profile mode always uses the selected profile's private `http-token` file and refuses `--http-token-file`, `--config`, `--db-dir`, or `--demo`. Neither mode reuses the REST `api-token`.
 
-SSE still uses the standard tool catalog. Bind only to loopback. Use stdio or authenticated Streamable HTTP for a connection profile.
+```json
+{
+  "mcpServers": {
+    "chatvault-http": {
+      "url": "http://127.0.0.1:8302/mcp",
+      "headers": {
+        "Authorization": "Bearer ${CHATVAULT_MCP_HTTP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+### Legacy SSE (Deprecated)
+
+> **Deprecated:** Legacy HTTP+SSE (`--transport sse` on `:8301/sse`) is deprecated and emits a startup deprecation warning. Migrate clients to `--transport streamable-http` (`/mcp`) or `--transport stdio`.
+
+Legacy SSE still uses the standard tool catalog, binds strictly to loopback (`127.0.0.1` or `::1`), enforces `TransportSecuritySettings` with exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, restricts routes to `/sse` and `/messages/?session_id=...`, and requires `Authorization: Bearer <token>` (`401`) by default (using `--http-token-file`, `CHATVAULT_MCP_HTTP_TOKEN_FILE`, or `<runtime_dir>/mcp-http-token`). Use stdio or authenticated Streamable HTTP for a connection profile.
+
+For legacy SSE clients that cannot send Bearer headers yet, pass `--insecure-no-auth` (only supported with `--transport sse`, never with `--transport streamable-http` or `--connection-profile`). This emits a loud security warning while keeping loopback binding and `Host`/`Origin` DNS-rebinding checks enforced.
 
 ### Optional scoped reads and action rehearsal
 
@@ -230,13 +257,16 @@ For local media jobs, initialize a new demo with `companion init-demo --with-med
 {
   "mcpServers": {
     "wechat-sse": {
-      "url": "http://127.0.0.1:8301/sse"
+      "url": "http://127.0.0.1:8301/sse",
+      "headers": {
+        "Authorization": "Bearer ${CHATVAULT_MCP_HTTP_TOKEN}"
+      }
     }
   }
 }
 ```
 
-> **REST Token Note:** Starting the REST service via `chatvault-mcp serve --mode api` (as well as `chatvault-mcp api` and `chatvault-mcp serve --mode all`) creates `<runtime_dir>/api-token` (`0600`) on first launch.
+> **Runtime Token Note:** Starting the REST service via `chatvault-mcp serve --mode api`, `chatvault-mcp api`, or `chatvault-mcp serve --mode all` creates `<runtime_dir>/api-token` (`0600`) on first launch. Starting single-account MCP over `--transport streamable-http`, `--transport sse`, or `chatvault-mcp serve --mode all` creates `<runtime_dir>/mcp-http-token` (`0600`) when `--http-token-file` / `CHATVAULT_MCP_HTTP_TOKEN_FILE` is not specified.
 
 ### Read-only window observation
 

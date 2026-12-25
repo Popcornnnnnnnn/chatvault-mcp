@@ -2,7 +2,7 @@
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 3 or later.
 
-"""Explicit loopback-only, authenticated Streamable HTTP for FastMCP."""
+"""Explicit loopback-only, authenticated Streamable HTTP and legacy SSE for FastMCP."""
 
 from __future__ import annotations
 
@@ -10,9 +10,11 @@ import hashlib
 import hmac
 import logging
 import re
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 import anyio
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
@@ -25,6 +27,11 @@ from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from chatvault_mcp.companion.profile import ConnectionProblem, private_bytes
+from chatvault_mcp.env import get_env
+from chatvault_mcp.platform.paths import get_app_dirs, get_user_home
+from chatvault_mcp.private_files import private_output
+
+_BEARER_RE = re.compile(r"(?i:Bearer) ([a-zA-Z0-9_-]{32,128})")
 
 
 def http_address(host: str, port: int) -> str:
@@ -38,6 +45,89 @@ def read_token(path: Path) -> bytes:
     if not re.fullmatch(rb"[a-zA-Z0-9_-]{32,128}", value):
         raise ConnectionProblem("invalid_http_token")
     return value
+
+
+def default_runtime_dir(config: Any = None) -> Path:
+    """Resolve the local runtime directory respecting config and CHATVAULT_*/WECHAT_* env vars."""
+    if config is not None and getattr(config, "runtime_dir", None) is not None:
+        return Path(config.runtime_dir)
+    env_runtime = get_env("CHATVAULT_RUNTIME_DIR")
+    if env_runtime:
+        return Path(env_runtime).expanduser()
+    return get_app_dirs(home=get_user_home()).runtime_dir
+
+
+def ensure_http_token_file(path: Path) -> Path:
+    """Create an owner-only (0600) MCP HTTP/SSE bearer token file on first use and validate it."""
+    try:
+        read_token(path)
+        return path
+    except ConnectionProblem as exc:
+        if exc.code != "input_unavailable" or path.exists() or path.is_symlink():
+            raise
+    try:
+        with private_output(path, "w", replace=False) as stream:
+            stream.write(secrets.token_urlsafe(32) + "\n")
+    except FileExistsError:
+        pass  # Another process initialized the runtime token file first.
+    except OSError:
+        raise ConnectionProblem("input_unavailable") from None
+    read_token(path)
+    return path
+
+
+def _transport_security(authority: str) -> TransportSecuritySettings:
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[authority],
+        allowed_origins=[f"http://{authority}"],
+    )
+
+
+async def _deny(scope: Scope, receive: Receive, send: Send, code: int) -> None:
+    auth = {"WWW-Authenticate": "Bearer"} if code == 401 else {}
+    await Response(status_code=code, headers={**auth, "Cache-Control": "no-store"})(scope, receive, send)
+
+
+def _check_host_origin(headers: Headers, authority: str) -> int | None:
+    if headers.getlist("host") != [authority]:
+        return 421
+    if headers.getlist("origin") not in ([], [f"http://{authority}"]):
+        return 403
+    return None
+
+
+def _extract_bearer_token(headers: Headers) -> bytes | None:
+    authorization = headers.getlist("authorization")
+    if len(authorization) != 1:
+        return None
+    match = _BEARER_RE.fullmatch(authorization[0])
+    return match[1].encode() if match else None
+
+
+def _strip_authorization_header(scope: Scope) -> list[tuple[bytes, bytes]]:
+    return [(k, v) for k, v in scope["headers"] if k.lower() != b"authorization"]
+
+
+def _with_no_store(message: Message) -> Message:
+    if message["type"] != "http.response.start":
+        return message
+    return {**message, "headers": [*message.get("headers", []), (b"cache-control", b"no-store")]}
+
+
+def _is_allowed_sse_route(path: str, query_string: bytes) -> bool:
+    if path == "/sse":
+        return not query_string
+    if path == "/messages/":
+        if not query_string:
+            return True
+        try:
+            decoded = query_string.decode("ascii")
+            params = parse_qsl(decoded, keep_blank_values=True, strict_parsing=True)
+        except (UnicodeDecodeError, ValueError):
+            return False
+        return len(params) == 1 and params[0][0] == "session_id"
+    return False
 
 
 def restrict_demo_tools(server: FastMCP) -> None:
@@ -160,31 +250,20 @@ class LocalHTTP:
             await send({"type": "websocket.close", "code": 1008})
             return
         headers = Headers(scope=scope)
-
-        async def deny(code: int) -> None:
-            auth = {"WWW-Authenticate": "Bearer"} if code == 401 else {}
-            await Response(status_code=code, headers={**auth, "Cache-Control": "no-store"})(scope, receive, send)
-
-        if headers.getlist("host") != [self.authority]:
-            await deny(421)
-            return
-        if headers.getlist("origin") not in ([], [f"http://{self.authority}"]):
-            await deny(403)
+        denied = _check_host_origin(headers, self.authority)
+        if denied is not None:
+            await _deny(scope, receive, send, denied)
             return
         if scope["path"] != "/mcp" or scope.get("query_string"):
-            await deny(404)
+            await _deny(scope, receive, send, 404)
             return
         if any(len(headers.getlist(k)) > 1 for k in ("mcp-session-id", "mcp-protocol-version")):
-            await deny(400)
+            await _deny(scope, receive, send, 400)
             return
-        authorization = headers.getlist("authorization")
-        match = (
-            re.fullmatch(r"(?i:Bearer) ([a-zA-Z0-9_-]{32,128})", authorization[0]) if len(authorization) == 1 else None
-        )
-        if not match or not await self._refresh(match[1].encode()):
-            await deny(401)
+        token = _extract_bearer_token(headers)
+        if token is None or not await self._refresh(token):
+            await _deny(scope, receive, send, 401)
             return
-        token = match[1].encode()
         # The SDK only compares the authenticated principal when reusing a session.
         # Its context gets a non-secret fingerprint. Never forward the credential to a tool.
         principal = hashlib.sha256(token).hexdigest()
@@ -192,7 +271,7 @@ class LocalHTTP:
         scope = {
             **scope,
             "user": AuthenticatedUser(AccessToken(token="", client_id=principal, scopes=["read"])),
-            "headers": [(k, v) for k, v in scope["headers"] if k.lower() != b"authorization"],
+            "headers": _strip_authorization_header(scope),
         }
         started = finished = revoked = False
         done = anyio.Event()
@@ -209,7 +288,7 @@ class LocalHTTP:
                 if message["type"] == "http.response.start":
                     if scope["method"] == "GET" and message["status"] == 200 and key[1]:
                         self._streams[key] = cancel, done
-                    message = {**message, "headers": [*message.get("headers", []), (b"cache-control", b"no-store")]}
+                    message = _with_no_store(message)
                 await send(message)
                 if message["type"] == "http.response.start":
                     started = True
@@ -230,7 +309,7 @@ class LocalHTTP:
                 await self.app(scope, receive, guarded_send)
             if cancel.cancel_called and not finished:
                 if not started:
-                    await deny(401 if revoked or principal != self._principal else 404)
+                    await _deny(scope, receive, send, 401 if revoked or principal != self._principal else 404)
                 else:
                     await send({"type": "http.response.body", "body": b""})
         finally:
@@ -240,14 +319,134 @@ class LocalHTTP:
             done.set()
 
 
+class LocalSSE:
+    """Validate every legacy SSE request (Host/Origin DNS-rebinding, route, and Bearer auth)."""
+
+    def __init__(self, server: FastMCP, authority: str, token_file: Path | None):
+        self.authority = authority
+        self.token_file = token_file
+        self._rotation = anyio.Lock()
+        self._principal: str | None = None
+        self._requests: dict[anyio.CancelScope, anyio.Event] = {}
+        self.app = server.sse_app()
+
+    async def _refresh(self, token: bytes | None = None) -> bool:
+        if self.token_file is None:
+            return False
+        async with self._rotation:
+            try:
+                expected = await anyio.to_thread.run_sync(read_token, self.token_file)
+            except ConnectionProblem:
+                expected = None
+            principal = hashlib.sha256(expected).hexdigest() if expected else None
+            if principal != self._principal:
+                self._principal = principal
+                with anyio.CancelScope(shield=True):
+                    pending = list(self._requests.items())
+                    for cancel, _ in pending:
+                        cancel.cancel()
+                    with anyio.move_on_after(6):
+                        for _, done in pending:
+                            await done.wait()
+            return bool(token and expected and hmac.compare_digest(token, expected))
+
+    async def _watch_credential(self) -> None:
+        while True:
+            await anyio.sleep(1)
+            if self._requests:
+                await self._refresh()
+
+    async def _valid(self, token: bytes) -> bool:
+        if self.token_file is None:
+            return False
+        try:
+            expected = await anyio.to_thread.run_sync(read_token, self.token_file)
+            return hmac.compare_digest(token, expected)
+        except ConnectionProblem:
+            return False
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            if self.token_file is None:
+                await self.app(scope, receive, send)
+                return
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(self._watch_credential)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    tasks.cancel_scope.cancel()
+            return
+        if scope["type"] != "http":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+
+        headers = Headers(scope=scope)
+        denied = _check_host_origin(headers, self.authority)
+        if denied is not None:
+            await _deny(scope, receive, send, denied)
+            return
+        if not _is_allowed_sse_route(scope["path"], scope.get("query_string") or b""):
+            await _deny(scope, receive, send, 404)
+            return
+
+        if self.token_file is None:
+            scope = {**scope, "headers": _strip_authorization_header(scope)}
+
+            async def send_no_store(message: Message) -> None:
+                await send(_with_no_store(message))
+
+            await self.app(scope, receive, send_no_store)
+            return
+
+        token = _extract_bearer_token(headers)
+        if token is None or not await self._refresh(token):
+            await _deny(scope, receive, send, 401)
+            return
+        principal = hashlib.sha256(token).hexdigest()
+        scope = {
+            **scope,
+            "user": AuthenticatedUser(AccessToken(token="", client_id=principal, scopes=["read"])),
+            "headers": _strip_authorization_header(scope),
+        }
+        started = finished = revoked = False
+        done = anyio.Event()
+
+        async def guarded_send(message: Message) -> None:
+            nonlocal started, finished, revoked
+            if revoked or not await self._valid(token):
+                revoked = True
+                cancel.cancel()
+                await anyio.lowlevel.checkpoint()
+                return
+            with anyio.fail_after(5, shield=True):
+                message = _with_no_store(message)
+                await send(message)
+                if message["type"] == "http.response.start":
+                    started = True
+                elif message["type"] == "http.response.body":
+                    finished = not message.get("more_body")
+
+        try:
+            with anyio.CancelScope() as cancel:
+                self._requests[cancel] = done
+                await self.app(scope, receive, guarded_send)
+            if cancel.cancel_called and not finished:
+                if not started:
+                    await _deny(scope, receive, send, 401 if revoked or principal != self._principal else 404)
+                else:
+                    await send({"type": "http.response.body", "body": b""})
+        finally:
+            self._requests.pop(cancel, None)
+            done.set()
+
+
 def http_app(server: FastMCP, host: str, port: int, token_file: Path) -> LocalHTTP:
     authority = http_address(host, port)
     read_token(token_file)
-    server.settings.transport_security = TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=[authority],
-        allowed_origins=[f"http://{authority}"],
-    )
+    server.settings.host = host
+    server.settings.port = port
+    server.settings.transport_security = _transport_security(authority)
     server.settings.streamable_http_path = "/mcp"
     server.settings.stateless_http = False
     server.settings.max_request_body_size = 1024 * 1024
@@ -256,15 +455,45 @@ def http_app(server: FastMCP, host: str, port: int, token_file: Path) -> LocalHT
     return LocalHTTP(server, authority, token_file)
 
 
+def sse_app(
+    server: FastMCP,
+    host: str,
+    port: int,
+    token_file: Path | None = None,
+    *,
+    insecure_no_auth: bool = False,
+) -> LocalSSE:
+    authority = http_address(host, port)
+    if insecure_no_auth:
+        if token_file is not None:
+            raise ConnectionProblem("conflicting_auth_options")
+    else:
+        if token_file is None:
+            raise ConnectionProblem("http_token_required")
+        read_token(token_file)
+    server.settings.host = host
+    server.settings.port = port
+    server.settings.sse_path = "/sse"
+    server.settings.message_path = "/messages/"
+    server.settings.transport_security = _transport_security(authority)
+    server.settings.max_request_body_size = 1024 * 1024
+    return LocalSSE(server, authority, None if insecure_no_auth else token_file)
+
+
 def run_http(server: FastMCP, host: str, port: int, token_file: Path) -> None:
     _serve(http_app(server, host, port, token_file), host, port)
 
 
-def run_sse(server: FastMCP, host: str, port: int) -> None:
-    """Use uvicorn's main-thread signal handling and avoid logging SSE session URLs."""
-    server.settings.host = host
-    server.settings.port = port
-    _serve(server.sse_app(), host, port)
+def run_sse(
+    server: FastMCP,
+    host: str,
+    port: int,
+    token_file: Path | None = None,
+    *,
+    insecure_no_auth: bool = False,
+) -> None:
+    """Use uvicorn's main-thread signal handling with DNS-rebinding checks and Bearer auth."""
+    _serve(sse_app(server, host, port, token_file, insecure_no_auth=insecure_no_auth), host, port)
 
 
 def _serve(app: ASGIApp, host: str, port: int) -> None:

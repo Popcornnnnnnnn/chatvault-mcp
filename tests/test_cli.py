@@ -237,18 +237,71 @@ def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
     server.return_value.run.assert_called_once_with(transport="stdio")
 
 
-def test_cli_mcp_sse_dispatch(cli_runner: CliRunner):
-    """wechat-mcp mcp --transport sse binds custom host and port."""
-    with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp, patch("uvicorn.run") as run:
+def test_cli_mcp_sse_dispatch(cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """chatvault-mcp mcp --transport sse binds custom loopback host/port with LocalSSE auth and deprecation notice."""
+    from chatvault_mcp.mcp.http import LocalSSE
+
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.delenv("CHATVAULT_MCP_HTTP_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("WECHAT_MCP_HTTP_TOKEN_FILE", raising=False)
+
+    with (
+        patch("chatvault_mcp.cli._load_cli_config_strict", return_value=(None, None)),
+        patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
+        patch("uvicorn.run") as run,
+    ):
         mock_server = MagicMock()
         mock_create_mcp.return_value = mock_server
 
         result = cli_runner.invoke(main, ["mcp", "--transport", "sse", "--host", "127.0.0.1", "--port", "8355"])
-        assert result.exit_code == 0
+        assert result.exit_code == 0, result.output
         assert (mock_server.settings.host, mock_server.settings.port) == ("127.0.0.1", 8355)
+        assert mock_server.settings.transport_security.enable_dns_rebinding_protection is True
+        assert mock_server.settings.transport_security.allowed_hosts == ["127.0.0.1:8355"]
+        assert mock_server.settings.transport_security.allowed_origins == ["http://127.0.0.1:8355"]
         mock_server.sse_app.assert_called_once_with()
-        assert run.call_args.args[0] is mock_server.sse_app.return_value
+        app = run.call_args.args[0]
+        assert isinstance(app, LocalSSE)
+        assert app.app is mock_server.sse_app.return_value
+        assert app.authority == "127.0.0.1:8355"
+        assert app.token_file == runtime_dir / "mcp-http-token"
+        assert app.token_file.is_file()
         assert run.call_args.kwargs["port"] == 8355 and not run.call_args.kwargs["access_log"]
+        assert "deprecated" in result.output.lower()
+        assert "streamable-http" in result.output
+
+
+def test_cli_mcp_streamable_http_single_account_dispatch(
+    cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """chatvault-mcp mcp --transport streamable-http works in single-account mode with auto-managed token."""
+    from chatvault_mcp.mcp.http import LocalHTTP
+
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.delenv("CHATVAULT_MCP_HTTP_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("WECHAT_MCP_HTTP_TOKEN_FILE", raising=False)
+
+    with (
+        patch("chatvault_mcp.cli._load_cli_config_strict", return_value=(None, None)),
+        patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
+        patch("uvicorn.run") as run,
+    ):
+        mock_server = MagicMock()
+        mock_create_mcp.return_value = mock_server
+
+        result = cli_runner.invoke(main, ["mcp", "--transport", "streamable-http", "--port", "8356"])
+        assert result.exit_code == 0, result.output
+        app = run.call_args.args[0]
+        assert isinstance(app, LocalHTTP)
+        assert app.authority == "127.0.0.1:8356"
+        assert app.token_file == runtime_dir / "mcp-http-token"
+        assert app.token_file.is_file()
+        if sys.platform != "win32":
+            assert app.token_file.stat().st_mode & 0o777 == 0o600
+        assert mock_server.settings.transport_security.enable_dns_rebinding_protection is True
+        assert run.call_args.kwargs["port"] == 8356 and not run.call_args.kwargs["access_log"]
 
 
 def test_cli_api_dispatch(cli_runner: CliRunner):
@@ -360,8 +413,15 @@ def test_cli_keys_no_keys_found(cli_runner: CliRunner, tmp_path: Path):
                 assert "no matching database keys were found" in result.output
 
 
-def test_cli_serve_modes(cli_runner: CliRunner):
-    """wechat-mcp serve delegates properly to mcp, api, and composite modes."""
+def test_cli_serve_modes(cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """chatvault-mcp serve delegates properly to mcp, api, and composite modes."""
+    from chatvault_mcp.mcp.http import LocalHTTP, LocalSSE
+
+    runtime_dir = tmp_path / "runtime"
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(runtime_dir))
+    monkeypatch.delenv("CHATVAULT_MCP_HTTP_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("WECHAT_MCP_HTTP_TOKEN_FILE", raising=False)
+
     # Test mode=mcp
     with patch("chatvault_mcp.cli.mcp") as mock_mcp:
         result = cli_runner.invoke(main, ["serve", "--mode", "mcp"])
@@ -372,22 +432,56 @@ def test_cli_serve_modes(cli_runner: CliRunner):
         result = cli_runner.invoke(main, ["serve", "--mode", "api"])
         assert result.exit_code == 0
 
-    # Test mode=all composite runner
-    with patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()):
-        with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp:
-            mock_srv = MagicMock()
-            mock_create_mcp.return_value = mock_srv
-            with patch("threading.Thread") as mock_thread_cls, patch("uvicorn.run") as run:
-                mock_thread = MagicMock()
-                mock_thread_cls.return_value = mock_thread
+    # Test mode=all composite runner (default secured SSE)
+    with (
+        patch("chatvault_mcp.cli.load_config", side_effect=WeChatConfigError("no local account")),
+        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
+        patch("threading.Thread") as mock_thread_cls,
+        patch("uvicorn.run") as run,
+    ):
+        mock_srv = MagicMock()
+        mock_create_mcp.return_value = mock_srv
+        mock_thread = MagicMock()
+        mock_thread_cls.return_value = mock_thread
 
-                result = cli_runner.invoke(main, ["serve", "--mode", "all", "--port", "8300", "--mcp-port", "8301"])
-                assert result.exit_code == 0
-                assert "Starting unified chatvault-mcp services" in result.output
-                assert "REST API:    http://127.0.0.1:8300" in result.output
-                assert "FastMCP SSE: http://127.0.0.1:8301/sse" in result.output
-                assert mock_thread.start.called
-                assert mock_srv.sse_app.called and run.call_args.kwargs["port"] == 8301
+        result = cli_runner.invoke(main, ["serve", "--mode", "all", "--port", "8300", "--mcp-port", "8301"])
+        assert result.exit_code == 0, result.output
+        assert "Starting unified chatvault-mcp services" in result.output
+        assert "REST API:    http://127.0.0.1:8300" in result.output
+        assert "FastMCP SSE: http://127.0.0.1:8301/sse" in result.output
+        assert "deprecated" in result.output.lower()
+        assert mock_thread.start.called
+        assert mock_srv.sse_app.called and run.call_args.kwargs["port"] == 8301
+        app = run.call_args.args[0]
+        assert isinstance(app, LocalSSE)
+        assert app.token_file == runtime_dir / "mcp-http-token"
+
+    # Test mode=all composite runner with Streamable HTTP (/mcp)
+    with (
+        patch("chatvault_mcp.cli.load_config", side_effect=WeChatConfigError("no local account")),
+        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
+        patch("threading.Thread") as mock_thread_cls,
+        patch("uvicorn.run") as run,
+    ):
+        mock_srv = MagicMock()
+        mock_create_mcp.return_value = mock_srv
+        mock_thread = MagicMock()
+        mock_thread_cls.return_value = mock_thread
+
+        result = cli_runner.invoke(
+            main,
+            ["serve", "--mode", "all", "--mcp-transport", "streamable-http", "--port", "8300", "--mcp-port", "8302"],
+        )
+        assert result.exit_code == 0, result.output
+        assert "FastMCP HTTP: http://127.0.0.1:8302/mcp" in result.output
+        assert mock_thread.start.called
+        app = run.call_args.args[0]
+        assert isinstance(app, LocalHTTP)
+        assert app.authority == "127.0.0.1:8302"
+        assert app.token_file == runtime_dir / "mcp-http-token"
+        assert run.call_args.kwargs["port"] == 8302
 
 
 @pytest.mark.parametrize("command", ["api", "serve"])

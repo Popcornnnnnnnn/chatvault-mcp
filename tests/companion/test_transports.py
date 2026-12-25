@@ -163,11 +163,21 @@ async def test_http_profile_initializes_scopes_terminates_and_reconnects(tmp_pat
 async def test_sse_profile_still_uses_real_sdk_settings(tmp_path):
     if os.name != "posix":
         pytest.skip("POSIX process fixture")
-    with running(tmp_path, "--transport", "sse", "--demo", "--demo-dir", tmp_path / "demo") as (url, _):
-        async with sse_client(url + "/sse") as streams, ClientSession(*streams) as sdk:
+    demo_dir = tmp_path / "demo"
+    with running(tmp_path, "--transport", "sse", "--demo", "--demo-dir", demo_dir) as (url, log):
+        token_file = demo_dir / "runtime" / "mcp-http-token"
+        assert token_file.is_file()
+        token = token_file.read_text().strip()
+        async with httpx.AsyncClient(trust_env=False, timeout=8) as client:
+            assert (await client.get(url + "/sse")).status_code == 401
+        headers = {"Authorization": f"Bearer {token}"}
+        async with sse_client(url + "/sse", headers=headers) as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
             assert len((await sdk.list_tools()).tools) == 48
             assert (await call(sdk, "health"))["demo_mode"]
+    log_text = log.read_text()
+    assert "deprecated" in log_text.lower() and "streamable-http" in log_text
+    assert token not in log_text
 
 
 @pytest.mark.asyncio
@@ -324,11 +334,15 @@ async def test_two_subscribers_close_independently_and_revocation_stops_hints(tm
 @pytest.mark.parametrize(
     "args",
     [
-        ["--transport", "streamable-http"],
         ["--transport", "streamable-http", "--host", "0.0.0.0"],
         ["--transport", "sse", "--host", "0.0.0.0"],
         ["--transport", "streamable-http", "--port", "0"],
         ["--transport", "sse", "--connection-profile", "unused"],
+        ["--transport", "streamable-http", "--connection-profile", "unused", "--http-token-file", "unused"],
+        ["--transport", "streamable-http", "--insecure-no-auth"],
+        ["--insecure-no-auth"],
+        ["--transport", "sse", "--insecure-no-auth", "--http-token-file", "unused"],
+        ["--transport", "sse", "--insecure-no-auth", "--connection-profile", "unused"],
         ["--demo", "--connection-profile", "unused"],
         ["--db-dir", "unused", "--connection-profile", "unused"],
         ["--config", "unused", "--connection-profile", "unused"],
