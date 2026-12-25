@@ -543,6 +543,7 @@ def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
     inc_done = threading.Event()
     stop_event = threading.Event()
     cycles: List[str] = []
+    ticks: List[str] = []
 
     def _on_cycle(_sum, reason: str) -> None:
         cycles.append(reason)
@@ -564,6 +565,7 @@ def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
                 status_file=status_file,
                 stop_event=stop_event,
                 on_cycle=_on_cycle,
+                on_tick=lambda _summary, reason: ticks.append(reason),
             )
         )
 
@@ -588,6 +590,8 @@ def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
 
     assert "initial" in cycles
     assert any(c in ("incremental", "fallback_core") for c in cycles)
+    assert "initial" in ticks
+    assert any(c in ("incremental", "fallback_core") for c in ticks)
     assert len(out_box) == 1
     assert out_box[0].total == 1
     assert out_box[0].failed == 0

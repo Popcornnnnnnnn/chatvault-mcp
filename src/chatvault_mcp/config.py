@@ -22,6 +22,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlsplit
 
 from chatvault_mcp.env import get_env, get_env_raw, get_env_with_source, has_env
 from chatvault_mcp.platform.paths import (
@@ -132,6 +133,12 @@ class Config:
     excluded_groups: List[str] = field(default_factory=list)
     excluded_tags: List[str] = field(default_factory=list)
     live_sqlcipher_enabled: bool = False
+    webhook_url: Optional[str] = None
+    webhook_token: Optional[str] = None
+    webhook_secret: Optional[str] = None
+    webhook_timeout_seconds: float = 10.0
+    webhook_include_self: bool = True
+    webhook_include_raw_content: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -198,6 +205,12 @@ class Config:
             "excluded_groups": list(self.excluded_groups),
             "excluded_tags": list(self.excluded_tags),
             "live_sqlcipher_enabled": self.live_sqlcipher_enabled,
+            "webhook_configured": bool(self.webhook_url),
+            "webhook_token_configured": bool(self.webhook_token),
+            "webhook_secret_configured": bool(self.webhook_secret),
+            "webhook_timeout_seconds": self.webhook_timeout_seconds,
+            "webhook_include_self": self.webhook_include_self,
+            "webhook_include_raw_content": self.webhook_include_raw_content,
         }
 
     @classmethod
@@ -577,6 +590,123 @@ def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, An
     }
 
 
+def _validate_webhook_url(raw: Any) -> Optional[str]:
+    """Validate an outbound webhook URL without forcing loopback-only destinations."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise WeChatConfigError(
+            f"Invalid webhook URL configuration: expected string or null, got {type(raw).__name__}"
+        )
+    value = raw.strip()
+    if not value:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in value):
+        raise WeChatConfigError("webhook_url must not contain whitespace or control characters")
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError as exc:
+        raise WeChatConfigError("webhook_url is not a valid URL") from exc
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise WeChatConfigError("webhook_url must use http or https")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise WeChatConfigError("webhook_url must not contain userinfo")
+    if not (parsed.hostname or "").strip():
+        raise WeChatConfigError("webhook_url must include a host")
+    if parsed.fragment:
+        raise WeChatConfigError("webhook_url must not contain a URL fragment")
+    return value
+
+
+def _extract_webhook_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse new-message webhook settings from environment and nested or flat config keys."""
+    nested = json_cfg.get("webhook")
+    if nested is not None and not isinstance(nested, dict):
+        raise WeChatConfigError("Invalid webhook configuration: expected a JSON object")
+    webhook_cfg = dict(nested) if isinstance(nested, dict) else {}
+
+    def _pick(env_name: str, *json_keys: str, default: Any = None) -> Any:
+        raw = get_env(env_name)
+        if raw is not None:
+            return raw
+        for key in json_keys:
+            if key in webhook_cfg and webhook_cfg[key] is not None:
+                return webhook_cfg[key]
+        for key in json_keys:
+            if key in json_cfg and json_cfg[key] is not None:
+                return json_cfg[key]
+        return default
+
+    webhook_url = _validate_webhook_url(
+        _pick("CHATVAULT_WEBHOOK_URL", "url", "webhook_url", default=None)
+    )
+
+    def _optional_string(env_name: str, *json_keys: str) -> Optional[str]:
+        raw = _pick(env_name, *json_keys, default=None)
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise WeChatConfigError(
+                f"Invalid {json_keys[0]} configuration: expected string or null, got {type(raw).__name__}"
+            )
+        cleaned = raw.strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise WeChatConfigError(
+                f"Invalid {json_keys[0]} configuration: control characters are not permitted"
+            )
+        return cleaned or None
+
+    webhook_token = _optional_string(
+        "CHATVAULT_WEBHOOK_TOKEN", "token", "webhook_token"
+    )
+    webhook_secret = _optional_string(
+        "CHATVAULT_WEBHOOK_SECRET", "secret", "webhook_secret"
+    )
+
+    raw_timeout = _pick(
+        "CHATVAULT_WEBHOOK_TIMEOUT",
+        "timeout_seconds",
+        "webhook_timeout_seconds",
+        default=10.0,
+    )
+    try:
+        webhook_timeout_seconds = parse_non_negative_float(
+            raw_timeout, name="webhook_timeout_seconds"
+        )
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+    if webhook_timeout_seconds <= 0:
+        raise WeChatConfigError("webhook_timeout_seconds must be greater than zero")
+    webhook_timeout_seconds = min(max(webhook_timeout_seconds, 0.1), 120.0)
+
+    def _bool_value(env_name: str, *json_keys: str, default: bool) -> bool:
+        raw = _pick(env_name, *json_keys, default=default)
+        try:
+            return parse_bool_flag(raw, name=json_keys[0])
+        except ValueError as exc:
+            raise WeChatConfigError(str(exc)) from exc
+
+    return {
+        "webhook_url": webhook_url,
+        "webhook_token": webhook_token,
+        "webhook_secret": webhook_secret,
+        "webhook_timeout_seconds": webhook_timeout_seconds,
+        "webhook_include_self": _bool_value(
+            "CHATVAULT_WEBHOOK_INCLUDE_SELF",
+            "include_self",
+            "webhook_include_self",
+            default=True,
+        ),
+        "webhook_include_raw_content": _bool_value(
+            "CHATVAULT_WEBHOOK_INCLUDE_RAW",
+            "include_raw_content",
+            "webhook_include_raw_content",
+            default=False,
+        ),
+    }
+
+
 def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Parse outbound send adapter and safety policy settings from env + config JSON."""
     send_api_url = (
@@ -826,6 +956,7 @@ def load_send_config_fallback(
         require_explicit=require_explicit,
     )
     send_settings = _extract_send_settings(json_cfg)
+    webhook_settings = _extract_webhook_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
     imported_archive_path = _extract_imported_archive_path(json_cfg)
 
@@ -867,6 +998,7 @@ def load_send_config_fallback(
         audio_export_dir=resolved_audio_export,
         imported_archive_path=imported_archive_path,
         **send_settings,
+        **webhook_settings,
         **privacy_live_settings,
     )
 
@@ -1077,6 +1209,7 @@ def resolve_config(
     )
 
     send_settings = _extract_send_settings(json_cfg)
+    webhook_settings = _extract_webhook_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
     embed_settings = _extract_embed_settings(json_cfg)
     imported_archive_path = _extract_imported_archive_path(json_cfg)
@@ -1114,5 +1247,6 @@ def resolve_config(
         transcribe_cmd=resolved_transcribe_cmd,
         **embed_settings,
         **send_settings,
+        **webhook_settings,
         **privacy_live_settings,
     )

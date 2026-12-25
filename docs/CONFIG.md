@@ -74,6 +74,14 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "send_approval_mode": "off",
   "send_reply_jitter_min_seconds": 2.0,
   "send_reply_jitter_max_seconds": 6.0,
+  "webhook": {
+    "url": null,
+    "token": null,
+    "secret": null,
+    "timeout_seconds": 10.0,
+    "include_self": true,
+    "include_raw_content": false
+  },
   "excluded_contacts": [],
   "excluded_groups": [],
   "excluded_tags": [],
@@ -95,8 +103,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_API_PORT` | `8300` | REST API bind port |
 | `CHATVAULT_SYNC_INTERVAL` | `20` | Interval in seconds between WAL checks |
 | `CHATVAULT_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `CHATVAULT_DEBOUNCE_INTERVAL_MS` | `500` | Kqueue file event debounce duration |
-| `CHATVAULT_MAX_WATCHES` | `50` | Maximum file descriptors for kqueue |
+| `CHATVAULT_DEBOUNCE_INTERVAL_MS` | `500` | Native file event debounce duration (`kqueue` / `inotify`) |
+| `CHATVAULT_MAX_WATCHES` | `50` | Maximum watched paths for `kqueue` / `inotify` |
 | `CHATVAULT_RECALL_INTERVAL_SECONDS` | `3` | Anti-recall monitor polling interval |
 | `CHATVAULT_RECALL_ARCHIVE_PATH` | `~/.local/share/chatvault-mcp/recall-archive.sqlite` | SQLite file for preserved recalled messages |
 | `CHATVAULT_IMPORTED_ARCHIVE_PATH` | `<runtime_dir>/imported/imported.sqlite` | Optional override path to the private SQLite archive for imported forward-ZIP chats |
@@ -116,6 +124,12 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_SEND_LEDGER` | `<runtime_dir>/outbound.sqlite` | Private SQLite WAL operation ledger. Use a separate file per account and preserve it across upgrades. See [receipt recovery](REPLY.md#operation-receipts) |
 | `CHATVAULT_SEND_REQUIRE_ALLOWLIST` | `1` (`true`) | Require target to be in allowlist (`filehelper` exempt unless blocked); set `0` to opt out |
 | `CHATVAULT_SEND_ALLOW_GROUPS` | `0` (`false`) | Allow sending to `*@chatroom` group sessions when explicitly enabled |
+| `CHATVAULT_WEBHOOK_URL` | None | External webhook URL for every newly synced decrypted message |
+| `CHATVAULT_WEBHOOK_TOKEN` | None | Optional Bearer token sent to the message webhook |
+| `CHATVAULT_WEBHOOK_SECRET` | None | Optional HMAC-SHA256 signing secret for the message webhook |
+| `CHATVAULT_WEBHOOK_TIMEOUT` | `10.0` | Per-delivery timeout in seconds |
+| `CHATVAULT_WEBHOOK_INCLUDE_SELF` | `1` (`true`) | Include newly synced outgoing messages (`wxid` equals the configured account) |
+| `CHATVAULT_WEBHOOK_INCLUDE_RAW` | `0` (`false`) | Include the raw decrypted message content/XML as `raw_content` |
 | `CHATVAULT_SEND_MIN_TARGET_INTERVAL` | `10.0` | Minimum seconds between consecutive sends to the same target |
 | `CHATVAULT_SEND_MIN_GLOBAL_INTERVAL` | `3.0` | Minimum seconds between any two outbound sends |
 | `CHATVAULT_SEND_MAX_PER_MINUTE` | `3` | Sliding 60s outbound send limit |
@@ -285,8 +299,8 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | `CHATVAULT_WXID` | Auto-discovered | Explicit Desktop Chat 4.x account `wxid` override when `CHATVAULT_DB_DIR` is unset |
 | `SQLCIPHER_PATH`, `CHATVAULT_SQLCIPHER_PATH` | Auto-discovered (`PATH` / Homebrew) | Explicit path to the `sqlcipher` CLI binary |
 | `CHATVAULT_SYNC_INTERVAL_SECONDS` | `20` (alias of `CHATVAULT_SYNC_INTERVAL`) | Interval in seconds between WAL sync checks |
-| `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Kqueue file event debounce duration in milliseconds |
-| `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum file descriptors watched by `kqueue` |
+| `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Native file event debounce duration in milliseconds |
+| `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum paths watched by `kqueue` / `inotify` |
 | `CHATVAULT_RECALL_INTERVAL` | `3` (alias of `CHATVAULT_RECALL_INTERVAL_SECONDS`) | Config polling interval in seconds for anti-recall scanning |
 | `CHATVAULT_SUMMARY_DEFAULT_TONE` | `analytical` (`Config`) / `technical` (`SummaryPipeline`) | Default editorial tone (`technical`, `executive`, `casual`, `bulletin`) |
 | `CHATVAULT_SUMMARY_DEFAULT_TEMPLATE` | `quick_brief` (`Config`) / `default_card` (`SummaryPipeline`) | Default visual card template for group link summaries |
@@ -308,7 +322,7 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
-- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue`, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` on macOS/BSD or `inotify` on Linux, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
   chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]
@@ -316,6 +330,17 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
   chatvault-mcp daemon uninstall [--keep-plist]
   ```
 - **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `chatvault-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `chatvault-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If the desktop chat client later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `chatvault-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `chatvault-mcp doctor`.
+
+### New-message JSON webhook
+
+Set `webhook.url` (or `CHATVAULT_WEBHOOK_URL`) while running `chatvault-mcp sync --watch`. On first start the dispatcher records a per-session high-water cursor without backfilling history. Each newly synced decrypted message is then POSTed as one JSON object with:
+
+- `schema: "wechat.core.message-webhook.v1"`, `event: "message.created"`, and a stable `event_id` for consumer-side deduplication;
+- decrypted `message.content` plus `content_kind` (text, file, link, mini-program, channels, etc.);
+- structured `message.mini_program` metadata for mini-program app messages (types 33/36/44 or `weappinfo`), including title, description, app name, appid, username, and sanitized page path;
+- optional `message.raw_content` when `include_raw_content` is enabled.
+
+Privacy exclusions (`excluded_contacts`, `excluded_groups`, `excluded_tags`) are applied before delivery. Deliveries use no redirects; any non-2xx response or transport error leaves the cursor in place so the same `event_id` is retried on the next watch tick. The durable private (`0600`) cursor lives at `<runtime_dir>/message-webhook-state.json`. Optional `token` is sent as `Authorization: Bearer ...`; optional `secret` produces `X-WeChat-Webhook-Signature: sha256=<hex>` over `<X-WeChat-Webhook-Timestamp>.<raw-body>`.
 
 ## Troubleshooting & FAQ
 

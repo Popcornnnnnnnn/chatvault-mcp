@@ -746,7 +746,7 @@ def keys(
 @main.command()
 @click.option("--force", "-f", is_flag=True, help="Force sync even if up to date")
 @click.option("--refresh", is_flag=True, help="Open Moments briefly so WeChat fetches the latest timeline")
-@click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage for incremental sync")
+@click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage via kqueue/inotify for incremental sync")
 @click.option("--scheduled", is_flag=True, hidden=True)
 @click.option("--core-only", is_flag=True, help="Sync only core query databases (session, contact, message shards)")
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts in --watch mode")
@@ -811,9 +811,20 @@ def sync(
                 pass
 
         trigger_engine = None
-        trigger_reader = None
-        if triggers or triggers_file:
+        watch_reader = None
+        webhook_dispatcher = None
+        if triggers or triggers_file or getattr(cfg, "webhook_url", None):
             from chatvault_mcp.db.reader import HistoryReader
+
+            try:
+                watch_reader = HistoryReader(cfg.decrypted_dir)
+            except Exception as exc:
+                click.secho(
+                    f"  Warning: could not initialize watch reader: {type(exc).__name__}",
+                    fg="yellow",
+                )
+
+        if (triggers or triggers_file) and watch_reader is not None:
             from chatvault_mcp.privacy import PrivacyPolicy
             from chatvault_mcp.watcher.triggers import WatchTriggerEngine, load_trigger_rules
 
@@ -825,9 +836,8 @@ def sync(
             try:
                 loaded_rules = load_trigger_rules(rule_src)
                 if loaded_rules:
-                    trigger_reader = HistoryReader(cfg.decrypted_dir)
                     trigger_engine = WatchTriggerEngine(
-                        trigger_reader,
+                        watch_reader,
                         loaded_rules,
                         self_wxid=cfg.wxid,
                         privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
@@ -835,15 +845,26 @@ def sync(
             except Exception as exc:
                 click.secho(f"  Warning: could not initialize watch triggers: {exc}", fg="yellow")
 
+        if getattr(cfg, "webhook_url", None) and watch_reader is not None:
+            from chatvault_mcp.watcher.message_webhook import MessageWebhookDispatcher
+
+            try:
+                webhook_dispatcher = MessageWebhookDispatcher.from_config(watch_reader, cfg)
+            except Exception as exc:
+                click.secho(
+                    f"  Warning: could not initialize message webhook: {type(exc).__name__}",
+                    fg="yellow",
+                )
+
         def _on_cycle(cycle_summary: Any, reason: str) -> None:
             click.echo(
                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
                 f"synced={cycle_summary.synced} up_to_date={cycle_summary.up_to_date} "
                 f"skipped={cycle_summary.skipped} failed={cycle_summary.failed}"
             )
-            if trigger_engine is not None and trigger_reader is not None:
+            if trigger_engine is not None and watch_reader is not None:
                 try:
-                    trigger_reader.refresh()
+                    watch_reader.refresh()
                     t_res = trigger_engine.evaluate_once()
                     if t_res.get("fired"):
                         click.echo(
@@ -851,6 +872,20 @@ def sync(
                         )
                 except Exception as exc:
                     click.echo(f"  triggers warning: {exc}", err=True)
+
+        def _on_tick(_cycle_summary: Any, _reason: str) -> None:
+            if webhook_dispatcher is None or watch_reader is None:
+                return
+            try:
+                watch_reader.refresh()
+                w_res = webhook_dispatcher.poll_once()
+                if w_res.get("delivered") or w_res.get("failed"):
+                    click.echo(
+                        f"  webhook: delivered={w_res.get('delivered', 0)} "
+                        f"failed={w_res.get('failed', 0)}"
+                    )
+            except Exception as exc:
+                click.echo(f"  webhook warning: {type(exc).__name__}", err=True)
 
         click.echo(
             f"Starting continuous incremental sync watcher (core_only={core_only}, "
@@ -867,10 +902,11 @@ def sync(
                 status_file=status_path,
                 stop_event=stop_event,
                 on_cycle=_on_cycle,
+                on_tick=_on_tick,
             )
         finally:
-            if trigger_reader is not None and hasattr(trigger_reader, "shards"):
-                trigger_reader.shards.close()
+            if watch_reader is not None and hasattr(watch_reader, "shards"):
+                watch_reader.shards.close()
             for sig, prev in prev_handlers.items():
                 if prev is None:
                     continue
