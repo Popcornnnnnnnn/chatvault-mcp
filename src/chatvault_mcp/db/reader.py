@@ -269,6 +269,7 @@ def _apply_compact_formatting(
         "call_outcome",
         "call_status",
         "call_duration_sec",
+        "mini_program",
     ):
         if opt_key in fmt:
             msg_dict[opt_key] = fmt[opt_key]
@@ -936,6 +937,7 @@ class HistoryReader:
             msg_dict: Dict[str, Any] = {
                 "local_id": r[0],
                 "server_id": sid,
+                "sort_seq": r[3] or 0,
                 "type": base_type,
                 "sub_type": sub_type,
                 "type_name": MSG_TYPE_NAMES.get(base_type, f"类型{base_type}"),

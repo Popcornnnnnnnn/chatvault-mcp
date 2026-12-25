@@ -22,6 +22,7 @@ from chatvault_mcp.watcher.kqueue import (
     VnodeWatch,
     WatcherEvent,
 )
+from chatvault_mcp.watcher.message_webhook import MessageWebhookDispatcher
 from chatvault_mcp.watcher.recall import RecallArchive, ReferenceRecallArchive
 from chatvault_mcp.watcher.recall_merge import (
     RecalledRecord,
@@ -37,6 +38,7 @@ __all__ = [
     "ReferenceKqueueWatcher",
     "VnodeFlags",
     "WatcherEvent",
+    "MessageWebhookDispatcher",
     "EventJournal",
     "ReferenceEventJournal",
     "RecallArchive",

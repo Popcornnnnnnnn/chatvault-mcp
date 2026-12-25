@@ -1,0 +1,343 @@
+# Copyright (C) 2026 chatvault-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Tests for durable JSON message webhooks, including mini-program messages."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+import urllib.request
+
+from chatvault_mcp.config import load_config
+from chatvault_mcp.db.message_format import format_message_for_agent
+from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.watcher.message_webhook import MessageWebhookDispatcher
+
+
+class _FakeReader:
+    def __init__(self, chats: List[Dict[str, Any]], messages: Dict[str, List[Dict[str, Any]]]):
+        self.chats = chats
+        self.messages = messages
+
+    def list_chats(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        return [dict(c) for c in self.chats[offset : offset + limit]]
+
+    def get_messages(
+        self,
+        username: str,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+        since_time: Optional[int] = None,
+        latest: bool = False,
+        order: str = "asc",
+        compact: bool = False,
+    ) -> Dict[str, Any]:
+        del compact
+        rows = [
+            dict(m)
+            for m in self.messages.get(username, [])
+            if since_time is None or int(m.get("create_time") or 0) >= int(since_time)
+        ]
+        rows.sort(
+            key=lambda m: (
+                int(m.get("create_time") or 0),
+                int(m.get("sort_seq") or 0),
+                int(m.get("local_id") or 0),
+                int(m.get("server_id") or 0),
+                str(m.get("shard") or "main"),
+            ),
+            reverse=(order == "desc"),
+        )
+        if latest:
+            rows = rows[-limit:]
+        else:
+            rows = rows[offset : offset + limit]
+        if latest and order == "asc":
+            rows.reverse()
+        return {"messages": rows, "count": len(rows), "total": len(rows), "username": username}
+
+    def add_message(self, username: str, message: Dict[str, Any], *, last_timestamp: int) -> None:
+        self.messages.setdefault(username, []).append(dict(message))
+        for chat in self.chats:
+            if chat["username"] == username:
+                chat["last_timestamp"] = last_timestamp
+
+
+def _message(
+    local_id: int,
+    server_id: int,
+    create_time: int,
+    content: str,
+    *,
+    sender_wxid: str = "wxid_alice",
+    sender: str = "Alice",
+    msg_type: int = 1,
+) -> Dict[str, Any]:
+    return {
+        "local_id": local_id,
+        "server_id": server_id,
+        "sort_seq": create_time,
+        "type": msg_type,
+        "sub_type": 0,
+        "type_name": "文本" if msg_type == 1 else "链接/文件",
+        "create_time": create_time,
+        "time": "2026-01-01 00:00:00",
+        "sender": sender,
+        "sender_wxid": sender_wxid,
+        "content": content,
+        "status": 2,
+        "shard": "main",
+    }
+
+
+def _dispatcher(
+    tmp_path: Path,
+    reader: _FakeReader,
+    requests: List[urllib.request.Request],
+    *,
+    statuses: Optional[List[int]] = None,
+    **kwargs: Any,
+) -> MessageWebhookDispatcher:
+    responses = list(statuses or [204])
+
+    def transport(request: urllib.request.Request, _timeout: float) -> int:
+        requests.append(request)
+        return responses.pop(0) if len(responses) > 1 else responses[0]
+
+    return MessageWebhookDispatcher(
+        reader,
+        "https://hooks.example.test/wechat",
+        wxid="wxid_self",
+        state_path=tmp_path / "webhook-state.json",
+        transport=transport,
+        **kwargs,
+    )
+
+
+def _payload(request: urllib.request.Request) -> Dict[str, Any]:
+    assert request.data is not None
+    return json.loads(request.data.decode("utf-8"))
+
+
+def test_message_webhook_seeds_then_delivers_json_and_signature(tmp_path: Path) -> None:
+    reader = _FakeReader(
+        [{"username": "wxid_alice", "display_name": "Alice", "is_group": False, "last_timestamp": 100}],
+        {"wxid_alice": [_message(1, 1001, 100, "old message")]},
+    )
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        token="hook-token",
+        secret="hook-secret",
+    )
+
+    seeded = dispatcher.poll_once()
+    assert seeded["seeded"] is True
+    assert requests == []
+
+    reader.add_message(
+        "wxid_alice",
+        _message(2, 1002, 200, "hello webhook"),
+        last_timestamp=200,
+    )
+    result = dispatcher.poll_once()
+    assert result["delivered"] == 1
+    assert len(requests) == 1
+
+    request = requests[0]
+    payload = _payload(request)
+    assert payload["schema"] == "wechat.core.message-webhook.v1"
+    assert payload["event"] == "message.created"
+    assert payload["account"]["wxid"] == "wxid_self"
+    assert payload["message"]["session"] == "wxid_alice"
+    assert payload["message"]["sender"] == "Alice"
+    assert payload["message"]["content"] == "hello webhook"
+    assert payload["message"]["content_kind"] == "text"
+    assert "raw_content" not in payload["message"]
+
+    headers = {k.lower(): v for k, v in request.header_items()}
+    assert headers["authorization"] == "Bearer hook-token"
+    assert headers["x-wechat-webhook-event"] == "message.created"
+    assert headers["x-wechat-webhook-delivery"] == payload["event_id"]
+    timestamp = headers["x-wechat-webhook-timestamp"]
+    expected = hmac.new(
+        b"hook-secret",
+        timestamp.encode("utf-8") + b"." + request.data,
+        hashlib.sha256,
+    ).hexdigest()
+    assert headers["x-wechat-webhook-signature"] == f"sha256={expected}"
+
+    # A durable cursor means a second poll does not replay the already delivered message.
+    again = dispatcher.poll_once()
+    assert again["delivered"] == 0
+    assert len(requests) == 1
+
+
+def test_message_webhook_includes_structured_mini_program(tmp_path: Path) -> None:
+    reader = _FakeReader(
+        [{"username": "wxid_alice", "display_name": "Alice", "is_group": False, "last_timestamp": 100}],
+        {"wxid_alice": []},
+    )
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(tmp_path, reader, requests, include_raw_content=True)
+    dispatcher.poll_once()
+
+    mini_xml = (
+        "<msg><appmsg><title>Order Status</title><des>Track delivery</des><type>33</type>"
+        "<weappinfo><sourcedisplayname>ShopApp</sourcedisplayname><appid>wx123456</appid>"
+        "<username>gh_shop</username><pagepath>pages/order?id=42&amp;token=SECRET</pagepath>"
+        "</weappinfo></appmsg></msg>"
+    )
+    reader.add_message(
+        "wxid_alice",
+        _message(3, 1003, 300, mini_xml, msg_type=49),
+        last_timestamp=300,
+    )
+
+    result = dispatcher.poll_once()
+    assert result["delivered"] == 1
+    payload = _payload(requests[0])
+    message = payload["message"]
+    assert message["content_kind"] == "mini_program"
+    assert message["is_mini_program"] is True
+    assert message["mini_program"] == {
+        "title": "Order Status",
+        "description": "Track delivery",
+        "app_name": "ShopApp",
+        "appid": "wx123456",
+        "username": "gh_shop",
+        "page_path": "pages/order?id=42",
+    }
+    assert message["content"] == "[小程序:ShopApp] Order Status"
+    assert "Order Status" in message["raw_content"]
+    assert "SECRET" not in json.dumps(message["mini_program"])
+
+
+def test_message_webhook_respects_privacy_self_filter_and_failure_retry(tmp_path: Path) -> None:
+    reader = _FakeReader(
+        [
+            {"username": "wxid_alice", "display_name": "Alice", "is_group": False, "last_timestamp": 100},
+            {"username": "wxid_hidden", "display_name": "Hidden", "is_group": False, "last_timestamp": 100},
+        ],
+        {
+            "wxid_alice": [_message(1, 1001, 100, "seed alice")],
+            "wxid_hidden": [_message(1, 2001, 100, "seed hidden")],
+        },
+    )
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        statuses=[500, 204],
+        include_self=False,
+        privacy_policy=PrivacyPolicy(excluded_contacts=("wxid_hidden",)),
+    )
+    dispatcher.poll_once()
+
+    reader.add_message(
+        "wxid_self",
+        _message(1, 3001, 200, "outgoing"),
+        last_timestamp=100,
+    )
+    reader.chats.append(
+        {"username": "wxid_self", "display_name": "Me", "is_group": False, "last_timestamp": 300}
+    )
+    reader.add_message(
+        "wxid_hidden",
+        _message(2, 2002, 250, "must stay private"),
+        last_timestamp=250,
+    )
+    reader.add_message(
+        "wxid_alice",
+        _message(2, 1002, 300, "incoming retry"),
+        last_timestamp=300,
+    )
+
+    first = dispatcher.poll_once()
+    assert first["failed"] == 1
+    assert first["delivered"] == 0
+    assert first["skipped"] >= 1
+
+    second = dispatcher.poll_once()
+    assert second["failed"] == 0
+    assert second["delivered"] == 1
+    assert len(requests) == 2
+    first_payload = _payload(requests[0])
+    retry_payload = _payload(requests[1])
+    assert first_payload["event_id"] == retry_payload["event_id"]
+    assert retry_payload["message"]["content"] == "incoming retry"
+    assert all("must stay private" not in json.dumps(_payload(r)) for r in requests)
+    assert all(_payload(r)["message"]["content"] != "outgoing" for r in requests)
+
+
+def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
+    db_dir = tmp_path / "wxid_test" / "db_storage"
+    db_dir.mkdir(parents=True)
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "wxid": "wxid_test",
+                "db_dir": str(db_dir),
+                "keys_file": str(tmp_path / "keys.json"),
+                "decrypted_dir": str(tmp_path / "decrypted"),
+                "webhook": {
+                    "url": "https://hooks.example.test/messages?channel=ops",
+                    "token": "secret-token",
+                    "secret": "signing-secret",
+                    "timeout_seconds": 7.5,
+                    "include_self": False,
+                    "include_raw_content": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_file=cfg_path)
+    assert cfg.webhook_url == "https://hooks.example.test/messages?channel=ops"
+    assert cfg.webhook_token == "secret-token"
+    assert cfg.webhook_secret == "signing-secret"
+    assert cfg.webhook_timeout_seconds == 7.5
+    assert cfg.webhook_include_self is False
+    assert cfg.webhook_include_raw_content is True
+
+    serialized = json.dumps(cfg.to_dict())
+    assert "secret-token" not in serialized
+    assert "signing-secret" not in serialized
+    assert cfg.to_dict()["webhook_configured"] is True
+    assert cfg.to_dict()["webhook_token_configured"] is True
+    assert cfg.to_dict()["webhook_secret_configured"] is True
+
+
+def test_mini_program_formatter_supports_type_44_and_weappinfo() -> None:
+    formatted = format_message_for_agent(
+        "<msg><appmsg><title>Coupon</title><type>44</type>"
+        "<weappinfo><sourcedisplayname>Coupon App</sourcedisplayname>"
+        "<appid>wx-app</appid><pagepath>pages/coupon?token=x</pagepath>"
+        "</weappinfo></appmsg></msg>",
+        49,
+    )
+    assert formatted["kind"] == "mini_program"
+    assert formatted["text"] == "[小程序:Coupon App] Coupon"
+    assert formatted["mini_program"]["appid"] == "wx-app"
+    assert formatted["mini_program"]["page_path"] == "pages/coupon"
