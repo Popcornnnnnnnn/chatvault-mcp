@@ -41,6 +41,7 @@ from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
 from chatvault_mcp.privacy_scope import (
     excluded_search_sessions,
@@ -317,8 +318,9 @@ def create_api_app(
         compact: bool = Query(False),
         sender: Optional[str] = Query(None),
         include_recalls: bool = Query(True),
+        exclude_noise: bool = Query(False),
     ) -> Dict[str, Any]:
-        """Paged conversation message retrieval with optional since_id and type filter."""
+        """Paged conversation message retrieval with optional since_id, type, and noise filters."""
         # Enforce memory bounds
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
@@ -328,38 +330,153 @@ def create_api_app(
             is_target_excluded(policy, username, meta_index)
             or (sender and is_target_excluded(policy, sender, meta_index, is_group=False))
         ):
-            return {
+            excl_resp: Dict[str, Any] = {
                 "session": username,
                 "count": 0,
                 "total": 0,
                 "messages": [],
                 "excluded": True,
             }
+            if exclude_noise:
+                excl_resp["exclude_noise"] = True
+                excl_resp["filtered_count"] = 0
+                excl_resp["filtered_noise_count"] = 0
+            return excl_resp
 
-        msg_kw: Dict[str, Any] = {
+        base_kw: Dict[str, Any] = {
             "username": username,
-            "limit": limit,
-            "offset": offset,
             "since_time": since_time,
             "since_id": since_id,
             "type_": type_,
         }
         if until_time is not None:
-            msg_kw["until_time"] = until_time
+            base_kw["until_time"] = until_time
         if order != "asc":
-            msg_kw["order"] = order
+            base_kw["order"] = order
         if latest:
-            msg_kw["latest"] = True
+            base_kw["latest"] = True
         if compact:
-            msg_kw["compact"] = True
+            base_kw["compact"] = True
         if sender is not None:
-            msg_kw["sender"] = sender
-        res = reader.get_messages(**msg_kw)
-        if not isinstance(res, dict) or not isinstance(res.get("messages"), list):
-            return res
+            base_kw["sender"] = sender
 
-        messages = list(res["messages"])
-        changed = False
+        filtered_noise_count = 0
+        if not exclude_noise and policy.is_empty:
+            msg_kw = dict(base_kw, limit=limit, offset=offset)
+            res = reader.get_messages(**msg_kw)
+            if not isinstance(res, dict) or not isinstance(res.get("messages"), list):
+                return res
+            messages = list(res["messages"])
+            raw_total = int(res.get("total", len(messages)))
+            has_more = (
+                (raw_total > len(messages))
+                if latest
+                else ((offset + len(messages)) < raw_total)
+            )
+            changed = False
+        else:
+            def _fetch_rest_page(lim: int, off: int) -> List[Dict[str, Any]]:
+                page_res = reader.get_messages(limit=lim, offset=off, **base_kw)
+                return list(page_res.get("messages") or []) if isinstance(page_res, dict) else []
+
+            def _transform_rest_no_count(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not policy.is_empty:
+                    fm = policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if fm is None:
+                        return None
+                else:
+                    fm = dict(m)
+                if exclude_noise and is_noise_message(fm):
+                    return None
+                return fm
+
+            visible_seen = 0
+            trailing_noise_count = 0
+            count_start = 0 if latest else offset
+            count_end = count_start + limit
+
+            def _transform_rest_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                nonlocal visible_seen, filtered_noise_count, trailing_noise_count
+                if not policy.is_empty:
+                    fm = policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if fm is None:
+                        return None
+                else:
+                    fm = dict(m)
+                if exclude_noise and is_noise_message(fm):
+                    if count_start <= visible_seen < count_end:
+                        filtered_noise_count += 1
+                    elif visible_seen == count_end:
+                        trailing_noise_count += 1
+                    return None
+                visible_seen += 1
+                return fm
+
+            if latest:
+                desc_kw = {k: v for k, v in base_kw.items() if k not in ("latest", "order")}
+                desc_kw["order"] = "desc"
+
+                def _fetch_rest_desc(lim: int, off: int) -> List[Dict[str, Any]]:
+                    page_res = reader.get_messages(limit=lim, offset=off, **desc_kw)
+                    return (
+                        list(page_res.get("messages") or [])
+                        if isinstance(page_res, dict)
+                        else []
+                    )
+
+                paged = filter_transform_paged_items(
+                    _fetch_rest_desc,
+                    _transform_rest_counting,
+                    limit=limit,
+                    offset=0,
+                    max_batch=1000,
+                )
+                messages = list(reversed(paged.items)) if order == "asc" else paged.items
+                has_more = paged.has_more
+                if not has_more:
+                    filtered_noise_count += trailing_noise_count
+                visible_total = len(messages)
+            else:
+                paged = filter_transform_paged_items(
+                    _fetch_rest_page,
+                    _transform_rest_counting,
+                    limit=limit,
+                    offset=offset,
+                    max_batch=1000,
+                )
+                messages = paged.items
+                has_more = paged.has_more
+                if not has_more:
+                    filtered_noise_count += trailing_noise_count
+                visible_total = offset + len(messages)
+
+            max_sid = max(
+                [since_id] + [_safe_int(m.get("server_id"), 0) for m in messages]
+            )
+            res = {
+                "messages": messages,
+                "count": len(messages),
+                "total": visible_total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": has_more,
+                "next_since_id": max_sid,
+                "username": username,
+            }
+            if exclude_noise:
+                res["exclude_noise"] = True
+                res["filtered_count"] = filtered_noise_count
+                res["filtered_noise_count"] = filtered_noise_count
+            changed = True
+
         if include_recalls and recall_path.is_file() and not recall_path.is_symlink():
             recalls = load_recalls_readonly(
                 recall_path,
@@ -370,23 +487,24 @@ def create_api_app(
             if since_id > 0:
                 recalls = [r for r in recalls if r.server_id > since_id]
             if recalls:
-                raw_total = int(res.get("total", len(messages)))
-                has_more = (
-                    (raw_total > len(messages))
-                    if latest
-                    else ((offset + len(messages)) < raw_total)
-                )
                 prev_tail_ts: Optional[int] = None
                 if not latest and offset > 0:
-                    prev_kw = dict(msg_kw)
-                    prev_kw["limit"] = 1
-                    prev_kw["offset"] = offset - 1
-                    prev_res = reader.get_messages(**prev_kw)
-                    prev_msgs = (
-                        list(prev_res.get("messages") or [])
-                        if isinstance(prev_res, dict)
-                        else []
-                    )
+                    if not exclude_noise and policy.is_empty:
+                        prev_res = reader.get_messages(limit=1, offset=offset - 1, **base_kw)
+                        prev_msgs = (
+                            list(prev_res.get("messages") or [])
+                            if isinstance(prev_res, dict)
+                            else []
+                        )
+                    else:
+                        prev_paged = filter_transform_paged_items(
+                            _fetch_rest_page,
+                            _transform_rest_no_count,
+                            limit=1,
+                            offset=offset - 1,
+                            max_batch=1000,
+                        )
+                        prev_msgs = prev_paged.items
                     if prev_msgs:
                         pts = _safe_int(
                             prev_msgs[0].get("create_time") or prev_msgs[0].get("ts"), 0
@@ -413,11 +531,11 @@ def create_api_app(
                     sender=sender,
                     type_=type_,
                 )
+                if not policy.is_empty:
+                    messages = policy.filter_messages(
+                        messages, session_meta_map=meta_index.meta_map
+                    )
                 changed = True
-
-        if not policy.is_empty:
-            messages = policy.filter_messages(messages, session_meta_map=meta_index.meta_map)
-            changed = True
 
         if changed:
             out = dict(res)
@@ -427,6 +545,100 @@ def create_api_app(
                 out["total"] = len(messages)
             return out
         return res
+
+    @app.get("/api/chats/{username}/threads")
+    def get_chat_threads(
+        username: str,
+        since: int = Query(0, ge=0, le=_INT64_MAX),
+        until: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        limit: int = Query(20, ge=1, le=200),
+        max_messages: int = Query(500, ge=1, le=5000),
+        time_gap_seconds: int = Query(300, ge=0, le=86400),
+        exclude_noise: bool = Query(False),
+        include_acks: bool = Query(True),
+        max_messages_per_thread: int = Query(20, ge=1, le=200),
+        max_snippet_chars: int = Query(240, ge=40, le=2000),
+        min_messages: int = Query(1, ge=1, le=100),
+        sort_by: str = Query("recency", pattern="^(recency|activity)$"),
+    ) -> Dict[str, Any]:
+        """Reconstruct deterministic group reply threads (<refermsg> + time-gap) with privacy filtering."""
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if not policy.is_empty and is_target_excluded(policy, username, meta_index):
+            return {
+                "schema": "wechat.core.v1",
+                "session": username,
+                "threads": [],
+                "thread_count": 0,
+                "total_threads": 0,
+                "has_more": False,
+                "scanned_messages": 0,
+                "kept_messages": 0,
+                "filtered_noise_count": 0,
+                "filtered_count": 0,
+                "exclude_noise": bool(exclude_noise),
+                "time_gap_seconds": time_gap_seconds,
+                "sort_by": sort_by,
+                "window_truncated": False,
+                "excluded": True,
+            }
+
+        fetch_kw: Dict[str, Any] = {
+            "since_time": since or None,
+            "order": "desc",
+            "compact": True,
+        }
+        if until is not None:
+            fetch_kw["until_time"] = until
+
+        visible_messages: List[Dict[str, Any]] = []
+        window_truncated = False
+        scan_offset = 0
+        batch_size = min(1000, max(max_messages, 200))
+        for _ in range(25):
+            page_res = reader.get_messages(
+                username, limit=batch_size, offset=scan_offset, **fetch_kw
+            )
+            raw_batch = list(page_res.get("messages") or []) if isinstance(page_res, dict) else []
+            if not raw_batch:
+                break
+            for m in raw_batch:
+                if not policy.is_empty:
+                    fm = policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if fm is None:
+                        continue
+                else:
+                    fm = dict(m)
+                visible_messages.append(fm)
+                if len(visible_messages) > max_messages:
+                    window_truncated = True
+                    break
+            if window_truncated:
+                visible_messages = visible_messages[:max_messages]
+                break
+            if len(raw_batch) < batch_size:
+                break
+            scan_offset += len(raw_batch)
+
+        visible_messages.reverse()
+        built = reconstruct_threads(
+            visible_messages,
+            session=username,
+            exclude_noise=exclude_noise,
+            include_acks=include_acks,
+            time_gap_seconds=time_gap_seconds,
+            limit=limit,
+            max_messages_per_thread=max_messages_per_thread,
+            max_snippet_chars=max_snippet_chars,
+            min_messages=min_messages,
+            sort_by=sort_by,
+        )
+        built["window_truncated"] = window_truncated
+        return {"schema": "wechat.core.v1", **built}
 
     @app.get("/api/chats/{username}/context")
     def get_chat_context(

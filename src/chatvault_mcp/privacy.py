@@ -30,6 +30,9 @@ _REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>.*?</refermsg>", re.DOTALL | 
 _REFERMSG_FROM_RE = re.compile(
     r"<fromusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</fromusr>", re.DOTALL | re.IGNORECASE
 )
+_REFERMSG_CHATUSR_RE = re.compile(
+    r"<chatusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</chatusr>", re.DOTALL | re.IGNORECASE
+)
 _REFERMSG_DISP_RE = re.compile(
     r"<displayname>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</displayname>", re.DOTALL | re.IGNORECASE
 )
@@ -569,11 +572,14 @@ class PrivacyPolicy:
                 nonlocal quote_redacted
                 block = match.group(0)
                 from_m = _REFERMSG_FROM_RE.search(block)
+                chatusr_m = _REFERMSG_CHATUSR_RE.search(block)
                 disp_m = _REFERMSG_DISP_RE.search(block)
                 q_from = from_m.group(1).strip() if from_m else ""
+                q_chatusr = chatusr_m.group(1).strip() if chatusr_m else ""
                 q_disp = disp_m.group(1).strip() if disp_m else ""
-                if (q_from or q_disp) and self._is_person_excluded(
-                    q_from, q_disp, meta_lookup, name_index
+                if (
+                    ((q_from or q_disp) and self._is_person_excluded(q_from, q_disp, meta_lookup, name_index))
+                    or (q_chatusr and self._is_person_excluded(q_chatusr, q_disp, meta_lookup, name_index))
                 ):
                     quote_redacted = True
                     return "<refermsg/>"
@@ -583,6 +589,7 @@ class PrivacyPolicy:
             out["content"] = content_val
 
         if quote_redacted:
+            out.pop("reply_to_server_id", None)
             if isinstance(out.get("content"), str) and "[回复" in out["content"]:
                 out["content"] = _strip_quoted_reply_prefix(out["content"])
             q_str = query.strip() if isinstance(query, str) else ""

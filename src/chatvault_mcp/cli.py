@@ -1007,7 +1007,7 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 48 tools, 38 core tools, composable --toolsets, or a read-only connection profile."""
+    """Run FastMCP with 49 tools, 39 core tools, composable --toolsets, or a read-only connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
@@ -2727,6 +2727,7 @@ def _parse_timestamp_arg(raw: Optional[str], *, name: str) -> Optional[int]:
 @click.option("--redact", is_flag=True, default=False, help="Redact phone numbers, emails, IDs, cards, and secrets")
 @click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--include-recalls/--no-include-recalls", default=True, show_default=True, help="Restore archived recalled messages in-place")
+@click.option("--exclude-noise", is_flag=True, default=False, help="Filter low-signal noise (stickers, system notices, red packets, trivial acks)")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def timeline_cmd(
@@ -2744,6 +2745,7 @@ def timeline_cmd(
     redact: bool,
     include_hidden: bool,
     include_recalls: bool,
+    exclude_noise: bool,
     as_json: bool,
 ) -> None:
     """Query unified chronological messages across decrypted sessions with privacy filtering."""
@@ -2822,6 +2824,7 @@ def timeline_cmd(
                 query=query,
                 redact=(False if defer_redact else redact),
                 include_hidden=include_hidden,
+                exclude_noise=exclude_noise,
             )
         )
         if raw_recalls:
@@ -3615,7 +3618,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (38 core tools without legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (39 core tools without legacy aliases)")
 @click.option(
     "--toolsets",
     default=None,
@@ -5758,6 +5761,132 @@ def daemon_status(
             f"(total={last_sync.get('total')}, synced={last_sync.get('synced')}, "
             f"up_to_date={last_sync.get('up_to_date')}, failed={last_sync.get('failed')})"
         )
+
+
+@main.command("threads")
+@click.argument("session")
+@click.option("--since", default=None, help="Start timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--until", default=None, help="End timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--limit", type=int, default=20, show_default=True, help="Maximum threads to return")
+@click.option("--max-messages", type=int, default=500, show_default=True, help="Maximum recent messages to scan")
+@click.option("--time-gap", "time_gap_seconds", type=int, default=300, show_default=True, help="Max gap (seconds) to group unquoted messages (0 disables)")
+@click.option("--exclude-noise", is_flag=True, default=False, help="Filter stickers, system notices, red packets, and trivial acks")
+@click.option("--no-acks", is_flag=True, default=False, help="When --exclude-noise is set, keep trivial acknowledgement texts")
+@click.option("--min-messages", type=int, default=1, show_default=True, help="Minimum messages per returned thread")
+@click.option("--sort", "sort_by", type=click.Choice(["recency", "activity"]), default="recency", show_default=True, help="Thread sort order")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def threads_cmd(
+    ctx: click.Context,
+    session: str,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    max_messages: int,
+    time_gap_seconds: int,
+    exclude_noise: bool,
+    no_acks: bool,
+    min_messages: int,
+    sort_by: str,
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Reconstruct deterministic reply threads (<refermsg> + time-gap) for a session."""
+    from chatvault_mcp.db.threads import format_threads_text, reconstruct_threads
+    from chatvault_mcp.db.timeline import TimelineReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError, SessionMetaIndex
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+    if max_messages < 1:
+        raise click.ClickException("Invalid --max-messages: must be >= 1.")
+    if time_gap_seconds < 0:
+        raise click.ClickException("Invalid --time-gap: must be >= 0.")
+
+    since_ts = _parse_timestamp_arg(since, name="since")
+    until_ts = _parse_timestamp_arg(until, name="until")
+
+    cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        tl = TimelineReader(reader, privacy_policy=policy)
+        resolved_sess, _, _, _ = _resolve_cli_session_target(
+            reader, tl, session, policy, include_hidden=False
+        )
+        target_session = resolved_sess or session
+        meta_index = SessionMetaIndex.empty()
+        if not policy.is_empty:
+            try:
+                meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+            except PrivacyMetadataError as exc:
+                raise click.ClickException(str(exc)) from exc
+
+        eff_max = min(int(max_messages), 5000)
+        fetch_kw: dict[str, Any] = {
+            "since_time": since_ts or None,
+            "order": "desc",
+            "compact": True,
+        }
+        if until_ts is not None:
+            fetch_kw["until_time"] = until_ts
+
+        visible_messages: list[dict[str, Any]] = []
+        window_truncated = False
+        scan_offset = 0
+        batch_size = min(1000, max(eff_max, 200))
+        for _ in range(25):
+            page_res = reader.get_messages(
+                target_session, limit=batch_size, offset=scan_offset, **fetch_kw
+            )
+            raw_batch = list(page_res.get("messages") or []) if isinstance(page_res, dict) else []
+            if not raw_batch:
+                break
+            for m in raw_batch:
+                if not policy.is_empty:
+                    fm = policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if fm is None:
+                        continue
+                else:
+                    fm = dict(m)
+                visible_messages.append(fm)
+                if len(visible_messages) > eff_max:
+                    window_truncated = True
+                    break
+            if window_truncated:
+                visible_messages = visible_messages[:eff_max]
+                break
+            if len(raw_batch) < batch_size:
+                break
+            scan_offset += len(raw_batch)
+
+        visible_messages.reverse()
+        res = reconstruct_threads(
+            visible_messages,
+            session=target_session,
+            exclude_noise=exclude_noise,
+            include_acks=not no_acks,
+            time_gap_seconds=time_gap_seconds,
+            limit=limit,
+            min_messages=min_messages,
+            sort_by=sort_by,
+        )
+        res["window_truncated"] = window_truncated
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(format_threads_text(res))
 
 
 @main.command("open-loops")

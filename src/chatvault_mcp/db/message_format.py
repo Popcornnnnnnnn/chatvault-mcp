@@ -54,6 +54,77 @@ def _optional_int(val: Any) -> Optional[int]:
         return None
 
 
+def normalize_server_id_str(val: Any) -> Optional[str]:
+    """Normalize a positive WeChat server_id into a canonical decimal string (preserving 64-bit precision)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return str(val) if val > 0 else None
+    text = str(val).strip()
+    if not text or not text.isascii() or not text.isdigit():
+        return None
+    parsed = int(text)
+    return str(parsed) if parsed > 0 else None
+
+
+def extract_reply_to_server_id(
+    content: Any, *, sender_wxid: Optional[str] = None
+) -> Optional[str]:
+    """Extract normalized decimal-string ``<refermsg><svrid>`` from appmsg XML without altering raw text."""
+    if not content:
+        return None
+    raw = (
+        content.decode("utf-8", errors="replace")
+        if isinstance(content, bytes)
+        else (content if isinstance(content, str) else str(content))
+    )
+    if "<refermsg" not in raw.lower():
+        return None
+    body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
+    root = _safe_parse_xml(body)
+    if root is None:
+        return None
+    appmsg = root.find("appmsg") if root.tag != "appmsg" else root
+    if appmsg is None:
+        appmsg = root.find(".//appmsg")
+    refermsg = appmsg.find("refermsg") if appmsg is not None else root.find(".//refermsg")
+    if refermsg is None:
+        return None
+    return normalize_server_id_str(_findtext_any(refermsg, "svrid"))
+
+
+def extract_app_type(
+    content: Any, sub_type: int = 0, *, sender_wxid: Optional[str] = None
+) -> int:
+    """Extract WeChat appmsg ``<type>`` from sub_type or XML payload safely."""
+    if sub_type and not isinstance(sub_type, bool):
+        try:
+            st = int(sub_type)
+            if st > 0:
+                return st
+        except (TypeError, ValueError):
+            pass
+    if not content:
+        return 0
+    raw = (
+        content.decode("utf-8", errors="replace")
+        if isinstance(content, bytes)
+        else (content if isinstance(content, str) else str(content))
+    )
+    if "<appmsg" not in raw.lower():
+        return 0
+    body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
+    root = _safe_parse_xml(body)
+    if root is None:
+        return 0
+    appmsg = root.find("appmsg") if root.tag != "appmsg" else root
+    if appmsg is None:
+        appmsg = root.find(".//appmsg")
+    if appmsg is None:
+        return 0
+    return _safe_int(appmsg.findtext("type"), 0)
+
+
 def _human_size(num_bytes: int) -> str:
     if num_bytes <= 0:
         return ""
@@ -197,13 +268,17 @@ def _format_appmsg(
     des = _findtext_any(appmsg, "des")
     refermsg = appmsg.find("refermsg")
 
-    # 1. Quoted reply (never expose raw fromusr wxid when displayname is absent)
+    # 1. Quoted reply (never expose raw fromusr/chatusr wxid when displayname is absent)
     if app_type == 57 or refermsg is not None:
         q_fromusr = _findtext_any(refermsg, "fromusr") if refermsg is not None else ""
+        q_chatusr = _findtext_any(refermsg, "chatusr") if refermsg is not None else ""
+        q_sender_wxid = q_chatusr or q_fromusr
         q_sender = _findtext_any(refermsg, "displayname") if refermsg is not None else ""
         q_raw = _findtext_any(refermsg, "content") if refermsg is not None else ""
         q_type = _optional_int(refermsg.findtext("type")) if refermsg is not None else None
-        q_svrid = _optional_int(refermsg.findtext("svrid")) if refermsg is not None else None
+        q_svrid_raw = _findtext_any(refermsg, "svrid") if refermsg is not None else ""
+        q_svrid = _optional_int(q_svrid_raw)
+        q_svrid_str = normalize_server_id_str(q_svrid_raw)
         q_snippet = ""
         if q_raw:
             if depth < 2:
@@ -229,14 +304,19 @@ def _format_appmsg(
             "server_id": q_svrid,
             "type": q_type,
         }
-        if q_fromusr:
-            quoted_meta["sender_wxid"] = q_fromusr
-        return {
+        if q_svrid_str:
+            quoted_meta["server_id_str"] = q_svrid_str
+        if q_sender_wxid:
+            quoted_meta["sender_wxid"] = q_sender_wxid
+        out: Dict[str, Any] = {
             "text": _truncate_text(text, max_chars),
             "kind": "quote_reply",
             "is_compact_summary": True,
             "quoted": quoted_meta,
         }
+        if q_svrid_str:
+            out["reply_to_server_id"] = q_svrid_str
+        return out
 
     # 2. File attachment
     if app_type == 6:

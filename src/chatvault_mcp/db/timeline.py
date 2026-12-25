@@ -27,8 +27,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
 from chatvault_mcp.db.decompress import decompress_content
+from chatvault_mcp.db.message_format import extract_reply_to_server_id
 from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time
 from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
 
 logger = logging.getLogger("chatvault_mcp.db.timeline")
@@ -297,7 +299,7 @@ class TimelineReader:
         sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
         create_time = int(row["create_time"] or 0)
 
-        return {
+        msg_out: Dict[str, Any] = {
             "session": session,
             "session_display_name": session_display_name,
             "is_group": is_group,
@@ -316,6 +318,11 @@ class TimelineReader:
             "status": row["status"],
             "shard": shard_tag,
         }
+        if base_type == 49:
+            reply_sid = extract_reply_to_server_id(content, sender_wxid=sender_wxid)
+            if reply_sid:
+                msg_out["reply_to_server_id"] = reply_sid
+        return msg_out
 
     def _fetch_session_slice(
         self,
@@ -339,6 +346,8 @@ class TimelineReader:
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
         fixed_shard: Optional[str] = None,
+        exclude_noise: bool = False,
+        noise_keys_out: Optional[List[Tuple[int, str, int, str]]] = None,
     ) -> Tuple[List[Dict[str, Any]], bool]:
         """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
         if not _MSG_TABLE_NAME_RE.fullmatch(tname):
@@ -444,7 +453,12 @@ class TimelineReader:
                 )
                 return conn.execute(fallback_sql, (*params, row_limit)).fetchall()
 
-        if sender_norm is None and query_norm is None and privacy_policy is None:
+        if (
+            sender_norm is None
+            and query_norm is None
+            and privacy_policy is None
+            and not exclude_noise
+        ):
             rows = _run_select(base_clauses, base_params, need_count)
             msgs = [
                 self._row_to_message(
@@ -513,6 +527,17 @@ class TimelineReader:
                     contact_cache,
                 ):
                     continue
+                if exclude_noise and is_noise_message(msg):
+                    if noise_keys_out is not None:
+                        noise_keys_out.append(
+                            (
+                                int(msg["create_time"]),
+                                str(msg["session"]),
+                                int(msg["local_id"]),
+                                str(msg["shard"]),
+                            )
+                        )
+                    continue
                 if query_norm is not None:
                     haystack = (
                         redact_message(msg, redact_urls=redact_urls)[0].get("content", "")
@@ -563,6 +588,7 @@ class TimelineReader:
         include_hidden: bool = False,
         redact_urls: bool = False,
         session: Optional[str] = None,
+        exclude_noise: bool = False,
     ) -> Dict[str, Any]:
         """Query chronological messages across all eligible decrypted chat sessions."""
         norm_order = (order or "desc").strip().lower()
@@ -643,13 +669,14 @@ class TimelineReader:
         scan_capped = False
         had_error = False
         collected: List[Dict[str, Any]] = []
+        skipped_noise_keys: List[Tuple[int, str, int, str]] = []
 
         shards = getattr(self.reader, "shards", None)
         discovered_shards = shards.discover_shards() if shards is not None else []
         snapshot_at = _compute_snapshot_at(discovered_shards)
 
         if until_val is not None and since_val > until_val:
-            return {
+            empty_out: Dict[str, Any] = {
                 "messages": [],
                 "count": 0,
                 "total_sessions_scanned": 0,
@@ -673,6 +700,13 @@ class TimelineReader:
                     "source": "local_decrypted_shards",
                 },
             }
+            if exclude_noise:
+                empty_out["exclude_noise"] = True
+                empty_out["filtered_count"] = 0
+                empty_out["filtered_noise_count"] = 0
+                empty_out["meta"]["filtered_count"] = 0
+                empty_out["meta"]["filtered_noise_count"] = 0
+            return empty_out
 
         if included_sessions:
             if shards is None or not discovered_shards:
@@ -808,6 +842,10 @@ class TimelineReader:
                                             privacy_policy=active_policy,
                                             session_meta_map=session_meta_map,
                                             name_index=name_index,
+                                            exclude_noise=bool(exclude_noise),
+                                            noise_keys_out=(
+                                                skipped_noise_keys if exclude_noise else None
+                                            ),
                                         )
                                         session_msgs.extend(slice_msgs)
                                         if capped:
@@ -840,6 +878,10 @@ class TimelineReader:
                                             session_meta_map=session_meta_map,
                                             name_index=name_index,
                                             fixed_shard=ov_label,
+                                            exclude_noise=bool(exclude_noise),
+                                            noise_keys_out=(
+                                                skipped_noise_keys if exclude_noise else None
+                                            ),
                                         )
                                         session_msgs.extend(ov_msgs)
                                         if ov_capped:
@@ -893,7 +935,24 @@ class TimelineReader:
         if redact:
             page = [redact_message(m, redact_urls=redact_urls)[0] for m in page]
 
-        return {
+        filtered_noise_count = 0
+        if exclude_noise and skipped_noise_keys:
+            if has_more and page:
+                tail = page[-1]
+                tail_key = (
+                    int(tail["create_time"]),
+                    str(tail["session"]),
+                    int(tail["local_id"]),
+                    str(tail["shard"]),
+                )
+                if norm_order == "desc":
+                    filtered_noise_count = sum(1 for k in skipped_noise_keys if k >= tail_key)
+                else:
+                    filtered_noise_count = sum(1 for k in skipped_noise_keys if k <= tail_key)
+            else:
+                filtered_noise_count = len(skipped_noise_keys)
+
+        result_payload: Dict[str, Any] = {
             "messages": page,
             "count": len(page),
             "total_sessions_scanned": sessions_scanned,
@@ -917,3 +976,10 @@ class TimelineReader:
                 "source": "local_decrypted_shards",
             },
         }
+        if exclude_noise:
+            result_payload["exclude_noise"] = True
+            result_payload["filtered_count"] = filtered_noise_count
+            result_payload["filtered_noise_count"] = filtered_noise_count
+            result_payload["meta"]["filtered_count"] = filtered_noise_count
+            result_payload["meta"]["filtered_noise_count"] = filtered_noise_count
+        return result_payload

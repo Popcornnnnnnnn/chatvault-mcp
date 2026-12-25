@@ -37,6 +37,7 @@ from chatvault_mcp.db.decompress import (
 )
 from chatvault_mcp.db.message_format import (
     extract_match_snippet,
+    extract_reply_to_server_id,
     format_message_for_agent,
 )
 from chatvault_mcp.db.sender import SenderResolver
@@ -194,6 +195,7 @@ def _apply_compact_formatting(
     msg_dict["is_compact_summary"] = fmt["is_compact_summary"]
     for opt_key in (
         "quoted",
+        "reply_to_server_id",
         "title",
         "url",
         "file_name",
@@ -882,6 +884,10 @@ class HistoryReader:
                 _apply_compact_formatting(
                     msg_dict, text, base_type, sub_type, sender_wxid
                 )
+            elif base_type == 49:
+                reply_sid = extract_reply_to_server_id(text, sender_wxid=sender_wxid)
+                if reply_sid:
+                    msg_dict["reply_to_server_id"] = reply_sid
             messages.append(msg_dict)
         return messages, max_server_id
 

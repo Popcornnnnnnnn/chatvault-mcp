@@ -200,8 +200,8 @@ def test_core_server_annotations_instructions_and_schema_hygiene(tmp_path: Path)
 
         full_tools = asyncio.run(full_server.list_tools())
         core_tools = asyncio.run(core_server.list_tools())
-        assert len(full_tools) == 48
-        assert len(core_tools) == 38
+        assert len(full_tools) == 49
+        assert len(core_tools) == 39
 
         by_name = {tool.name: tool for tool in full_tools}
         assert set(by_name.keys()) == set(TOOL_REQUIRED.keys())
@@ -484,7 +484,7 @@ async def test_progress_emission_with_fake_context_and_real_mcp_session(tmp_path
 
                 listed = await client.list_tools()
                 listed_map = {t.name: t for t in listed.tools}
-                assert len(listed_map) == 48
+                assert len(listed_map) == 49
                 assert listed_map["wechat_core_search_all"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_send_text"].annotations == EXTERNAL_ACTION
 

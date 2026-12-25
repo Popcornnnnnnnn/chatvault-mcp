@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastMCP server registering exactly 48 tools (38 Core + 10 legacy aliases) with safe error envelopes."""
+"""FastMCP server registering exactly 49 tools (39 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
 import asyncio
@@ -51,6 +51,7 @@ from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
 from chatvault_mcp.mcp.elicitation import (
@@ -120,9 +121,9 @@ from chatvault_mcp.watcher.recall_merge import (
 
 logger = logging.getLogger("chatvault_mcp.mcp.server")
 
-# Authoritative required argument schema for all 48 FastMCP tools
+# Authoritative required argument schema for all 49 FastMCP tools
 TOOL_REQUIRED: Dict[str, List[str]] = {
-    # 38 Core tools
+    # 39 Core tools
     "wechat_core_health": [],
     "wechat_core_sessions": [],
     "wechat_core_stats": [],
@@ -131,6 +132,7 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_core_group_members": ["group"],
     "wechat_core_resolve_session": ["query"],
     "wechat_core_messages": ["session"],
+    "wechat_core_threads": ["session"],
     "wechat_core_context": ["session"],
     "wechat_core_unread": [],
     "wechat_core_dossier": ["contact"],
@@ -188,7 +190,7 @@ def create_mcp_server(
     read_only: Optional[bool] = None,
     demo_mode: bool = False,
 ) -> FastMCP:
-    """Create and configure the FastMCP server (48 tools by default, or filtered via core_only/toolsets/read_only)."""
+    """Create and configure the FastMCP server (49 tools by default, or filtered via core_only/toolsets/read_only)."""
     if core_only is None:
         raw_core = (get_env("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
         resolved_core_only = raw_core in ("1", "true", "yes", "on")
@@ -815,7 +817,7 @@ def create_mcp_server(
         return paged.items, paged.has_more
 
     # -----------------------------------------------------------------------
-    # 38 Core Tools
+    # 39 Core Tools
     # -----------------------------------------------------------------------
 
     @_register_tool()
@@ -1263,8 +1265,9 @@ def create_mcp_server(
         include_recalls: bool = True,
         enrich_media: EnrichMediaMode = "none",
         max_enrich: int = DEFAULT_MAX_ENRICH,
+        exclude_noise: bool = False,
     ) -> dict:
-        """Page one session's bounded snapshot (use latest=True, compact=True for concise agent reads; enrich_media='cached'|'auto' attaches inline OCR/STT)."""
+        """Page one session's bounded snapshot (use latest=True, compact=True, exclude_noise=True for concise reads; enrich_media='cached'|'auto' attaches inline OCR/STT)."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
@@ -1284,7 +1287,7 @@ def create_mcp_server(
                         policy, sender, meta_index, is_group=False
                     )
                 ):
-                    return {
+                    excl_out: Dict[str, Any] = {
                         "schema": "wechat.core.v1",
                         "session": session,
                         "messages": [],
@@ -1298,6 +1301,11 @@ def create_mcp_server(
                         "meta": {"excluded": True},
                         "freshness": int(time.time()),
                     }
+                    if exclude_noise:
+                        excl_out["exclude_noise"] = True
+                        excl_out["filtered_count"] = 0
+                        excl_out["filtered_noise_count"] = 0
+                    return excl_out
 
             base_kwargs: Dict[str, Any] = {"since_time": since or None}
             if type_ is not None:
@@ -1313,8 +1321,30 @@ def create_mcp_server(
             if sender is not None:
                 base_kwargs["sender"] = sender
 
+            def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
+                page_res = reader.get_messages(
+                    session, limit=lim, offset=off, **base_kwargs
+                )
+                return list(page_res.get("messages") or [])
+
+            def _transform_msg_no_count(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                if not policy.is_empty:
+                    fm = policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if fm is None:
+                        return None
+                else:
+                    fm = dict(m)
+                if exclude_noise and is_noise_message(fm):
+                    return None
+                return fm
+
             total_is_exact = True
-            if policy.is_empty:
+            filtered_noise_count = 0
+            if policy.is_empty and not exclude_noise:
                 res = reader.get_messages(
                     session, limit=eff_limit, offset=parsed_offset, **base_kwargs
                 )
@@ -1329,6 +1359,71 @@ def create_mcp_server(
                         visible_total == 0 and raw_count == eff_limit
                     )
                     next_cursor = f"cursor_{parsed_offset + eff_limit}" if has_more else None
+            elif exclude_noise:
+                visible_seen = 0
+                trailing_noise_count = 0
+                count_start = 0 if latest else parsed_offset
+                count_end = count_start + eff_limit
+
+                def _transform_msg_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    nonlocal visible_seen, filtered_noise_count, trailing_noise_count
+                    if not policy.is_empty:
+                        fm = policy.filter_message(
+                            m,
+                            session_meta_map=meta_index.meta_map,
+                            _name_index=meta_index.name_index,
+                        )
+                        if fm is None:
+                            return None
+                    else:
+                        fm = dict(m)
+                    if is_noise_message(fm):
+                        if count_start <= visible_seen < count_end:
+                            filtered_noise_count += 1
+                        elif visible_seen == count_end:
+                            trailing_noise_count += 1
+                        return None
+                    visible_seen += 1
+                    return fm
+
+                if latest:
+                    desc_kwargs = {
+                        k: v for k, v in base_kwargs.items() if k not in ("latest", "order")
+                    }
+                    desc_kwargs["order"] = "desc"
+
+                    def _fetch_desc_page(lim: int, off: int) -> List[Dict[str, Any]]:
+                        page_res = reader.get_messages(
+                            session, limit=lim, offset=off, **desc_kwargs
+                        )
+                        return list(page_res.get("messages") or [])
+
+                    paged = filter_transform_paged_items(
+                        _fetch_desc_page,
+                        _transform_msg_counting,
+                        limit=eff_limit,
+                        offset=0,
+                    )
+                    messages = list(reversed(paged.items)) if order == "asc" else paged.items
+                    has_more = paged.has_more
+                    if not has_more:
+                        filtered_noise_count += trailing_noise_count
+                    next_cursor = None
+                    visible_total = len(messages)
+                    total_is_exact = not has_more
+                else:
+                    paged = filter_transform_paged_items(
+                        _fetch_msg_page,
+                        _transform_msg_counting,
+                        limit=eff_limit,
+                        offset=parsed_offset,
+                    )
+                    messages, has_more = paged.items, paged.has_more
+                    if not has_more:
+                        filtered_noise_count += trailing_noise_count
+                    visible_total = parsed_offset + len(messages)
+                    total_is_exact = not has_more
+                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
             else:
                 if latest:
                     fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
@@ -1359,19 +1454,9 @@ def create_mcp_server(
                     visible_total = len(filtered)
                     total_is_exact = raw_total <= len(raw_messages)
                 else:
-                    def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        page_res = reader.get_messages(
-                            session, limit=lim, offset=off, **base_kwargs
-                        )
-                        return list(page_res.get("messages") or [])
-
                     paged = filter_transform_paged_items(
                         _fetch_msg_page,
-                        lambda m: policy.filter_message(
-                            m,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        ),
+                        _transform_msg_no_count,
                         limit=eff_limit,
                         offset=parsed_offset,
                     )
@@ -1392,7 +1477,7 @@ def create_mcp_server(
                     if recalls:
                         prev_tail_ts: Optional[int] = None
                         if not latest and parsed_offset > 0:
-                            if policy.is_empty:
+                            if policy.is_empty and not exclude_noise:
                                 prev_res = reader.get_messages(
                                     session,
                                     limit=1,
@@ -1403,11 +1488,7 @@ def create_mcp_server(
                             else:
                                 prev_paged = filter_transform_paged_items(
                                     _fetch_msg_page,
-                                    lambda m: policy.filter_message(
-                                        m,
-                                        session_meta_map=meta_index.meta_map,
-                                        _name_index=meta_index.name_index,
-                                    ),
+                                    _transform_msg_no_count,
                                     limit=1,
                                     offset=parsed_offset - 1,
                                 )
@@ -1516,6 +1597,10 @@ def create_mcp_server(
                     if truncated
                     else enrichment_summary
                 )
+            if exclude_noise:
+                payload["exclude_noise"] = True
+                payload["filtered_count"] = filtered_noise_count
+                payload["filtered_noise_count"] = filtered_noise_count
             if not total_is_exact:
                 payload["total_is_exact"] = False
             if truncated:
@@ -1529,6 +1614,164 @@ def create_mcp_server(
                         payload["has_more"] = True
                         payload["next_cursor"] = f"cursor_{parsed_offset + consumed_db_rows}"
             return payload
+        return safe(_impl)
+
+    @_register_tool()
+    def wechat_core_threads(
+        session: str,
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 20,
+        max_messages: int = 500,
+        time_gap_seconds: int = 300,
+        exclude_noise: bool = False,
+        include_acks: bool = True,
+        max_messages_per_thread: int = 20,
+        max_snippet_chars: int = 240,
+        min_messages: int = 1,
+        sort_by: str = "recency",
+        refresh: bool = False,
+        include_recalls: bool = True,
+    ) -> dict:
+        """Reconstruct deterministic group reply threads (<refermsg> union-find + optional time-gap) with privacy filtering."""
+        def _impl() -> dict:
+            if sort_by not in ("recency", "activity"):
+                raise ValueError(f"Invalid sort_by: {sort_by!r}; expected 'recency' or 'activity'")
+            eff_limit = max(1, min(int(limit), 200))
+            eff_max_msgs = max(1, min(int(max_messages), 5000))
+            eff_time_gap = max(0, int(time_gap_seconds))
+            eff_per_thread = max(1, min(int(max_messages_per_thread), 200))
+            eff_snippet = max(40, min(int(max_snippet_chars), 2000))
+            eff_min_messages = max(1, int(min_messages))
+
+            _ensure_fresh(refresh)
+            policy = _get_privacy_policy()
+            meta_index = SessionMetaIndex.empty()
+            if not policy.is_empty:
+                meta_index = _build_session_meta_index(policy)
+                if is_session_excluded(policy, session, meta_index):
+                    return {
+                        "schema": "wechat.core.v1",
+                        "session": session,
+                        "threads": [],
+                        "thread_count": 0,
+                        "total_threads": 0,
+                        "has_more": False,
+                        "scanned_messages": 0,
+                        "kept_messages": 0,
+                        "filtered_noise_count": 0,
+                        "filtered_count": 0,
+                        "exclude_noise": bool(exclude_noise),
+                        "time_gap_seconds": eff_time_gap,
+                        "sort_by": sort_by,
+                        "window_truncated": False,
+                        "excluded": True,
+                        "freshness": int(time.time()),
+                    }
+
+            fetch_kwargs: Dict[str, Any] = {
+                "since_time": since or None,
+                "order": "desc",
+                "compact": True,
+            }
+            if until is not None:
+                fetch_kwargs["until_time"] = until
+
+            visible_messages: List[Dict[str, Any]] = []
+            window_truncated = False
+            scan_offset = 0
+            batch_size = min(1000, max(eff_max_msgs, 200))
+
+            for _ in range(25):
+                page_res = reader.get_messages(
+                    session, limit=batch_size, offset=scan_offset, **fetch_kwargs
+                )
+                raw_batch = list(page_res.get("messages") or [])
+                if not raw_batch:
+                    break
+                for m in raw_batch:
+                    if not policy.is_empty:
+                        fm = policy.filter_message(
+                            m,
+                            session_meta_map=meta_index.meta_map,
+                            _name_index=meta_index.name_index,
+                        )
+                        if fm is None:
+                            continue
+                    else:
+                        fm = dict(m)
+                    visible_messages.append(fm)
+                    if len(visible_messages) > eff_max_msgs:
+                        window_truncated = True
+                        break
+                if window_truncated:
+                    visible_messages = visible_messages[:eff_max_msgs]
+                    break
+                if len(raw_batch) < batch_size:
+                    break
+                scan_offset += len(raw_batch)
+
+            visible_messages.reverse()
+
+            if include_recalls:
+                arch_path = _get_recall_archive_path()
+                if arch_path is not None:
+                    recalls = load_recalls_readonly(
+                        arch_path,
+                        session=session,
+                        since_time=since or None,
+                        until_time=until,
+                    )
+                    if recalls:
+                        window_bounds = compute_page_window_bounds(
+                            visible_messages,
+                            order="asc",
+                            offset=0,
+                            has_more=window_truncated,
+                            latest=True,
+                        )
+                        visible_messages = merge_recalls_inline(
+                            visible_messages,
+                            recalls,
+                            session=session,
+                            order="asc",
+                            compact=True,
+                            since_time=since or None,
+                            until_time=until,
+                            window_bounds=window_bounds,
+                        )
+                        if not policy.is_empty:
+                            visible_messages = [
+                                fm
+                                for fm in (
+                                    policy.filter_message(
+                                        m,
+                                        session_meta_map=meta_index.meta_map,
+                                        _name_index=meta_index.name_index,
+                                    )
+                                    for m in visible_messages
+                                )
+                                if fm is not None
+                            ]
+
+            reconstructed = reconstruct_threads(
+                visible_messages,
+                session=session,
+                exclude_noise=exclude_noise,
+                include_acks=include_acks,
+                time_gap_seconds=eff_time_gap,
+                limit=eff_limit,
+                max_messages_per_thread=eff_per_thread,
+                max_snippet_chars=eff_snippet,
+                min_messages=eff_min_messages,
+                sort_by=sort_by,
+            )
+            reconstructed["window_truncated"] = window_truncated
+            return {
+                "schema": "wechat.core.v1",
+                **reconstructed,
+                "freshness": int(time.time()),
+            }
         return safe(_impl)
 
     @_register_tool()
@@ -1956,6 +2199,7 @@ def create_mcp_server(
         include_recalls: bool = True,
         enrich_media: EnrichMediaMode = "none",
         max_enrich: int = DEFAULT_MAX_ENRICH,
+        exclude_noise: bool = False,
     ) -> dict:
         """Query unified chronological messages across decrypted sessions with privacy filtering."""
         def _impl() -> dict:
@@ -1996,6 +2240,7 @@ def create_mcp_server(
                     query=query,
                     redact=(False if defer_redact else redact),
                     include_hidden=False,
+                    exclude_noise=exclude_noise,
                 )
             )
             if raw_recalls:

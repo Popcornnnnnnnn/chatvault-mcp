@@ -71,7 +71,7 @@ CONNECTION_SERVER_INSTRUCTIONS = (
 )
 
 TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
-    # 38 Core tools (server.py)
+    # 39 Core tools (server.py)
     "wechat_core_health": READ_ONLY_LOCAL,
     "wechat_core_sessions": READ_ONLY_LOCAL,
     "wechat_core_stats": READ_ONLY_LOCAL,
@@ -80,6 +80,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "wechat_core_group_members": READ_ONLY_LOCAL,
     "wechat_core_resolve_session": READ_ONLY_LOCAL,
     "wechat_core_messages": READ_ONLY_LOCAL,
+    "wechat_core_threads": READ_ONLY_LOCAL,
     "wechat_core_context": READ_ONLY_LOCAL,
     "wechat_core_unread": READ_ONLY_LOCAL,
     "wechat_core_dossier": READ_ONLY_LOCAL,
@@ -186,7 +187,7 @@ def is_read_only_tool(name: str) -> bool:
     return bool(annotation is not None and annotation.readOnlyHint is True)
 
 
-# Disjoint atomic toolsets partitioning 100% of the 48 main server tools (38 core + 10 legacy).
+# Disjoint atomic toolsets partitioning 100% of the 49 main server tools (39 core + 10 legacy).
 TOOLSETS: dict[str, frozenset[str]] = {
     "read": frozenset(
         {
@@ -197,6 +198,7 @@ TOOLSETS: dict[str, frozenset[str]] = {
             "wechat_core_group_members",
             "wechat_core_resolve_session",
             "wechat_core_messages",
+            "wechat_core_threads",
             "wechat_core_context",
             "wechat_core_unread",
             "wechat_core_dossier",
