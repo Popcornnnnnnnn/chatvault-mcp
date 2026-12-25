@@ -35,8 +35,8 @@ _CLONEFILE_LOCK = threading.Lock()
 _CLONEFILE_FN: Any = None
 _CLONEFILE_CHECKED = False
 
-_REPLACE_HOOKS_LOCK = threading.Lock()
-_REPLACE_HOOKS: List[Tuple[int, weakref.ReferenceType[Any], Callable[[Any, Path], AbstractContextManager[bool]]]] = []
+_REPLACE_HOOKS_LOCK = threading.RLock()
+_REPLACE_HOOKS: dict[int, Tuple[weakref.ReferenceType[Any], Callable[[Any, Path], AbstractContextManager[bool]]]] = {}
 
 
 class PrivateFS(Protocol):
@@ -237,26 +237,31 @@ def register_replace_suspender(
     """Register a weak-referenced in-process reader suspender invoked on Windows replace contention."""
     obj_id = id(owner)
 
-    def _cleanup(_ref: weakref.ReferenceType[Any]) -> None:
+    def _cleanup(dead_ref: weakref.ReferenceType[Any]) -> None:
         with _REPLACE_HOOKS_LOCK:
-            _REPLACE_HOOKS[:] = [entry for entry in _REPLACE_HOOKS if entry[0] != obj_id]
+            current = _REPLACE_HOOKS.get(obj_id)
+            if current is not None and current[0] is dead_ref:
+                _REPLACE_HOOKS.pop(obj_id, None)
 
     ref = weakref.ref(owner, _cleanup)
     with _REPLACE_HOOKS_LOCK:
-        _REPLACE_HOOKS[:] = [entry for entry in _REPLACE_HOOKS if entry[0] != obj_id]
-        _REPLACE_HOOKS.append((obj_id, ref, suspender))
+        _REPLACE_HOOKS[obj_id] = (ref, suspender)
 
 
 def _live_replace_suspenders() -> List[Tuple[int, Any, Callable[[Any, Path], AbstractContextManager[bool]]]]:
     with _REPLACE_HOOKS_LOCK:
         alive: List[Tuple[int, Any, Callable[[Any, Path], AbstractContextManager[bool]]]] = []
-        pruned: List[Tuple[int, weakref.ReferenceType[Any], Callable[[Any, Path], AbstractContextManager[bool]]]] = []
-        for obj_id, ref, suspender in _REPLACE_HOOKS:
+        dead: List[Tuple[int, weakref.ReferenceType[Any]]] = []
+        for obj_id, (ref, suspender) in list(_REPLACE_HOOKS.items()):
             target = ref()
             if target is not None:
                 alive.append((obj_id, target, suspender))
-                pruned.append((obj_id, ref, suspender))
-        _REPLACE_HOOKS[:] = pruned
+            else:
+                dead.append((obj_id, ref))
+        for obj_id, ref in dead:
+            current = _REPLACE_HOOKS.get(obj_id)
+            if current is not None and current[0] is ref:
+                _REPLACE_HOOKS.pop(obj_id, None)
     # Deterministic lock ordering by object id prevents multi-reader deadlocks.
     alive.sort(key=lambda item: item[0])
     return alive

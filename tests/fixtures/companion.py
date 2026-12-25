@@ -14,12 +14,7 @@ import pytest
 from chatvault_mcp.companion.profile import initialize_demo
 
 
-@pytest.fixture(scope="session")
-def binary(tmp_path_factory):
-    if sys.platform != "darwin":
-        pytest.skip("Native Companion requires the macOS Swift toolchain")
-    scratch = tmp_path_factory.mktemp("swift")
-    root = Path(__file__).resolve().parents[2]
+def _build_companion(root: Path, scratch: Path) -> None:
     subprocess.run(
         [
             "/usr/bin/swift",
@@ -38,6 +33,28 @@ def binary(tmp_path_factory):
             "CLANG_MODULE_CACHE_PATH": str(scratch / "clang"),
         },
     )
+
+
+@pytest.fixture(scope="session")
+def binary(tmp_path_factory):
+    if sys.platform != "darwin":
+        pytest.skip("Native Companion requires the macOS Swift toolchain")
+    root = Path(__file__).resolve().parents[2]
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        import fcntl
+
+        shared_root = tmp_path_factory.getbasetemp().parent
+        scratch = shared_root / "swift-companion"
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        marker = scratch / ".built"
+        with (shared_root / "swift-companion.lock").open("w") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            if not marker.exists():
+                _build_companion(root, scratch)
+                marker.write_text("ok", encoding="utf-8")
+    else:
+        scratch = tmp_path_factory.mktemp("swift")
+        _build_companion(root, scratch)
     return (scratch / "debug/wechat-companion").resolve(strict=True)
 
 

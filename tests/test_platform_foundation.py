@@ -483,3 +483,25 @@ def test_safe_replace_coordinates_with_shard_manager_on_windows_sharing_violatio
         assert rows2 == ["v2-replaced"]
     finally:
         mgr.close()
+
+
+def test_replace_suspender_gc_cleanup_while_lock_held_does_not_deadlock() -> None:
+    """Re-entrant weakref cleanup triggered by GC inside _REPLACE_HOOKS_LOCK must not deadlock."""
+    import gc
+
+    from chatvault_mcp.platform.fs import _REPLACE_HOOKS, _REPLACE_HOOKS_LOCK, register_replace_suspender
+
+    class _CyclicOwner:
+        def __init__(self) -> None:
+            self.self_ref = self
+
+    owner = _CyclicOwner()
+    owner_id = id(owner)
+    register_replace_suspender(owner, lambda _o, _p: contextlib.nullcontext(False))
+    assert owner_id in _REPLACE_HOOKS
+    del owner
+
+    with _REPLACE_HOOKS_LOCK:
+        gc.collect()
+
+    assert owner_id not in _REPLACE_HOOKS

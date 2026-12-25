@@ -5,8 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  UV_PYTHON_PREFERENCE: system
 
 jobs:
   test-macos:
@@ -25,13 +32,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: "macos-${{ matrix.python-version }}"
+
       - name: Install dependencies (with dev and media extras)
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,media]"
+        run: uv sync --locked --python ${{ matrix.python-version }} --extra dev --extra media
 
       - name: Run full pytest suite (including blank-HOME E2E and sanitization)
-        run: pytest -q
+        run: uv run --no-sync pytest -n auto -q
 
   lint-and-packaging:
     runs-on: ubuntu-latest
@@ -44,21 +56,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install lint, test, and build tooling
-        run: |
-          python -m pip install --upgrade pip
-          pip install ruff pytest build
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: "lint-3.12"
 
       - name: Run Ruff lint gate
-        run: ruff check src tests
+        run: uvx ruff check src tests
 
       - name: Run sanitization and license compliance checks
-        run: pytest --noconftest -o addopts="" -q tests/test_sanitization.py
+        run: uv run --no-project --python 3.12 --with pytest pytest --noconftest -o addopts="" -q tests/test_sanitization.py
 
       - name: Build wheel and sdist
         run: |
           rm -rf dist build
-          python -m build
+          uv build
 
       - name: Smoke-test built wheel in isolated venv with blank HOME
         run: |
@@ -67,10 +81,9 @@ jobs:
           BLANK_HOME="$SMOKE_DIR/blank_home"
           TMPDEMO="$SMOKE_DIR/demo"
           mkdir -p "$BLANK_HOME"
-          python -m venv "$SMOKE_DIR/venv"
-          "$SMOKE_DIR/venv/bin/pip" install --upgrade pip
+          uv venv --python "$(which python)" "$SMOKE_DIR/venv"
           WHL_PATH="$(ls dist/*.whl | head -n 1)"
-          "$SMOKE_DIR/venv/bin/pip" install "$WHL_PATH"
+          uv pip install --python "$SMOKE_DIR/venv/bin/python" "$WHL_PATH"
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-wechat-mcp" --version
@@ -101,21 +114,26 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies (with dev extra and build)
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: "windows-3.12"
+
+      - name: Install dependencies (with dev extra)
         shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]" build
+        run: uv sync --locked --python 3.12 --extra dev
 
       - name: Run pytest suite on Windows
         shell: pwsh
         env:
           PYTHONUTF8: "1"
-        run: pytest -q
+        run: uv run --no-sync pytest -n auto -q
 
       - name: Build wheel
         shell: pwsh
-        run: python -m build --wheel
+        run: uv build --wheel
 
       - name: Smoke-test built wheel with blank USERPROFILE/HOME
         shell: python
@@ -139,15 +157,14 @@ jobs:
               tmp_demo = smoke_dir / "demo"
               venv_dir = smoke_dir / "venv"
 
-              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              subprocess.run(["uv", "venv", "--python", sys.executable, str(venv_dir)], check=True)
               scripts = venv_dir / "Scripts"
               py_exe = scripts / "python.exe"
               cli_exe = scripts / "chatvault-mcp.exe"
               legacy_cli_exe = scripts / "wechat-mcp.exe"
               alias_exe = scripts / "popcornnn-wechat-mcp.exe"
 
-              subprocess.run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip"], check=True)
-              subprocess.run([str(py_exe), "-m", "pip", "install", str(whl)], check=True)
+              subprocess.run(["uv", "pip", "install", "--python", str(py_exe), str(whl)], check=True)
 
               base_path = os.environ.get("PATH", "")
               env = {
