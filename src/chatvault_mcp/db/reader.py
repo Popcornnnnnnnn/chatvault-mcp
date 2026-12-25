@@ -203,6 +203,10 @@ def _apply_compact_formatting(
         "duration_sec",
         "app_name",
         "location",
+        "call_kind",
+        "call_outcome",
+        "call_status",
+        "call_duration_sec",
     ):
         if opt_key in fmt:
             msg_dict[opt_key] = fmt[opt_key]

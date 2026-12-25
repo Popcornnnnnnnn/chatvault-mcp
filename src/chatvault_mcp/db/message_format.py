@@ -557,6 +557,16 @@ def format_message_for_agent(
         return {"text": _truncate_text(text, max_chars), "kind": "contact_card", "is_compact_summary": True}
 
     if base_type == 50:
+        from chatvault_mcp.voice.calls import parse_call_record
+
+        rec = parse_call_record(body, sender_wxid=sender_wxid)
+        if rec is not None and (rec.status_text or rec.duration_sec is not None):
+            return {
+                "text": _truncate_text(rec.summary, max_chars),
+                "kind": "voip_call",
+                "is_compact_summary": True,
+                **rec.to_dict(),
+            }
         return {"text": "[语音/视频通话]", "kind": "voip_call", "is_compact_summary": True}
 
     if base_type in (10000, 10002):

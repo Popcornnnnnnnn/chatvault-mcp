@@ -3075,6 +3075,95 @@ def timeline_cmd(
         click.echo(f"\nNext page cursor: {res['next_cursor']}")
 
 
+@main.command("calls")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--days", type=int, default=30, show_default=True, help="Look back this many days (ignored when --since is set)")
+@click.option("--since", default=None, help="Start timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--until", default=None, help="End timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--missed/--all", "missed_only", default=False, show_default=True, help="Show only missed calls")
+@click.option("--session", default=None, help="Restrict to one session username")
+@click.option("--limit", type=int, default=100, show_default=True, help="Maximum call records (1-1000)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def calls_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    missed_only: bool,
+    session: Optional[str],
+    limit: int,
+    as_json: bool,
+) -> None:
+    """List local voice/video call records (read-only; never rings or answers)."""
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.voice import list_call_records
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+    since_val = _parse_timestamp_arg(since, name="since")
+    until_val = _parse_timestamp_arg(until, name="until")
+    if since_val is None:
+        since_val = int(time.time()) - max(1, int(days)) * 86400
+    config_file = _resolve_config_path(ctx, config)
+    cfg, snapshot_dir = _load_cli_config_strict(
+        config_file,
+        db_dir=db_dir,
+        allow_snapshot_fallback=True,
+    )
+    target_db_dir = (
+        Path(db_dir).expanduser().resolve()
+        if db_dir
+        else (snapshot_dir or (cfg.decrypted_dir if cfg is not None else None))
+    )
+    if target_db_dir is None:
+        raise click.ClickException(
+            "No decrypted database directory found. Pass --db-dir or configure chatvault-mcp."
+        )
+    if not target_db_dir.is_dir():
+        raise click.ClickException(f"Decrypted database directory not found: {target_db_dir}")
+
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    reader = HistoryReader(target_db_dir)
+    try:
+        rows = list_call_records(
+            reader,
+            since_time=since_val,
+            until_time=until_val,
+            missed_only=missed_only,
+            session=session,
+            limit=limit,
+            privacy_policy=policy,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        reader.shards.close()
+
+    payload = {
+        "schema": "wechat.core.calls.v1",
+        "count": len(rows),
+        "missed_only": bool(missed_only),
+        "calls": rows,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    click.echo(f"Calls ({len(rows)} record(s), missed_only={bool(missed_only)}):")
+    for row in rows:
+        peer = row.get("session_display_name") or row.get("session") or ""
+        status = row.get("call_status") or row.get("call_outcome") or ""
+        click.echo(
+            f"  [{row.get('time') or row.get('create_time')}] {peer} "
+            f"{row.get('direction')}/{row.get('call_kind')}/{row.get('call_outcome')}"
+            + (f" ({status})" if status else "")
+        )
+
+
 @main.command("index")
 @click.option("--favorites/--no-favorites", default=True, show_default=True, help="Index decrypted Favorites")
 @click.option("--chats/--no-chats", default=False, show_default=True, help="Incrementally index decrypted chat messages into FTS5")
