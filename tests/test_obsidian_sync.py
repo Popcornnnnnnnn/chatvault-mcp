@@ -830,22 +830,26 @@ def test_cli_export_obsidian_incremental_end_to_end_and_backwards_compat(
     direct_res = export_obsidian_markdown("Alice", [], tmp_path / "direct_vault")
     assert Path(direct_res["path"]).is_file()
 
-    # --watermark-file without --incremental fails cleanly
-    r_bad = runner.invoke(
-        main,
-        [
-            "export",
-            "obsidian",
-            "--config",
-            str(cfg_path),
-            "-o",
-            str(legacy_vault),
-            "--watermark-file",
-            str(tmp_path / "wm.json"),
-        ],
-    )
-    assert r_bad.exit_code != 0
-    assert "--watermark-file requires --incremental" in r_bad.output
+    # --watermark-file, --clippings, and --all-favorites without --incremental fail cleanly
+    for bad_args, expected_msg in (
+        (["--watermark-file", str(tmp_path / "wm.json")], "--watermark-file requires --incremental"),
+        (["--clippings"], "--clippings requires --incremental"),
+        (["--all-favorites"], "--all-favorites requires --incremental"),
+    ):
+        r_bad = runner.invoke(
+            main,
+            [
+                "export",
+                "obsidian",
+                "--config",
+                str(cfg_path),
+                "-o",
+                str(legacy_vault),
+                *bad_args,
+            ],
+        )
+        assert r_bad.exit_code != 0
+        assert expected_msg in r_bad.output
 
     # 2. Incremental CLI sync with --watermark-file, --clippings, --all-favorites, --redact
     inc_vault = tmp_path / "inc_vault"
@@ -1045,3 +1049,305 @@ def test_cli_export_obsidian_incremental_end_to_end_and_backwards_compat(
     )
     assert r_corrupt.exit_code != 0
     assert "Corrupt Obsidian watermark state file" in r_corrupt.output
+
+
+def test_same_second_smaller_server_id_synced_and_legacy_watermark_compat(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    msg_high = {
+        "session": "wxid_alice",
+        "local_id": 1,
+        "server_id": 10,
+        "create_time": 1700000000,
+        "sender": "Alice",
+        "sender_wxid": "wxid_alice",
+        "type": 1,
+        "content": "First same-second msg (server_id=10)",
+    }
+    msg_low = {
+        "session": "wxid_alice",
+        "local_id": 2,
+        "server_id": 7,
+        "create_time": 1700000000,
+        "sender": "Alice",
+        "sender_wxid": "wxid_alice",
+        "type": 1,
+        "content": "Late same-second msg (server_id=7)",
+    }
+
+    # Run 1: syncs (ts=1700000000, server_id=10)
+    r1 = export_obsidian_incremental("Alice", [msg_high], vault, session_id="wxid_alice")
+    assert r1["changed"] is True
+    assert r1["new_message_count"] == 1
+    md_path = Path(r1["files"][0]["path"])
+    wm_path = vault / DEFAULT_WATERMARK_FILENAME
+    wm1 = load_obsidian_watermark(wm_path)
+    assert wm1["sessions"]["wxid_alice"]["last_second_ids"] == ["s:10"]
+
+    # Run 2: adds (ts=1700000000, server_id=7) -> MUST be synced, not dropped!
+    r2 = export_obsidian_incremental("Alice", [msg_high, msg_low], vault, session_id="wxid_alice")
+    assert r2["changed"] is True
+    assert r2["new_message_count"] == 1
+    text2 = md_path.read_text(encoding="utf-8")
+    assert text2.count("First same-second msg (server_id=10)") == 1
+    assert text2.count("Late same-second msg (server_id=7)") == 1
+    wm2 = load_obsidian_watermark(wm_path)
+    assert set(wm2["sessions"]["wxid_alice"]["last_second_ids"]) == {"s:10", "s:7"}
+    assert wm2["sessions"]["wxid_alice"]["synced_count"] == 2
+
+    # Run 3: identical messages -> strict no-op, neither message duplicated
+    old_ns = 1_700_000_000_222_000_000
+    os.utime(md_path, ns=(old_ns, old_ns))
+    os.utime(wm_path, ns=(old_ns, old_ns))
+    r3 = export_obsidian_incremental("Alice", [msg_high, msg_low], vault, session_id="wxid_alice")
+    assert r3["changed"] is False
+    assert r3["new_message_count"] == 0
+    assert md_path.stat().st_mtime_ns == old_ns
+    assert wm_path.stat().st_mtime_ns == old_ns
+    text3 = md_path.read_text(encoding="utf-8")
+    assert text3.count("First same-second msg (server_id=10)") == 1
+    assert text3.count("Late same-second msg (server_id=7)") == 1
+
+    # Run 4: next second resets last_second_ids to only the new second's ID
+    msg_next = {
+        "session": "wxid_alice",
+        "local_id": 3,
+        "server_id": 3,
+        "create_time": 1700000001,
+        "sender": "Alice",
+        "sender_wxid": "wxid_alice",
+        "type": 1,
+        "content": "Next second msg",
+    }
+    r4 = export_obsidian_incremental(
+        "Alice", [msg_high, msg_low, msg_next], vault, session_id="wxid_alice"
+    )
+    assert r4["changed"] is True
+    assert r4["new_message_count"] == 1
+    wm4 = load_obsidian_watermark(wm_path)
+    assert wm4["sessions"]["wxid_alice"]["last_create_time"] == 1700000001
+    assert wm4["sessions"]["wxid_alice"]["last_second_ids"] == ["s:3"]
+
+    # Backwards compatibility: existing watermark JSON without last_second_ids
+    legacy_vault = tmp_path / "legacy_wm_vault"
+    legacy_vault.mkdir()
+    legacy_wm_path = legacy_vault / DEFAULT_WATERMARK_FILENAME
+    (legacy_vault / "Alice.md").write_text(
+        "---\n"
+        'title: "Alice"\n'
+        'exported_at: "2023-11-14T22:13:20Z"\n'
+        "message_count: 1\n"
+        "---\n\n"
+        "# Alice\n\n"
+        f"{MANAGED_START}\n"
+        "## 2023-11-14\n\n"
+        "- **22:13:20** [[Alice]]: First same-second msg (server_id=10)\n"
+        f"{MANAGED_END}\n",
+        encoding="utf-8",
+    )
+    legacy_wm_path.write_text(
+        json.dumps(
+            {
+                "schema": "chatvault.obsidian.sync.v1",
+                "sessions": {
+                    "wxid_alice": {
+                        "session_name": "Alice",
+                        "filename": "Alice.md",
+                        "last_create_time": 1700000000,
+                        "last_server_id": 10,
+                        "last_local_id": 1,
+                        "synced_count": 1,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Re-running with already-synced message under legacy watermark is a no-op
+    r_leg1 = export_obsidian_incremental("Alice", [msg_high], legacy_vault, session_id="wxid_alice")
+    assert r_leg1["changed"] is False
+
+    # Adding a higher same-second message upgrades watermark without duplicating msg_high on next run
+    msg_higher = {
+        "session": "wxid_alice",
+        "local_id": 2,
+        "server_id": 11,
+        "create_time": 1700000000,
+        "sender": "Alice",
+        "sender_wxid": "wxid_alice",
+        "type": 1,
+        "content": "Upgraded same-second msg (server_id=11)",
+    }
+    r_leg2 = export_obsidian_incremental(
+        "Alice", [msg_high, msg_higher], legacy_vault, session_id="wxid_alice"
+    )
+    assert r_leg2["changed"] is True
+    assert r_leg2["new_message_count"] == 1
+    r_leg3 = export_obsidian_incremental(
+        "Alice", [msg_high, msg_higher], legacy_vault, session_id="wxid_alice"
+    )
+    assert r_leg3["changed"] is False
+    legacy_text = (legacy_vault / "Alice.md").read_text(encoding="utf-8")
+    assert legacy_text.count("First same-second msg (server_id=10)") == 1
+    assert legacy_text.count("Upgraded same-second msg (server_id=11)") == 1
+
+
+def test_mid_run_crash_persists_completed_session_watermark_without_duplicating_on_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chatvault_mcp.reports.obsidian_sync as obs_mod
+
+    vault = tmp_path / "vault"
+    sessions_msgs = {
+        "wxid_alice": [
+            {
+                "session": "wxid_alice",
+                "local_id": 1,
+                "server_id": 1001,
+                "create_time": 1710000100,
+                "sender": "Alice",
+                "type": 1,
+                "content": "Alice message must not duplicate",
+            }
+        ],
+        "wxid_bob": [
+            {
+                "session": "wxid_bob",
+                "local_id": 1,
+                "server_id": 2001,
+                "create_time": 1710000200,
+                "sender": "Bob",
+                "type": 1,
+                "content": "Bob message after recovery",
+            }
+        ],
+    }
+    names = {"wxid_alice": "Alice", "wxid_bob": "Bob"}
+
+    # Scenario 1: Session A succeeds, Session B raises OSError on note write
+    real_private_output = obs_mod.private_output
+    fail_bob = {"active": True}
+
+    def flaky_private_output(path: Path | str, mode: str = "w", **kwargs: object):
+        if fail_bob["active"] and Path(path).name == "Bob.md":
+            raise OSError("simulated disk error on Bob.md")
+        return real_private_output(path, mode, **kwargs)
+
+    monkeypatch.setattr(obs_mod, "private_output", flaky_private_output)
+
+    with pytest.raises(OSError, match="simulated disk error"):
+        sync_obsidian_vault(sessions_msgs, vault, session_names=names)
+
+    # Session A's note AND watermark must already be durably saved
+    alice_md = vault / "Alice.md"
+    wm_path = vault / DEFAULT_WATERMARK_FILENAME
+    assert alice_md.is_file()
+    assert wm_path.is_file()
+    wm_mid = load_obsidian_watermark(wm_path)
+    assert "wxid_alice" in wm_mid["sessions"]
+    assert "wxid_bob" not in wm_mid["sessions"]
+
+    # Retry after fixing Session B: Session A MUST NOT be duplicated
+    fail_bob["active"] = False
+    res_retry = sync_obsidian_vault(sessions_msgs, vault, session_names=names)
+    assert res_retry["changed"] is True
+    assert res_retry["sessions_updated"] == 1
+    assert res_retry["sessions_unchanged"] == 1
+    assert alice_md.read_text(encoding="utf-8").count("Alice message must not duplicate") == 1
+    assert (vault / "Bob.md").read_text(encoding="utf-8").count("Bob message after recovery") == 1
+
+    # Scenario 2: Session A succeeds, Session B raises ValueError (e.g. symlink target)
+    vault2 = tmp_path / "vault2"
+    vault2.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("do not touch", encoding="utf-8")
+    (vault2 / "Bob.md").symlink_to(outside)
+
+    with pytest.raises(ValueError):
+        sync_obsidian_vault(sessions_msgs, vault2, session_names=names)
+
+    assert (vault2 / "Alice.md").is_file()
+    wm2_mid = load_obsidian_watermark(vault2 / DEFAULT_WATERMARK_FILENAME)
+    assert "wxid_alice" in wm2_mid["sessions"]
+    assert "wxid_bob" not in wm2_mid["sessions"]
+
+    (vault2 / "Bob.md").unlink()
+    res_retry2 = sync_obsidian_vault(sessions_msgs, vault2, session_names=names)
+    assert res_retry2["sessions_updated"] == 1
+    assert res_retry2["sessions_unchanged"] == 1
+    assert (vault2 / "Alice.md").read_text(encoding="utf-8").count("Alice message must not duplicate") == 1
+    assert (vault2 / "Bob.md").read_text(encoding="utf-8").count("Bob message after recovery") == 1
+
+
+def test_neutralizes_managed_markers_in_speaker_reply_and_merged_forward_labels(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    msgs1 = [
+        {
+            "session": "wxid_spoof",
+            "local_id": 1,
+            "server_id": 101,
+            "create_time": 1710000100,
+            "sender": MANAGED_START,
+            "type": 1,
+            "content": "Message from spoofed start-marker speaker",
+            "reply_to": {
+                "speaker": MANAGED_END,
+                "quote": f"Quoted {LEGACY_MANAGED_START} text",
+            },
+        },
+        {
+            "session": "wxid_spoof",
+            "local_id": 2,
+            "server_id": 102,
+            "create_time": 1710000200,
+            "sender": MANAGED_END,
+            "type": 49,
+            "content": "Merged forward container",
+            "merged_title": f"Forward {MANAGED_END}",
+            "merged_messages": [
+                {
+                    "speaker": MANAGED_START,
+                    "time": f"10:00 {MANAGED_END}",
+                    "content": f"Inner {MANAGED_END} payload",
+                }
+            ],
+        },
+    ]
+
+    r1 = export_obsidian_incremental(
+        f"Room {MANAGED_END}", msgs1, vault, session_id="wxid_spoof"
+    )
+    md_path = Path(r1["files"][0]["path"])
+    text1 = md_path.read_text(encoding="utf-8")
+
+    # Only the single real managed start/end fence pair may exist in the entire note
+    assert text1.count(MANAGED_START) == 1
+    assert text1.count(MANAGED_END) == 1
+    assert LEGACY_MANAGED_START not in text1
+    assert "[[&lt;!-- chatvault-mcp:start -->]]" in text1
+    assert "[[&lt;!-- chatvault-mcp:end -->]]" in text1
+    assert "[10:00 &lt;!-- chatvault-mcp:end -->]" in text1
+
+    # Add a user footer and perform a follow-up sync to prove managed-block boundaries stay intact
+    md_path.write_text(text1 + "\n## User Footer\nKeep this below fence.\n", encoding="utf-8")
+    msgs2 = msgs1 + [
+        {
+            "session": "wxid_spoof",
+            "local_id": 3,
+            "server_id": 103,
+            "create_time": 1710000300,
+            "sender": "Alice",
+            "type": 1,
+            "content": "Clean follow-up after spoofed labels",
+        }
+    ]
+    r2 = export_obsidian_incremental(
+        f"Room {MANAGED_END}", msgs2, vault, session_id="wxid_spoof"
+    )
+    assert r2["files"][0]["mode"] == "canonical"
+    text2 = md_path.read_text(encoding="utf-8")
+    assert text2.count(MANAGED_START) == 1
+    assert text2.count(MANAGED_END) == 1
+    assert text2.index("Clean follow-up after spoofed labels") < text2.index("## User Footer")

@@ -58,6 +58,7 @@ logger = logging.getLogger("chatvault_mcp.reports.obsidian_sync")
 
 WATERMARK_SCHEMA = "chatvault.obsidian.sync.v1"
 DEFAULT_WATERMARK_FILENAME = ".chatvault-obsidian-state.json"
+_MAX_LAST_SECOND_IDS = 1024
 
 MANAGED_START = "<!-- chatvault-mcp:start -->"
 MANAGED_END = "<!-- chatvault-mcp:end -->"
@@ -110,6 +111,11 @@ def _neutralize_managed_markers(text: str) -> str:
     if not text or "<!--" not in text:
         return text
     return _SPOOFED_MARKER_RE.sub(r"&lt;!--\1", text)
+
+
+def _safe_obsidian_wikilink_label(raw: Any) -> str:
+    """Sanitize a wikilink label and neutralize any spoofed managed-block markers."""
+    return _neutralize_managed_markers(_safe_wikilink_label(str(raw or "")))
 
 
 def sanitize_clipping_url(raw_url: Any, *, redact: bool = False) -> str:
@@ -176,9 +182,21 @@ def load_obsidian_watermark(watermark_path: Path | str) -> Dict[str, Any]:
     if sessions_raw is not None:
         if not isinstance(sessions_raw, dict):
             raise ValueError("Invalid 'sessions' mapping in Obsidian watermark state")
-        state["sessions"] = {
-            str(k): dict(v) for k, v in sessions_raw.items() if isinstance(v, dict)
-        }
+        sessions_clean: Dict[str, Dict[str, Any]] = {}
+        for k, v in sessions_raw.items():
+            if not isinstance(v, dict):
+                continue
+            entry = dict(v)
+            if "last_second_ids" in entry:
+                raw_ids = entry.get("last_second_ids")
+                if isinstance(raw_ids, list):
+                    entry["last_second_ids"] = [
+                        str(x) for x in raw_ids if str(x)
+                    ][-_MAX_LAST_SECOND_IDS:]
+                else:
+                    entry.pop("last_second_ids", None)
+            sessions_clean[str(k)] = entry
+        state["sessions"] = sessions_clean
 
     fav_raw = data.get("favorites")
     if isinstance(fav_raw, dict):
@@ -225,14 +243,54 @@ def _message_watermark(msg: Mapping[str, Any]) -> Tuple[int, int, int]:
     return (ts, sid, lid)
 
 
+def _message_canonical_id(msg: Mapping[str, Any]) -> str:
+    """Stable per-message identity for same-second deduplication."""
+    sid = _safe_int(msg.get("server_id"), 0)
+    if sid != 0:
+        return f"s:{sid}"
+    lid = _safe_int(msg.get("local_id"), 0)
+    if lid != 0:
+        return f"l:{lid}"
+    ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
+    payload = json.dumps(
+        {
+            "ts": ts,
+            "type": _safe_int(msg.get("type"), 0),
+            "sender": str(msg.get("sender_wxid") or msg.get("sender") or ""),
+            "content": _extract_msg_text(msg),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return f"h:{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
+
+
 def _is_newer_than_watermark(
     msg_wm: Tuple[int, int, int],
     stored: Optional[Mapping[str, Any]],
+    *,
+    msg_id: Optional[str] = None,
+    seen_last_second_ids: Optional[set[str]] = None,
 ) -> bool:
     if stored is None:
         return True
+    last_ts = _safe_int(stored.get("last_create_time"), 0)
+    ts = msg_wm[0]
+    if ts > last_ts:
+        return True
+    if ts < last_ts:
+        return False
+    raw_ids = stored.get("last_second_ids")
+    if isinstance(raw_ids, list) and msg_id:
+        id_set = (
+            seen_last_second_ids
+            if seen_last_second_ids is not None
+            else {str(x) for x in raw_ids if str(x)}
+        )
+        return msg_id not in id_set
+    # Backwards compatibility for legacy watermark files without last_second_ids
     prev = (
-        _safe_int(stored.get("last_create_time"), 0),
+        last_ts,
         _safe_int(stored.get("last_server_id"), 0),
         _safe_int(stored.get("last_local_id"), 0),
     )
@@ -416,9 +474,9 @@ def _render_clipping_note(
     if url:
         lines.append(f"- **URL**: [{url}]({url})")
     lines.append(f"- **Source**: {source}")
-    lines.append(f"- **Shared by**: [[{_safe_wikilink_label(shared_by)}]]")
+    lines.append(f"- **Shared by**: [[{_safe_obsidian_wikilink_label(shared_by)}]]")
     if shared_in and shared_in != shared_by:
-        lines.append(f"- **Shared in**: [[{_safe_wikilink_label(shared_in)}]]")
+        lines.append(f"- **Shared in**: [[{_safe_obsidian_wikilink_label(shared_in)}]]")
     if shared_at:
         lines.append(f"- **Shared at**: {shared_at}")
     if description:
@@ -745,7 +803,7 @@ def _render_incremental_messages(
             )
             if redact:
                 speaker_raw = redact_text(speaker_raw)[0]
-            speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
+            speaker_link = f"[[{_safe_obsidian_wikilink_label(speaker_raw)}]]"
             recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
 
             # Strip group prefix before rich XML parsing so type=49 cards parse cleanly in groups
@@ -769,7 +827,9 @@ def _render_incremental_messages(
             else:
                 lines.append(f"- **{hm}** {speaker_link}{recalled_tag}: {body_text}")
 
-            sanitized_url = sanitize_clipping_url(parsed.get("url") or "", redact=redact)
+            sanitized_url = _neutralize_managed_markers(
+                sanitize_clipping_url(parsed.get("url") or "", redact=redact)
+            )
             if sanitized_url:
                 lines.append(f"  - Link: {sanitized_url}")
 
@@ -794,7 +854,7 @@ def _render_incremental_messages(
                 ref_speaker = redact_text(rt["speaker"])[0] if redact else rt["speaker"]
                 ref_quote = redact_text(rt["quote"])[0] if redact else (rt["quote"] or "")
                 ref_quote = _neutralize_managed_markers(ref_quote)
-                ref_link = f"[[{_safe_wikilink_label(ref_speaker)}]]"
+                ref_link = f"[[{_safe_obsidian_wikilink_label(ref_speaker)}]]"
                 lines.append(f"> [!quote] Reply to {ref_link}")
                 for qline in ref_quote.replace("\r\n", "\n").splitlines() or [""]:
                     lines.append(f"> {qline}")
@@ -807,8 +867,9 @@ def _render_incremental_messages(
                 lines.append(f"> [!quote] Merged Forward: {mtitle}")
                 for item in parsed["merged_items"]:
                     sp_raw = redact_text(item["speaker"])[0] if redact else item["speaker"]
-                    sp_link = f"[[{_safe_wikilink_label(sp_raw)}]]"
-                    t_label = f"[{item['time']}] " if item["time"] else ""
+                    sp_link = f"[[{_safe_obsidian_wikilink_label(sp_raw)}]]"
+                    raw_time = _neutralize_managed_markers(str(item["time"])) if item["time"] else ""
+                    t_label = f"[{raw_time}] " if raw_time else ""
                     content_line = item["content"].replace("\r\n", " ").replace("\n", " ")
                     if redact:
                         content_line = redact_text(content_line)[0]
@@ -859,20 +920,22 @@ def _build_new_session_note(
     tags_list: Sequence[str],
     rendered_body: str,
 ) -> str:
+    safe_title = _neutralize_managed_markers(str(session_name))
+    safe_sid = _neutralize_managed_markers(str(session_id))
     lines: List[str] = [
         "---",
-        f"title: {json.dumps(str(session_name), ensure_ascii=False)}",
-        f"session: {json.dumps(str(session_id), ensure_ascii=False)}",
+        f"title: {json.dumps(safe_title, ensure_ascii=False)}",
+        f"session: {json.dumps(safe_sid, ensure_ascii=False)}",
         f"exported_at: {json.dumps(exported_at, ensure_ascii=False)}",
         f"message_count: {int(message_count)}",
         "tags:",
     ]
     if tags_list:
         for tg in tags_list:
-            lines.append(f"  - {json.dumps(tg, ensure_ascii=False)}")
+            lines.append(f"  - {json.dumps(_neutralize_managed_markers(tg), ensure_ascii=False)}")
     else:
         lines.append("  []")
-    heading_title = str(session_name).replace("\r", " ").replace("\n", " ").strip() or "WeChat Chat"
+    heading_title = safe_title.replace("\r", " ").replace("\n", " ").strip() or "WeChat Chat"
     lines.extend([
         "---",
         "",
@@ -932,6 +995,7 @@ def _sync_favorites_into_vault(
     privacy_policy: Optional[PrivacyPolicy],
     session_meta_map: Mapping[str, Mapping[str, Any]],
     redact: bool,
+    wm_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Incrementally export PrivacyPolicy-filtered Favorites into Favorites/ (or Clippings/ for URLs)."""
     policy = privacy_policy or PrivacyPolicy()
@@ -1061,9 +1125,9 @@ def _sync_favorites_into_vault(
                 lines.extend(["---", "", f"# {title}", ""])
                 if safe_url:
                     lines.append(f"- **URL**: [{safe_url}]({safe_url})")
-                lines.append(f"- **From**: [[{_safe_wikilink_label(raw_from)}]]")
+                lines.append(f"- **From**: [[{_safe_obsidian_wikilink_label(raw_from)}]]")
                 if raw_chat and raw_chat != raw_from:
-                    lines.append(f"- **Chat**: [[{_safe_wikilink_label(raw_chat)}]]")
+                    lines.append(f"- **Chat**: [[{_safe_obsidian_wikilink_label(raw_chat)}]]")
                 if shared_at:
                     lines.append(f"- **Saved at**: {shared_at}")
                 body_content = raw_text or raw_desc
@@ -1077,12 +1141,12 @@ def _sync_favorites_into_vault(
         synced_id_set.add(fav_key)
         if (ut, lid) > (last_ut, last_lid):
             last_ut, last_lid = ut, lid
-        changed = True
-
-    if changed:
         fav_state["last_update_time"] = last_ut
         fav_state["last_local_id"] = last_lid
         fav_state["synced_ids"] = sorted(synced_id_set)
+        changed = True
+        if wm_path is not None:
+            save_obsidian_watermark(wm_path, state)
 
     return {
         "changed": changed,
@@ -1243,8 +1307,21 @@ def sync_obsidian_vault(
 
         sorted_msgs = _sort_messages_for_sync(visible_msgs)
         stored_entry = sessions_state.get(sid)
+        raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
+        seen_last_second_ids: Optional[set[str]] = (
+            {str(x) for x in raw_stored_ids if str(x)}
+            if isinstance(raw_stored_ids, list)
+            else None
+        )
         new_msgs = [
-            m for m in sorted_msgs if _is_newer_than_watermark(_message_watermark(m), stored_entry)
+            m
+            for m in sorted_msgs
+            if _is_newer_than_watermark(
+                _message_watermark(m),
+                stored_entry,
+                msg_id=_message_canonical_id(m),
+                seen_last_second_ids=seen_last_second_ids,
+            )
         ]
 
         if not new_msgs:
@@ -1337,20 +1414,59 @@ def sync_obsidian_vault(
         with private_output(md_path, "w") as out:
             out.write(final_text)
 
-        # Advance watermark monotonically to max(existing, new messages)
+        # Advance watermark monotonically and track canonical IDs seen at max create_time
+        prev_ts = _safe_int(stored_entry.get("last_create_time"), 0) if stored_entry else 0
         max_wm = (
             (
-                _safe_int(stored_entry.get("last_create_time"), 0),
+                prev_ts,
                 _safe_int(stored_entry.get("last_server_id"), 0),
                 _safe_int(stored_entry.get("last_local_id"), 0),
             )
             if stored_entry
             else (0, 0, 0)
         )
+        if stored_entry is not None:
+            if isinstance(raw_stored_ids, list):
+                next_last_second_ids: List[str] = [str(x) for x in raw_stored_ids if str(x)]
+            else:
+                next_last_second_ids = []
+                prev_sid = _safe_int(stored_entry.get("last_server_id"), 0)
+                prev_lid = _safe_int(stored_entry.get("last_local_id"), 0)
+                if prev_sid != 0:
+                    next_last_second_ids.append(f"s:{prev_sid}")
+                elif prev_lid != 0:
+                    next_last_second_ids.append(f"l:{prev_lid}")
+                for existing_m in sorted_msgs:
+                    existing_wm = _message_watermark(existing_m)
+                    if existing_wm[0] == prev_ts and not _is_newer_than_watermark(
+                        existing_wm,
+                        stored_entry,
+                        msg_id=_message_canonical_id(existing_m),
+                        seen_last_second_ids=None,
+                    ):
+                        existing_cid = _message_canonical_id(existing_m)
+                        if existing_cid not in next_last_second_ids:
+                            next_last_second_ids.append(existing_cid)
+        else:
+            next_last_second_ids = []
+
+        next_last_second_set = set(next_last_second_ids)
         for m in new_msgs:
             cand_wm = _message_watermark(m)
-            if cand_wm > max_wm:
+            cand_id = _message_canonical_id(m)
+            if cand_wm[0] > max_wm[0]:
                 max_wm = cand_wm
+                next_last_second_ids = [cand_id]
+                next_last_second_set = {cand_id}
+            else:
+                if cand_wm > max_wm:
+                    max_wm = cand_wm
+                if cand_wm[0] == max_wm[0] and cand_id not in next_last_second_set:
+                    next_last_second_ids.append(cand_id)
+                    next_last_second_set.add(cand_id)
+
+        if len(next_last_second_ids) > _MAX_LAST_SECOND_IDS:
+            next_last_second_ids = next_last_second_ids[-_MAX_LAST_SECOND_IDS:]
 
         sessions_state[sid] = {
             "session_name": display_title,
@@ -1358,8 +1474,11 @@ def sync_obsidian_vault(
             "last_create_time": max_wm[0],
             "last_server_id": max_wm[1],
             "last_local_id": max_wm[2],
+            "last_second_ids": next_last_second_ids,
             "synced_count": total_synced,
         }
+        # Persist immediately after each session note write so a later crash never duplicates this session
+        save_obsidian_watermark(wm_path, state)
         state_dirty = True
         sessions_updated += 1
         total_new_messages += len(new_msgs)
@@ -1408,14 +1527,11 @@ def sync_obsidian_vault(
             privacy_policy=policy,
             session_meta_map=meta_map,
             redact=redact,
+            wm_path=wm_path,
         )
         if fav_summary["changed"]:
             state_dirty = True
             all_clippings_created.extend(fav_summary["clipping_files"])
-
-    # Strict no-op: only persist watermark state when state actually changed
-    if state_dirty:
-        save_obsidian_watermark(wm_path, state)
 
     return {
         "output_dir": str(out_dir_resolved),

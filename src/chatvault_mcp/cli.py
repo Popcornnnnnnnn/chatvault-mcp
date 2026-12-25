@@ -4764,6 +4764,10 @@ def export_obsidian_cmd(
 
     if watermark_file is not None:
         raise click.ClickException("--watermark-file requires --incremental.")
+    if clippings:
+        raise click.ClickException("--clippings requires --incremental.")
+    if all_favorites:
+        raise click.ClickException("--all-favorites requires --incremental.")
 
     eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
