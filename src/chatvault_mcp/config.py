@@ -302,11 +302,24 @@ def discover_wechat_db_dir() -> Optional[Path]:
     return get_active_db_storage()
 
 
+def _normalize_config_file_env(raw: str | None) -> str | None:
+    """Treat blank, whitespace-only, or unexpanded MCPB `${user_config.*}` placeholders as unset."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("${user_config.") and cleaned.endswith("}"):
+        return None
+    return cleaned
+
+
 def _read_config_file(
     config_file: Path | str | None = None,
 ) -> tuple[Path, Dict[str, Any]]:
     default = get_app_dirs(home=get_user_home()).config_file
-    path = Path(config_file or get_env("CHATVAULT_CONFIG_FILE") or default).expanduser()
+    env_cfg = _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
+    path = Path(config_file or env_cfg or default).expanduser()
     try:
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
@@ -322,7 +335,11 @@ def _read_config_file_strict(
 ) -> tuple[Path, Dict[str, Any]]:
     """Read and validate config JSON strictly, raising WeChatConfigError on invalid JSON or missing explicit file."""
     default = get_app_dirs(home=get_user_home()).config_file
-    explicit = config_file if config_file is not None else get_env_raw("CHATVAULT_CONFIG_FILE")
+    explicit: Path | str | None = (
+        config_file
+        if config_file is not None
+        else _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
+    )
     path = Path(explicit if explicit is not None else default).expanduser()
     if not path.exists():
         if explicit is not None or require_explicit:

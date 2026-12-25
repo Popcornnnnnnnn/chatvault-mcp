@@ -216,6 +216,34 @@ def test_cli_mcp_stdio_dispatch(cli_runner: CliRunner):
         mock_server.run.assert_called_once_with(transport="stdio")
 
 
+def test_cli_mcp_demo_envvar_and_blank_config_file(
+    cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CHATVAULT_MCP_DEMO enables isolated demo mode, and blank CHATVAULT_CONFIG_FILE does not crash."""
+    demo_dir = tmp_path / "env_demo"
+    monkeypatch.setenv("CHATVAULT_MCP_DEMO", "true")
+    monkeypatch.setenv("CHATVAULT_CONFIG_FILE", "")
+    with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp:
+        mock_server = MagicMock()
+        mock_create_mcp.return_value = mock_server
+
+        result = cli_runner.invoke(main, ["mcp", "--transport", "stdio", "--demo-dir", str(demo_dir)])
+        assert result.exit_code == 0, result.output
+        assert mock_create_mcp.call_args.kwargs.get("demo_mode") is True
+        mock_server.run.assert_called_once_with(transport="stdio")
+
+    # CHATVAULT_MCP_DEMO=false + blank CHATVAULT_CONFIG_FILE falls back to default config cleanly
+    monkeypatch.setenv("CHATVAULT_MCP_DEMO", "false")
+    with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp:
+        mock_server = MagicMock()
+        mock_create_mcp.return_value = mock_server
+
+        result = cli_runner.invoke(main, ["mcp", "--transport", "stdio"])
+        assert result.exit_code == 0, result.output
+        assert mock_create_mcp.call_args.kwargs.get("demo_mode") is not True
+        mock_server.run.assert_called_once_with(transport="stdio")
+
+
 
 def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
     cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

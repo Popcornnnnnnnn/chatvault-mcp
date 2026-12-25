@@ -1230,9 +1230,11 @@ def run_doctor(
     wechat_app_path: Path = _DEFAULT_WECHAT_APP,
 ) -> Dict[str, Any]:
     """Run all read-only environment, permission, key, and decoder checks."""
+    from chatvault_mcp.config import _normalize_config_file_env
+
     home = get_user_home()
     dirs = get_app_dirs(home=home)
-    explicit_cfg = config_file or get_env("CHATVAULT_CONFIG_FILE")
+    explicit_cfg = config_file or _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
     default_cfg = dirs.config_file
     pre_checks: List[Dict[str, Any]] = []
     json_cfg: Dict[str, Any] = {}

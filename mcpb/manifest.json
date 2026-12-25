@@ -53,8 +53,7 @@
       ],
       "env": {
         "CHATVAULT_CONFIG_FILE": "${user_config.config_path}",
-        "CHATVAULT_DEMO_MODE": "${user_config.demo}",
-        "CHATVAULT_TOOLSETS": "${user_config.toolsets}",
+        "CHATVAULT_MCP_DEMO": "${user_config.demo}",
         "CHATVAULT_EXCLUDED_CONTACTS": "${user_config.excluded_contacts}"
       }
     }
@@ -71,13 +70,6 @@
       "title": "Demo Mode",
       "description": "Run against an isolated synthetic demo dataset instead of on-device chat archives.",
       "default": false,
-      "required": false
-    },
-    "toolsets": {
-      "type": "string",
-      "title": "Toolsets",
-      "description": "Optional comma-separated toolset filter (for example: core, media, moments, favorites).",
-      "default": "core",
       "required": false
     },
     "excluded_contacts": {

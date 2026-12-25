@@ -492,3 +492,46 @@ def test_config_whisper_and_transcribe_settings(tmp_path: Path, monkeypatch):
     assert d["whisper_model_path"] == str(model_file.resolve())
     assert d["transcribe_cmd"] == "mlx_whisper {wav}"
 
+
+@pytest.mark.parametrize(
+    "raw_value",
+    ["", "   ", "${user_config.config_path}"],
+)
+def test_blank_or_placeholder_config_file_env_falls_back_to_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_value: str
+) -> None:
+    """Blank, whitespace, or unexpanded MCPB CHATVAULT_CONFIG_FILE falls back cleanly to default config."""
+    from chatvault_mcp.config import load_send_config_fallback
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("WECHAT_CONFIG_FILE", raising=False)
+    monkeypatch.setenv("CHATVAULT_CONFIG_FILE", raw_value)
+
+    # No default config.json exists yet -> falls back cleanly without raising WeChatConfigError
+    fallback_missing = load_send_config_fallback()
+    assert fallback_missing.config_file is None
+
+    # Default config.json exists -> loads it seamlessly
+    from chatvault_mcp.platform.paths import get_app_dirs
+
+    default_cfg = get_app_dirs(home=fake_home).config_file
+    default_cfg.parent.mkdir(parents=True, exist_ok=True)
+    db_dir = tmp_path / "wxid_default" / "db_storage"
+    db_dir.mkdir(parents=True)
+    default_cfg.write_text(json.dumps({"db_dir": str(db_dir)}), encoding="utf-8")
+
+    fallback_present = load_send_config_fallback()
+    assert fallback_present.config_file == default_cfg
+    assert fallback_present.db_dir == db_dir.resolve()
+
+    loaded = load_config()
+    assert loaded.config_file == default_cfg
+    assert loaded.db_dir == db_dir.resolve()
+
+    # A real non-existent explicit path still fails strictly
+    monkeypatch.setenv("CHATVAULT_CONFIG_FILE", str(tmp_path / "does_not_exist.json"))
+    with pytest.raises(WeChatConfigError, match="Config file not found"):
+        load_send_config_fallback()
+

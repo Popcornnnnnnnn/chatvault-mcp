@@ -550,9 +550,9 @@ def test_windsurf_openclaw_write_and_streamable_http_snippets(tmp_path: Path) ->
         "mcpServers": {"wechat": {"url": "http://127.0.0.1:8302/mcp"}}
     }
 
-    agy_http = build_client_snippet("antigravity", transport="streamable-http", http_url="https://mcp.example.com/mcp")
+    agy_http = build_client_snippet("antigravity", transport="streamable-http", http_url="http://localhost:8302/mcp")
     assert json.loads(agy_http["snippet"]) == {
-        "mcpServers": {"wechat": {"serverUrl": "https://mcp.example.com/mcp"}}
+        "mcpServers": {"wechat": {"serverUrl": "http://localhost:8302/mcp"}}
     }
 
     codex_http = build_client_snippet("codex", transport="streamable-http", http_url=http_url)
@@ -562,11 +562,19 @@ def test_windsurf_openclaw_write_and_streamable_http_snippets(tmp_path: Path) ->
     cc_http = build_client_snippet("claude-code", transport="streamable-http", http_url=http_url)
     assert cc_http["snippet"] == f"claude mcp add --transport http wechat {http_url}"
 
-    # Rejects unsupported transport and non-loopback plaintext HTTP
+    # Rejects claude-desktop + streamable-http (claude_desktop_config.json only supports stdio)
+    with pytest.raises(ValueError, match="stdio"):
+        build_client_snippet("claude-desktop", transport="streamable-http", http_url=http_url)
+    with pytest.raises(ValueError, match="Connectors"):
+        write_client_config("claude-desktop", config_path=tmp_path / "cd.json", transport="streamable-http")
+
+    # Rejects unsupported transport and any non-loopback HTTP/HTTPS URL
     with pytest.raises(ValueError, match="Unsupported MCP transport"):
         build_client_snippet("windsurf", transport="grpc")
-    with pytest.raises(ValueError, match="https://"):
+    with pytest.raises(ValueError, match="loopback"):
         build_client_snippet("openclaw", transport="streamable-http", http_url="http://example.com/mcp")
+    with pytest.raises(ValueError, match="loopback"):
+        build_client_snippet("antigravity", transport="streamable-http", http_url="https://mcp.example.com/mcp")
 
     # Windsurf safe merge + .bak + 0600
     ws_cfg = tmp_path / "windsurf_mcp_config.json"
@@ -665,3 +673,71 @@ def test_windsurf_openclaw_write_and_streamable_http_snippets(tmp_path: Path) ->
         "transport": "streamable-http",
         "url": http_url,
     }
+
+
+def test_setup_cli_and_interactive_handle_value_errors_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI and interactive wizard turn setup_wizard ValueErrors into clean ClickException exits."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.run_doctor",
+        lambda config_file=None: {
+            "schema": "wechat.core.doctor.v1",
+            "overall": "ok",
+            "checks": [
+                {"id": "wechat_app", "status": "ok", "details": {"version": "4.2.1.12"}},
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "keys_file", "status": "ok"},
+                {"id": "decrypted_snapshots", "status": "ok"},
+            ],
+        },
+    )
+
+    runner = CliRunner()
+
+    # Non-interactive claude-desktop + streamable-http fails cleanly via ClickException
+    res_cd = runner.invoke(
+        main,
+        ["setup", "--client", "claude-desktop", "--transport", "streamable-http", "--print"],
+    )
+    assert res_cd.exit_code != 0
+    assert res_cd.exception is None or isinstance(res_cd.exception, SystemExit)
+    assert "stdio" in res_cd.output
+
+    # Interactive wizard catches build_client_snippet ValueError (claude-desktop + streamable-http)
+    res_interactive_snip = runner.invoke(
+        main,
+        ["setup", "--interactive", "--transport", "streamable-http"],
+        input="claude-desktop\ny\n",
+    )
+    assert res_interactive_snip.exit_code != 0
+    assert res_interactive_snip.exception is None or isinstance(res_interactive_snip.exception, SystemExit)
+    assert "Error:" in res_interactive_snip.output
+    assert "stdio" in res_interactive_snip.output
+
+    # Interactive wizard catches build_client_snippet ValueError (non-loopback --http-url)
+    res_interactive_url = runner.invoke(
+        main,
+        ["setup", "--interactive", "--transport", "streamable-http", "--http-url", "https://mcp.example.com/mcp"],
+        input="cursor\ny\n",
+    )
+    assert res_interactive_url.exit_code != 0
+    assert res_interactive_url.exception is None or isinstance(res_interactive_url.exception, SystemExit)
+    assert "Error:" in res_interactive_url.output
+    assert "loopback" in res_interactive_url.output
+
+    # Interactive wizard catches write_client_config ValueError (corrupt JSON target)
+    corrupt_cfg = tmp_path / "corrupt_cursor.json"
+    corrupt_cfg.write_text("{corrupt", encoding="utf-8")
+    res_interactive_write = runner.invoke(
+        main,
+        ["setup", "--interactive", "--config-path", str(corrupt_cfg)],
+        input="cursor\ny\ny\n",
+    )
+    assert res_interactive_write.exit_code != 0
+    assert res_interactive_write.exception is None or isinstance(res_interactive_write.exception, SystemExit)
+    assert "Error:" in res_interactive_write.output
+    assert "corrupt JSON" in res_interactive_write.output

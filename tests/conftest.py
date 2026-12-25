@@ -167,9 +167,11 @@ def create_reference_fastapi_app(db_dir: Path) -> FastAPI:
 
 @pytest.fixture(autouse=True)
 def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent exported CHATVAULT_MCP_CORE_ONLY / WECHAT_MCP_CORE_ONLY from altering test defaults."""
+    """Prevent exported CHATVAULT_MCP_CORE_ONLY / CHATVAULT_MCP_DEMO from altering test defaults."""
     monkeypatch.delenv("CHATVAULT_MCP_CORE_ONLY", raising=False)
     monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
+    monkeypatch.delenv("CHATVAULT_MCP_DEMO", raising=False)
+    monkeypatch.delenv("WECHAT_MCP_DEMO", raising=False)
 
 
 @pytest.fixture(autouse=True)

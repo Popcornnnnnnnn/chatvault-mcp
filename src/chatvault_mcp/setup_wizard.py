@@ -165,10 +165,15 @@ def build_client_snippet(
     cfg_path = default_client_config_path(client, home=home, platform=platform, env=env)
 
     if norm_transport == "streamable-http":
+        if client == "claude-desktop":
+            raise ValueError(
+                "Claude Desktop `claude_desktop_config.json` only supports `stdio` transport; "
+                "use `--transport stdio` or configure remote HTTP servers in Claude Desktop's Connectors UI."
+            )
         resolved_url = _validate_http_url(
             http_url or DEFAULT_STREAMABLE_HTTP_URL,
             label="http_url",
-            loopback_only=False,
+            loopback_only=True,
         )
         if client in ("windsurf", "antigravity"):
             entry: Dict[str, Any] = {"serverUrl": resolved_url}
@@ -178,7 +183,7 @@ def build_client_snippet(
             entry = {"transport": "streamable-http", "url": resolved_url}
             snippet = json.dumps({"mcp": {"servers": {server_name: entry}}}, indent=2)
             fmt = "json"
-        elif client in ("claude-desktop", "cursor"):
+        elif client == "cursor":
             entry = {"url": resolved_url}
             snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
             fmt = "json"

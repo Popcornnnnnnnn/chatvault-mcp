@@ -962,7 +962,13 @@ def _emit_insecure_no_auth_warning() -> None:
     envvar=click_envvars("CHATVAULT_MCP_CORE_ONLY"),
     help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)",
 )
-@click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
+@click.option(
+    "--demo",
+    is_flag=True,
+    default=False,
+    envvar=click_envvars("CHATVAULT_MCP_DEMO"),
+    help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)",
+)
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
 def mcp(
@@ -3663,26 +3669,32 @@ def setup_cmd(
         )
         if chosen_client != "skip":
             use_core_only = click.confirm("Enable `--core-only` (38 tools, cleaner tool list)?", default=True)
-            snip = build_client_snippet(
-                chosen_client,
-                demo=demo,
-                core_only=use_core_only,
-                demo_dir=demo_dir,
-                transport=transport,
-                http_url=http_url,
-            )
-            if snip["writable"] and click.confirm(
-                f"Write config to {config_path or snip['config_path']} (creates .bak)?", default=True
-            ):
-                res = write_client_config(
+            try:
+                snip = build_client_snippet(
                     chosen_client,
-                    config_path=Path(config_path) if config_path else None,
                     demo=demo,
                     core_only=use_core_only,
                     demo_dir=demo_dir,
                     transport=transport,
                     http_url=http_url,
                 )
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            if snip["writable"] and click.confirm(
+                f"Write config to {config_path or snip['config_path']} (creates .bak)?", default=True
+            ):
+                try:
+                    res = write_client_config(
+                        chosen_client,
+                        config_path=Path(config_path) if config_path else None,
+                        demo=demo,
+                        core_only=use_core_only,
+                        demo_dir=demo_dir,
+                        transport=transport,
+                        http_url=http_url,
+                    )
+                except ValueError as exc:
+                    raise click.ClickException(str(exc)) from exc
                 click.secho(f"    Wrote {res['config_path']}", fg="green")
             else:
                 click.echo(snip["snippet"])

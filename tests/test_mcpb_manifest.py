@@ -117,9 +117,9 @@ def test_mcpb_manifest_schema_and_pyproject_parity() -> None:
     expected_fields = {
         "config_path": "file",
         "demo": "boolean",
-        "toolsets": "string",
         "excluded_contacts": "string",
     }
+    assert set(user_config.keys()) == set(expected_fields.keys())
     for key, expected_type in expected_fields.items():
         assert key in user_config, f"Missing user_config field: {key}"
         spec = user_config[key]
@@ -131,6 +131,7 @@ def test_mcpb_manifest_schema_and_pyproject_parity() -> None:
         assert isinstance(spec.get("required"), bool)
 
     assert user_config["excluded_contacts"].get("sensitive") is True
+    assert mcp_cfg["env"]["CHATVAULT_MCP_DEMO"] == "${user_config.demo}"
 
     # Every ${user_config.<k>} placeholder in env must reference a declared user_config key
     referenced_keys = set()
@@ -140,6 +141,21 @@ def test_mcpb_manifest_schema_and_pyproject_parity() -> None:
         for match in _USER_CONFIG_REF_RE.finditer(env_val):
             referenced_keys.add(match.group(1))
     assert referenced_keys == set(expected_fields.keys())
+
+
+def test_mcpb_manifest_env_keys_wired_in_src() -> None:
+    """Assert every env var declared in mcpb/manifest.json is actually read in src/chatvault_mcp/."""
+    manifest = json.loads(MCPB_MANIFEST_PATH.read_text(encoding="utf-8"))
+    env_map = manifest["server"]["mcp_config"]["env"]
+    assert env_map, "mcp_config.env must not be empty"
+
+    src_root = PROJECT_ROOT / "src" / "chatvault_mcp"
+    src_corpus = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted(src_root.rglob("*.py"))
+    )
+    missing = [key for key in env_map if key not in src_corpus]
+    assert not missing, f"Unwired env var(s) in mcpb/manifest.json not found in src/chatvault_mcp/: {missing}"
 
 
 def test_mcpb_manifest_neutral_brand_wording() -> None:
