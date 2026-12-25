@@ -265,6 +265,33 @@ def decrypt_database(
                 logger.warning("Page 1 HMAC verification failed for %s (wrong key or corrupted)", path)
                 return False
 
+            dec_p1 = _decrypt_page_raw(key_bytes, page1, 1, page_size, reserve, pad_zeros)
+            if dec_p1[: len(SQLITE_HDR)] != SQLITE_HDR:
+                raise ValueError("Decrypted page 1 does not contain a SQLite header")
+
+            # WCDB may preallocate a much larger file than the logical SQLite
+            # database and leave the trailing pages zero-filled. Only pages up
+            # to the size recorded in a valid SQLite header belong to the
+            # database. Keep accepting synthetic test pages with nonstandard
+            # header bodies by falling back to the file-derived page count.
+            raw_page_size = int.from_bytes(dec_p1[16:18], "big")
+            declared_page_size = 65536 if raw_page_size == 1 else raw_page_size
+            header_is_sqlite = (
+                dec_p1[18] in (1, 2)
+                and dec_p1[19] in (1, 2)
+                and dec_p1[20] == reserve
+                and tuple(dec_p1[21:24]) == (64, 32, 32)
+                and declared_page_size == page_size
+            )
+            if header_is_sqlite:
+                logical_pages = struct.unpack_from(">I", dec_p1, 28)[0]
+                if logical_pages > 0:
+                    if logical_pages > expected_pages:
+                        raise ValueError(
+                            f"Database header declares {logical_pages} pages, but file contains only {expected_pages}"
+                        )
+                    expected_pages = logical_pages
+
             hmac_new = hmac_mod.new
             sha512 = hashlib.sha512
             compare_digest = hmac_mod.compare_digest
@@ -272,13 +299,13 @@ def decrypt_database(
             aes_decrypt = _aes_cbc_decrypt
 
             with private_output(dst, "wb") as fout:
-                dec_p1 = _decrypt_page_raw(key_bytes, page1, 1, page_size, reserve, pad_zeros)
                 out_pages = [dec_p1]
                 pgno = 2
                 pages_read = 1
+                pages_remaining = expected_pages - 1
 
-                while True:
-                    chunk = fin.read(chunk_bytes)
+                while pages_remaining > 0:
+                    chunk = fin.read(min(chunk_bytes, pages_remaining * page_size))
                     if not chunk:
                         break
                     chunk_len = len(chunk)
@@ -298,6 +325,7 @@ def decrypt_database(
                         out_pages.append(aes_decrypt(key_bytes, iv, ciphertext) + pad_zeros)
                         pgno += 1
                         pages_read += 1
+                        pages_remaining -= 1
 
                     fout.write(b"".join(out_pages))
                     out_pages.clear()
