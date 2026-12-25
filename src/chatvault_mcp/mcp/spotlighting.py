@@ -72,11 +72,16 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "remark",
         "nick_name",
         "nickname",
+        "alias",
         "sender",
         "sender_name",
+        "speaker",
+        "from_name",
         "author",
+        "chat_name",
         "session_display_name",
         "group_name",
+        "last_msg_sender",
         "last_msg_sender_name",
         "source_name",
         "location",
@@ -157,7 +162,7 @@ def resolve_spotlighting_enabled(
     """Resolve whether MCP Spotlighting is enabled (default True, opt-out via ``0/false/no/off``)."""
     if explicit is not None:
         return bool(explicit)
-    raw = get_env_raw("CHATVAULT_MCP_SPOTLIGHTING", env=env)
+    raw = get_env("CHATVAULT_MCP_SPOTLIGHTING", env=env)
     if raw is None:
         return True
     norm = raw.strip().lower()
@@ -359,13 +364,15 @@ def _extract_decoded_candidates(body: str, min_chars: int) -> List[str]:
     for match in _BASE64_CANDIDATE_RE.finditer(body):
         token = match.group(0)
         padded = token + ("=" * ((4 - len(token) % 4) % 4))
-        for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        for decoder in (
+            lambda b: base64.b64decode(b, validate=True),
+            base64.urlsafe_b64decode,
+        ):
             try:
                 raw = decoder(padded.encode("ascii"))
                 decoded = raw.decode("utf-8")
                 if len(decoded) >= min_chars and decoded not in candidates:
                     candidates.append(decoded)
-                break
             except Exception:
                 continue
     return candidates
