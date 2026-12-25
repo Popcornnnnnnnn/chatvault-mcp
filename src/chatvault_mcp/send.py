@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 import secrets
 import time
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union, TYPE_CHECKING
+from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 from chatvault_mcp.config import Config
 from chatvault_mcp.env import get_env, get_env_raw, get_env_with_source
@@ -277,6 +277,8 @@ def send_text(
     source_msg_id: Optional[int] = None,
     source_server_id: Optional[str] = None,
     reply_to: Optional[str] = None,
+    require_approval_reason: Optional[str] = None,
+    approval_metadata: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Send one text message through the configured optional HTTP adapter.
 
@@ -347,6 +349,10 @@ def send_text(
     )
     if clean_display:
         meta["display_name"] = clean_display
+    if approval_metadata:
+        for mk, mv in approval_metadata.items():
+            if mk not in ("draft_only", "is_group", "approved", "approved_at"):
+                meta[str(mk)] = mv
 
     req = OutboundRequest(
         idempotency_key=key,
@@ -363,6 +369,7 @@ def send_text(
         resolved_policy,
         bypass_approval=bypass_approval,
         draft_only=draft_only,
+        require_approval_reason=require_approval_reason,
     )
     if claim_status not in (
         "claimed", "sent", "submitted", "unknown", "staged", "in_flight", "awaiting_approval",
@@ -398,6 +405,22 @@ def send_text(
     }
     if status == "staged" or draft_only:
         out["draft_only"] = True
+    if status == "awaiting_approval":
+        stored_meta: Dict[str, Any] = {}
+        raw_stored_meta = row.get("metadata")
+        if isinstance(raw_stored_meta, dict):
+            stored_meta = raw_stored_meta
+        elif isinstance(raw_stored_meta, str) and raw_stored_meta.strip():
+            try:
+                parsed = json.loads(raw_stored_meta)
+                if isinstance(parsed, dict):
+                    stored_meta = parsed
+            except json.JSONDecodeError:
+                pass
+        reason_code = stored_meta.get("approval_reason") or require_approval_reason
+        if reason_code:
+            out["reason_code"] = str(reason_code)
+            out["approval_required"] = True
     return out
 
 

@@ -82,6 +82,13 @@ from chatvault_mcp.mcp.progress import (
     run_sync_with_progress,
 )
 from chatvault_mcp.mcp.push import install_event_push
+from chatvault_mcp.mcp.spotlighting import (
+    ToxicFlowGuard,
+    apply_spotlighting,
+    resolve_spotlighting_enabled,
+    resolve_spotlighting_mode,
+    sanitize_untrusted_text,
+)
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message, redact_sensitive, redact_text
 from chatvault_mcp.privacy_scope import (
     excluded_search_sessions,
@@ -109,7 +116,7 @@ from chatvault_mcp.send import (
     resolve_outbound_ledger_path,
     send_text as _send_text,
 )
-from chatvault_mcp.send_policy import SendSafetyPolicy
+from chatvault_mcp.send_policy import SendSafetyPolicy, TOXIC_FLOW_REVIEW_REASON
 from chatvault_mcp.watcher.recall import RecallArchive, _safe_int
 from chatvault_mcp.watcher.recall_merge import (
     RecalledRecord,
@@ -187,6 +194,9 @@ def create_mcp_server(
     toolsets: Optional[Union[str, Iterable[str]]] = None,
     read_only: Optional[bool] = None,
     demo_mode: bool = False,
+    spotlighting: Optional[bool] = None,
+    spotlighting_mode: Optional[str] = None,
+    toxic_flow_guard: Optional[ToxicFlowGuard] = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server (48 tools by default, or filtered via core_only/toolsets/read_only)."""
     if core_only is None:
@@ -224,6 +234,9 @@ def create_mcp_server(
         core_only=resolved_core_only,
         read_only=resolved_read_only,
     )
+
+    resolved_spotlighting = resolve_spotlighting_enabled(spotlighting)
+    resolved_spotlighting_mode = resolve_spotlighting_mode(spotlighting_mode)
 
     instructions = (
         READ_ONLY_SERVER_INSTRUCTIONS if resolved_read_only else CORE_SERVER_INSTRUCTIONS
@@ -410,6 +423,17 @@ def create_mcp_server(
     server.recall_archive = recall_archive
     server.journal = journal
 
+    initial_send_policy = (
+        SendSafetyPolicy() if demo_mode else SendSafetyPolicy.from_env_and_config(config)
+    )
+    active_toxic_guard = toxic_flow_guard or ToxicFlowGuard(
+        ttl_seconds=initial_send_policy.toxic_flow_ttl_seconds,
+        min_overlap_chars=initial_send_policy.toxic_flow_min_overlap_chars,
+    )
+    server.spotlighting_enabled = resolved_spotlighting
+    server.spotlighting_mode = resolved_spotlighting_mode
+    server.toxic_flow_guard = active_toxic_guard
+
     ledger_cache: Dict[str, Optional[OutboundLedger]] = {"instance": outbound_ledger}
 
     def _resolve_ledger_path() -> Optional[Path]:
@@ -439,6 +463,36 @@ def create_mcp_server(
             return method(*args, **kwargs)
         except Exception as error:
             return safe_error(error)
+
+    def _wrap_untrusted(
+        payload: Any,
+        *,
+        source_session: Optional[str] = None,
+        ingest_toxic_flow: bool = True,
+    ) -> Any:
+        if isinstance(payload, Mapping) and payload.get("schema") == "wechat.core.error.v1":
+            return payload
+        if ingest_toxic_flow:
+            active_toxic_guard.record_payload(payload, default_session=source_session)
+        return apply_spotlighting(
+            payload,
+            enabled=resolved_spotlighting,
+            mode=resolved_spotlighting_mode,
+        )
+
+    def safe_untrusted(
+        method: Callable[..., Any],
+        *args: Any,
+        source_session: Optional[str] = None,
+        ingest_toxic_flow: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute read/search/media tool safely, ingest toxic-flow digests, and apply Spotlighting."""
+        return _wrap_untrusted(
+            safe(method, *args, **kwargs),
+            source_session=source_session,
+            ingest_toxic_flow=ingest_toxic_flow,
+        )
 
     def _ensure_fresh(refresh: bool = False) -> None:
         """Keep core DBs fresh automatically or via explicit refresh without failing reads."""
@@ -919,6 +973,10 @@ def create_mcp_server(
                 "capabilities": caps,
                 "queue": queue_info,
                 "privacy": policy.summary(),
+                "spotlighting": {
+                    "enabled": resolved_spotlighting,
+                    "mode": resolved_spotlighting_mode,
+                },
             }
             if demo_mode:
                 payload["demo_mode"] = True
@@ -996,7 +1054,7 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_stats(refresh: bool = False) -> dict:
@@ -1084,7 +1142,7 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=False)
 
     @_register_tool()
     def wechat_core_group_members(
@@ -1175,7 +1233,7 @@ def create_mcp_server(
                 "has_more": (eff_offset + len(page_members)) < total_visible,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
 
     @_register_tool()
     def wechat_core_resolve_session(
@@ -1243,7 +1301,7 @@ def create_mcp_server(
                 **res,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=False)
 
     @_register_tool()
     def wechat_core_messages(
@@ -1529,7 +1587,7 @@ def create_mcp_server(
                         payload["has_more"] = True
                         payload["next_cursor"] = f"cursor_{parsed_offset + consumed_db_rows}"
             return payload
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_context(
@@ -1654,7 +1712,7 @@ def create_mcp_server(
                 **res,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_unread(
@@ -1775,7 +1833,7 @@ def create_mcp_server(
             if norm_enrich != "none":
                 payload["media_enrichment"] = enrichment_summary
             return payload
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=True)
 
     def _sync_wechat_core_dossier(
         contact: str,
@@ -1835,7 +1893,7 @@ def create_mcp_server(
                 **built,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=contact, ingest_toxic_flow=True)
 
     sync_handlers["wechat_core_dossier"] = _sync_wechat_core_dossier
 
@@ -1940,7 +1998,7 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_timeline(
@@ -2097,7 +2155,7 @@ def create_mcp_server(
                 "schema": "wechat.core.v1",
                 **res,
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_recalls(
@@ -2157,7 +2215,7 @@ def create_mcp_server(
                 "total": total,
                 "freshness": {"refreshed_at": int(time.time())},
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_recall_stats() -> dict:
@@ -2319,7 +2377,7 @@ def create_mcp_server(
             if not compact:
                 out_payload["messages"] = res
             return out_payload
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
     def _sync_wechat_core_search_all(
         query: str,
@@ -2536,7 +2594,7 @@ def create_mcp_server(
                 payload["favorite_results"] = fav_hits
                 payload["favorite_matches"] = len(fav_hits)
             return payload
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=True)
 
     sync_handlers["wechat_core_search_all"] = _sync_wechat_core_search_all
 
@@ -2767,7 +2825,11 @@ def create_mcp_server(
                 "tokenizer": tokenizer,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(
+            _impl,
+            source_session=session or "__imported__",
+            ingest_toxic_flow=True,
+        )
 
     def _find_moment_post_by_tid(tid: int) -> Optional[Mapping[str, Any]]:
         all_fn = getattr(moments_reader, "_all", None)
@@ -2861,7 +2923,11 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(
+            _impl,
+            source_session=user or "__moments__",
+            ingest_toxic_flow=True,
+        )
 
     @_register_tool()
     def wechat_core_moments_search(
@@ -2923,7 +2989,11 @@ def create_mcp_server(
                 "limit": eff_limit,
                 "has_more": has_more,
             }
-        return safe(_impl)
+        return safe_untrusted(
+            _impl,
+            source_session=user or "__moments__",
+            ingest_toxic_flow=True,
+        )
 
     def _sync_wechat_core_moments_image_export(
         tid: int,
@@ -3216,7 +3286,7 @@ def create_mcp_server(
                 "next_cursor": next_cursor,
                 "has_more": has_more,
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_media_status(
@@ -3308,7 +3378,7 @@ def create_mcp_server(
             out["items"] = items
             out["total"] = len(items)
             return out
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     @_register_tool()
     def wechat_core_download_original(
@@ -3404,7 +3474,7 @@ def create_mcp_server(
                 if it.get("expired") or int(it.get("age_seconds") or 0) >= int(retention_seconds)
             )
             return out
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     def _sync_wechat_core_media_export(
         resource_id: str,
@@ -3453,7 +3523,11 @@ def create_mcp_server(
                 }
             check_cancelled()
             return out_res
-        return safe(_impl)
+        return safe_untrusted(
+            _impl,
+            source_session=session,
+            ingest_toxic_flow=bool(extract_text),
+        )
 
     sync_handlers["wechat_core_media_export"] = _sync_wechat_core_media_export
 
@@ -3531,7 +3605,11 @@ def create_mcp_server(
                 out_res["transcriber_reason"] = backend.reason()
             check_cancelled()
             return out_res
-        return safe(_impl)
+        return safe_untrusted(
+            _impl,
+            source_session=session,
+            ingest_toxic_flow=bool(transcribe),
+        )
 
     sync_handlers["wechat_core_audio_derive"] = _sync_wechat_core_audio_derive
 
@@ -3610,7 +3688,11 @@ def create_mcp_server(
             if not return_image:
                 if step < total_steps:
                     report_progress(step, total=total_steps, message="Image decoded.")
-                return out_res
+                return _wrap_untrusted(
+                    out_res,
+                    source_session=session,
+                    ingest_toxic_flow=bool(ocr),
+                )
 
             report_progress(step, total=total_steps, message="Preparing inline MCP image...")
             eff_dim = max(128, min(int(max_dimension), 2048))
@@ -3640,6 +3722,11 @@ def create_mcp_server(
                 "height": out_h,
                 "resized": resized,
             }
+            out_res = _wrap_untrusted(
+                out_res,
+                source_session=session,
+                ingest_toxic_flow=bool(ocr),
+            )
             return [
                 mcp_types.TextContent(
                     type="text",
@@ -3684,6 +3771,30 @@ def create_mcp_server(
             done_message="Image derivation complete.",
         )
 
+    def _evaluate_toxic_flow(
+        target_str: str,
+        body_str: str,
+    ) -> tuple[Any, Optional[str], Optional[Dict[str, Any]]]:
+        send_policy = SendSafetyPolicy.from_env_and_config(config)
+        if not send_policy.toxic_flow_guard_enabled:
+            return None, None, None
+        verdict = active_toxic_guard.check_outbound(
+            target_str,
+            body_str,
+            ttl_seconds=send_policy.toxic_flow_ttl_seconds,
+            min_overlap_chars=send_policy.toxic_flow_min_overlap_chars,
+        )
+        if verdict.triggered:
+            return (
+                verdict,
+                verdict.reason_code or TOXIC_FLOW_REVIEW_REASON,
+                {
+                    "toxic_flow_review_required": True,
+                    "toxic_flow": verdict.to_summary_dict(),
+                },
+            )
+        return verdict, None, None
+
     def _sync_wechat_core_send_text(
         body: str,
         idempotency_key: str,
@@ -3703,7 +3814,16 @@ def create_mcp_server(
             existing_ledger = _get_outbound_ledger(create=False)
             ledger_path = None if existing_ledger is not None else _resolve_ledger_path()
             effective_draft = bool(draft_only or require_elicitation)
-            res = _send_text(
+            toxic_verdict = None
+            require_approval_reason: Optional[str] = None
+            approval_metadata: Optional[Dict[str, Any]] = None
+            if not draft_only:
+                toxic_verdict, require_approval_reason, approval_metadata = (
+                    _evaluate_toxic_flow(target, body)
+                )
+            if toxic_verdict is not None and toxic_verdict.triggered:
+                effective_draft = False
+            result = _send_text(
                 target=target,
                 body=body,
                 idempotency_key=idempotency_key,
@@ -3712,11 +3832,19 @@ def create_mcp_server(
                 ledger_path=ledger_path,
                 draft_only=effective_draft,
                 display_name=display_name or None,
+                require_approval_reason=require_approval_reason,
+                approval_metadata=approval_metadata,
             )
-            if require_elicitation and not draft_only:
-                res = dict(res)
-                res["elicitation_fallback"] = "draft_only"
-            return res
+            result = dict(result)
+            if (
+                toxic_verdict is not None
+                and toxic_verdict.triggered
+                and result.get("status") == "awaiting_approval"
+            ):
+                result["toxic_flow"] = toxic_verdict.to_summary_dict()
+            elif require_elicitation and not draft_only:
+                result["elicitation_fallback"] = "draft_only"
+            return result
         return safe(_impl)
 
     sync_handlers["wechat_core_send_text"] = _sync_wechat_core_send_text
@@ -3771,6 +3899,28 @@ def create_mcp_server(
                     draft_only=False,
                     display_name=display_name or None,
                 )
+
+            toxic_verdict, toxic_reason, toxic_meta = await asyncio.to_thread(
+                _evaluate_toxic_flow, target, body
+            )
+            if toxic_verdict is not None and toxic_verdict.triggered:
+                res = await asyncio.to_thread(
+                    _send_text,
+                    target=target,
+                    body=body,
+                    idempotency_key=idempotency_key,
+                    config=config,
+                    ledger=existing_ledger,
+                    ledger_path=ledger_path,
+                    draft_only=False,
+                    display_name=display_name or None,
+                    require_approval_reason=toxic_reason,
+                    approval_metadata=toxic_meta,
+                )
+                out = dict(res)
+                if out.get("status") == "awaiting_approval":
+                    out["toxic_flow"] = toxic_verdict.to_summary_dict()
+                return out
 
             if len(body) > MAX_ELICITATION_BODY_CHARS:
                 if needs_policy_approval:
@@ -3858,6 +4008,21 @@ def create_mcp_server(
                     "result": "cancelled by user via MCP elicitation",
                 }
 
+            post_toxic_verdict = None
+            post_toxic_reason: Optional[str] = None
+            post_toxic_meta: Optional[Dict[str, Any]] = None
+            if outcome.edited:
+                (
+                    post_toxic_verdict,
+                    post_toxic_reason,
+                    post_toxic_meta,
+                ) = await asyncio.to_thread(
+                    _evaluate_toxic_flow, target, outcome.body
+                )
+            post_toxic_triggered = bool(
+                post_toxic_verdict is not None and post_toxic_verdict.triggered
+            )
+
             res = await asyncio.to_thread(
                 _send_text,
                 target=target,
@@ -3868,9 +4033,12 @@ def create_mcp_server(
                 ledger_path=ledger_path,
                 draft_only=False,
                 display_name=display_name or None,
+                require_approval_reason=post_toxic_reason,
+                approval_metadata=post_toxic_meta,
             )
             if (
-                res.get("status") == "awaiting_approval"
+                not post_toxic_triggered
+                and res.get("status") == "awaiting_approval"
                 and not res.get("deduplicated")
                 and not str(res.get("result") or "").startswith("bridge_approval_required:")
             ):
@@ -3883,6 +4051,8 @@ def create_mcp_server(
                     ledger_path=None if active_ledger is not None else ledger_path,
                 )
             out = dict(res)
+            if post_toxic_triggered and out.get("status") == "awaiting_approval":
+                out["toxic_flow"] = post_toxic_verdict.to_summary_dict()
             out["elicitation_confirmed"] = True
             if outcome.edited:
                 out["body_edited"] = True
@@ -4144,7 +4314,10 @@ def create_mcp_server(
             if not policy.is_empty and isinstance(built, dict):
                 return filter_dossier_payload(policy, built, meta_index)
             return built
-        return json.dumps(safe(_impl), ensure_ascii=False)
+        return json.dumps(
+            safe_untrusted(_impl, source_session=unquote(contact), ingest_toxic_flow=True),
+            ensure_ascii=False,
+        )
 
     @server.resource(
         "wechat-core://favorites",
@@ -4155,7 +4328,10 @@ def create_mcp_server(
     def resource_favorites() -> str:
         def _impl() -> dict:
             return _filter_favorites_response(favorites_reader.list_favorites(limit=50))
-        return json.dumps(safe(_impl), ensure_ascii=False)
+        return json.dumps(
+            safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
+            ensure_ascii=False,
+        )
 
     @server.resource(
         "wechat-core://favorites/search/{query}",
@@ -4168,7 +4344,10 @@ def create_mcp_server(
             return _filter_favorites_response(
                 favorites_reader.search_favorites(unquote(query), limit=30)
             )
-        return json.dumps(safe(_impl), ensure_ascii=False)
+        return json.dumps(
+            safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
+            ensure_ascii=False,
+        )
 
     @server.resource(
         "wechat-core://index/stats",
@@ -4196,7 +4375,8 @@ def create_mcp_server(
                 include_groups=True,
                 privacy_policy=policy,
             )
-            return format_open_loops_markdown(scanned)
+            rendered = format_open_loops_markdown(scanned)
+            return sanitize_untrusted_text(rendered) if resolved_spotlighting else rendered
 
         res = safe(_impl)
         if isinstance(res, dict):
@@ -4259,6 +4439,8 @@ def create_mcp_server(
             if dossier.get("excluded"):
                 return "Contact is excluded by privacy policy."
         md = format_dossier_markdown(dossier)
+        if resolved_spotlighting:
+            md = sanitize_untrusted_text(md)
         return (
             "Summarize key context, open questions, commitments, shared files, and recent group interactions "
             "before a meeting with this contact. Cite timestamps/evidence strictly from the dossier below.\n\n"
@@ -4377,9 +4559,14 @@ def create_mcp_server(
                     meta_index.meta_map,
                     name_index=meta_index.name_index,
                 )
-            lines = [f"# Group Digest Context: {group_name} (`{target}`)", ""]
+            lines = [f"# Group Digest Context: {sanitize_untrusted_text(group_name) if resolved_spotlighting else group_name} (`{target}`)", ""]
             for m in msgs:
-                lines.append(f"- [{m.get('time') or m.get('create_time')}] {m.get('sender')}: {str(m.get('content') or '')[:240]}")
+                raw_sender = str(m.get('sender') or '')
+                raw_content = str(m.get('content') or '')[:240]
+                if resolved_spotlighting:
+                    raw_sender = sanitize_untrusted_text(raw_sender)
+                    raw_content = sanitize_untrusted_text(raw_content)
+                lines.append(f"- [{m.get('time') or m.get('create_time')}] {raw_sender}: {raw_content}")
             return (
                 "Produce a structured digest (topics, decisions, action items, open questions) "
                 "strictly from the recent group messages below.\n\n" + "\n".join(lines)

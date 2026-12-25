@@ -124,6 +124,9 @@ class Config:
     send_approval_mode: str = "off"
     send_reply_jitter_min_seconds: float = 2.0
     send_reply_jitter_max_seconds: float = 6.0
+    send_toxic_flow_guard_enabled: bool = True
+    send_toxic_flow_ttl_seconds: float = 900.0
+    send_toxic_flow_min_overlap_chars: int = 24
     # Privacy hide-list & optional live SQLCipher settings
     excluded_contacts: List[str] = field(default_factory=list)
     excluded_groups: List[str] = field(default_factory=list)
@@ -188,6 +191,9 @@ class Config:
             "send_approval_mode": self.send_approval_mode,
             "send_reply_jitter_min_seconds": self.send_reply_jitter_min_seconds,
             "send_reply_jitter_max_seconds": self.send_reply_jitter_max_seconds,
+            "send_toxic_flow_guard_enabled": self.send_toxic_flow_guard_enabled,
+            "send_toxic_flow_ttl_seconds": self.send_toxic_flow_ttl_seconds,
+            "send_toxic_flow_min_overlap_chars": self.send_toxic_flow_min_overlap_chars,
             "excluded_contacts": list(self.excluded_contacts),
             "excluded_groups": list(self.excluded_groups),
             "excluded_tags": list(self.excluded_tags),
@@ -760,6 +766,24 @@ def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
             default=6.0,
         ),
     )
+    send_toxic_flow_guard_enabled = _load_bool(
+        "CHATVAULT_SEND_TOXIC_FLOW_GUARD",
+        "send_toxic_flow_guard_enabled",
+        default=True,
+    )
+    send_toxic_flow_ttl_seconds = _load_float(
+        "CHATVAULT_SEND_TOXIC_FLOW_TTL_SECONDS",
+        "send_toxic_flow_ttl_seconds",
+        default=900.0,
+    )
+    send_toxic_flow_min_overlap_chars = max(
+        8,
+        _load_int(
+            "CHATVAULT_SEND_TOXIC_FLOW_MIN_OVERLAP_CHARS",
+            "send_toxic_flow_min_overlap_chars",
+            default=24,
+        ),
+    )
 
     return {
         "send_api_url": send_api_url,
@@ -784,6 +808,9 @@ def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
         "send_approval_mode": send_approval_mode,
         "send_reply_jitter_min_seconds": send_reply_jitter_min_seconds,
         "send_reply_jitter_max_seconds": send_reply_jitter_max_seconds,
+        "send_toxic_flow_guard_enabled": send_toxic_flow_guard_enabled,
+        "send_toxic_flow_ttl_seconds": send_toxic_flow_ttl_seconds,
+        "send_toxic_flow_min_overlap_chars": send_toxic_flow_min_overlap_chars,
     }
 
 

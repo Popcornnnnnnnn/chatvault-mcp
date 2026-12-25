@@ -27,6 +27,12 @@ from chatvault_mcp.mcp.metadata import (
 )
 from chatvault_mcp.mcp.push import EventPush, install_event_push
 from chatvault_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
+from chatvault_mcp.mcp.spotlighting import (
+    ToxicFlowGuard,
+    ToxicFlowVerdict,
+    apply_spotlighting,
+    sanitize_untrusted_text,
+)
 
 __all__ = [
     "create_mcp_server",
@@ -42,4 +48,8 @@ __all__ = [
     "EventPush",
     "install_event_push",
     "ERROR_SCHEMA",
+    "ToxicFlowGuard",
+    "ToxicFlowVerdict",
+    "apply_spotlighting",
+    "sanitize_untrusted_text",
 ]

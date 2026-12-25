@@ -976,6 +976,18 @@ def _emit_insecure_no_auth_warning() -> None:
     help="Fail-closed read-only mode: omit every non-read-only tool (overrides --toolsets)",
 )
 @click.option(
+    "--spotlighting/--no-spotlighting",
+    default=None,
+    help="Enable/disable Spotlighting untrusted-data framing on MCP read/search/OCR/STT outputs (default: on; env CHATVAULT_MCP_SPOTLIGHTING)",
+)
+@click.option(
+    "--spotlighting-mode",
+    type=click.Choice(["envelope", "delimited"]),
+    default=None,
+    envvar=click_envvars("CHATVAULT_MCP_SPOTLIGHTING_MODE"),
+    help="Spotlighting framing mode: 'envelope' (default, JSON-compatible) or 'delimited' (nonce delimiters around untrusted strings)",
+)
+@click.option(
     "--demo",
     is_flag=True,
     default=False,
@@ -994,6 +1006,8 @@ def mcp(
     core_only: bool,
     toolsets: str | None,
     read_only: bool,
+    spotlighting: bool | None,
+    spotlighting_mode: str | None,
     demo: bool,
     demo_dir: str | None,
     connection_profile: Path | None,
@@ -1165,6 +1179,8 @@ def mcp(
             toolsets=toolsets,
             read_only=read_only,
             demo_mode=True,
+            spotlighting=spotlighting,
+            spotlighting_mode=spotlighting_mode,
         )
     else:
         config_file = _resolve_config_path(ctx, config)
@@ -1183,6 +1199,8 @@ def mcp(
                 core_only=core_only,
                 toolsets=toolsets,
                 read_only=read_only,
+                spotlighting=spotlighting,
+                spotlighting_mode=spotlighting_mode,
             )
         else:
             server = create_mcp_server(
@@ -1190,6 +1208,8 @@ def mcp(
                 core_only=core_only,
                 toolsets=toolsets,
                 read_only=read_only,
+                spotlighting=spotlighting,
+                spotlighting_mode=spotlighting_mode,
             )
 
     if connection_profile is None and transport in ("streamable-http", "sse") and not insecure_no_auth and http_token_file is None:
@@ -2245,6 +2265,18 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
     help="Fail-closed read-only mode on the MCP server: omit every non-read-only tool",
 )
+@click.option(
+    "--spotlighting/--no-spotlighting",
+    default=None,
+    help="Enable/disable Spotlighting untrusted-data framing on MCP read/search/OCR/STT outputs (default: on; env CHATVAULT_MCP_SPOTLIGHTING)",
+)
+@click.option(
+    "--spotlighting-mode",
+    type=click.Choice(["envelope", "delimited"]),
+    default=None,
+    envvar=click_envvars("CHATVAULT_MCP_SPOTLIGHTING_MODE"),
+    help="Spotlighting framing mode: 'envelope' (default, JSON-compatible) or 'delimited' (nonce delimiters around untrusted strings)",
+)
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
 def serve(
@@ -2260,6 +2292,8 @@ def serve(
     core_only: bool,
     toolsets: str | None,
     read_only: bool,
+    spotlighting: bool | None,
+    spotlighting_mode: str | None,
     config: str | None,
 ) -> None:
     """Unified service runner hosting REST API and MCP server."""
@@ -2282,6 +2316,8 @@ def serve(
             core_only=core_only,
             toolsets=toolsets,
             read_only=read_only,
+            spotlighting=spotlighting,
+            spotlighting_mode=spotlighting_mode,
             http_token_file=http_token_file,
             insecure_no_auth=insecure_no_auth,
         )
@@ -2364,6 +2400,8 @@ def serve(
             core_only=core_only,
             toolsets=toolsets,
             read_only=read_only,
+            spotlighting=spotlighting,
+            spotlighting_mode=spotlighting_mode,
         )
 
         api_thread = threading.Thread(

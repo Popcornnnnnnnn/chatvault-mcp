@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from chatvault_mcp.config import Config
 
 VALID_APPROVAL_MODES = ("off", "non_allowlist", "all")
+TOXIC_FLOW_REVIEW_REASON = "toxic_flow_review_required"
 
 _QUIET_HOURS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 _XML_FULL_ELEMENT_RE = re.compile(
@@ -207,6 +208,9 @@ class SendSafetyPolicy:
     approval_mode: str = "off"
     reply_jitter_min_seconds: float = 2.0
     reply_jitter_max_seconds: float = 6.0
+    toxic_flow_guard_enabled: bool = True
+    toxic_flow_ttl_seconds: float = 900.0
+    toxic_flow_min_overlap_chars: int = 24
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "allowed_targets", parse_targets(self.allowed_targets))
@@ -307,6 +311,31 @@ class SendSafetyPolicy:
         jmax = max(jmin, jmax_raw)
         object.__setattr__(self, "reply_jitter_min_seconds", jmin)
         object.__setattr__(self, "reply_jitter_max_seconds", jmax)
+        object.__setattr__(
+            self,
+            "toxic_flow_guard_enabled",
+            parse_bool_flag(
+                self.toxic_flow_guard_enabled, name="toxic_flow_guard_enabled"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "toxic_flow_ttl_seconds",
+            parse_non_negative_float(
+                self.toxic_flow_ttl_seconds, name="toxic_flow_ttl_seconds"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "toxic_flow_min_overlap_chars",
+            max(
+                8,
+                parse_non_negative_int(
+                    self.toxic_flow_min_overlap_chars,
+                    name="toxic_flow_min_overlap_chars",
+                ),
+            ),
+        )
 
     @classmethod
     def from_env_and_config(
@@ -485,6 +514,24 @@ class SendSafetyPolicy:
                 "send_reply_jitter_max_seconds",
                 defaults.reply_jitter_max_seconds,
             ),
+            toxic_flow_guard_enabled=_pick_bool(
+                "toxic_flow_guard_enabled",
+                "CHATVAULT_SEND_TOXIC_FLOW_GUARD",
+                "send_toxic_flow_guard_enabled",
+                defaults.toxic_flow_guard_enabled,
+            ),
+            toxic_flow_ttl_seconds=_pick_float(
+                "toxic_flow_ttl_seconds",
+                "CHATVAULT_SEND_TOXIC_FLOW_TTL_SECONDS",
+                "send_toxic_flow_ttl_seconds",
+                defaults.toxic_flow_ttl_seconds,
+            ),
+            toxic_flow_min_overlap_chars=_pick_int(
+                "toxic_flow_min_overlap_chars",
+                "CHATVAULT_SEND_TOXIC_FLOW_MIN_OVERLAP_CHARS",
+                "send_toxic_flow_min_overlap_chars",
+                defaults.toxic_flow_min_overlap_chars,
+            ),
         )
 
     @classmethod
@@ -510,6 +557,7 @@ class SendSafetyPolicy:
             "approval_mode": "off",
             "reply_jitter_min_seconds": 0.0,
             "reply_jitter_max_seconds": 0.0,
+            "toxic_flow_guard_enabled": False,
         }
         params.update(overrides)
         return cls(**params)
@@ -541,6 +589,9 @@ class SendSafetyPolicy:
             "approval_mode": self.approval_mode,
             "reply_jitter_min_seconds": self.reply_jitter_min_seconds,
             "reply_jitter_max_seconds": self.reply_jitter_max_seconds,
+            "toxic_flow_guard_enabled": self.toxic_flow_guard_enabled,
+            "toxic_flow_ttl_seconds": self.toxic_flow_ttl_seconds,
+            "toxic_flow_min_overlap_chars": self.toxic_flow_min_overlap_chars,
         }
 
 

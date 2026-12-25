@@ -29,6 +29,7 @@ from chatvault_mcp.reply.receipts import (
     server_id,
 )
 from chatvault_mcp.send_policy import (
+    TOXIC_FLOW_REVIEW_REASON,
     SendSafetyPolicy,
     is_group_target,
     is_in_quiet_hours,
@@ -757,6 +758,7 @@ class OutboundLedger:
         lease_seconds: float = 300.0,
         draft_only: Optional[bool] = None,
         queued_only: bool = False,
+        require_approval_reason: Optional[str] = None,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Atomically evaluate ``SendSafetyPolicy`` and claim ``req`` inside ``BEGIN IMMEDIATE``."""
         target = (req.target or "").strip() if isinstance(req.target, str) else ""
@@ -857,18 +859,33 @@ class OutboundLedger:
                 # A caller-provided bypass flag cannot create the grant it purports to use.
                 bypass_approval = bypass_approval and existing_was_awaiting
 
-                def _store_awaiting_approval() -> Tuple[str, Dict[str, Any]]:
+                def _store_awaiting_approval(
+                    reason: Optional[str] = None,
+                ) -> Tuple[str, Dict[str, Any]]:
+                    await_meta = dict(req_meta)
+                    clean_reason = str(reason).strip() if reason else None
+                    if clean_reason:
+                        await_meta["approval_reason"] = clean_reason
+                        if clean_reason == TOXIC_FLOW_REVIEW_REASON:
+                            await_meta["toxic_flow_review_required"] = True
                     if existing is None:
-                        self._insert(conn, req, "awaiting_approval", req_meta, now_ts)
+                        self._insert(conn, req, "awaiting_approval", await_meta, now_ts)
+                        if clean_reason:
+                            conn.execute(
+                                "UPDATE outbound_ledger SET last_error = ? WHERE idempotency_key = ?;",
+                                (clean_reason, req.idempotency_key),
+                            )
                     else:
-                        merged_await_meta = {**existing_meta, **req_meta}
+                        merged_await_meta = {**existing_meta, **await_meta}
                         conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
+                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, "
+                            "last_error = COALESCE(?, last_error), updated_at = ? "
                             "WHERE idempotency_key = ?;",
                             (
                                 DeliveryState.AWAITING_APPROVAL.value,
                                 body_hash,
                                 json.dumps(merged_await_meta, ensure_ascii=False),
+                                clean_reason,
                                 now_ts,
                                 req.idempotency_key,
                             ),
@@ -889,7 +906,7 @@ class OutboundLedger:
                     and not bypass_approval
                     and not bool(existing_meta.get("approved"))
                 ):
-                    return _store_awaiting_approval()
+                    return _store_awaiting_approval(require_approval_reason)
 
                 if target not in effective_allowlist:
                     if (
@@ -898,7 +915,7 @@ class OutboundLedger:
                         and not bypass_approval
                         and not bool(existing_meta.get("approved"))
                     ):
-                        return _store_awaiting_approval()
+                        return _store_awaiting_approval(require_approval_reason)
                     if policy.require_allowlist and not bypass_approval:
                         conn.execute("COMMIT;")
                         return "not_allowlisted", {
@@ -906,6 +923,14 @@ class OutboundLedger:
                             "reason": f"Outbound target '{target}' is not in allowed_targets",
                             "target": target,
                         }
+
+                if (
+                    require_approval_reason
+                    and not is_draft
+                    and not bypass_approval
+                    and not bool(existing_meta.get("approved"))
+                ):
+                    return _store_awaiting_approval(require_approval_reason)
 
                 # 6-7. Quiet hours, rate limits, quotas & dedupe (real sends only)
                 if not is_draft:
