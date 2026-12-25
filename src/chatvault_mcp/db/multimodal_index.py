@@ -53,6 +53,7 @@ from chatvault_mcp.private_files import prepare_private_database
 logger = logging.getLogger("chatvault_mcp.db.multimodal_index")
 
 INDEX_FILENAME = "multimodal-index.sqlite"
+_SQLITE_IN_CHUNK_SIZE = 500
 
 _VISION_SWIFT_SCRIPT = r"""
 import Foundation
@@ -925,6 +926,107 @@ class MultimodalIndex:
             "backend": r["backend"],
             "metadata": meta,
         }
+
+    def get_entries_by_keys(self, doc_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """Batch-fetch index entries by doc_key using chunked parameterized IN queries.
+
+        Fast no-op returning ``{}`` without creating the SQLite file when the index does not exist.
+        """
+        keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
+        if not keys or not self.exists():
+            return {}
+
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            with contextlib.closing(self._connect_ro()) as conn:
+                for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
+                    chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT doc_key, source_kind, session, source_id, title,
+                               text, created_at, indexed_at, backend, metadata_json
+                        FROM index_entries
+                        WHERE doc_key IN ({placeholders});
+                        """,
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        out[str(row["doc_key"])] = self._row_to_entry(row)
+        except sqlite3.Error as exc:
+            logger.debug("Multimodal batch entry lookup failed: %s", exc)
+        return out
+
+    def get_processed_statuses(self, doc_keys: Sequence[str]) -> Dict[str, str]:
+        """Batch-fetch processed_assets statuses by doc_key without creating the index DB."""
+        keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
+        if not keys or not self.exists():
+            return {}
+
+        out: Dict[str, str] = {}
+        try:
+            with contextlib.closing(self._connect_ro()) as conn:
+                for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
+                    chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT doc_key, status FROM processed_assets WHERE doc_key IN ({placeholders});",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        out[str(row["doc_key"])] = str(row["status"] or "")
+        except sqlite3.Error as exc:
+            logger.debug("Multimodal batch processed status lookup failed: %s", exc)
+        return out
+
+    def upsert_media_entry(
+        self,
+        *,
+        doc_key: str,
+        source_kind: str,
+        session: str,
+        source_id: str,
+        title: str,
+        text: str,
+        created_at: int,
+        backend: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Persist one derived media entry so future cached reads hit the index."""
+        try:
+            self._ensure_schema()
+            with self._lock:
+                with contextlib.closing(self._connect_rw()) as conn:
+                    self._upsert_entry(
+                        conn,
+                        doc_key=doc_key,
+                        source_kind=source_kind,
+                        session=session,
+                        source_id=source_id,
+                        title=title,
+                        text=text,
+                        created_at=created_at,
+                        backend=backend,
+                        metadata=metadata,
+                    )
+                    conn.commit()
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("Failed to persist derived media entry %s: %s", doc_key, exc)
+            return False
+
+    def mark_media_processed(self, doc_key: str, source_kind: str, status: str) -> bool:
+        """Record a non-text processing status (e.g. empty_ocr, empty_transcript, unsupported)."""
+        try:
+            self._ensure_schema()
+            with self._lock:
+                with contextlib.closing(self._connect_rw()) as conn:
+                    self._mark_processed(conn, doc_key, source_kind, status)
+                    conn.commit()
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            logger.debug("Failed to mark media processed %s: %s", doc_key, exc)
+            return False
 
     def search(
         self,

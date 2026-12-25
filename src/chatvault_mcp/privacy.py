@@ -866,4 +866,13 @@ def redact_message(
             for k, v in field_counts.items():
                 total_counts[k] = total_counts.get(k, 0) + v
 
+    media_text = copied.get("media_text")
+    if isinstance(media_text, dict):
+        mt_val = media_text.get("text")
+        if isinstance(mt_val, str) and mt_val:
+            redacted_mt, mt_counts = redact_text(mt_val, redact_urls=redact_urls)
+            media_text["text"] = redacted_mt
+            for k, v in mt_counts.items():
+                total_counts[k] = total_counts.get(k, 0) + v
+
     return copied, total_counts

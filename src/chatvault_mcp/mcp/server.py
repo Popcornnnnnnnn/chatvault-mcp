@@ -52,6 +52,15 @@ from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
 from chatvault_mcp.mcp.errors import safe_error
+from chatvault_mcp.mcp.media_enrichment import (
+    DEFAULT_MAX_ENRICH,
+    EnrichMediaMode,
+    clamp_max_enrich,
+    enrich_messages,
+    enrich_session_message_groups,
+    normalize_enrich_media,
+    summarize_enrichment,
+)
 from chatvault_mcp.mcp.metadata import CORE_SERVER_INSTRUCTIONS, tool_annotation_for
 from chatvault_mcp.mcp.progress import (
     check_cancelled,
@@ -324,6 +333,15 @@ def create_mcp_server(
     base_data_dir = Path(recall_dir) if recall_dir is not None else Path("decrypted")
     favorites_reader = FavoritesReader(base_data_dir, reader=reader)
     multimodal_index = MultimodalIndex(base_data_dir)
+
+    def _resolve_stt_config() -> Tuple[Optional[Union[str, Path]], Optional[str]]:
+        model_p = (config.whisper_model_path if config else None) or get_env(
+            "CHATVAULT_WHISPER_MODEL"
+        )
+        cmd_str = (config.transcribe_cmd if config else None) or get_env(
+            "CHATVAULT_TRANSCRIBE_CMD"
+        )
+        return model_p, cmd_str
     def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
         return DossierBuilder(
             reader,
@@ -518,11 +536,31 @@ def create_mcp_server(
         kept = [messages[i] for i in kept_indices]
         if len(kept) == 1 and used > budget:
             single = dict(kept[0])
+            media_text = single.get("media_text")
+            if (
+                isinstance(media_text, Mapping)
+                and isinstance(media_text.get("text"), str)
+                and media_text["text"]
+            ):
+                mt_copy = dict(media_text)
+                mt_val = mt_copy["text"]
+                cur_size = (
+                    len(json.dumps(single, ensure_ascii=False, separators=(",", ":"))) + 2
+                )
+                if cur_size > budget:
+                    overhead = cur_size - len(json.dumps(mt_val, ensure_ascii=False))
+                    avail = max(16, budget - overhead - 32)
+                    if len(mt_val) > avail:
+                        mt_copy["text"] = mt_val[:avail] + "… [truncated]"
+                        mt_copy["truncated"] = True
+                        single["media_text"] = mt_copy
+            cur_size = len(json.dumps(single, ensure_ascii=False, separators=(",", ":"))) + 2
             content = single.get("content")
-            if isinstance(content, str) and content:
-                overhead = used - len(json.dumps(content, ensure_ascii=False))
+            if cur_size > budget and isinstance(content, str) and content:
+                overhead = cur_size - len(json.dumps(content, ensure_ascii=False))
                 avail = max(16, budget - overhead - 16)
-                single["content"] = content[:avail] + "… [truncated]"
+                if len(content) > avail:
+                    single["content"] = content[:avail] + "… [truncated]"
             kept = [single]
         omitted = len(messages) - len(kept)
         return kept, True, omitted
@@ -1168,11 +1206,15 @@ def create_mcp_server(
         max_chars: Optional[int] = None,
         type_: Optional[int] = None,
         include_recalls: bool = True,
+        enrich_media: EnrichMediaMode = "none",
+        max_enrich: int = DEFAULT_MAX_ENRICH,
     ) -> dict:
-        """Page one session's bounded snapshot (use latest=True, compact=True for concise agent reads)."""
+        """Page one session's bounded snapshot (use latest=True, compact=True for concise agent reads; enrich_media='cached'|'auto' attaches inline OCR/STT)."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
+            norm_enrich = normalize_enrich_media(enrich_media)
+            eff_max_enrich = clamp_max_enrich(max_enrich)
             parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
 
@@ -1359,6 +1401,21 @@ def create_mcp_server(
                         if len(messages) > visible_total:
                             visible_total = len(messages)
 
+            enrichment_summary: Optional[Dict[str, Any]] = None
+            if norm_enrich != "none":
+                model_p, cmd_str = _resolve_stt_config()
+                messages, enrichment_summary = enrich_messages(
+                    messages,
+                    multimodal_index=multimodal_index,
+                    media_manager=active_media,
+                    mode=norm_enrich,
+                    max_enrich=eff_max_enrich,
+                    default_session=session,
+                    prefer_newest=(latest and order == "asc"),
+                    whisper_model_path=model_p,
+                    transcribe_cmd=cmd_str,
+                )
+
             pre_budget_messages = messages
             messages, truncated, omitted_count = _apply_max_chars_budget(
                 messages, max_chars, keep_tail=(latest and order == "asc")
@@ -1394,6 +1451,16 @@ def create_mcp_server(
                 "next_cursor": next_cursor,
                 "freshness": int(time.time()),
             }
+            if norm_enrich != "none":
+                payload["media_enrichment"] = (
+                    summarize_enrichment(
+                        norm_enrich,
+                        messages,
+                        max_enrich=(eff_max_enrich if norm_enrich == "auto" else None),
+                    )
+                    if truncated
+                    else enrichment_summary
+                )
             if not total_is_exact:
                 payload["total_is_exact"] = False
             if truncated:
@@ -1419,11 +1486,15 @@ def create_mcp_server(
         compact: bool = True,
         refresh: bool = False,
         include_recalls: bool = True,
+        enrich_media: EnrichMediaMode = "none",
+        max_enrich: int = DEFAULT_MAX_ENRICH,
     ) -> dict:
         """Fetch chronological messages immediately before and after a server_id or timestamp anchor."""
         def _impl() -> dict:
             if server_id is None and around_time is None:
                 raise ValueError("Provide either server_id or around_time")
+            norm_enrich = normalize_enrich_media(enrich_media)
+            eff_max_enrich = clamp_max_enrich(max_enrich)
             eff_before = max(0, min(int(before), 100))
             eff_after = max(0, min(int(after), 100))
             _ensure_fresh(refresh)
@@ -1488,6 +1559,19 @@ def create_mcp_server(
                                 res["found"] = True
             if not policy.is_empty and messages:
                 messages = policy.filter_messages(messages, session_meta_map=meta_index.meta_map)
+            if norm_enrich != "none":
+                model_p, cmd_str = _resolve_stt_config()
+                messages, enrichment_summary = enrich_messages(
+                    messages,
+                    multimodal_index=multimodal_index,
+                    media_manager=active_media,
+                    mode=norm_enrich,
+                    max_enrich=eff_max_enrich,
+                    default_session=session,
+                    whisper_model_path=model_p,
+                    transcribe_cmd=cmd_str,
+                )
+                res["media_enrichment"] = enrichment_summary
             anchor_index: Optional[int] = None
             for idx, msg in enumerate(messages):
                 if isinstance(msg, Mapping) and (
@@ -1524,9 +1608,13 @@ def create_mcp_server(
         compact: bool = True,
         include_groups: bool = True,
         refresh: bool = False,
+        enrich_media: EnrichMediaMode = "none",
+        max_enrich: int = DEFAULT_MAX_ENRICH,
     ) -> dict:
         """Summarize unread sessions with optional compact previews of the latest messages in one call."""
         def _impl() -> dict:
+            norm_enrich = normalize_enrich_media(enrich_media)
+            eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
             eff_preview = max(0, min(int(preview_messages), 10))
@@ -1597,7 +1685,31 @@ def create_mcp_server(
                     item["recent_messages"] = recent
                 enriched.append(item)
 
-            return {
+            enrichment_summary: Optional[Dict[str, Any]] = None
+            if norm_enrich != "none":
+                model_p, cmd_str = _resolve_stt_config()
+                groups = [
+                    (
+                        str(item.get("username") or ""),
+                        list(item.get("recent_messages") or []),
+                    )
+                    for item in enriched
+                ]
+                grouped_enriched, enrichment_summary = enrich_session_message_groups(
+                    groups,
+                    multimodal_index=multimodal_index,
+                    media_manager=active_media,
+                    mode=norm_enrich,
+                    max_enrich=eff_max_enrich,
+                    prefer_newest_within_group=True,
+                    whisper_model_path=model_p,
+                    transcribe_cmd=cmd_str,
+                )
+                for item, grp_msgs in zip(enriched, grouped_enriched):
+                    if "recent_messages" in item:
+                        item["recent_messages"] = grp_msgs
+
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "unread_sessions": enriched,
                 "total_unread_sessions": len(enriched),
@@ -1605,6 +1717,9 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
+            if norm_enrich != "none":
+                payload["media_enrichment"] = enrichment_summary
+            return payload
         return safe(_impl)
 
     def _sync_wechat_core_dossier(
@@ -1784,9 +1899,13 @@ def create_mcp_server(
         redact: bool = False,
         refresh: bool = False,
         include_recalls: bool = True,
+        enrich_media: EnrichMediaMode = "none",
+        max_enrich: int = DEFAULT_MAX_ENRICH,
     ) -> dict:
         """Query unified chronological messages across decrypted sessions with privacy filtering."""
         def _impl() -> dict:
+            norm_enrich = normalize_enrich_media(enrich_media)
+            eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             norm_stype = (session_type or "all").strip().lower()
@@ -1903,6 +2022,22 @@ def create_mcp_server(
                     ]
                 res["messages"] = merged
                 res["count"] = len(merged)
+            if norm_enrich != "none":
+                model_p, cmd_str = _resolve_stt_config()
+                tl_messages = list(res.get("messages") or [])
+                enriched_tl, enrichment_summary = enrich_messages(
+                    tl_messages,
+                    multimodal_index=multimodal_index,
+                    media_manager=active_media,
+                    mode=norm_enrich,
+                    max_enrich=eff_max_enrich,
+                    redact=redact,
+                    prefer_newest=(order == "asc"),
+                    whisper_model_path=model_p,
+                    transcribe_cmd=cmd_str,
+                )
+                res["messages"] = enriched_tl
+                res["media_enrichment"] = enrichment_summary
             return {
                 "schema": "wechat.core.v1",
                 **res,

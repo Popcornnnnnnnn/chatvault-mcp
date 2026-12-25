@@ -296,3 +296,67 @@ def test_multimodal_index_files_extracts_and_retries_missing(tmp_path: Path):
     hits2 = idx.search("deliverable", kind="file")
     assert hits2["total"] == 1
     assert hits2["results"][0]["title"] == "Later.txt"
+
+
+def test_multimodal_index_batch_lookup_cold_start_and_chunking(tmp_path: Path):
+    """get_entries_by_keys & get_processed_statuses are no-ops when missing, batch in 1 query, and chunk >500 keys."""
+    idx = MultimodalIndex(tmp_path)
+    assert idx.get_entries_by_keys(["image_ocr:wxid_alice:1", "voice:wxid_alice:2"]) == {}
+    assert idx.get_processed_statuses(["image_ocr:wxid_alice:1"]) == {}
+    assert not (tmp_path / INDEX_FILENAME).exists()
+
+    assert idx.upsert_media_entry(
+        doc_key="image_ocr:wxid_alice:10",
+        source_kind="image_ocr",
+        session="wxid_alice",
+        source_id="10",
+        title="img10.png",
+        text="Quarterly invoice total 4200",
+        created_at=1710000010,
+        backend="fake_ocr",
+        metadata={"file_name": "img10.png"},
+    )
+    assert idx.upsert_media_entry(
+        doc_key="voice:wxid_alice:20",
+        source_kind="voice",
+        session="wxid_alice",
+        source_id="20",
+        title="Voice 20",
+        text="Please confirm the flight time",
+        created_at=1710000020,
+        backend="fake_stt",
+        metadata={"duration_ms": 2400},
+    )
+    assert idx.mark_media_processed("image_ocr:wxid_alice:30", "image_ocr", "empty_ocr")
+
+    # Verify 1 SQLite query for a normal batch
+    executed_sql: list[str] = []
+    orig_connect_ro = idx._connect_ro
+
+    def _tracing_connect_ro():
+        conn = orig_connect_ro()
+        conn.set_trace_callback(executed_sql.append)
+        return conn
+
+    idx._connect_ro = _tracing_connect_ro  # type: ignore[method-assign]
+    found = idx.get_entries_by_keys(
+        ["image_ocr:wxid_alice:10", "voice:wxid_alice:20", "image_ocr:wxid_alice:999"]
+    )
+    select_queries = [q for q in executed_sql if "FROM index_entries" in q]
+    assert len(select_queries) == 1
+    assert set(found.keys()) == {"image_ocr:wxid_alice:10", "voice:wxid_alice:20"}
+    assert found["image_ocr:wxid_alice:10"]["text"] == "Quarterly invoice total 4200"
+    assert found["voice:wxid_alice:20"]["text"] == "Please confirm the flight time"
+
+    statuses = idx.get_processed_statuses(["image_ocr:wxid_alice:30", "image_ocr:wxid_alice:999"])
+    assert statuses == {"image_ocr:wxid_alice:30": "empty_ocr"}
+
+    # Verify chunking safely handles >500 keys (e.g., 620 keys -> 2 IN queries)
+    executed_sql.clear()
+    many_keys = [f"image_ocr:wxid_alice:{i}" for i in range(620)]
+    many_keys[5] = "image_ocr:wxid_alice:10"
+    many_keys[615] = "voice:wxid_alice:20"
+    chunked = idx.get_entries_by_keys(many_keys)
+    select_queries_chunked = [q for q in executed_sql if "FROM index_entries" in q]
+    assert len(select_queries_chunked) == 2
+    assert set(chunked.keys()) == {"image_ocr:wxid_alice:10", "voice:wxid_alice:20"}
