@@ -21,6 +21,20 @@ from chatvault_mcp.reports.exporters import (
     export_offline_html_transcript,
     export_safe_csv,
 )
+from chatvault_mcp.reports.obsidian_sync import (
+    DEFAULT_WATERMARK_FILENAME,
+    LEGACY_MANAGED_END,
+    LEGACY_MANAGED_START,
+    MANAGED_END,
+    MANAGED_START,
+    export_obsidian_incremental,
+    extract_article_clipping,
+    load_obsidian_watermark,
+    merge_managed_block,
+    sanitize_clipping_url,
+    save_obsidian_watermark,
+    sync_obsidian_vault,
+)
 from chatvault_mcp.reports.html_reports import (
     compute_portrait_metrics,
     extract_style_profile,
@@ -30,12 +44,24 @@ from chatvault_mcp.reports.html_reports import (
 )
 
 __all__ = [
+    "DEFAULT_WATERMARK_FILENAME",
     "EvidenceValidator",
+    "LEGACY_MANAGED_END",
+    "LEGACY_MANAGED_START",
+    "MANAGED_END",
+    "MANAGED_START",
     "compute_portrait_metrics",
+    "extract_article_clipping",
     "extract_style_profile",
+    "load_obsidian_watermark",
+    "merge_managed_block",
     "render_daily_digest_html",
     "render_favorites_html",
     "render_portrait_html",
+    "sanitize_clipping_url",
+    "save_obsidian_watermark",
+    "sync_obsidian_vault",
+    "export_obsidian_incremental",
     "export_obsidian_markdown",
     "export_offline_html_transcript",
     "export_jsonl",

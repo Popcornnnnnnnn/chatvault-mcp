@@ -4702,6 +4702,11 @@ def export_group() -> None:
 @click.option("--output", "-o", type=click.Path(file_okay=False), required=True, help="Target Obsidian vault folder (0700)")
 @click.option("--tags", "tags_opt", multiple=True, help="Frontmatter tags (repeatable)")
 @click.option("--copy-media", is_flag=True, default=False, help="Copy local media attachments into attachments/")
+@click.option("--incremental", is_flag=True, default=False, help="Incrementally sync new messages using watermarks and fenced managed blocks")
+@click.option("--watermark-file", type=click.Path(dir_okay=False), default=None, help="Private 0600 watermark state JSON (default: <output>/.chatvault-obsidian-state.json)")
+@click.option("--with-media", is_flag=True, default=False, help="Derive/copy cached media into content-hashed attachments/ and embed voice transcripts")
+@click.option("--clippings", is_flag=True, default=False, help="Extract shared type=49 article/URL cards into Clippings/ notes")
+@click.option("--all-favorites", is_flag=True, default=False, help="Also sync PrivacyPolicy-filtered Favorites into the vault")
 @click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
 @click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed sessions (CLI-only)")
 @click.option("--include-recalls/--no-include-recalls", default=True, show_default=True, help="Restore archived recalled messages in-place")
@@ -4719,6 +4724,11 @@ def export_obsidian_cmd(
     output: str,
     tags_opt: tuple[str, ...],
     copy_media: bool,
+    incremental: bool,
+    watermark_file: Optional[str],
+    with_media: bool,
+    clippings: bool,
+    all_favorites: bool,
     redact: bool,
     include_hidden: bool,
     include_recalls: bool,
@@ -4729,6 +4739,33 @@ def export_obsidian_cmd(
 
     from chatvault_mcp.reports.exporters import _safe_filename_stem, export_obsidian_markdown
 
+    if incremental:
+        _run_obsidian_incremental_cmd(
+            ctx,
+            db_dir=db_dir,
+            config=config,
+            session=session,
+            days=days,
+            since=since,
+            until=until,
+            limit=limit,
+            output=output,
+            tags_opt=tags_opt,
+            watermark_file=watermark_file,
+            with_media=bool(with_media or copy_media),
+            clippings=clippings,
+            all_favorites=all_favorites,
+            redact=redact,
+            include_hidden=include_hidden,
+            include_recalls=include_recalls,
+            as_json=as_json,
+        )
+        return
+
+    if watermark_file is not None:
+        raise click.ClickException("--watermark-file requires --incremental.")
+
+    eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
     _, _, messages, meta, _, _ = _fetch_cli_messages(
@@ -4756,7 +4793,7 @@ def export_obsidian_cmd(
                 messages,
                 out_dir,
                 tags=tags_list,
-                copy_media=copy_media,
+                copy_media=eff_copy_media,
                 session_id=str(meta["session"]),
             )
             exported_files.append(res)
@@ -4765,7 +4802,7 @@ def export_obsidian_cmd(
             for m in messages:
                 grouped.setdefault(str(m.get("session") or "wechat-export"), []).append(m)
             if not grouped:
-                res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=copy_media)
+                res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=eff_copy_media)
                 exported_files.append(res)
             else:
                 used_stems: set[str] = set()
@@ -4786,7 +4823,7 @@ def export_obsidian_cmd(
                         sess_msgs,
                         out_dir,
                         tags=tags_list,
-                        copy_media=copy_media,
+                        copy_media=eff_copy_media,
                         session_id=sid,
                         filename_stem=stem,
                     )
@@ -4813,6 +4850,279 @@ def export_obsidian_cmd(
             err=True,
         )
     click.echo(f"Exported {len(messages)} message(s) across {len(exported_files)} note(s) -> {out_dir}")
+
+
+def _run_obsidian_incremental_cmd(
+    ctx: click.Context,
+    *,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    tags_opt: tuple[str, ...],
+    watermark_file: Optional[str],
+    with_media: bool,
+    clippings: bool,
+    all_favorites: bool,
+    redact: bool,
+    include_hidden: bool,
+    include_recalls: bool,
+    as_json: bool,
+) -> None:
+    """Run incremental watermark-tracked Obsidian Vault sync."""
+    import sqlite3
+    import tempfile
+    import time
+
+    from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.db.media import MediaManager
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.timeline import TimelineReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.reports.obsidian_sync import (
+        DEFAULT_WATERMARK_FILENAME,
+        load_obsidian_watermark,
+        sync_obsidian_vault,
+    )
+    from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+    if days < 0:
+        raise click.ClickException("Invalid --days: must be >= 0.")
+
+    eff_limit = min(int(limit), 5000)
+    since_val = _parse_timestamp_arg(since, name="since")
+    until_val = _parse_timestamp_arg(until, name="until")
+    base_since = (
+        since_val
+        if since_val is not None
+        else (int(time.time()) - days * 86400 if days > 0 else 0)
+    )
+
+    out_dir = Path(output).expanduser()
+    wm_path = (
+        Path(watermark_file).expanduser()
+        if watermark_file
+        else (out_dir / DEFAULT_WATERMARK_FILENAME)
+    )
+    try:
+        state = load_obsidian_watermark(wm_path)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
+
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    privacy_bypassed = bool(include_hidden and not policy.is_empty)
+    effective_policy = PrivacyPolicy() if include_hidden else policy
+
+    try:
+        tl = TimelineReader(reader, privacy_policy=policy)
+        session_targets: list[tuple[str, str]] = []
+        meta_map: dict[str, dict[str, Any]] = {}
+        excluded_count = 0
+        target_uname: Optional[str] = None
+        target_display: Optional[str] = None
+
+        if session:
+            target_uname, target_display, _, meta_map = _resolve_cli_session_target(
+                reader, tl, session, policy, include_hidden
+            )
+            if target_uname:
+                session_targets.append((target_uname, str(target_display or target_uname)))
+        else:
+            all_sessions = tl._collect_session_metadata()
+            meta_map = {
+                str(s.get("username") or ""): s
+                for s in all_sessions
+                if s.get("username")
+            }
+            visible_sessions = (
+                all_sessions
+                if include_hidden
+                else policy.filter_sessions(all_sessions, session_meta_map=meta_map)
+            )
+            excluded_count = len(all_sessions) - len(visible_sessions)
+            for s in visible_sessions:
+                uname = str(s.get("username") or "").strip()
+                if uname:
+                    session_targets.append((uname, str(s.get("display_name") or uname)))
+
+        recall_path = (
+            _resolve_cli_recall_archive_path(cfg, data_dir, db_dir=db_dir)
+            if include_recalls
+            else None
+        )
+        sessions_messages: dict[str, list[dict[str, Any]]] = {}
+        session_names: dict[str, str] = {}
+        truncated = False
+
+        for sid, sdisplay in session_targets:
+            stored_wm = state.get("sessions", {}).get(sid)
+            wm_since = (
+                int(stored_wm.get("last_create_time") or 0)
+                if isinstance(stored_wm, dict)
+                else 0
+            )
+            sess_since = max(0, base_since, wm_since)
+            collected: list[dict[str, Any]] = []
+            cursor: Optional[str] = None
+            has_more = False
+
+            while len(collected) < eff_limit:
+                batch_limit = min(1000, eff_limit - len(collected))
+                res = tl.query_timeline(
+                    since=sess_since,
+                    until=until_val,
+                    limit=batch_limit,
+                    cursor=cursor,
+                    order="asc",
+                    redact=False,
+                    include_hidden=include_hidden,
+                    session=sid,
+                )
+                batch = list(res.get("messages") or [])
+                collected.extend(batch)
+                has_more = bool(res.get("has_more"))
+                cursor = res.get("next_cursor")
+                if not has_more or not cursor or not batch:
+                    break
+
+            if include_recalls and recall_path is not None:
+                recalls = load_recalls_readonly(
+                    recall_path,
+                    session=sid,
+                    since_time=sess_since or None,
+                    until_time=until_val,
+                )
+                if recalls:
+                    collected = merge_recalls_inline(
+                        collected,
+                        recalls,
+                        session=sid,
+                        order="asc",
+                        compact=False,
+                        since_time=sess_since or None,
+                        until_time=until_val,
+                    )
+                    if len(collected) > eff_limit:
+                        collected = collected[:eff_limit]
+                        has_more = True
+
+            if has_more:
+                truncated = True
+            sessions_messages[sid] = collected
+            session_names[sid] = sdisplay
+
+        favorites_list: list[dict[str, Any]] = []
+        if all_favorites:
+            fav_reader = FavoritesReader(data_dir, reader=reader)
+            if fav_reader.available():
+                favorites_list = list(fav_reader.iter_all())
+
+        tags_list = list(tags_opt) if tags_opt else None
+        if with_media:
+            with tempfile.TemporaryDirectory(prefix="chatvault-mcp-obs-media-") as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                mgr = MediaManager(
+                    reader=reader,
+                    wechat_base_dir=cfg.wechat_base_dir if cfg else None,
+                    media_export_dir=tmp_path / "export",
+                    decoded_image_dir=tmp_path / "images",
+                    audio_export_dir=tmp_path / "audio",
+                    image_aes_key=cfg.image_aes_key if cfg else None,
+                    image_xor_key=cfg.image_xor_key if cfg else None,
+                    keys_file=cfg.keys_file if cfg else None,
+                )
+                idx = MultimodalIndex(data_dir)
+                sync_res = sync_obsidian_vault(
+                    sessions_messages,
+                    out_dir,
+                    session_names=session_names,
+                    watermark_file=wm_path,
+                    tags=tags_list,
+                    with_media=True,
+                    clippings=clippings,
+                    all_favorites=all_favorites,
+                    favorites=favorites_list,
+                    media_manager=mgr,
+                    multimodal_index=idx,
+                    privacy_policy=effective_policy,
+                    session_meta_map=meta_map,
+                    redact=redact,
+                )
+        else:
+            sync_res = sync_obsidian_vault(
+                sessions_messages,
+                out_dir,
+                session_names=session_names,
+                watermark_file=wm_path,
+                tags=tags_list,
+                with_media=False,
+                clippings=clippings,
+                all_favorites=all_favorites,
+                favorites=favorites_list,
+                privacy_policy=effective_policy,
+                session_meta_map=meta_map,
+                redact=redact,
+            )
+    except click.ClickException:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    meta: dict[str, Any] = {
+        "excluded_count": 0 if include_hidden else excluded_count,
+        "redacted": bool(redact),
+        "since": max(0, base_since),
+        "until": until_val,
+        "limit": eff_limit,
+        "truncated": truncated,
+        "session": target_uname,
+        "session_display_name": target_display,
+        "incremental": True,
+        "with_media": bool(with_media),
+        "clippings": bool(clippings),
+        "all_favorites": bool(all_favorites),
+    }
+    if privacy_bypassed:
+        meta["privacy_bypassed"] = True
+
+    payload: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        "format": "obsidian",
+        "incremental": True,
+        **sync_res,
+        "message_count": int(sync_res["new_message_count"]),
+        "meta": meta,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this export.",
+            fg="yellow",
+            err=True,
+        )
+    if not sync_res["changed"]:
+        click.echo(f"Obsidian sync up to date (0 new messages) -> {out_dir}")
+        return
+    parts = [
+        f"Synced {sync_res['new_message_count']} new message(s) across {sync_res['sessions_updated']} updated note(s)"
+    ]
+    if sync_res["clippings"]["created"]:
+        parts.append(f"{sync_res['clippings']['created']} clipping(s)")
+    if sync_res["favorites"]["synced"]:
+        parts.append(f"{sync_res['favorites']['synced']} favorite(s)")
+    click.echo(", ".join(parts) + f" -> {out_dir}")
 
 
 def _run_file_export_cmd(

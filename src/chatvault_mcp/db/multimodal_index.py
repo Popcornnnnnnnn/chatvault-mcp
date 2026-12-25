@@ -1049,6 +1049,43 @@ class MultimodalIndex:
             "has_more": (offset + len(results)) < int(total),
         }
 
+    def get_voice_transcript(
+        self,
+        session: str,
+        source_ids: Sequence[str],
+    ) -> Optional[str]:
+        """Look up an indexed voice transcript by session and candidate IDs without creating the DB."""
+        if not self.exists() or not session:
+            return None
+        candidates: List[str] = []
+        seen: set[str] = set()
+        for raw_sid in source_ids:
+            sid = str(raw_sid or "").strip()
+            if not sid or sid == "0":
+                continue
+            key = f"voice:{session}:{sid}"
+            if key not in seen:
+                seen.add(key)
+                candidates.append(key)
+        if not candidates:
+            return None
+        try:
+            with contextlib.closing(self._connect_ro()) as conn:
+                placeholders = ",".join("?" for _ in candidates)
+                rows = conn.execute(
+                    f"SELECT doc_key, text FROM index_entries "
+                    f"WHERE source_kind = 'voice' AND doc_key IN ({placeholders});",
+                    candidates,
+                ).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("Voice transcript lookup skipped: %s", exc)
+            return None
+        by_key = {str(r["doc_key"]): str(r["text"] or "").strip() for r in rows}
+        for key in candidates:
+            if by_key.get(key):
+                return by_key[key]
+        return None
+
     def index_favorites(
         self,
         favorites_reader: Any,
