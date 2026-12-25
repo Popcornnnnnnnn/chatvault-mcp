@@ -1021,8 +1021,8 @@ def test_toolsets_and_read_only_env_var_precedence(
     ):
         monkeypatch.delenv(key, raising=False)
 
-    # Default backwards compatibility: 48 tools
-    assert len(asyncio.run(create_mcp_server(reader=test_reader).list_tools())) == 48
+    # Default backwards compatibility: 49 tools
+    assert len(asyncio.run(create_mcp_server(reader=test_reader).list_tools())) == 49
 
     # Legacy WECHAT_MCP_TOOLSETS fallback
     monkeypatch.setenv("WECHAT_MCP_TOOLSETS", "minimal")
@@ -1032,7 +1032,7 @@ def test_toolsets_and_read_only_env_var_precedence(
     # CHATVAULT_MCP_TOOLSETS overrides WECHAT_MCP_TOOLSETS
     monkeypatch.setenv("CHATVAULT_MCP_TOOLSETS", "read,search")
     srv_primary_ts = create_mcp_server(reader=test_reader)
-    assert len(asyncio.run(srv_primary_ts.list_tools())) == 14
+    assert len(asyncio.run(srv_primary_ts.list_tools())) == 15
 
     # Legacy WECHAT_MCP_READ_ONLY=1 overrides --toolsets outbound fail-closed
     monkeypatch.setenv("WECHAT_MCP_READ_ONLY", "1")
@@ -1053,7 +1053,7 @@ def test_toolsets_and_read_only_env_var_precedence(
     monkeypatch.setenv("WECHAT_MCP_READ_ONLY", "0")
     monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "1")
     srv_ro_primary = create_mcp_server(reader=test_reader, toolsets="all")
-    assert len(asyncio.run(srv_ro_primary.list_tools())) == 32
+    assert len(asyncio.run(srv_ro_primary.list_tools())) == 33
 
 
 @pytest.mark.asyncio
