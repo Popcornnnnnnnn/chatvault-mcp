@@ -587,8 +587,295 @@ def test_mcp_rest_and_cli_surfaces(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         reader.close()
 
 
+def test_non_person_accounts_and_group_strangers_excluded_from_portfolio(
+    tmp_path: Path,
+) -> None:
+    """Verify gh_*, @openim, system accounts, and 0-DM group strangers never pollute portfolio/dormant,
+    while `between` still bridges explicitly named group-only peers."""
+    now_ts = 1_760_000_000
+    day = 86400
+    db_dir = tmp_path / "filter_dec"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    session_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, session_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    noise_accounts = [
+        "gh_daily_news",
+        "99887766@openim",
+        "filehelper",
+        "weixin",
+        "fmessage",
+        "medianote",
+        "newsapp",
+        "floatbottle",
+        "qmessage",
+        "qqmail",
+        "tmessage",
+        "weibo",
+        "mphelper",
+    ]
+
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, "
+            "remark TEXT, nick_name TEXT, tags TEXT, local_type INT);"
+        )
+        cdb.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
+        cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
+
+        rows = [
+            (1, "wxid_self", "", "Me", "Self", "", 1),
+            (2, "wxid_alice", "", "Alice", "Alice", "VIP", 1),
+            (3, "wxid_friend_nodm", "", "Quiet Friend", "Quiet", "VIP", 1),
+            (4, "wxid_stranger_a", "", "", "Group Peer A", "", 3),
+            (5, "wxid_stranger_b", "", "", "Group Peer B", "", 3),
+            (100, "group_shared@chatroom", "", "", "Shared Group", "", 2),
+        ]
+        for idx, uname in enumerate(noise_accounts, start=20):
+            rows.append((idx, uname, "", "", f"Noise {uname}", "", 1))
+        cdb.executemany("INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?, ?);", rows)
+
+        cdb.execute("INSERT INTO chat_room VALUES(100, 'group_shared@chatroom', 'wxid_self');")
+        for mid in (1, 2, 4, 5):
+            cdb.execute("INSERT INTO chatroom_member VALUES(100, ?);", (mid,))
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
+            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        sess_rows = [
+            ("wxid_alice", 1, 0, "Old DM", now_ts - 45 * day, "wxid_alice"),
+            ("group_shared@chatroom", 2, 0, "Hi", now_ts - 2 * day, "wxid_alice"),
+        ]
+        # Give noise accounts old sessions so they would pollute dormant if not filtered!
+        for uname in noise_accounts:
+            sess_rows.append((uname, 1, 0, "System push", now_ts - 90 * day, uname))
+        sdb.executemany("INSERT INTO SessionTable VALUES(?, ?, ?, ?, ?, ?);", sess_rows)
+        sdb.commit()
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as m0, m0:
+        m0.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        m0.execute("INSERT INTO TimeStamp VALUES(?);", (now_ts - 100 * day,))
+        m0.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        n2i = [
+            (1, "wxid_self", 0),
+            (2, "wxid_alice", 0),
+            (4, "wxid_stranger_a", 0),
+        ]
+        for idx, uname in enumerate(noise_accounts, start=20):
+            n2i.append((idx, uname, 0))
+        m0.executemany("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, ?);", n2i)
+
+        # DM table for Alice
+        t_alice = md5_table("wxid_alice")
+        m0.execute(_MSG_DDL.format(tbl=t_alice))
+        m0.execute(
+            f'INSERT INTO "{t_alice}" VALUES(1, 101, 1, 1, 2, ?, 3, "", "Long time no see", NULL, 0, 0);',
+            (now_ts - 45 * day,),
+        )
+
+        # DM tables for noise accounts (must STILL be excluded!)
+        for idx, uname in enumerate(noise_accounts, start=20):
+            tbl = md5_table(uname)
+            m0.execute(_MSG_DDL.format(tbl=tbl))
+            m0.execute(
+                f'INSERT INTO "{tbl}" VALUES(1, ?, 1, 1, ?, ?, 3, "", "Automated push", NULL, 0, 0);',
+                (1000 + idx, idx, now_ts - 90 * day),
+            )
+
+        # Shared group co-activity between Alice and 0-DM group stranger A
+        t_grp = md5_table("group_shared@chatroom")
+        m0.execute(_MSG_DDL.format(tbl=t_grp))
+        win = (now_ts - 2 * day) // 3600 * 3600 + 60
+        m0.execute(
+            f'INSERT INTO "{t_grp}" VALUES(1, 201, 1, 1, 2, ?, 3, "", "Hello group", NULL, 0, 0);',
+            (win,),
+        )
+        m0.execute(
+            f'INSERT INTO "{t_grp}" VALUES(2, 202, 1, 2, 4, ?, 3, "", "Hi @Alice", NULL, 0, 0);',
+            (win + 120,),
+        )
+        m0.commit()
+
+    reader = HistoryReader(db_dir)
+    try:
+        analyzer = RelationshipAnalyzer(reader, self_wxid="wxid_self")
+
+        # 1. Default portfolio excludes gh_*, @openim, system accounts, and 0-DM group strangers
+        port = analyzer.analyze(now_ts=now_ts)
+        port_users = {c["username"] for c in port["contacts"]}
+        assert port_users == {"wxid_alice", "wxid_friend_nodm"}
+        for bad in (*noise_accounts, "wxid_stranger_a", "wxid_stranger_b"):
+            assert bad not in port_users
+
+        # 2. Dormant list and dormant sort also stay clean of noise and 0-DM strangers
+        dormant_only = analyzer.analyze(dormant_days=30, now_ts=now_ts)
+        assert [c["username"] for c in dormant_only["contacts"]] == ["wxid_alice"]
+
+        dormant_sorted = analyzer.analyze(sort_by="dormant", now_ts=now_ts)
+        assert [c["username"] for c in dormant_sorted["contacts"]] == [
+            "wxid_alice",
+            "wxid_friend_nodm",
+        ]
+
+        # 3. `between` STILL bridges an explicitly named 0-DM group peer!
+        bridge = analyzer.analyze(between=["wxid_alice", "wxid_stranger_a"], now_ts=now_ts)
+        assert bridge["found"] is True
+        assert bridge["mutual_group_count"] == 1
+        assert bridge["co_activity_count"] == 1
+        assert bridge["co_mention_count"] == 1
+    finally:
+        reader.close()
+
+
+def test_sql_packed_subtypes_null_status_inbound_and_merged_privacy_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SQL high-32-bit subtype counting avoids Python XML parse for packed rows,
+    COALESCE(status, 0) != 2 matches dossier inbound semantics, and privacy index tags merge."""
+    import chatvault_mcp.db.relationships as rel_mod
+
+    now_ts = 1_760_000_000
+    day = 86400
+    db_dir = tmp_path / "minor_fixes"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    session_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, session_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, "
+            "remark TEXT, nick_name TEXT, tags TEXT);"
+        )
+        cdb.executemany(
+            "INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?);",
+            [
+                (1, "wxid_self", "", "Me", "Self", ""),
+                (2, "wxid_packed", "", "Packed User", "Packed", "VIP"),
+                (3, "wxid_merged_tag", "", "Merged Tag User", "Merged", "VIP"),
+            ],
+        )
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
+            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        sdb.executemany(
+            "INSERT INTO SessionTable VALUES(?, 1, 0, 'ok', ?, ?);",
+            [
+                ("wxid_packed", now_ts - day, "wxid_packed"),
+                ("wxid_merged_tag", now_ts - 2 * day, "wxid_merged_tag"),
+            ],
+        )
+        sdb.commit()
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as m0, m0:
+        m0.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        m0.execute("INSERT INTO TimeStamp VALUES(?);", (now_ts - 10 * day,))
+        m0.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        m0.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 0);",
+            [(1, "wxid_self"), (2, "wxid_packed"), (3, "wxid_merged_tag")],
+        )
+        t_packed = md5_table("wxid_packed")
+        m0.execute(_MSG_DDL.format(tbl=t_packed))
+        m0.executemany(
+            f'INSERT INTO "{t_packed}" VALUES(?, ?, ?, ?, ?, ?, ?, "", ?, NULL, 0, 0);',
+            [
+                # Packed subtypes (high-32-bit != 0) -> MUST be counted in SQL without Python parse
+                (1, 5001, (6 << 32) | 49, 1, 2, now_ts - 6 * day, 3, ""),  # file
+                (2, 5002, (5 << 32) | 49, 2, 1, now_ts - 5 * day, 2, ""),  # link
+                (3, 5003, (33 << 32) | 49, 3, 2, now_ts - 4 * day, 3, ""),  # mini-program link
+                (4, 5004, (36 << 32) | 49, 4, 2, now_ts - 3 * day, 3, ""),  # mini-program link
+                (5, 5005, (2001 << 32) | 49, 5, 1, now_ts - 2 * day, 2, ""),  # red packet
+                (6, 5006, (57 << 32) | 49, 6, 2, now_ts - 2 * day + 5, 3, ""),  # quote (ignored)
+                # NULL status with unmapped real_sender_id=0 -> COALESCE(status, 0) != 2 => inbound!
+                (7, 5007, 1, 7, 0, now_ts - day, None, "NULL status inbound msg"),
+                # Unknown subtype (sub_type == 0) -> ONLY row that invokes Python classifier
+                (
+                    8,
+                    5008,
+                    49,
+                    8,
+                    2,
+                    now_ts - day + 10,
+                    3,
+                    "<msg><appmsg><type>6</type><title>spec.pdf</title></appmsg></msg>",
+                ),
+            ],
+        )
+        t_mt = md5_table("wxid_merged_tag")
+        m0.execute(_MSG_DDL.format(tbl=t_mt))
+        m0.execute(
+            f'INSERT INTO "{t_mt}" VALUES(1, 6001, 1, 1, 3, ?, 3, "", "hi", NULL, 0, 0);',
+            (now_ts - 2 * day,),
+        )
+        m0.commit()
+
+    reader = HistoryReader(db_dir)
+    try:
+        # Spy on _classify_appmsg_artifact to prove packed rows skip Python XML parsing
+        orig_classify = rel_mod._classify_appmsg_artifact
+        seen_subtypes = []
+
+        def _spy_classify(sub_type, raw_content, wc_ct, compress_col):
+            seen_subtypes.append(sub_type)
+            return orig_classify(sub_type, raw_content, wc_ct, compress_col)
+
+        monkeypatch.setattr(rel_mod, "_classify_appmsg_artifact", _spy_classify)
+
+        analyzer = RelationshipAnalyzer(reader, self_wxid="wxid_self")
+        res = analyzer.analyze(now_ts=now_ts)
+        by_user = {c["username"]: c for c in res["contacts"]}
+        p = by_user["wxid_packed"]
+
+        # Only the single sub_type == 0 row should invoke Python classification
+        assert seen_subtypes == [0]
+        assert p["total_messages"] == 8
+        # Rows 1,3,4,6,7(NULL status -> inbound),8 = 6 inbound; rows 2,5 = 2 outbound
+        assert p["total_inbound"] == 6
+        assert p["total_outbound"] == 2
+        assert p["artifacts"]["files"]["count"] == 2
+        assert p["artifacts"]["files"]["latest_server_id_str"] == "5008"
+        assert p["artifacts"]["links"]["count"] == 3
+        assert p["artifacts"]["links"]["latest_server_id_str"] == "5004"
+        assert p["artifacts"]["transfers"]["count"] == 1
+        assert p["artifacts"]["transfers"]["latest_server_id_str"] == "5005"
+
+        # Merge privacy index tags instead of replacing them with contact.db's "VIP"
+        orig_snapshot = reader.sender.snapshot_contacts
+
+        def _enriched_snapshot():
+            snap = orig_snapshot()
+            snap["wxid_merged_tag"] = {
+                **snap.get("wxid_merged_tag", {}),
+                "username": "wxid_merged_tag",
+                "tags": ["Private"],
+            }
+            return snap
+
+        monkeypatch.setattr(reader.sender, "snapshot_contacts", _enriched_snapshot)
+        policy = PrivacyPolicy(excluded_tags=("Private",))
+        guarded = RelationshipAnalyzer(reader, self_wxid="wxid_self", privacy_policy=policy)
+        res_priv = guarded.analyze(now_ts=now_ts)
+        priv_users = {c["username"] for c in res_priv["contacts"]}
+        assert "wxid_packed" in priv_users
+        assert "wxid_merged_tag" not in priv_users
+    finally:
+        reader.close()
+
+
 def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
-    """Direct SQL aggregation across 3 shards, 60 contacts, 15 groups, and 6,000 messages runs < 500 ms."""
+    """Realistic multi-shard benchmark: 3 shards, 1,000 DM contacts + 10,000 group strangers,
+    and 300,000 messages runs well under 500 ms for default recency and dormant portfolio queries."""
     db_dir = tmp_path / "perf_dec"
     msg_dir = db_dir / "message"
     contact_dir = db_dir / "contact"
@@ -597,87 +884,116 @@ def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     now_ts = 1_760_000_000
-    num_contacts = 60
-    num_groups = 15
-    msgs_per_contact = 100  # 6,000 messages total spread across 3 shards
+    num_dm = 1000
+    num_strangers = 10_000
+    num_groups = 50
+    msgs_per_shard = 100  # 1,000 * 3 * 100 = 300,000 messages total
 
     with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute("PRAGMA synchronous = OFF;")
+        cdb.execute("PRAGMA journal_mode = OFF;")
         cdb.execute(
             "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, "
-            "remark TEXT, nick_name TEXT, tags TEXT);"
+            "remark TEXT, nick_name TEXT, tags TEXT, local_type INT);"
         )
         cdb.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
         cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
-        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_self', '', 'Me', 'Self', '');")
-        for i in range(num_contacts):
-            tag = "VIP" if i % 4 == 0 else "Peer"
-            cdb.execute(
-                "INSERT INTO contact VALUES(?, ?, '', ?, ?, ?);",
-                (i + 2, f"wxid_user_{i:03d}", f"User {i}", f"Nick {i}", tag),
+
+        contact_rows = [
+            (1, "wxid_self", "", "Me", "Self", "", 1),
+            (2, "gh_bench_official", "", "", "Official News", "", 1),
+            (3, "123456@openim", "", "", "OpenIM Bot", "", 5),
+            (4, "filehelper", "", "", "File Transfer", "", 1),
+        ]
+        base_dm_id = 10
+        for i in range(num_dm):
+            tag = "VIP" if i % 10 == 0 else "Peer"
+            contact_rows.append(
+                (base_dm_id + i, f"wxid_dm_{i:04d}", "", f"DM User {i}", f"Nick {i}", tag, 1)
             )
+        base_stranger_id = base_dm_id + num_dm
+        for j in range(num_strangers):
+            contact_rows.append(
+                (base_stranger_id + j, f"wxid_stranger_{j:05d}", "", "", f"Stranger {j}", "", 3)
+            )
+        base_group_id = base_stranger_id + num_strangers
+        room_rows = []
+        member_rows = []
         for g in range(num_groups):
-            gid = 1000 + g
+            gid = base_group_id + g
             guname = f"group_perf_{g}@chatroom"
-            cdb.execute("INSERT INTO contact VALUES(?, ?, '', '', ?, '');", (gid, guname, f"Group {g}"))
-            cdb.execute("INSERT INTO chat_room VALUES(?, ?, 'wxid_self');", (gid, guname))
-            cdb.execute("INSERT INTO chatroom_member VALUES(?, 1);", (gid,))
-            for i in range(g, num_contacts, 5):
-                cdb.execute("INSERT INTO chatroom_member VALUES(?, ?);", (gid, i + 2))
+            contact_rows.append((gid, guname, "", "", f"Group {g}", "", 2))
+            room_rows.append((gid, guname, "wxid_self"))
+            member_rows.append((gid, 1))
+            for k in range(200):
+                member_rows.append((gid, base_stranger_id + g * 200 + k))
+            for k in range(20):
+                member_rows.append((gid, base_dm_id + (g * 20 + k) % num_dm))
+
+        cdb.executemany("INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?, ?);", contact_rows)
+        cdb.executemany("INSERT INTO chat_room VALUES(?, ?, ?);", room_rows)
+        cdb.executemany("INSERT INTO chatroom_member VALUES(?, ?);", member_rows)
         cdb.commit()
 
     with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute("PRAGMA synchronous = OFF;")
+        sdb.execute("PRAGMA journal_mode = OFF;")
         sdb.execute(
             "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
             "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
         )
-        for i in range(num_contacts):
-            sdb.execute(
-                "INSERT INTO SessionTable VALUES(?, 1, 0, 'ok', ?, ?);",
-                (f"wxid_user_{i:03d}", now_ts - i * 86400, f"wxid_user_{i:03d}"),
-            )
+        sess_rows = [
+            (f"wxid_dm_{i:04d}", 1, 0, "ok", now_ts - i * 3600, f"wxid_dm_{i:04d}")
+            for i in range(num_dm)
+        ]
+        sess_rows.extend(
+            [
+                ("gh_bench_official", 1, 0, "push", now_ts - 10, "gh_bench_official"),
+                ("123456@openim", 1, 0, "openim", now_ts - 20, "123456@openim"),
+                ("filehelper", 1, 0, "file", now_ts - 30, "filehelper"),
+            ]
+        )
+        sdb.executemany("INSERT INTO SessionTable VALUES(?, ?, ?, ?, ?, ?);", sess_rows)
         sdb.commit()
 
     for shard_idx in range(3):
         with contextlib.closing(sqlite3.connect(msg_dir / f"message_{shard_idx}.db")) as mdb, mdb:
+            mdb.execute("PRAGMA synchronous = OFF;")
+            mdb.execute("PRAGMA journal_mode = OFF;")
             mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
             mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now_ts - (3 - shard_idx) * 30 * 86400,))
             mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
-            mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_self', 0);")
-            for i in range(num_contacts):
-                mdb.execute(
-                    "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 0);",
-                    (i + 2, f"wxid_user_{i:03d}"),
-                )
-            for i in range(num_contacts):
-                uname = f"wxid_user_{i:03d}"
+            n2i = [(1, "wxid_self", 0)] + [
+                (i + 2, f"wxid_dm_{i:04d}", 0) for i in range(num_dm)
+            ]
+            mdb.executemany(
+                "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, ?);", n2i
+            )
+            for i in range(num_dm):
+                uname = f"wxid_dm_{i:04d}"
                 tbl = md5_table(uname)
                 mdb.execute(_MSG_DDL.format(tbl=tbl))
                 mdb.execute(f'CREATE INDEX "idx_{tbl}_ct" ON "{tbl}"(create_time);')
-                base_ct = now_ts - i * 86400 - (2 - shard_idx) * 30 * 86400
-                rows = []
-                chunk = msgs_per_contact // 3 + (1 if shard_idx == 0 else 0)
-                for m in range(chunk):
-                    is_in = (m % 2 == 0)
-                    sender_id = (i + 2) if is_in else 1
-                    status = 3 if is_in else 2
-                    local_type = ((6 << 32) | 49) if m == 0 else 1
-                    content = "https://example.com/a" if m == 1 else "hello"
-                    rows.append(
-                        (
-                            m + 1,
-                            shard_idx * 100000 + i * 1000 + m + 1,
-                            local_type,
-                            m + 1,
-                            sender_id,
-                            base_ct - m * 60,
-                            status,
-                            "",
-                            content,
-                            None,
-                            0,
-                            0,
-                        )
+                base_ct = now_ts - i * 3600 - (2 - shard_idx) * 30 * 86400
+                rows = [
+                    (
+                        m + 1,
+                        shard_idx * 1_000_000 + i * 1000 + m + 1,
+                        ((6 << 32) | 49)
+                        if m == 0
+                        else (((2000 << 32) | 49) if m == 1 else (((5 << 32) | 49) if m == 2 else 1)),
+                        m + 1,
+                        (i + 2) if (m % 2 == 0) else 1,
+                        base_ct - m * 60,
+                        3 if (m % 2 == 0) else 2,
+                        "",
+                        "https://example.com/a" if m == 3 else "hello",
+                        None,
+                        0,
+                        0,
                     )
+                    for m in range(msgs_per_shard)
+                ]
                 mdb.executemany(
                     f'INSERT INTO "{tbl}" VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
                     rows,
@@ -686,16 +1002,30 @@ def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
 
     reader = HistoryReader(db_dir)
     try:
-        # Warm connection pool once, then measure analytics query latency
+        # Warm connection pool and Name2Id cache once, then measure portfolio query latency
         analyzer = RelationshipAnalyzer(reader, self_wxid="wxid_self")
         _ = reader.shards.get_connection()
+        reader.sender.reload_if_changed()
 
         t0 = time.perf_counter()
         result = analyzer.analyze(limit=50, now_ts=now_ts)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        recency_ms = (time.perf_counter() - t0) * 1000.0
 
-        assert result["total"] == num_contacts
+        assert result["total"] == num_dm
         assert result["returned"] == 50
-        assert elapsed_ms < 500.0, f"Expected <500ms, took {elapsed_ms:.1f}ms"
+        assert result["contacts"][0]["username"] == "wxid_dm_0000"
+        assert result["contacts"][0]["artifacts"]["files"]["count"] == 3
+        assert result["contacts"][0]["artifacts"]["transfers"]["count"] == 3
+        assert result["contacts"][0]["artifacts"]["links"]["count"] == 6
+        assert recency_ms < 500.0, f"Expected recency <500ms, took {recency_ms:.1f}ms"
+
+        t1 = time.perf_counter()
+        dormant_res = analyzer.analyze(sort_by="dormant", limit=50, now_ts=now_ts)
+        dormant_ms = (time.perf_counter() - t1) * 1000.0
+
+        assert dormant_res["total"] == num_dm
+        assert dormant_res["returned"] == 50
+        assert dormant_res["contacts"][0]["dormant"] is True
+        assert dormant_ms < 500.0, f"Expected dormant <500ms, took {dormant_ms:.1f}ms"
     finally:
         reader.close()

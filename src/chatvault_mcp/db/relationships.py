@@ -54,12 +54,50 @@ _SYSTEM_USERNAMES = frozenset(
         "chatroom_session_box",
         "message_fold",
         "weixin",
+        "weibo",
+        "mphelper",
+        "officialaccounts",
+        "brandservice",
+        "brandsessionholder",
+        "service_notification",
+        "qbrowser",
+        "qqsafe",
+        "feedsapp",
+        "masssendapp",
+        "voiceinputapp",
+        "linkedinplugin",
+        "shakeapp",
+        "lbsapp",
+        "readerapp",
+        "blogapp",
+        "facebookapp",
+        "meishiapp",
+        "voipapp",
+        "voicevoipapp",
+        "qqsync",
+        "exmail_tool",
+        "holder",
+        "weixinguanhaozhushou",
     }
 )
+_NON_PERSON_PREFIXES = ("gh_",)
+_NON_PERSON_SUFFIXES = ("@openim", "@app", "@stranger", "@t.qq.com")
 _DEFAULT_DORMANT_DAYS = 30
 _MAX_SHARED_GROUPS_PER_CONTACT = 10
 _MAX_OVERLAP_WINDOWS = 20
 _CO_ACTIVITY_BUCKET_SECONDS = 3600
+_LOCK_BATCH_SIZE = 16
+_SQL_BASE_TYPE = "(local_type & 4294967295)"
+_SQL_SUB_TYPE = "((local_type >> 32) & 4294967295)"
+_SQL_TEXT_LINK = (
+    "(local_type & 4294967295) = 1 "
+    "AND typeof(message_content) = 'text' "
+    "AND instr(message_content, '://') > 0 "
+    "AND (message_content LIKE '%http://%' OR message_content LIKE '%https://%')"
+)
+_SQL_PACKED_LATEST = (
+    "printf('%012d:%020d', MAX(0, COALESCE(create_time, 0)), MAX(0, COALESCE(server_id, 0)))"
+)
 
 _APPMSG_TYPE_RE = re.compile(r"<appmsg\b[^>]*>.*?<type>\s*(\d+)\s*</type>", re.DOTALL | re.IGNORECASE)
 _APPMSG_TITLE_RE = re.compile(
@@ -100,7 +138,40 @@ def _is_group_id(username: str) -> bool:
 
 
 def _is_system_account(username: str) -> bool:
-    return username.lower() in _SYSTEM_USERNAMES
+    low = username.lower()
+    return (
+        low in _SYSTEM_USERNAMES
+        or low.startswith(_NON_PERSON_PREFIXES)
+        or low.endswith(_NON_PERSON_SUFFIXES)
+    )
+
+
+def _parse_packed_latest(val: Any) -> Tuple[int, int]:
+    if not val or not isinstance(val, str) or ":" not in val:
+        return 0, 0
+    ct_s, sid_s = val.split(":", 1)
+    return _safe_int(ct_s, 0), _safe_int(sid_s, 0)
+
+
+def _merged_privacy_tags(
+    meta_index: SessionMetaIndex,
+    entity_id: str,
+    local_tags: Optional[Sequence[str]],
+) -> Optional[List[str]]:
+    """Combine local contact.db tags with SessionMetaIndex tags without clobbering either."""
+    entry = meta_index.meta_map.get(entity_id)
+    idx_tags = entry.get("tags") if isinstance(entry, Mapping) else None
+    if not idx_tags and not local_tags:
+        return None
+    merged: List[str] = []
+    for src in (idx_tags, local_tags):
+        if not src:
+            continue
+        for tag in src:
+            cleaned = str(tag or "").strip()
+            if cleaned and cleaned not in merged:
+                merged.append(cleaned)
+    return merged or None
 
 
 def _fmt_epoch(ts: Optional[int]) -> str:
@@ -172,10 +243,12 @@ def _classify_appmsg_artifact(
         return None
     if sub_type == 6:
         return "files"
-    if sub_type in (4, 5):
+    if sub_type in (4, 5, 33, 36):
         return "links"
     if sub_type in (2000, 2001):
         return "transfers"
+    if sub_type != 0:
+        return None
 
     text = _fast_decompress(raw_content, wc_ct, compress_col)
     if not text:
@@ -194,7 +267,7 @@ def _classify_appmsg_artifact(
         return None
     if app_type == 6:
         return "files"
-    if app_type in (4, 5):
+    if app_type in (4, 5, 33, 36):
         return "links"
     if app_type in (2000, 2001) or "<wcpayinfo" in low:
         return "transfers"
@@ -244,21 +317,21 @@ def _inbound_sql_expr(contact_ids: Sequence[int], self_ids: Sequence[int]) -> st
         return (
             f"CASE WHEN real_sender_id IN ({c_list}) THEN 1 "
             f"WHEN real_sender_id IN ({s_list}) THEN 0 "
-            f"WHEN status != 2 THEN 1 ELSE 0 END = 1"
+            f"WHEN COALESCE(status, 0) != 2 THEN 1 ELSE 0 END = 1"
         )
     if c_ids:
         c_list = ",".join(str(i) for i in c_ids)
         return (
             f"CASE WHEN real_sender_id IN ({c_list}) THEN 1 "
             f"WHEN real_sender_id IS NOT NULL AND real_sender_id != 0 THEN 0 "
-            f"WHEN status != 2 THEN 1 ELSE 0 END = 1"
+            f"WHEN COALESCE(status, 0) != 2 THEN 1 ELSE 0 END = 1"
         )
     if s_ids:
         s_list = ",".join(str(i) for i in s_ids)
         return (
             f"CASE WHEN real_sender_id IN ({s_list}) THEN 0 "
             f"WHEN real_sender_id IS NOT NULL AND real_sender_id != 0 THEN 1 "
-            f"WHEN status != 2 THEN 1 ELSE 0 END = 1"
+            f"WHEN COALESCE(status, 0) != 2 THEN 1 ELSE 0 END = 1"
         )
     return "COALESCE(status, 0) != 2"
 
@@ -313,7 +386,6 @@ class RelationshipAnalyzer:
                     )
                 ) as db:
                     db.execute("PRAGMA busy_timeout = 15000;")
-                    db.row_factory = sqlite3.Row
                     tables = {
                         r[0]
                         for r in db.execute(
@@ -330,11 +402,11 @@ class RelationshipAnalyzer:
                         lid_col = "label_id_" if "label_id_" in lcols else ("label_id" if "label_id" in lcols else None)
                         lname_col = "label_name_" if "label_name_" in lcols else ("label_name" if "label_name" in lcols else None)
                         if lid_col and lname_col:
-                            for lrow in db.execute(
+                            for lid_raw, lname_raw in db.execute(
                                 f"SELECT {lid_col}, {lname_col} FROM contact_label;"
                             ).fetchall():
-                                lid = str(lrow[0] or "").strip()
-                                lname = str(lrow[1] or "").strip()
+                                lid = str(lid_raw or "").strip()
+                                lname = str(lname_raw or "").strip()
                                 if lid and lname:
                                     label_map[lid] = lname
 
@@ -346,43 +418,72 @@ class RelationshipAnalyzer:
                         has_id = "id" in cols
                         has_tags = "tags" in cols
                         has_label_ids = "label_id_list" in cols
+                        has_is_friend = "is_friend" in cols
+                        has_local_type = "local_type" in cols
+                        has_flag = "flag" in cols
+                        has_verify_flag = "verify_flag" in cols
                         select_parts = [
-                            "id" if has_id else "rowid AS id",
+                            "id" if has_id else "rowid",
                             "username",
-                            "COALESCE(alias, '') AS alias" if "alias" in cols else "'' AS alias",
-                            "COALESCE(remark, '') AS remark" if "remark" in cols else "'' AS remark",
-                            "COALESCE(nick_name, '') AS nick_name" if "nick_name" in cols else "'' AS nick_name",
-                            "COALESCE(tags, '') AS tags" if has_tags else "'' AS tags",
-                            "COALESCE(label_id_list, '') AS label_id_list"
-                            if has_label_ids
-                            else "'' AS label_id_list",
+                            "COALESCE(alias, '')" if "alias" in cols else "''",
+                            "COALESCE(remark, '')" if "remark" in cols else "''",
+                            "COALESCE(nick_name, '')" if "nick_name" in cols else "''",
+                            "COALESCE(tags, '')" if has_tags else "''",
+                            "COALESCE(label_id_list, '')" if has_label_ids else "''",
+                            "is_friend" if has_is_friend else "NULL",
+                            "local_type" if has_local_type else "NULL",
+                            "flag" if has_flag else "NULL",
+                            "COALESCE(verify_flag, 0)" if has_verify_flag else "0",
                         ]
-                        for r in db.execute(
+                        for (
+                            raw_id,
+                            raw_uname,
+                            raw_alias,
+                            raw_remark,
+                            raw_nick,
+                            raw_tags_val,
+                            raw_lids_val,
+                            raw_is_friend,
+                            raw_local_type,
+                            raw_flag,
+                            raw_verify_flag,
+                        ) in db.execute(
                             f"SELECT {', '.join(select_parts)} FROM contact;"
                         ).fetchall():
-                            uname = str(r["username"] or "").strip()
+                            uname = str(raw_uname or "").strip()
                             if not uname:
                                 continue
-                            cid = _safe_int(r["id"], 0)
+                            cid = _safe_int(raw_id, 0)
                             if cid > 0:
                                 contact_id_to_uname[cid] = uname
                             tags: List[str] = []
-                            raw_tags = str(r["tags"] or "").strip()
+                            raw_tags = str(raw_tags_val or "").strip()
                             if raw_tags:
                                 for part in raw_tags.split(","):
                                     cleaned = part.strip()
                                     if cleaned and cleaned not in tags:
                                         tags.append(cleaned)
-                            raw_lids = str(r["label_id_list"] or "").strip()
+                            raw_lids = str(raw_lids_val or "").strip()
                             if raw_lids and label_map:
                                 for part in raw_lids.split(","):
                                     lname = label_map.get(part.strip())
                                     if lname and lname not in tags:
                                         tags.append(lname)
-                            remark = str(r["remark"] or "").strip()
-                            nick = str(r["nick_name"] or "").strip()
-                            alias = str(r["alias"] or "").strip()
+                            remark = str(raw_remark or "").strip()
+                            nick = str(raw_nick or "").strip()
+                            alias = str(raw_alias or "").strip()
                             disp = remark or nick or alias or uname
+                            if has_is_friend:
+                                is_explicit_friend = _safe_int(raw_is_friend, 0) == 1
+                            elif has_local_type:
+                                is_explicit_friend = _safe_int(raw_local_type, 0) == 1
+                            elif has_flag:
+                                is_explicit_friend = (_safe_int(raw_flag, 0) & 1) == 1
+                            else:
+                                is_explicit_friend = bool(remark or tags)
+                            is_official = (
+                                has_verify_flag and (_safe_int(raw_verify_flag, 0) & 8) != 0
+                            )
                             contacts[uname] = {
                                 "username": uname,
                                 "display_name": disp,
@@ -391,6 +492,8 @@ class RelationshipAnalyzer:
                                 "alias": alias,
                                 "tags": tags,
                                 "is_group": _is_group_id(uname),
+                                "is_explicit_friend": is_explicit_friend,
+                                "is_official": is_official,
                             }
 
                     if "name2id" in tables:
@@ -398,19 +501,21 @@ class RelationshipAnalyzer:
                             r[1] for r in db.execute("PRAGMA table_info(name2id);").fetchall()
                         }
                         if "username" in n2i_cols:
-                            for r in db.execute(
+                            for rid_raw, uname_raw in db.execute(
                                 "SELECT rowid, username FROM name2id;"
                             ).fetchall():
-                                rid = _safe_int(r[0], 0)
-                                uname = str(r[1] or "").strip()
+                                rid = _safe_int(rid_raw, 0)
+                                uname = str(uname_raw or "").strip()
                                 if rid > 0 and uname:
                                     name2id_to_uname[rid] = uname
 
                     if {"chat_room", "chatroom_member"}.issubset(tables):
                         room_id_to_uname: Dict[int, str] = {}
-                        for r in db.execute("SELECT id, username FROM chat_room;").fetchall():
-                            rid = _safe_int(r["id"], 0)
-                            runame = str(r["username"] or "").strip()
+                        for rid_raw, runame_raw in db.execute(
+                            "SELECT id, username FROM chat_room;"
+                        ).fetchall():
+                            rid = _safe_int(rid_raw, 0)
+                            runame = str(runame_raw or "").strip()
                             if rid <= 0 or not runame:
                                 continue
                             room_id_to_uname[rid] = runame
@@ -426,11 +531,11 @@ class RelationshipAnalyzer:
                             }
                             room_members.setdefault(runame, set())
 
-                        for r in db.execute(
+                        for rid_raw, mid_raw in db.execute(
                             "SELECT room_id, member_id FROM chatroom_member;"
                         ).fetchall():
-                            rid = _safe_int(r["room_id"], 0)
-                            mid = _safe_int(r["member_id"], 0)
+                            rid = _safe_int(rid_raw, 0)
+                            mid = _safe_int(mid_raw, 0)
                             runame = room_id_to_uname.get(rid)
                             if not runame or mid <= 0:
                                 continue
@@ -471,31 +576,27 @@ class RelationshipAnalyzer:
                 logger.debug("RelationshipAnalyzer session.db read error: %s", exc)
         return session_ts
 
-    def _build_shard_context(
+    def _snapshot_shard_inventory(
         self,
     ) -> Tuple[
-        Optional[sqlite3.Connection],
-        Dict[str, List[str]],
-        Dict[str, str],
-        Dict[str, List[Tuple[str, sqlite3.Connection]]],
+        bool,
+        Set[str],
         Dict[str, Dict[str, List[int]]],
         Dict[str, Dict[int, str]],
     ]:
-        """Collect shard table locations and inverted per-shard Name2Id indices.
-
-        Caller MUST hold ``self.reader.shards._lock``.
-        """
+        """Briefly acquire shards._lock to snapshot available Msg_ tables, then read Name2Id."""
         shards = getattr(self.reader, "shards", None)
         if shards is None:
-            return None, {}, {}, {}, {}, {}
-        discovered = shards.discover_shards()
-        if not discovered:
-            return None, {}, {}, {}, {}, {}
+            return False, set(), {}, {}
 
-        conn = shards.get_connection()
-        table_shards = {k: list(v) for k, v in shards._table_shards.items()}
-        shard_labels = dict(shards._shard_labels)
-        overflow_tables = shards.get_overflow_tables()
+        with shards._lock:
+            discovered = shards.discover_shards()
+            if not discovered:
+                return False, set(), {}, {}
+            shards.get_connection()
+            dm_table_names: Set[str] = set(shards._table_shards.keys())
+            if shards._overflow_shards:
+                dm_table_names.update(shards.get_overflow_tables().keys())
 
         self.reader.sender.reload_if_changed()
         name2id_snap = self.reader.sender.snapshot_name2id()
@@ -514,7 +615,26 @@ class RelationshipAnalyzer:
             user_to_ids[label] = inv
             id_to_user[label] = fwd
 
-        return conn, table_shards, shard_labels, overflow_tables, user_to_ids, id_to_user
+        return True, dm_table_names, user_to_ids, id_to_user
+
+    def _current_shard_maps(
+        self,
+    ) -> Tuple[
+        Optional[sqlite3.Connection],
+        Mapping[str, Sequence[str]],
+        Mapping[str, str],
+        Mapping[str, Sequence[Tuple[str, sqlite3.Connection]]],
+    ]:
+        """Fetch live shard connection & table maps. Caller MUST hold ``self.reader.shards._lock``."""
+        shards = getattr(self.reader, "shards", None)
+        if shards is None:
+            return None, {}, {}, {}
+        try:
+            conn = shards.get_connection()
+        except FileNotFoundError:
+            return None, {}, {}, {}
+        overflow = shards.get_overflow_tables() if shards._overflow_shards else {}
+        return conn, shards._table_shards, shards._shard_labels, overflow
 
     def _table_sources(
         self,
@@ -532,6 +652,23 @@ class RelationshipAnalyzer:
             sources.append((oconn, None, label))
         return sources
 
+    @staticmethod
+    def _empty_dm_stats() -> Dict[str, Any]:
+        return {
+            "total_messages": 0,
+            "total_inbound": 0,
+            "total_outbound": 0,
+            "inbound_30d": 0,
+            "outbound_30d": 0,
+            "inbound_90d": 0,
+            "outbound_90d": 0,
+            "first_seen": None,
+            "last_seen": None,
+            "last_inbound_at": None,
+            "last_outbound_at": None,
+            "artifacts": _new_artifacts_rollup(),
+        }
+
     def _aggregate_dm_table(
         self,
         contact_username: str,
@@ -541,7 +678,7 @@ class RelationshipAnalyzer:
         cutoff_30d: int,
         cutoff_90d: int,
     ) -> Dict[str, Any]:
-        """Compute DM cadence and artifact rollups across all shards with direct SQL."""
+        """Compute DM cadence and artifact rollups across all shards with single-pass SQL."""
         tname = md5_table(contact_username)
         safe_tname = tname.replace('"', '""')
         total_messages = 0
@@ -568,6 +705,13 @@ class RelationshipAnalyzer:
                 self_ids.extend(shard_inv.get(sw, ()))
 
             in_expr = _inbound_sql_expr(contact_ids, self_ids)
+            file_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 6"
+            transfer_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (2000, 2001)"
+            link_cond = (
+                f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (4, 5, 33, 36)) "
+                f"OR ({_SQL_TEXT_LINK})"
+            )
+            unknown_appmsg_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 0"
             try:
                 row = db_conn.execute(
                     f"""
@@ -576,20 +720,21 @@ class RelationshipAnalyzer:
                         MIN(create_time) AS first_seen,
                         MAX(create_time) AS last_seen,
                         SUM(CASE WHEN ({in_expr}) THEN 1 ELSE 0 END) AS total_inbound,
-                        SUM(CASE WHEN NOT ({in_expr}) THEN 1 ELSE 0 END) AS total_outbound,
                         MAX(CASE WHEN ({in_expr}) THEN create_time END) AS last_inbound_at,
                         MAX(CASE WHEN NOT ({in_expr}) THEN create_time END) AS last_outbound_at,
+                        SUM(CASE WHEN create_time >= ? THEN 1 ELSE 0 END) AS total_30d,
                         SUM(CASE WHEN create_time >= ? AND ({in_expr}) THEN 1 ELSE 0 END) AS inbound_30d,
-                        SUM(CASE WHEN create_time >= ? AND NOT ({in_expr}) THEN 1 ELSE 0 END) AS outbound_30d,
+                        SUM(CASE WHEN create_time >= ? THEN 1 ELSE 0 END) AS total_90d,
                         SUM(CASE WHEN create_time >= ? AND ({in_expr}) THEN 1 ELSE 0 END) AS inbound_90d,
-                        SUM(CASE WHEN create_time >= ? AND NOT ({in_expr}) THEN 1 ELSE 0 END) AS outbound_90d,
-                        SUM(CASE WHEN (local_type & 4294967295) = 49 THEN 1 ELSE 0 END) AS appmsg_count,
-                        SUM(CASE WHEN (local_type & 4294967295) = 1
-                                      AND typeof(message_content) = 'text'
-                                      AND (message_content LIKE '%http://%' OR message_content LIKE '%https://%')
-                                 THEN 1 ELSE 0 END) AS text_link_count
+                        SUM(CASE WHEN {file_cond} THEN 1 ELSE 0 END) AS file_count,
+                        MAX(CASE WHEN {file_cond} THEN {_SQL_PACKED_LATEST} END) AS file_latest,
+                        SUM(CASE WHEN {transfer_cond} THEN 1 ELSE 0 END) AS transfer_count,
+                        MAX(CASE WHEN {transfer_cond} THEN {_SQL_PACKED_LATEST} END) AS transfer_latest,
+                        SUM(CASE WHEN {link_cond} THEN 1 ELSE 0 END) AS link_count,
+                        MAX(CASE WHEN {link_cond} THEN {_SQL_PACKED_LATEST} END) AS link_latest,
+                        SUM(CASE WHEN {unknown_appmsg_cond} THEN 1 ELSE 0 END) AS unknown_appmsg_count
                     FROM {tbl_ref}
-                    WHERE COALESCE(local_type & 4294967295, 1) NOT IN (10000, 10002);
+                    WHERE COALESCE({_SQL_BASE_TYPE}, 1) NOT IN (10000, 10002);
                     """,
                     (cutoff_30d, cutoff_30d, cutoff_90d, cutoff_90d),
                 ).fetchone()
@@ -612,37 +757,64 @@ class RelationshipAnalyzer:
             if ls is not None and (last_seen is None or ls > last_seen):
                 last_seen = ls
 
-            total_inbound += _safe_int(row[3], 0)
-            total_outbound += _safe_int(row[4], 0)
-            li = _safe_int(row[5], 0) or None
-            lo = _safe_int(row[6], 0) or None
+            in_cnt = _safe_int(row[3], 0)
+            total_inbound += in_cnt
+            total_outbound += cnt - in_cnt
+            li = _safe_int(row[4], 0) or None
+            lo = _safe_int(row[5], 0) or None
             if li is not None and (last_inbound_at is None or li > last_inbound_at):
                 last_inbound_at = li
             if lo is not None and (last_outbound_at is None or lo > last_outbound_at):
                 last_outbound_at = lo
 
-            inbound_30d += _safe_int(row[7], 0)
-            outbound_30d += _safe_int(row[8], 0)
-            inbound_90d += _safe_int(row[9], 0)
-            outbound_90d += _safe_int(row[10], 0)
+            cnt_30 = _safe_int(row[6], 0)
+            in_30 = _safe_int(row[7], 0)
+            inbound_30d += in_30
+            outbound_30d += cnt_30 - in_30
 
-            appmsg_count = _safe_int(row[11], 0)
-            text_link_count = _safe_int(row[12], 0)
+            cnt_90 = _safe_int(row[8], 0)
+            in_90 = _safe_int(row[9], 0)
+            inbound_90d += in_90
+            outbound_90d += cnt_90 - in_90
 
-            if appmsg_count > 0:
+            file_count = _safe_int(row[10], 0)
+            if file_count > 0:
+                ct, sid = _parse_packed_latest(row[11])
+                _record_artifact(
+                    artifacts, "files", server_id=sid, create_time=ct, count_delta=file_count
+                )
+
+            transfer_count = _safe_int(row[12], 0)
+            if transfer_count > 0:
+                ct, sid = _parse_packed_latest(row[13])
+                _record_artifact(
+                    artifacts,
+                    "transfers",
+                    server_id=sid,
+                    create_time=ct,
+                    count_delta=transfer_count,
+                )
+
+            link_count = _safe_int(row[14], 0)
+            if link_count > 0:
+                ct, sid = _parse_packed_latest(row[15])
+                _record_artifact(
+                    artifacts, "links", server_id=sid, create_time=ct, count_delta=link_count
+                )
+
+            unknown_appmsg_count = _safe_int(row[16], 0)
+            if unknown_appmsg_count > 0:
                 try:
                     app_rows = db_conn.execute(
                         f"""
                         SELECT server_id, create_time, local_type,
                                message_content, compress_content, WCDB_CT_message_content
                         FROM {tbl_ref}
-                        WHERE (local_type & 4294967295) = 49;
+                        WHERE {_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 0;
                         """
                     ).fetchall()
                     for arow in app_rows:
-                        raw_type = _safe_int(arow[2], 49)
-                        sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
-                        kind = _classify_appmsg_artifact(sub_type, arow[3], arow[5], arow[4])
+                        kind = _classify_appmsg_artifact(0, arow[3], arow[5], arow[4])
                         if kind is not None:
                             _record_artifact(
                                 artifacts,
@@ -651,31 +823,7 @@ class RelationshipAnalyzer:
                                 create_time=_safe_int(arow[1], 0),
                             )
                 except sqlite3.Error as exc:
-                    logger.debug("DM appmsg scan error on %s: %s", tbl_ref, exc)
-
-            if text_link_count > 0:
-                try:
-                    latest_link = db_conn.execute(
-                        f"""
-                        SELECT server_id, create_time
-                        FROM {tbl_ref}
-                        WHERE (local_type & 4294967295) = 1
-                          AND typeof(message_content) = 'text'
-                          AND (message_content LIKE '%http://%' OR message_content LIKE '%https://%')
-                        ORDER BY create_time DESC, server_id DESC
-                        LIMIT 1;
-                        """
-                    ).fetchone()
-                    if latest_link:
-                        _record_artifact(
-                            artifacts,
-                            "links",
-                            server_id=_safe_int(latest_link[0], 0),
-                            create_time=_safe_int(latest_link[1], 0),
-                            count_delta=text_link_count,
-                        )
-                except sqlite3.Error as exc:
-                    logger.debug("DM text-link scan error on %s: %s", tbl_ref, exc)
+                    logger.debug("DM unknown-appmsg scan error on %s: %s", tbl_ref, exc)
 
         return {
             "total_messages": total_messages,
@@ -719,7 +867,7 @@ class RelationshipAnalyzer:
             if _is_group_id(uname):
                 if uname in raw_rooms:
                     raw_rooms[uname]["last_timestamp"] = max(raw_rooms[uname]["last_timestamp"], ts)
-            elif uname not in raw_contacts:
+            elif not _is_system_account(uname) and uname not in raw_contacts:
                 disp = self.reader.sender.resolve_display_name(uname)
                 raw_contacts[uname] = {
                     "username": uname,
@@ -729,12 +877,14 @@ class RelationshipAnalyzer:
                     "alias": "",
                     "tags": [],
                     "is_group": False,
+                    "is_explicit_friend": False,
+                    "is_official": False,
                 }
 
         # 1. Filter contacts strictly BEFORE computing any group membership or counts
         visible_contacts: Dict[str, Dict[str, Any]] = {}
         for uname, info in raw_contacts.items():
-            if _is_group_id(uname) or _is_system_account(uname):
+            if _is_group_id(uname) or _is_system_account(uname) or info.get("is_official"):
                 continue
             if self._self_wxids_low and uname.lower() in self._self_wxids_low:
                 continue
@@ -747,7 +897,7 @@ class RelationshipAnalyzer:
                     extra_remark=info.get("remark", ""),
                     extra_nick=info.get("nick_name", ""),
                     extra_alias=info.get("alias", ""),
-                    extra_tags=info.get("tags") or None,
+                    extra_tags=_merged_privacy_tags(meta_index, uname, info.get("tags")),
                     is_group=False,
                 ):
                     continue
@@ -768,7 +918,7 @@ class RelationshipAnalyzer:
                     extra_remark=rinfo.get("remark", ""),
                     extra_nick=rinfo.get("nick_name", ""),
                     extra_alias=rinfo.get("alias", ""),
-                    extra_tags=rinfo.get("tags") or None,
+                    extra_tags=_merged_privacy_tags(meta_index, runame, rinfo.get("tags")),
                     is_group=True,
                 ):
                     continue
@@ -786,7 +936,7 @@ class RelationshipAnalyzer:
                         extra_remark=mc.get("remark", ""),
                         extra_nick=mc.get("nick_name", ""),
                         extra_alias=mc.get("alias", ""),
-                        extra_tags=mc.get("tags") or None,
+                        extra_tags=_merged_privacy_tags(meta_index, m, mc.get("tags")),
                         is_group=False,
                     ):
                         continue
@@ -804,10 +954,9 @@ class RelationshipAnalyzer:
                     contact_to_rooms.setdefault(m, []).append(runame)
 
         # Sort each contact's visible shared groups deterministically by recency desc, username asc
-        for m, rlist in contact_to_rooms.items():
-            rlist.sort(
-                key=lambda rg: (-visible_rooms[rg]["last_timestamp"], rg)
-            )
+        for rlist in contact_to_rooms.values():
+            if len(rlist) > 1:
+                rlist.sort(key=lambda rg: (-visible_rooms[rg]["last_timestamp"], rg))
 
         return (
             meta_index,
@@ -944,210 +1093,246 @@ class RelationshipAnalyzer:
         total_artifacts = _new_artifacts_rollup()
         mutual_groups_out: List[Dict[str, Any]] = []
 
+        has_shards, dm_table_names, user_to_ids, id_to_user = self._snapshot_shard_inventory()
         shards_obj = getattr(self.reader, "shards", None)
         lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
-        with lock_ctx:
-            (
-                conn,
-                table_shards,
-                shard_labels,
-                overflow_tables,
-                user_to_ids,
-                id_to_user,
-            ) = self._build_shard_context()
 
-            for runame in mutual_room_ids:
-                rinfo = visible_rooms[runame]
-                g_display = (
-                    _redact_string(rinfo["display_name"]) if redact else rinfo["display_name"]
-                )
-                tname = md5_table(runame)
-                safe_tname = tname.replace('"', '""')
-                sources = self._table_sources(
-                    tname, conn, table_shards, shard_labels, overflow_tables
-                )
+        for runame in mutual_room_ids:
+            rinfo = visible_rooms[runame]
+            g_display = (
+                _redact_string(rinfo["display_name"]) if redact else rinfo["display_name"]
+            )
+            tname = md5_table(runame)
+            safe_tname = tname.replace('"', '""')
 
-                a_msgs = 0
-                b_msgs = 0
-                g_co_mentions = 0
-                # bucket_idx -> [min_ts, max_ts, ca, cb]
-                buckets: Dict[int, List[int]] = {}
-                g_artifacts = _new_artifacts_rollup()
+            a_msgs = 0
+            b_msgs = 0
+            g_co_mentions = 0
+            # bucket_idx -> [min_ts, max_ts, ca, cb]
+            buckets: Dict[int, List[int]] = {}
+            g_artifacts = _new_artifacts_rollup()
 
-                for db_conn, schema, shard_label in sources:
-                    tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
-                    shard_inv = user_to_ids.get(shard_label, {})
-                    shard_fwd = id_to_user.get(shard_label, {})
-                    ids_a = set(shard_inv.get(user_a, ()))
-                    ids_b = set(shard_inv.get(user_b, ()))
-                    ab_ids = sorted(ids_a | ids_b)
+            if has_shards and tname in dm_table_names:
+                with lock_ctx:
+                    conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
+                    sources = self._table_sources(
+                        tname, conn, table_shards, shard_labels, overflow_tables
+                    )
+                    file_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 6"
+                    transfer_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (2000, 2001)"
+                    link_cond = (
+                        f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (4, 5, 33, 36)) "
+                        f"OR ({_SQL_TEXT_LINK})"
+                    )
+                    unknown_appmsg_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 0"
 
-                    # 1. Fast SQL aggregation of A/B activity and 1-hour co-activity buckets
-                    if ab_ids:
-                        ab_list = ",".join(str(i) for i in ab_ids)
-                        a_cond = (
-                            f"real_sender_id IN ({','.join(str(i) for i in sorted(ids_a))})"
-                            if ids_a
-                            else "0"
-                        )
-                        b_cond = (
-                            f"real_sender_id IN ({','.join(str(i) for i in sorted(ids_b))})"
-                            if ids_b
-                            else "0"
-                        )
+                    for db_conn, schema, shard_label in sources:
+                        tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
+                        shard_inv = user_to_ids.get(shard_label, {})
+                        shard_fwd = id_to_user.get(shard_label, {})
+                        ids_a = set(shard_inv.get(user_a, ()))
+                        ids_b = set(shard_inv.get(user_b, ()))
+                        ab_ids = sorted(ids_a | ids_b)
+
+                        # 1. Fast SQL aggregation of A/B activity and 1-hour co-activity buckets
+                        if ab_ids:
+                            ab_list = ",".join(str(i) for i in ab_ids)
+                            a_cond = (
+                                f"real_sender_id IN ({','.join(str(i) for i in sorted(ids_a))})"
+                                if ids_a
+                                else "0"
+                            )
+                            b_cond = (
+                                f"real_sender_id IN ({','.join(str(i) for i in sorted(ids_b))})"
+                                if ids_b
+                                else "0"
+                            )
+                            try:
+                                b_rows = db_conn.execute(
+                                    f"""
+                                    SELECT
+                                        (create_time / {_CO_ACTIVITY_BUCKET_SECONDS}) AS bucket,
+                                        MIN(create_time) AS min_ts,
+                                        MAX(create_time) AS max_ts,
+                                        SUM(CASE WHEN {a_cond} THEN 1 ELSE 0 END) AS ca,
+                                        SUM(CASE WHEN {b_cond} THEN 1 ELSE 0 END) AS cb
+                                    FROM {tbl_ref}
+                                    WHERE real_sender_id IN ({ab_list})
+                                      AND COALESCE({_SQL_BASE_TYPE}, 1) NOT IN (10000, 10002)
+                                    GROUP BY bucket;
+                                    """
+                                ).fetchall()
+                                for brow in b_rows:
+                                    b_idx = _safe_int(brow[0], 0)
+                                    b_min = _safe_int(brow[1], 0)
+                                    b_max = _safe_int(brow[2], 0)
+                                    ca = _safe_int(brow[3], 0)
+                                    cb = _safe_int(brow[4], 0)
+                                    a_msgs += ca
+                                    b_msgs += cb
+                                    prev = buckets.get(b_idx)
+                                    if prev is None:
+                                        buckets[b_idx] = [b_min, b_max, ca, cb]
+                                    else:
+                                        prev[0] = min(prev[0], b_min)
+                                        prev[1] = max(prev[1], b_max)
+                                        prev[2] += ca
+                                        prev[3] += cb
+                            except sqlite3.Error as exc:
+                                logger.debug("Between bucket SQL error on %s: %s", tbl_ref, exc)
+
+                            # 2. Artifacts authored by A or B in this mutual visible group
+                            try:
+                                a_sum = db_conn.execute(
+                                    f"""
+                                    SELECT
+                                        SUM(CASE WHEN {file_cond} THEN 1 ELSE 0 END),
+                                        MAX(CASE WHEN {file_cond} THEN {_SQL_PACKED_LATEST} END),
+                                        SUM(CASE WHEN {transfer_cond} THEN 1 ELSE 0 END),
+                                        MAX(CASE WHEN {transfer_cond} THEN {_SQL_PACKED_LATEST} END),
+                                        SUM(CASE WHEN {link_cond} THEN 1 ELSE 0 END),
+                                        MAX(CASE WHEN {link_cond} THEN {_SQL_PACKED_LATEST} END),
+                                        SUM(CASE WHEN {unknown_appmsg_cond} THEN 1 ELSE 0 END)
+                                    FROM {tbl_ref}
+                                    WHERE real_sender_id IN ({ab_list})
+                                      AND ({_SQL_BASE_TYPE} = 49 OR ({_SQL_TEXT_LINK}));
+                                    """
+                                ).fetchone()
+                                if a_sum:
+                                    fc = _safe_int(a_sum[0], 0)
+                                    if fc > 0:
+                                        ct, sid = _parse_packed_latest(a_sum[1])
+                                        _record_artifact(
+                                            g_artifacts,
+                                            "files",
+                                            server_id=sid,
+                                            create_time=ct,
+                                            count_delta=fc,
+                                        )
+                                    tc = _safe_int(a_sum[2], 0)
+                                    if tc > 0:
+                                        ct, sid = _parse_packed_latest(a_sum[3])
+                                        _record_artifact(
+                                            g_artifacts,
+                                            "transfers",
+                                            server_id=sid,
+                                            create_time=ct,
+                                            count_delta=tc,
+                                        )
+                                    lc = _safe_int(a_sum[4], 0)
+                                    if lc > 0:
+                                        ct, sid = _parse_packed_latest(a_sum[5])
+                                        _record_artifact(
+                                            g_artifacts,
+                                            "links",
+                                            server_id=sid,
+                                            create_time=ct,
+                                            count_delta=lc,
+                                        )
+                                    if _safe_int(a_sum[6], 0) > 0:
+                                        app_rows = db_conn.execute(
+                                            f"""
+                                            SELECT server_id, create_time, local_type,
+                                                   message_content, compress_content,
+                                                   WCDB_CT_message_content
+                                            FROM {tbl_ref}
+                                            WHERE real_sender_id IN ({ab_list})
+                                              AND {unknown_appmsg_cond};
+                                            """
+                                        ).fetchall()
+                                        for arow in app_rows:
+                                            kind = _classify_appmsg_artifact(
+                                                0, arow[3], arow[5], arow[4]
+                                            )
+                                            if kind is not None:
+                                                _record_artifact(
+                                                    g_artifacts,
+                                                    kind,
+                                                    server_id=_safe_int(arow[0], 0),
+                                                    create_time=_safe_int(arow[1], 0),
+                                                )
+                            except sqlite3.Error as exc:
+                                logger.debug("Between artifact SQL error on %s: %s", tbl_ref, exc)
+
+                        # 3. Co-mentions in this mutual visible group (skipping any excluded sender)
+                        mention_clauses = [
+                            "(typeof(source) = 'text' AND instr(source, 'atuserlist') > 0)",
+                            "(typeof(message_content) = 'text' AND instr(message_content, '@') > 0)",
+                        ]
                         try:
-                            b_rows = db_conn.execute(
+                            m_rows = db_conn.execute(
                                 f"""
-                                SELECT
-                                    (create_time / {_CO_ACTIVITY_BUCKET_SECONDS}) AS bucket,
-                                    MIN(create_time) AS min_ts,
-                                    MAX(create_time) AS max_ts,
-                                    SUM(CASE WHEN {a_cond} THEN 1 ELSE 0 END) AS ca,
-                                    SUM(CASE WHEN {b_cond} THEN 1 ELSE 0 END) AS cb
+                                SELECT real_sender_id, source, message_content,
+                                       compress_content, WCDB_CT_message_content
                                 FROM {tbl_ref}
-                                WHERE real_sender_id IN ({ab_list})
-                                  AND COALESCE(local_type & 4294967295, 1) NOT IN (10000, 10002)
-                                GROUP BY bucket;
+                                WHERE COALESCE({_SQL_BASE_TYPE}, 1) NOT IN (10000, 10002)
+                                  AND ({' OR '.join(mention_clauses)});
                                 """
                             ).fetchall()
-                            for brow in b_rows:
-                                b_idx = _safe_int(brow[0], 0)
-                                b_min = _safe_int(brow[1], 0)
-                                b_max = _safe_int(brow[2], 0)
-                                ca = _safe_int(brow[3], 0)
-                                cb = _safe_int(brow[4], 0)
-                                a_msgs += ca
-                                b_msgs += cb
-                                prev = buckets.get(b_idx)
-                                if prev is None:
-                                    buckets[b_idx] = [b_min, b_max, ca, cb]
-                                else:
-                                    prev[0] = min(prev[0], b_min)
-                                    prev[1] = max(prev[1], b_max)
-                                    prev[2] += ca
-                                    prev[3] += cb
-                        except sqlite3.Error as exc:
-                            logger.debug("Between bucket SQL error on %s: %s", tbl_ref, exc)
-
-                        # 2. Artifacts authored by A or B in this mutual visible group
-                        try:
-                            app_rows = db_conn.execute(
-                                f"""
-                                SELECT server_id, create_time, local_type,
-                                       message_content, compress_content, WCDB_CT_message_content
-                                FROM {tbl_ref}
-                                WHERE real_sender_id IN ({ab_list})
-                                  AND (
-                                      (local_type & 4294967295) = 49
-                                      OR (
-                                          (local_type & 4294967295) = 1
-                                          AND typeof(message_content) = 'text'
-                                          AND (message_content LIKE '%http://%' OR message_content LIKE '%https://%')
-                                      )
-                                  );
-                                """
-                            ).fetchall()
-                            for arow in app_rows:
-                                raw_type = _safe_int(arow[2], 0)
-                                base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
-                                sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
-                                if base_type == 49:
-                                    kind = _classify_appmsg_artifact(
-                                        sub_type, arow[3], arow[5], arow[4]
-                                    )
-                                elif base_type == 1:
-                                    kind = "links"
-                                else:
-                                    kind = None
-                                if kind is not None:
-                                    _record_artifact(
-                                        g_artifacts,
-                                        kind,
-                                        server_id=_safe_int(arow[0], 0),
-                                        create_time=_safe_int(arow[1], 0),
-                                    )
-                        except sqlite3.Error as exc:
-                            logger.debug("Between artifact SQL error on %s: %s", tbl_ref, exc)
-
-                    # 3. Co-mentions in this mutual visible group (skipping any excluded sender)
-                    mention_clauses = [
-                        "(typeof(source) = 'text' AND source LIKE '%atuserlist%')",
-                        "(typeof(message_content) = 'text' AND message_content LIKE '%@%')",
-                    ]
-                    try:
-                        m_rows = db_conn.execute(
-                            f"""
-                            SELECT real_sender_id, source, message_content,
-                                   compress_content, WCDB_CT_message_content
-                            FROM {tbl_ref}
-                            WHERE COALESCE(local_type & 4294967295, 1) NOT IN (10000, 10002)
-                              AND ({' OR '.join(mention_clauses)});
-                            """
-                        ).fetchall()
-                        for mrow in m_rows:
-                            sender_id = _safe_int(mrow[0], 0)
-                            sender_wxid = shard_fwd.get(sender_id, "")
-                            if has_policy and policy is not None and sender_wxid:
-                                if is_session_excluded(
-                                    policy, sender_wxid, meta_index, is_group=False
+                            for mrow in m_rows:
+                                sender_id = _safe_int(mrow[0], 0)
+                                sender_wxid = shard_fwd.get(sender_id, "")
+                                if has_policy and policy is not None and sender_wxid:
+                                    if is_session_excluded(
+                                        policy, sender_wxid, meta_index, is_group=False
+                                    ):
+                                        continue
+                                at_users = {u.lower() for u in extract_at_userlist(mrow[1])}
+                                text = _fast_decompress(mrow[2], mrow[4], mrow[3])
+                                if text and "<refermsg" in text.lower():
+                                    text = _REFERMSG_RE.sub("", text)
+                                mentions_a = (
+                                    user_a.lower() in at_users
+                                    or _text_mentions_names(text, names_a_cf)
+                                )
+                                mentions_b = (
+                                    user_b.lower() in at_users
+                                    or _text_mentions_names(text, names_b_cf)
+                                )
+                                if (
+                                    (sender_id in ids_a and mentions_b)
+                                    or (sender_id in ids_b and mentions_a)
+                                    or (mentions_a and mentions_b)
                                 ):
-                                    continue
-                            at_users = {u.lower() for u in extract_at_userlist(mrow[1])}
-                            text = _fast_decompress(mrow[2], mrow[4], mrow[3])
-                            if text and "<refermsg" in text.lower():
-                                text = _REFERMSG_RE.sub("", text)
-                            mentions_a = (
-                                user_a.lower() in at_users
-                                or _text_mentions_names(text, names_a_cf)
-                            )
-                            mentions_b = (
-                                user_b.lower() in at_users
-                                or _text_mentions_names(text, names_b_cf)
-                            )
-                            if (
-                                (sender_id in ids_a and mentions_b)
-                                or (sender_id in ids_b and mentions_a)
-                                or (mentions_a and mentions_b)
-                            ):
-                                g_co_mentions += 1
-                    except sqlite3.Error as exc:
-                        logger.debug("Between co-mention SQL error on %s: %s", tbl_ref, exc)
+                                    g_co_mentions += 1
+                        except sqlite3.Error as exc:
+                            logger.debug("Between co-mention SQL error on %s: %s", tbl_ref, exc)
 
-                g_windows = [
-                    {
-                        "group": runame,
-                        "group_display_name": g_display,
-                        "start": vals[0],
-                        "end": vals[1],
-                        "contact_a_messages": vals[2],
-                        "contact_b_messages": vals[3],
-                    }
-                    for vals in buckets.values()
-                    if vals[2] > 0 and vals[3] > 0
-                ]
-                g_windows.sort(key=lambda w: (-w["end"], w["group"]))
-                g_co_activity = len(g_windows)
+            g_windows = [
+                {
+                    "group": runame,
+                    "group_display_name": g_display,
+                    "start": vals[0],
+                    "end": vals[1],
+                    "contact_a_messages": vals[2],
+                    "contact_b_messages": vals[3],
+                }
+                for vals in buckets.values()
+                if vals[2] > 0 and vals[3] > 0
+            ]
+            g_windows.sort(key=lambda w: (-w["end"], w["group"]))
+            g_co_activity = len(g_windows)
 
-                total_co_activity += g_co_activity
-                total_co_mentions += g_co_mentions
-                all_windows.extend(g_windows)
-                _merge_artifacts(total_artifacts, g_artifacts)
+            total_co_activity += g_co_activity
+            total_co_mentions += g_co_mentions
+            all_windows.extend(g_windows)
+            _merge_artifacts(total_artifacts, g_artifacts)
 
-                mutual_groups_out.append(
-                    {
-                        "username": runame,
-                        "display_name": g_display,
-                        "member_count": rinfo["member_count"],
-                        "last_timestamp": rinfo["last_timestamp"],
-                        "contact_a_messages": a_msgs,
-                        "contact_b_messages": b_msgs,
-                        "co_activity_count": g_co_activity,
-                        "co_mention_count": g_co_mentions,
-                        "first_overlap_at": min((w["start"] for w in g_windows), default=None),
-                        "last_overlap_at": max((w["end"] for w in g_windows), default=None),
-                        "artifacts": g_artifacts,
-                    }
-                )
+            mutual_groups_out.append(
+                {
+                    "username": runame,
+                    "display_name": g_display,
+                    "member_count": rinfo["member_count"],
+                    "last_timestamp": rinfo["last_timestamp"],
+                    "contact_a_messages": a_msgs,
+                    "contact_b_messages": b_msgs,
+                    "co_activity_count": g_co_activity,
+                    "co_mention_count": g_co_mentions,
+                    "first_overlap_at": min((w["start"] for w in g_windows), default=None),
+                    "last_overlap_at": max((w["end"] for w in g_windows), default=None),
+                    "artifacts": g_artifacts,
+                }
+            )
 
         all_windows.sort(key=lambda w: (-w["end"], w["group"]))
 
@@ -1180,6 +1365,231 @@ class RelationshipAnalyzer:
             "overlapping_windows": all_windows[:_MAX_OVERLAP_WINDOWS],
             "shared_artifacts": total_artifacts,
             "freshness": now_ts,
+        }
+
+    def _estimate_dm_last_seen(
+        self,
+        users: Sequence[str],
+        has_shards: bool,
+        dm_table_names: Set[str],
+        session_ts: Mapping[str, int],
+    ) -> Dict[str, int]:
+        """Fast O(1)/O(log N) estimate of last_seen using session.db + MAX(create_time) fallback."""
+        est: Dict[str, int] = {}
+        need_sql: List[str] = []
+        for u in users:
+            s_ts = session_ts.get(u, 0)
+            if s_ts > 0:
+                est[u] = s_ts
+            else:
+                est[u] = 0
+                if has_shards and md5_table(u) in dm_table_names:
+                    need_sql.append(u)
+
+        if not need_sql:
+            return est
+
+        shards_obj = getattr(self.reader, "shards", None)
+        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
+            chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
+            with lock_ctx:
+                conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
+                for u in chunk:
+                    tname = md5_table(u)
+                    safe_tname = tname.replace('"', '""')
+                    max_ct = 0
+                    for db_conn, schema, _label in self._table_sources(
+                        tname, conn, table_shards, shard_labels, overflow_tables
+                    ):
+                        tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
+                        try:
+                            row = db_conn.execute(
+                                f"SELECT MAX(create_time) FROM {tbl_ref};"
+                            ).fetchone()
+                            if row and row[0]:
+                                ct = _safe_int(row[0], 0)
+                                if ct > max_ct:
+                                    max_ct = ct
+                        except sqlite3.Error:
+                            continue
+                    est[u] = max_ct
+        return est
+
+    def _estimate_dm_counts(
+        self,
+        users: Sequence[str],
+        has_shards: bool,
+        dm_table_names: Set[str],
+    ) -> Dict[str, int]:
+        """Fast B-tree COUNT(*) upper bound per contact across shards in short lock chunks."""
+        counts: Dict[str, int] = {}
+        need_sql: List[str] = []
+        for u in users:
+            counts[u] = 0
+            if has_shards and md5_table(u) in dm_table_names:
+                need_sql.append(u)
+
+        if not need_sql:
+            return counts
+
+        shards_obj = getattr(self.reader, "shards", None)
+        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
+            chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
+            with lock_ctx:
+                conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
+                for u in chunk:
+                    tname = md5_table(u)
+                    safe_tname = tname.replace('"', '""')
+                    total_c = 0
+                    for db_conn, schema, _label in self._table_sources(
+                        tname, conn, table_shards, shard_labels, overflow_tables
+                    ):
+                        tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
+                        try:
+                            row = db_conn.execute(f"SELECT COUNT(*) FROM {tbl_ref};").fetchone()
+                            if row and row[0]:
+                                total_c += _safe_int(row[0], 0)
+                        except sqlite3.Error:
+                            continue
+                    counts[u] = total_c
+        return counts
+
+    def _aggregate_users_chunked(
+        self,
+        users: Sequence[str],
+        *,
+        has_shards: bool,
+        dm_table_names: Set[str],
+        user_to_ids: Mapping[str, Mapping[str, List[int]]],
+        cutoff_30d: int,
+        cutoff_90d: int,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Run full DM aggregation for `users`, releasing shards._lock between small batches."""
+        dm_by_user: Dict[str, Dict[str, Any]] = {}
+        need_sql: List[str] = []
+        for u in users:
+            if has_shards and md5_table(u) in dm_table_names:
+                need_sql.append(u)
+            else:
+                dm_by_user[u] = self._empty_dm_stats()
+
+        if not need_sql:
+            return dm_by_user
+
+        shards_obj = getattr(self.reader, "shards", None)
+        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
+            chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
+            with lock_ctx:
+                conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
+                for u in chunk:
+                    tname = md5_table(u)
+                    sources = self._table_sources(
+                        tname, conn, table_shards, shard_labels, overflow_tables
+                    )
+                    if sources:
+                        dm_by_user[u] = self._aggregate_dm_table(
+                            u,
+                            sources,
+                            user_to_ids,
+                            cutoff_30d=cutoff_30d,
+                            cutoff_90d=cutoff_90d,
+                        )
+                    else:
+                        dm_by_user[u] = self._empty_dm_stats()
+        return dm_by_user
+
+    def _build_portfolio_row(
+        self,
+        uname: str,
+        info: Mapping[str, Any],
+        dm: Mapping[str, Any],
+        *,
+        session_ts: Mapping[str, int],
+        contact_to_rooms: Mapping[str, Sequence[str]],
+        visible_rooms: Mapping[str, Mapping[str, Any]],
+        eff_now: int,
+        eff_min_messages: int,
+        eff_dormant_days: Optional[int],
+        dormant_threshold: int,
+        redact: bool,
+    ) -> Optional[Dict[str, Any]]:
+        sess_last = session_ts.get(uname, 0) or None
+        last_seen = dm["last_seen"]
+        if last_seen is None and sess_last is not None:
+            last_seen = sess_last
+        elif last_seen is not None and sess_last is not None and sess_last > last_seen:
+            last_seen = sess_last
+
+        first_seen = dm["first_seen"]
+        if first_seen is None and last_seen is not None:
+            first_seen = last_seen
+
+        total_messages = dm["total_messages"]
+        if total_messages < eff_min_messages:
+            return None
+
+        days_since: Optional[int] = None
+        if last_seen is not None and last_seen > 0:
+            days_since = max(0, (eff_now - last_seen) // 86400)
+
+        has_prior_activity = (total_messages > 0) or (last_seen is not None and last_seen > 0)
+        is_dormant = bool(
+            has_prior_activity and days_since is not None and days_since >= dormant_threshold
+        )
+
+        if eff_dormant_days is not None and not is_dormant:
+            return None
+
+        contact_rooms = contact_to_rooms.get(uname, ())
+        shared_groups_list: List[Dict[str, Any]] = []
+        for runame in contact_rooms[:_MAX_SHARED_GROUPS_PER_CONTACT]:
+            rinfo = visible_rooms[runame]
+            r_disp = (
+                _redact_string(rinfo["display_name"]) if redact else rinfo["display_name"]
+            )
+            shared_groups_list.append(
+                {
+                    "username": runame,
+                    "display_name": r_disp,
+                    "member_count": rinfo["member_count"],
+                    "last_timestamp": rinfo["last_timestamp"],
+                }
+            )
+
+        display_name = str(info.get("display_name") or uname)
+        tags_out = list(info.get("tags") or [])
+        if redact:
+            display_name = _redact_string(display_name)
+            tags_out = [_redact_string(t) for t in tags_out]
+
+        return {
+            "username": uname,
+            "display_name": display_name,
+            "tags": tags_out,
+            "first_seen": first_seen,
+            "last_seen": last_seen,
+            "last_contact_at": last_seen,
+            "last_inbound_at": dm["last_inbound_at"],
+            "last_outbound_at": dm["last_outbound_at"],
+            "days_since_last_contact": days_since,
+            "days_dormant": days_since,
+            "total_messages": total_messages,
+            "total_inbound": dm["total_inbound"],
+            "total_outbound": dm["total_outbound"],
+            "inbound_30d": dm["inbound_30d"],
+            "outbound_30d": dm["outbound_30d"],
+            "inbound_90d": dm["inbound_90d"],
+            "outbound_90d": dm["outbound_90d"],
+            "reciprocity_ratio": _compute_reciprocity(
+                dm["total_inbound"], dm["total_outbound"]
+            ),
+            "dormant": is_dormant,
+            "shared_group_count": len(contact_rooms),
+            "shared_groups": shared_groups_list,
+            "artifacts": dm["artifacts"],
         }
 
     def analyze(
@@ -1236,145 +1646,195 @@ class RelationshipAnalyzer:
                 contact_to_rooms=contact_to_rooms,
             )
 
+        has_shards, dm_table_names, user_to_ids, _id_to_user = self._snapshot_shard_inventory()
         tag_norm = _norm(tag) if tag and str(tag).strip() else ""
 
-        # Filter by tag BEFORE touching any message shards for fast tag-scoped CRM views
+        # Filter to portfolio-eligible contacts (DM table, DM session, or explicit friend)
+        # and apply tag + exact session-based dormancy pruning BEFORE scanning message shards.
         candidate_users: List[str] = []
         for uname, info in visible_contacts.items():
+            has_dm_table = has_shards and (md5_table(uname) in dm_table_names)
+            has_dm_session = uname in session_ts
+            if not (has_dm_table or has_dm_session or info.get("is_explicit_friend")):
+                continue
             if tag_norm:
                 user_tags_norm = {_norm(t) for t in info.get("tags", ())}
                 if tag_norm not in user_tags_norm:
+                    continue
+            if eff_dormant_days is not None:
+                sess_ts = session_ts.get(uname, 0)
+                if sess_ts > 0 and max(0, (eff_now - sess_ts) // 86400) < dormant_threshold:
+                    # last_seen = max(dm_last_seen, sess_ts) >= sess_ts, so cannot be dormant
+                    continue
+                if sess_ts <= 0 and not has_dm_table:
+                    # 0-DM contact without session timestamp has no prior activity -> never dormant
                     continue
             candidate_users.append(uname)
 
         rows_out: List[Dict[str, Any]] = []
         referenced_rooms: Set[str] = set()
+        tail_total = 0
+        tail_dormant = 0
+        tail_active_30d = 0
 
-        shards_obj = getattr(self.reader, "shards", None)
-        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
-        with lock_ctx:
-            (
-                conn,
-                table_shards,
-                shard_labels,
-                overflow_tables,
-                user_to_ids,
-                _id_to_user,
-            ) = self._build_shard_context()
+        shortlist_cap = max(eff_limit * 2, eff_limit + 50)
+        can_shortlist_meta = (
+            len(candidate_users) > shortlist_cap
+            and eff_min_messages == 0
+            and eff_sort in ("recency", "dormant", "shared_groups")
+        )
+        can_shortlist_volume = (
+            len(candidate_users) > shortlist_cap
+            and eff_min_messages == 0
+            and eff_dormant_days is None
+            and eff_sort == "volume"
+        )
 
-            for uname in candidate_users:
-                info = visible_contacts[uname]
-                tname = md5_table(uname)
-                sources = self._table_sources(
-                    tname, conn, table_shards, shard_labels, overflow_tables
+        if can_shortlist_meta or can_shortlist_volume:
+            est_last_seen = self._estimate_dm_last_seen(
+                candidate_users, has_shards, dm_table_names, session_ts
+            )
+            if can_shortlist_volume:
+                est_counts = self._estimate_dm_counts(
+                    candidate_users, has_shards, dm_table_names
                 )
+                ranked = sorted(
+                    candidate_users,
+                    key=lambda u: (-est_counts.get(u, 0), -est_last_seen.get(u, 0), u),
+                )
+                boundary_val = est_counts.get(ranked[shortlist_cap - 1], 0)
+                k = shortlist_cap
+                if boundary_val > 0:
+                    max_k = min(len(ranked), shortlist_cap + 200)
+                    while k < max_k and est_counts.get(ranked[k], 0) == boundary_val:
+                        k += 1
+            elif eff_sort == "recency":
+                ranked = sorted(
+                    candidate_users,
+                    key=lambda u: (-est_last_seen.get(u, 0), u),
+                )
+                boundary_ts = est_last_seen.get(ranked[shortlist_cap - 1], 0)
+                k = shortlist_cap
+                if boundary_ts > 0:
+                    max_k = min(len(ranked), shortlist_cap + 200)
+                    while k < max_k and est_last_seen.get(ranked[k], 0) == boundary_ts:
+                        k += 1
+            elif eff_sort == "dormant":
+                def _dormant_rank_key(u: str) -> Tuple[int, int, str]:
+                    ts = est_last_seen.get(u, 0)
+                    if ts > 0:
+                        days = max(0, (eff_now - ts) // 86400)
+                        is_d = days >= dormant_threshold
+                    else:
+                        days = -1
+                        is_d = False
+                    return (-int(is_d), -days, u)
 
-                if sources:
-                    dm = self._aggregate_dm_table(
+                ranked = sorted(candidate_users, key=_dormant_rank_key)
+                boundary_key = _dormant_rank_key(ranked[shortlist_cap - 1])[:2]
+                k = shortlist_cap
+                if boundary_key[0] == -1:
+                    max_k = min(len(ranked), shortlist_cap + 200)
+                    while k < max_k and _dormant_rank_key(ranked[k])[:2] == boundary_key:
+                        k += 1
+            else:  # shared_groups
+                ranked = sorted(
+                    candidate_users,
+                    key=lambda u: (
+                        -len(contact_to_rooms.get(u, ())),
+                        -est_last_seen.get(u, 0),
+                        u,
+                    ),
+                )
+                boundary_cnt = len(contact_to_rooms.get(ranked[shortlist_cap - 1], ()))
+                k = shortlist_cap
+                if boundary_cnt > 0:
+                    max_k = min(len(ranked), shortlist_cap + 200)
+                    while k < max_k and len(contact_to_rooms.get(ranked[k], ())) == boundary_cnt:
+                        k += 1
+
+            scanned_until = 0
+            target_k = k
+            while scanned_until < len(ranked):
+                batch_slice = ranked[scanned_until:target_k]
+                dm_map = self._aggregate_users_chunked(
+                    batch_slice,
+                    has_shards=has_shards,
+                    dm_table_names=dm_table_names,
+                    user_to_ids=user_to_ids,
+                    cutoff_30d=cutoff_30d,
+                    cutoff_90d=cutoff_90d,
+                )
+                for uname in batch_slice:
+                    row = self._build_portfolio_row(
                         uname,
-                        sources,
-                        user_to_ids,
-                        cutoff_30d=cutoff_30d,
-                        cutoff_90d=cutoff_90d,
+                        visible_contacts[uname],
+                        dm_map[uname],
+                        session_ts=session_ts,
+                        contact_to_rooms=contact_to_rooms,
+                        visible_rooms=visible_rooms,
+                        eff_now=eff_now,
+                        eff_min_messages=eff_min_messages,
+                        eff_dormant_days=eff_dormant_days,
+                        dormant_threshold=dormant_threshold,
+                        redact=bool(redact),
                     )
-                else:
-                    dm = {
-                        "total_messages": 0,
-                        "total_inbound": 0,
-                        "total_outbound": 0,
-                        "inbound_30d": 0,
-                        "outbound_30d": 0,
-                        "inbound_90d": 0,
-                        "outbound_90d": 0,
-                        "first_seen": None,
-                        "last_seen": None,
-                        "last_inbound_at": None,
-                        "last_outbound_at": None,
-                        "artifacts": _new_artifacts_rollup(),
-                    }
+                    if row is not None:
+                        referenced_rooms.update(contact_to_rooms.get(uname, ()))
+                        rows_out.append(row)
+                scanned_until = target_k
+                if eff_dormant_days is None or len(rows_out) >= eff_limit:
+                    break
+                target_k = min(len(ranked), scanned_until + max(eff_limit, _LOCK_BATCH_SIZE))
 
-                sess_last = session_ts.get(uname, 0) or None
-                last_seen = dm["last_seen"]
-                if last_seen is None and sess_last is not None:
-                    last_seen = sess_last
-                elif last_seen is not None and sess_last is not None and sess_last > last_seen:
-                    last_seen = sess_last
-
-                first_seen = dm["first_seen"]
-                if first_seen is None and last_seen is not None:
-                    first_seen = last_seen
-
-                total_messages = dm["total_messages"]
-                if total_messages < eff_min_messages:
+            # Roll up summary counters for the un-scanned tail using session/MAX metadata
+            for uname in ranked[scanned_until:]:
+                ts = est_last_seen.get(uname, 0)
+                days = max(0, (eff_now - ts) // 86400) if ts > 0 else None
+                is_d = bool(ts > 0 and days is not None and days >= dormant_threshold)
+                if eff_dormant_days is not None and not is_d:
                     continue
-
-                days_since: Optional[int] = None
-                if last_seen is not None and last_seen > 0:
-                    days_since = max(0, (eff_now - last_seen) // 86400)
-
-                has_prior_activity = (total_messages > 0) or (last_seen is not None and last_seen > 0)
-                is_dormant = bool(
-                    has_prior_activity
-                    and days_since is not None
-                    and days_since >= dormant_threshold
+                tail_total += 1
+                if is_d:
+                    tail_dormant += 1
+                if ts >= cutoff_30d:
+                    tail_active_30d += 1
+                referenced_rooms.update(contact_to_rooms.get(uname, ()))
+        else:
+            scan_users = candidate_users
+            if eff_min_messages > 0 and len(candidate_users) > shortlist_cap:
+                est_counts = self._estimate_dm_counts(
+                    candidate_users, has_shards, dm_table_names
                 )
+                scan_users = [
+                    u for u in candidate_users if est_counts.get(u, 0) >= eff_min_messages
+                ]
 
-                if eff_dormant_days is not None and not is_dormant:
-                    continue
-
-                contact_rooms = contact_to_rooms.get(uname, ())
-                shared_groups_list: List[Dict[str, Any]] = []
-                for runame in contact_rooms[:_MAX_SHARED_GROUPS_PER_CONTACT]:
-                    rinfo = visible_rooms[runame]
-                    r_disp = (
-                        _redact_string(rinfo["display_name"])
-                        if redact
-                        else rinfo["display_name"]
-                    )
-                    shared_groups_list.append(
-                        {
-                            "username": runame,
-                            "display_name": r_disp,
-                            "member_count": rinfo["member_count"],
-                            "last_timestamp": rinfo["last_timestamp"],
-                        }
-                    )
-                referenced_rooms.update(contact_rooms)
-
-                display_name = str(info.get("display_name") or uname)
-                tags_out = list(info.get("tags") or [])
-                if redact:
-                    display_name = _redact_string(display_name)
-                    tags_out = [_redact_string(t) for t in tags_out]
-
-                rows_out.append(
-                    {
-                        "username": uname,
-                        "display_name": display_name,
-                        "tags": tags_out,
-                        "first_seen": first_seen,
-                        "last_seen": last_seen,
-                        "last_contact_at": last_seen,
-                        "last_inbound_at": dm["last_inbound_at"],
-                        "last_outbound_at": dm["last_outbound_at"],
-                        "days_since_last_contact": days_since,
-                        "days_dormant": days_since,
-                        "total_messages": total_messages,
-                        "total_inbound": dm["total_inbound"],
-                        "total_outbound": dm["total_outbound"],
-                        "inbound_30d": dm["inbound_30d"],
-                        "outbound_30d": dm["outbound_30d"],
-                        "inbound_90d": dm["inbound_90d"],
-                        "outbound_90d": dm["outbound_90d"],
-                        "reciprocity_ratio": _compute_reciprocity(
-                            dm["total_inbound"], dm["total_outbound"]
-                        ),
-                        "dormant": is_dormant,
-                        "shared_group_count": len(contact_rooms),
-                        "shared_groups": shared_groups_list,
-                        "artifacts": dm["artifacts"],
-                    }
+            dm_map = self._aggregate_users_chunked(
+                scan_users,
+                has_shards=has_shards,
+                dm_table_names=dm_table_names,
+                user_to_ids=user_to_ids,
+                cutoff_30d=cutoff_30d,
+                cutoff_90d=cutoff_90d,
+            )
+            for uname in scan_users:
+                row = self._build_portfolio_row(
+                    uname,
+                    visible_contacts[uname],
+                    dm_map[uname],
+                    session_ts=session_ts,
+                    contact_to_rooms=contact_to_rooms,
+                    visible_rooms=visible_rooms,
+                    eff_now=eff_now,
+                    eff_min_messages=eff_min_messages,
+                    eff_dormant_days=eff_dormant_days,
+                    dormant_threshold=dormant_threshold,
+                    redact=bool(redact),
                 )
+                if row is not None:
+                    referenced_rooms.update(contact_to_rooms.get(uname, ()))
+                    rows_out.append(row)
 
         if eff_sort == "recency":
             rows_out.sort(
@@ -1407,16 +1867,18 @@ class RelationshipAnalyzer:
                 )
             )
 
-        dormant_count = sum(1 for c in rows_out if c["dormant"])
-        active_30d_count = sum(
-            1 for c in rows_out if (c["inbound_30d"] + c["outbound_30d"]) > 0
+        total_contacts = len(rows_out) + tail_total
+        dormant_count = sum(1 for c in rows_out if c["dormant"]) + tail_dormant
+        active_30d_count = (
+            sum(1 for c in rows_out if (c["inbound_30d"] + c["outbound_30d"]) > 0)
+            + tail_active_30d
         )
         returned = rows_out[:eff_limit]
 
         return {
             "schema": "wechat.core.v1",
             "mode": "portfolio",
-            "total": len(rows_out),
+            "total": total_contacts,
             "returned": len(returned),
             "limit": eff_limit,
             "filters": {
@@ -1427,7 +1889,7 @@ class RelationshipAnalyzer:
                 "redact": bool(redact),
             },
             "summary": {
-                "total_contacts": len(rows_out),
+                "total_contacts": total_contacts,
                 "dormant_count": dormant_count,
                 "active_30d_count": active_30d_count,
                 "shared_groups_total": len(referenced_rooms),
