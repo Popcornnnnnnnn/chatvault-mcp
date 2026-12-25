@@ -237,6 +237,36 @@ def test_parse_wal_frame_boundaries_salt_cksum_uncommitted_pgno0_and_shrink(tmp_
     assert wal_shrink.stat().st_size == 0
 
 
+def test_parse_wcdb_rotating_salt_commits_latest_transaction(tmp_path: Path):
+    p1 = b"1" * PAGE_SZ
+    p2 = b"2" * PAGE_SZ
+    p3 = b"3" * PAGE_SZ
+    p4 = b"4" * PAGE_SZ
+    wal = tmp_path / "wcdb-rotating-salt.wal"
+    wal.write_bytes(
+        _build_wal_bytes(
+            [
+                (1, 2, p1),
+                (1, 0, p2),
+                (2, 2, p3),
+                (1, 2, p4),
+            ],
+            salt=(0x1000, 0x2000),
+            frame_salts=[
+                (0x0FFF, 0xAAAA),
+                (0x0FFE, 0xBBBB),
+                (0x0FFE, 0xBBBB),
+                (0x0FFD, 0xCCCC),
+            ],
+        )
+    )
+
+    pages, db_size = parse_committed_wal_frames(wal, page_size=PAGE_SZ)
+
+    assert db_size == 2
+    assert pages == {1: p4, 2: p3}
+
+
 def test_incremental_wal_sync_equivalence_growth_and_fallback(tmp_path: Path):
     key = b"\x77" * 32
     salt = b"\x12" * SALT_SZ
@@ -390,6 +420,22 @@ def test_crypto_custom_page_size_reserve_and_strict_checks(tmp_path: Path):
     partial = tmp_path / "partial.db"
     partial.write_bytes(enc_4k.read_bytes()[:-10])
     assert decrypt_database(partial, tmp_path / "badpartial.db", key) is False
+
+
+def test_decrypt_database_ignores_preallocated_zero_tail(tmp_path: Path):
+    key = b"\x5A" * 32
+    salt = b"\xA5" * SALT_SZ
+    plain = tmp_path / "plain.db"
+    create_empty_sqlite_db_with_reserve(plain)
+    enc = tmp_path / "enc.db"
+    encrypt_database(plain, enc, key, salt=salt)
+    with enc.open("ab") as stream:
+        stream.write(b"\x00" * (PAGE_SZ * 3))
+
+    dec = tmp_path / "dec.db"
+
+    assert decrypt_database(enc, dec, key) is True
+    assert dec.read_bytes() == plain.read_bytes()
 
 
 def test_sync_audit_hardening(tmp_path: Path):

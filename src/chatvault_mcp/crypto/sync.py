@@ -424,6 +424,7 @@ def parse_committed_wal_frames(
         pending: Dict[int, bytes] = {}
         committed_pages: Dict[int, bytes] = {}
         committed_db_size = 0
+        first_frame_salt: Optional[Tuple[int, int]] = None
 
         while True:
             frame = f_wal.read(frame_len)
@@ -435,6 +436,8 @@ def parse_committed_wal_frames(
             )
             if pgno == 0:
                 break
+            if first_frame_salt is None:
+                first_frame_salt = (f_salt1, f_salt2)
             if (f_salt1, f_salt2) != hdr_salt:
                 break
 
@@ -448,6 +451,41 @@ def parse_committed_wal_frames(
                 committed_pages.update(pending)
                 pending.clear()
                 committed_db_size = db_size
+
+        # WCDB rotates the WAL salt when it appends a new generation instead of
+        # overwriting the WAL header. Its frames therefore fail the standard
+        # SQLite salt/checksum checks, but retain transaction commit markers.
+        if (
+            committed_db_size <= 0
+            and first_frame_salt is not None
+            and ((hdr_salt1 - first_frame_salt[0]) & 0xFFFFFFFF) == 1
+        ):
+            f_wal.seek(32)
+            pending.clear()
+            committed_pages.clear()
+            current_salt: Optional[Tuple[int, int]] = None
+            while True:
+                frame = f_wal.read(frame_len)
+                if len(frame) < frame_len:
+                    break
+                pgno, db_size, f_salt1, f_salt2, _f_cksum1, _f_cksum2 = (
+                    _WAL_FRAME_HDR_STRUCT.unpack(frame[:24])
+                )
+                if pgno == 0:
+                    break
+                frame_salt = (f_salt1, f_salt2)
+                if current_salt is None:
+                    current_salt = frame_salt
+                elif frame_salt != current_salt:
+                    # A new WCDB generation must not inherit an uncommitted
+                    # tail from the previous generation.
+                    pending.clear()
+                    current_salt = frame_salt
+                pending[pgno] = frame[24:frame_len]
+                if db_size > 0:
+                    committed_pages.update(pending)
+                    pending.clear()
+                    committed_db_size = db_size
 
     if committed_db_size <= 0:
         return {}, 0
