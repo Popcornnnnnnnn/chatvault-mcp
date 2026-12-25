@@ -53,6 +53,7 @@ from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
 from chatvault_mcp.mcp.elicitation import (
+    MAX_ELICITATION_BODY_CHARS,
     client_supports_elicitation,
     elicit_send_confirmation,
     preflight_send_policy,
@@ -3577,25 +3578,58 @@ def create_mcp_server(
                     display_name=display_name or None,
                 )
 
-            resolved_display = (display_name or "").strip()
-            if not resolved_display:
+            if len(body) > MAX_ELICITATION_BODY_CHARS:
+                if needs_policy_approval:
+                    res = await asyncio.to_thread(
+                        _send_text,
+                        target=target,
+                        body=body,
+                        idempotency_key=idempotency_key,
+                        config=config,
+                        ledger=existing_ledger,
+                        ledger_path=ledger_path,
+                        draft_only=False,
+                        display_name=display_name or None,
+                    )
+                    out = dict(res)
+                    out["elicitation_fallback"] = "awaiting_approval"
+                    return out
+                return await asyncio.to_thread(
+                    _sync_wechat_core_send_text,
+                    body=body,
+                    idempotency_key=idempotency_key,
+                    target=target,
+                    draft_only=False,
+                    display_name=display_name,
+                    require_elicitation=True,
+                )
+
+            def _lookup_display_name(clean_target: str) -> str:
                 privacy_policy = _get_privacy_policy()
                 allow_lookup = privacy_policy.is_empty
                 if not allow_lookup:
                     meta_index = _build_session_meta_index(privacy_policy)
                     allow_lookup = not is_target_excluded(
-                        privacy_policy, target.strip(), meta_index
+                        privacy_policy, clean_target, meta_index
                     )
-                if allow_lookup:
-                    resolved_display = _resolve_recall_display_name(target.strip(), {})
-                    if resolved_display == target.strip():
-                        resolved_display = ""
+                if not allow_lookup:
+                    return ""
+                name = _resolve_recall_display_name(clean_target, {})
+                return "" if name == clean_target else name
 
+            resolved_display = (display_name or "").strip()
+            if not resolved_display:
+                resolved_display = await asyncio.to_thread(
+                    _lookup_display_name, target.strip()
+                )
+
+            sending_account = ((config.wxid if config else "") or "").strip() or "default"
             outcome = await elicit_send_confirmation(
                 ctx,
                 target=target,
                 body=body,
                 idempotency_key=idempotency_key,
+                account=sending_account,
                 display_name=resolved_display,
                 approval_required=needs_policy_approval,
             )
@@ -3609,6 +3643,16 @@ def create_mcp_server(
                     display_name=display_name,
                     require_elicitation=require_elicitation,
                 )
+            if outcome.status == "timeout":
+                return {
+                    "schema": "wechat.core.v1",
+                    "status": "elicitation_timeout",
+                    "target": target.strip(),
+                    "idempotency_key": idempotency_key.strip(),
+                    "deduplicated": False,
+                    "elicitation_action": "timeout",
+                    "result": "cancelled: MCP elicitation timed out with zero outbound dispatch",
+                }
             if outcome.status != "confirmed":
                 return {
                     "schema": "wechat.core.v1",

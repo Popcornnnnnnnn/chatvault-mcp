@@ -15,6 +15,7 @@
 """Capability-checked MCP Elicitation helpers for outbound send confirmation."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
@@ -26,7 +27,6 @@ from mcp.shared.exceptions import McpError
 from pydantic import BaseModel, Field
 
 from chatvault_mcp.config import Config
-from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.reply.ledger import OutboundLedger
 from chatvault_mcp.reply.receipts import account_scope
 from chatvault_mcp.reply.transport import HttpSendTransport
@@ -47,8 +47,9 @@ from chatvault_mcp.send_policy import (
 
 logger = logging.getLogger("chatvault_mcp.mcp.elicitation")
 
-_PREVIEW_MAX_CHARS = 240
-_UNSUPPORTED_MCP_CODES = frozenset({mcp_types.METHOD_NOT_FOUND, mcp_types.INVALID_REQUEST})
+MAX_ELICITATION_BODY_CHARS = 1500
+DEFAULT_ELICITATION_TIMEOUT_SECONDS = 120.0
+_UNSUPPORTED_MCP_CODES = frozenset({mcp_types.METHOD_NOT_FOUND})
 
 
 class SendConfirmationSchema(BaseModel):
@@ -68,7 +69,7 @@ class SendConfirmationSchema(BaseModel):
 class SendElicitationOutcome:
     """Normalized result of an MCP Elicitation outbound send confirmation attempt."""
 
-    status: str  # "confirmed" | "cancelled" | "unsupported"
+    status: str  # "confirmed" | "cancelled" | "timeout" | "unsupported"
     body: str
     action: str = ""
     edited: bool = False
@@ -79,7 +80,11 @@ def client_supports_elicitation(ctx: Any) -> bool:
     if ctx is None or not callable(getattr(ctx, "elicit", None)):
         return False
 
-    if isinstance(ctx, Context) or hasattr(ctx, "_request_context"):
+    if (
+        isinstance(ctx, Context)
+        or hasattr(ctx, "_request_context")
+        or hasattr(ctx, "request_context")
+    ):
         try:
             req_ctx = ctx.request_context
         except (ValueError, LookupError, AttributeError):
@@ -102,7 +107,7 @@ def client_supports_elicitation(ctx: Any) -> bool:
             return False
         return True
 
-    return bool(getattr(ctx, "supports_elicitation", True))
+    return getattr(ctx, "supports_elicitation", False) is True
 
 
 def build_send_confirmation_message(
@@ -110,33 +115,36 @@ def build_send_confirmation_message(
     target: str,
     body: str,
     idempotency_key: str,
+    account: str = "",
     display_name: str = "",
     approval_required: bool = False,
 ) -> str:
-    """Format a safe, redacted human-in-the-loop confirmation prompt."""
+    """Format an exact, unredacted human-in-the-loop confirmation prompt."""
+    if len(body) > MAX_ELICITATION_BODY_CHARS:
+        raise ValueError(
+            f"Outbound message length ({len(body)} chars) exceeds "
+            f"MAX_ELICITATION_BODY_CHARS ({MAX_ELICITATION_BODY_CHARS}); "
+            "refusing to build a truncated elicitation confirmation prompt."
+        )
     clean_target = (target or "").strip()
     clean_display = (display_name or "").strip()
-    safe_target = redact_sensitive(clean_target)
     if clean_display and clean_display != clean_target:
-        target_label = f"{redact_sensitive(clean_display)} ({safe_target})"
+        target_label = f"{clean_display} ({clean_target})"
     else:
-        target_label = safe_target
+        target_label = clean_target
     if is_group_target(clean_target):
         target_label = f"{target_label} [group]"
 
-    redacted_body = redact_sensitive(body)
-    if len(redacted_body) > _PREVIEW_MAX_CHARS:
-        preview = redacted_body[: _PREVIEW_MAX_CHARS - 3] + "..."
-    else:
-        preview = redacted_body
-
+    clean_account = (account or "").strip() or "default"
     mode_label = "live send (approval required)" if approval_required else "live send"
     return (
         "Confirm outbound message delivery:\n"
+        f"- Account: {clean_account}\n"
         f"- Target: {target_label}\n"
         f"- Mode: {mode_label}\n"
-        f"- Idempotency key: {redact_sensitive(idempotency_key.strip())}\n"
-        f"- Message ({len(body)} chars): {preview}\n\n"
+        f"- Idempotency key: {idempotency_key.strip()}\n"
+        f"- Message ({len(body)} chars, exact):\n"
+        f"{body}\n\n"
         "Set confirm=true to send now (optionally providing edited_body), "
         "or decline/cancel to abort with zero outbound dispatch."
     )
@@ -253,19 +261,35 @@ async def elicit_send_confirmation(
     target: str,
     body: str,
     idempotency_key: str,
+    account: str = "",
     display_name: str = "",
     approval_required: bool = False,
+    timeout: Optional[float] = None,
 ) -> SendElicitationOutcome:
     """Request interactive confirmation for an outbound send via ``ctx.elicit()``."""
     message = build_send_confirmation_message(
         target=target,
         body=body,
         idempotency_key=idempotency_key,
+        account=account,
         display_name=display_name,
         approval_required=approval_required,
     )
+    effective_timeout = (
+        DEFAULT_ELICITATION_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    )
     try:
-        result = await ctx.elicit(message=message, schema=SendConfirmationSchema)
+        result = await asyncio.wait_for(
+            ctx.elicit(message=message, schema=SendConfirmationSchema),
+            timeout=effective_timeout,
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        logger.warning(
+            "MCP elicitation timed out after %.1fs for key=%s; failing closed.",
+            effective_timeout,
+            idempotency_key.strip(),
+        )
+        return SendElicitationOutcome(status="timeout", body=body, action="timeout")
     except McpError as exc:
         err_code = getattr(getattr(exc, "error", None), "code", None)
         if err_code in _UNSUPPORTED_MCP_CODES:

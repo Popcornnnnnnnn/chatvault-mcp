@@ -15,12 +15,14 @@
 """Unit and wire-level ClientSession tests for MCP Elicitation and remaining progress tools."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import inspect
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from types import SimpleNamespace
 from typing import Any
 import urllib.request
@@ -37,10 +39,13 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
+import chatvault_mcp.mcp.elicitation as elicitation_mod
 from chatvault_mcp.mcp.elicitation import (
+    MAX_ELICITATION_BODY_CHARS,
     SendConfirmationSchema,
     build_send_confirmation_message,
     client_supports_elicitation,
+    elicit_send_confirmation,
 )
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.reply.ledger import OutboundLedger
@@ -77,6 +82,8 @@ def _build_fixture(
     send_approval_mode: str = "off",
     send_allow_groups: bool = False,
     send_require_allowlist: bool = True,
+    send_max_body_length: int = 500,
+    wxid: str = "wxid_me",
 ) -> tuple[Config, HistoryReader, Path]:
     """Create a synthetic account DB with one attachable file, one Moments post, and a forward ZIP."""
     base_dir = tmp_path / "acct"
@@ -194,7 +201,7 @@ def _build_fixture(
         decrypted_dir=db_dir,
         decoded_image_dir=tmp_path / "decoded_images",
         runtime_dir=tmp_path / "runtime",
-        wxid="wxid_me",
+        wxid=wxid,
         media_export_dir=tmp_path / "media_export",
         audio_export_dir=tmp_path / "decoded_audio",
         send_api_url=send_api_url,
@@ -203,6 +210,7 @@ def _build_fixture(
         send_approval_mode=send_approval_mode,
         send_allow_groups=send_allow_groups,
         send_require_allowlist=send_require_allowlist,
+        send_max_body_length=send_max_body_length,
         send_min_target_interval_seconds=0.0,
         send_min_global_interval_seconds=0.0,
     )
@@ -233,8 +241,8 @@ async def _open_client_session(server: Any, *, elicitation_callback: Any = None)
             tg.cancel_scope.cancel()
 
 
-def test_elicitation_schema_capability_and_redaction_helpers() -> None:
-    """Validate flat primitive schema, capability edge cases, and sensitive redaction."""
+def test_elicitation_schema_capability_and_prompt_helpers() -> None:
+    """Validate flat primitive schema, fail-closed capability checks, and exact unredacted prompt."""
     _validate_elicitation_schema(SendConfirmationSchema)
     schema = SendConfirmationSchema.model_json_schema()
     assert schema["properties"]["confirm"]["type"] == "boolean"
@@ -243,6 +251,18 @@ def test_elicitation_schema_capability_and_redaction_helpers() -> None:
 
     assert client_supports_elicitation(None) is False
     assert client_supports_elicitation(SimpleNamespace()) is False
+
+    # Mock ctx without request_context.session MUST fail closed unless supports_elicitation=True
+    assert client_supports_elicitation(SimpleNamespace(elicit=lambda *a, **k: None)) is False
+    assert (
+        client_supports_elicitation(
+            SimpleNamespace(
+                request_context=SimpleNamespace(session=None),
+                elicit=lambda *a, **k: None,
+            )
+        )
+        is False
+    )
 
     class _FakeCtx:
         def __init__(self, supports: bool = True) -> None:
@@ -288,28 +308,36 @@ def test_elicitation_schema_capability_and_redaction_helpers() -> None:
     )
     assert client_supports_elicitation(legacy_ctx) is True
 
-    # Redaction in confirmation message
+    # Exact, complete, unredacted body + sending account in confirmation prompt
+    raw_body = "See /Users/test_user/secret.txt with Bearer secret-token-value"
     msg = build_send_confirmation_message(
         target="wxid_test_1234567890",
-        body="See /Users/test_user/secret.txt with Bearer secret-token-value",
+        body=raw_body,
         idempotency_key="key-1",
+        account="wxid_me",
         display_name="Alice",
         approval_required=True,
     )
-    assert "wxid_test_1234567890" not in msg
-    assert "[REDACTED_WXID]" in msg
-    assert "secret-token-value" not in msg
-    assert "Bearer [REDACTED_TOKEN]" in msg
-    assert "/Users/test_user" not in msg
+    assert "- Account: wxid_me" in msg
+    assert "wxid_test_1234567890" in msg
+    assert raw_body in msg
     assert "Alice" in msg
     assert "approval required" in msg
 
-    grp_msg = build_send_confirmation_message(
+    default_acct_msg = build_send_confirmation_message(
         target="12345@chatroom",
         body="hello team",
         idempotency_key="key-grp",
     )
-    assert "[group]" in grp_msg
+    assert "- Account: default" in default_acct_msg
+    assert "[group]" in default_acct_msg
+
+    with pytest.raises(ValueError, match="MAX_ELICITATION_BODY_CHARS"):
+        build_send_confirmation_message(
+            target="filehelper",
+            body="x" * (MAX_ELICITATION_BODY_CHARS + 1),
+            idempotency_key="key-too-long",
+        )
 
 
 @pytest.mark.asyncio
@@ -889,3 +917,236 @@ async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
         assert sync_req_elicit["elicitation_fallback"] == "draft_only"
     finally:
         reader_fb.close()
+
+
+@pytest.mark.asyncio
+async def test_send_text_elicitation_full_body_account_oversize_and_security_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify full unredacted >240-char approval, oversize fallback, -32600 fail-closed, timeout, and off-loop lookup."""
+    http_calls: list[dict[str, Any]] = []
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeHttpResponse:
+        payload = json.loads(request.data.decode("utf-8"))
+        http_calls.append(payload)
+        if payload.get("draft_only"):
+            return _FakeHttpResponse({"status": "ok", "state": "staged", "draft_only": True})
+        return _FakeHttpResponse({"status": "ok", "state": "sent", "draft_only": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    # 1. Body > 240 chars (300 chars) under approval_mode="all" shows exact unredacted body + account
+    cfg_all, reader_all, _ = _build_fixture(
+        tmp_path / "full_300",
+        send_approval_mode="all",
+        send_max_body_length=4000,
+        wxid="wxid_me",
+    )
+    ledger_all = OutboundLedger(tmp_path / "full_300" / "outbound.sqlite")
+    try:
+        server_all = create_mcp_server(
+            config=cfg_all, reader=reader_all, outbound_ledger=ledger_all
+        )
+        seen_prompts: list[str] = []
+
+        async def approve_cb(
+            _ctx: Any, params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ElicitResult:
+            seen_prompts.append(params.message)
+            return mcp_types.ElicitResult(
+                action="accept", content={"confirm": True, "edited_body": ""}
+            )
+
+        body_300 = ("A" * 250) + " TAIL_PAYLOAD_AFTER_240 Bearer secret-token-val "
+        assert len(body_300) == 298
+        body_300 += "!!"
+        assert len(body_300) == 300
+
+        async with _open_client_session(server_all, elicitation_callback=approve_cb) as client:
+            res_300 = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "wxid_alice",
+                        "body": body_300,
+                        "idempotency_key": "k_full_300",
+                    },
+                )
+            )
+            assert res_300["status"] == "ok"
+            assert res_300["elicitation_confirmed"] is True
+            assert len(seen_prompts) == 1
+            assert "- Account: wxid_me" in seen_prompts[0]
+            assert body_300 in seen_prompts[0]
+            assert "TAIL_PAYLOAD_AFTER_240" in seen_prompts[0]
+            assert "Bearer secret-token-val" in seen_prompts[0]
+            assert http_calls[-1]["text"] == body_300
+
+            # 2. Body > MAX_ELICITATION_BODY_CHARS under approval_mode="all" MUST NOT elicit or auto-approve
+            oversize_body = "B" * (MAX_ELICITATION_BODY_CHARS + 50)
+            prior_prompts = len(seen_prompts)
+            prior_http = len(http_calls)
+            res_over = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "wxid_alice",
+                        "body": oversize_body,
+                        "idempotency_key": "k_oversize_approval",
+                    },
+                )
+            )
+            assert res_over["status"] == "awaiting_approval"
+            assert res_over["elicitation_fallback"] == "awaiting_approval"
+            assert len(seen_prompts) == prior_prompts
+            assert len(http_calls) == prior_http
+            row = ledger_all.get("k_oversize_approval")
+            assert row is not None and row["state"] == "awaiting_approval"
+    finally:
+        reader_all.close()
+
+    # 3. Body > MAX_ELICITATION_BODY_CHARS under approval_mode="off" stages safely (zero unconfirmed live send)
+    cfg_off, reader_off, _ = _build_fixture(
+        tmp_path / "over_off",
+        send_approval_mode="off",
+        send_max_body_length=4000,
+        wxid="",
+    )
+    ledger_off = OutboundLedger(tmp_path / "over_off" / "outbound.sqlite")
+    try:
+        server_off = create_mcp_server(
+            config=cfg_off, reader=reader_off, outbound_ledger=ledger_off
+        )
+        elicit_invocations: list[str] = []
+
+        async def record_cb(
+            _ctx: Any, params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ElicitResult:
+            elicit_invocations.append(params.message)
+            return mcp_types.ElicitResult(
+                action="accept", content={"confirm": True, "edited_body": ""}
+            )
+
+        async with _open_client_session(server_off, elicitation_callback=record_cb) as client:
+            res_over_off = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "filehelper",
+                        "body": "C" * (MAX_ELICITATION_BODY_CHARS + 10),
+                        "idempotency_key": "k_oversize_off",
+                    },
+                )
+            )
+            assert res_over_off["status"] == "staged"
+            assert res_over_off["draft_only"] is True
+            assert res_over_off["elicitation_fallback"] == "draft_only"
+            assert elicit_invocations == []
+            assert http_calls[-1]["draft_only"] is True
+
+        # 4. JSON-RPC -32600 (INVALID_REQUEST) MUST fail closed (never fall back to live send)
+        prior_http = len(http_calls)
+
+        async def invalid_request_cb(
+            _ctx: Any, _params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ErrorData:
+            return mcp_types.ErrorData(
+                code=mcp_types.INVALID_REQUEST, message="malformed elicitation request"
+            )
+
+        async with _open_client_session(
+            server_off, elicitation_callback=invalid_request_cb
+        ) as client:
+            res_inv = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "filehelper",
+                        "body": "must not send on -32600",
+                        "idempotency_key": "k_invalid_req",
+                    },
+                )
+            )
+            assert res_inv["schema"] == "wechat.core.error.v1"
+            assert len(http_calls) == prior_http
+
+        # 5. Timeout around ctx.elicit fails closed with zero send
+        assert elicitation_mod.DEFAULT_ELICITATION_TIMEOUT_SECONDS == 120.0
+        monkeypatch.setattr(elicitation_mod, "DEFAULT_ELICITATION_TIMEOUT_SECONDS", 0.05)
+        prior_http = len(http_calls)
+
+        async def slow_cb(
+            _ctx: Any, _params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ElicitResult:
+            await asyncio.sleep(0.15)
+            return mcp_types.ElicitResult(
+                action="accept", content={"confirm": True, "edited_body": ""}
+            )
+
+        async with _open_client_session(server_off, elicitation_callback=slow_cb) as client:
+            res_to = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "filehelper",
+                        "body": "timeout test",
+                        "idempotency_key": "k_timeout",
+                    },
+                )
+            )
+            assert res_to["status"] == "elicitation_timeout"
+            assert res_to["elicitation_action"] == "timeout"
+            assert len(http_calls) == prior_http
+
+        # Direct helper timeout test with explicit timeout kwarg
+        class _SlowCtx:
+            async def elicit(self, message: str, schema: Any) -> Any:
+                await asyncio.Event().wait()
+                return SimpleNamespace(action="accept", data={"confirm": True})
+
+        direct_to = await elicit_send_confirmation(
+            _SlowCtx(),
+            target="filehelper",
+            body="direct timeout",
+            idempotency_key="k_direct_to",
+            timeout=0.05,
+        )
+        assert direct_to.status == "timeout"
+        assert direct_to.action == "timeout"
+    finally:
+        reader_off.close()
+
+    # 6. Synchronous privacy/display-name lookup runs off the event loop via asyncio.to_thread
+    cfg_thr, reader_thr, _ = _build_fixture(tmp_path / "thread_check")
+    main_tid = threading.get_ident()
+    lookup_tids: list[int] = []
+    orig_resolve = reader_thr.sender.resolve_display_name
+
+    def spy_resolve(*args: Any, **kwargs: Any) -> Any:
+        lookup_tids.append(threading.get_ident())
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(reader_thr.sender, "resolve_display_name", spy_resolve)
+    try:
+        server_thr = create_mcp_server(config=cfg_thr, reader=reader_thr)
+
+        async def decline_cb(
+            _ctx: Any, _params: mcp_types.ElicitRequestParams
+        ) -> mcp_types.ElicitResult:
+            return mcp_types.ElicitResult(action="decline")
+
+        async with _open_client_session(server_thr, elicitation_callback=decline_cb) as client:
+            res_thr = _extract_tool_json(
+                await client.call_tool(
+                    "wechat_core_send_text",
+                    {
+                        "target": "wxid_alice",
+                        "body": "check off-loop lookup",
+                        "idempotency_key": "k_offloop",
+                    },
+                )
+            )
+            assert res_thr["status"] == "cancelled_by_user"
+            assert lookup_tids and all(tid != main_tid for tid in lookup_tids)
+    finally:
+        reader_thr.close()
