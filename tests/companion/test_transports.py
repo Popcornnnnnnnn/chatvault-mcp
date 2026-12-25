@@ -173,7 +173,7 @@ async def test_sse_profile_still_uses_real_sdk_settings(tmp_path):
         headers = {"Authorization": f"Bearer {token}"}
         async with sse_client(url + "/sse", headers=headers) as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
-            assert len((await sdk.list_tools()).tools) == 48
+            assert len((await sdk.list_tools()).tools) == 49
             assert (await call(sdk, "health"))["demo_mode"]
     log_text = log.read_text()
     assert "deprecated" in log_text.lower() and "streamable-http" in log_text
