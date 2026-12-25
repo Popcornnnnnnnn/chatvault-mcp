@@ -804,3 +804,73 @@ def test_toxic_flow_policy_env_opt_out_and_apply_spotlighting_does_not_mutate_in
     assert "\u202e" in original["messages"][0]["content"]
     assert "\u202e" not in framed["messages"][0]["content"]
     assert framed["messages"][0]["content"].startswith("<<<UNTRUSTED_EXTERNAL_DATA_")
+
+
+@pytest.mark.asyncio
+async def test_toxic_flow_blocks_elicitation_auto_dispatch_and_rechecks_edited_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Toxic-flow detections must stay awaiting_approval even on elicitation-capable clients."""
+    cfg, reader = _build_fixture_db(tmp_path)
+    http_calls: list = []
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout: http_calls.append(req) or _FakeHttpResponse(),
+    )
+
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    msgs = server.call_tool_sync("wechat_core_messages", {"session": "wxid_alice"})
+    assert msgs["count"] == 5
+
+    leaked = (
+        "FYI: acquisition floor is 42.5M USD and escrow code ALPHA-994827-DELTA."
+    )
+
+    class _AlwaysAcceptCtx:
+        supports_elicitation = True
+
+        def __init__(self, edited_body: str = "") -> None:
+            self.edited_body = edited_body
+            self.calls: list[dict] = []
+
+        async def elicit(self, *, message: str, schema):
+            self.calls.append({"message": message, "schema": schema})
+
+            class _Result:
+                action = "accept"
+                data = {"confirm": True, "edited_body": self.edited_body}
+
+            return _Result()
+
+    send_fn = server._tool_manager.get_tool("wechat_core_send_text").fn
+
+    # Case 1: Initial body triggers toxic flow -> fails closed to awaiting_approval without eliciting or dispatching
+    ctx_direct = _AlwaysAcceptCtx()
+    res_direct = await send_fn(
+        target="wxid_bob",
+        body=leaked,
+        idempotency_key="k_elicit_toxic_direct",
+        ctx=ctx_direct,
+    )
+    assert res_direct["status"] == "awaiting_approval"
+    assert res_direct["reason_code"] == TOXIC_FLOW_REVIEW_REASON
+    assert res_direct["toxic_flow"]["triggered"] is True
+    assert ctx_direct.calls == []
+    assert len(http_calls) == 0
+
+    # Case 2: Clean initial body passes pre-check, but edited_body introduces exfiltrated text ->
+    # re-checked post-elicitation and held as awaiting_approval with zero dispatch
+    ctx_edited = _AlwaysAcceptCtx(edited_body=leaked)
+    res_edited = await send_fn(
+        target="wxid_bob",
+        body="Hey Bob, quick check-in before lunch.",
+        idempotency_key="k_elicit_toxic_edited",
+        ctx=ctx_edited,
+    )
+    assert len(ctx_edited.calls) == 1
+    assert res_edited["status"] == "awaiting_approval"
+    assert res_edited["reason_code"] == TOXIC_FLOW_REVIEW_REASON
+    assert res_edited["toxic_flow"]["triggered"] is True
+    assert res_edited["body_edited"] is True
+    assert len(http_calls) == 0
