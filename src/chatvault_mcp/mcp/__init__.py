@@ -17,6 +17,14 @@
 from __future__ import annotations
 
 from chatvault_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error
+from chatvault_mcp.mcp.metadata import (
+    TOOLSET_PRESETS,
+    TOOLSETS,
+    VALID_TOOLSET_NAMES,
+    is_read_only_tool,
+    parse_toolsets,
+    resolve_allowed_tools,
+)
 from chatvault_mcp.mcp.push import EventPush, install_event_push
 from chatvault_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
 
@@ -25,6 +33,12 @@ __all__ = [
     "safe_error",
     "redact_sensitive",
     "TOOL_REQUIRED",
+    "TOOLSETS",
+    "TOOLSET_PRESETS",
+    "VALID_TOOLSET_NAMES",
+    "is_read_only_tool",
+    "parse_toolsets",
+    "resolve_allowed_tools",
     "EventPush",
     "install_event_push",
     "ERROR_SCHEMA",

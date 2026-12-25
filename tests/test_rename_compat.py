@@ -80,6 +80,14 @@ def test_env_helper_precedence_and_legacy_fallback() -> None:
         "CHATVAULT_MCP_CORE_ONLY",
         "WECHAT_MCP_CORE_ONLY",
     ]
+    assert click_envvars("CHATVAULT_MCP_TOOLSETS") == [
+        "CHATVAULT_MCP_TOOLSETS",
+        "WECHAT_MCP_TOOLSETS",
+    ]
+    assert click_envvars("CHATVAULT_MCP_READ_ONLY") == [
+        "CHATVAULT_MCP_READ_ONLY",
+        "WECHAT_MCP_READ_ONLY",
+    ]
 
     # Legacy fallback when only WECHAT_* is set
     assert get_env("CHATVAULT_DB_DIR", env={"WECHAT_DB_DIR": "/legacy/db"}) == "/legacy/db"

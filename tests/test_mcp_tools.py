@@ -1007,3 +1007,131 @@ def test_mcp_media_export_extract_text_and_image_return_image(
     asyncio.run(_exercise())
 
 
+def test_toolsets_and_read_only_env_var_precedence(
+    test_reader: HistoryReader, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CHATVAULT_MCP_TOOLSETS/READ_ONLY take precedence over WECHAT_MCP_* legacy env vars."""
+    for key in (
+        "CHATVAULT_MCP_CORE_ONLY",
+        "WECHAT_MCP_CORE_ONLY",
+        "CHATVAULT_MCP_TOOLSETS",
+        "WECHAT_MCP_TOOLSETS",
+        "CHATVAULT_MCP_READ_ONLY",
+        "WECHAT_MCP_READ_ONLY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Default backwards compatibility: 48 tools
+    assert len(asyncio.run(create_mcp_server(reader=test_reader).list_tools())) == 48
+
+    # Legacy WECHAT_MCP_TOOLSETS fallback
+    monkeypatch.setenv("WECHAT_MCP_TOOLSETS", "minimal")
+    srv_legacy_ts = create_mcp_server(reader=test_reader)
+    assert len(asyncio.run(srv_legacy_ts.list_tools())) == 7
+
+    # CHATVAULT_MCP_TOOLSETS overrides WECHAT_MCP_TOOLSETS
+    monkeypatch.setenv("CHATVAULT_MCP_TOOLSETS", "read,search")
+    srv_primary_ts = create_mcp_server(reader=test_reader)
+    assert len(asyncio.run(srv_primary_ts.list_tools())) == 14
+
+    # Legacy WECHAT_MCP_READ_ONLY=1 overrides --toolsets outbound fail-closed
+    monkeypatch.setenv("WECHAT_MCP_READ_ONLY", "1")
+    srv_ro_legacy = create_mcp_server(reader=test_reader, toolsets="outbound")
+    ro_names = {t.name for t in asyncio.run(srv_ro_legacy.list_tools())}
+    assert ro_names == {"wechat_core_operation_get"}
+    assert srv_ro_legacy.call_tool_sync(
+        "wechat_core_send_text",
+        {"target": "wxid_test1", "body": "x", "idempotency_key": "k1"},
+    )["error_type"] == "ToolNotFound"
+
+    # CHATVAULT_MCP_READ_ONLY=0 overrides WECHAT_MCP_READ_ONLY=1
+    monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "0")
+    srv_rw_primary = create_mcp_server(reader=test_reader, toolsets="outbound")
+    assert len(asyncio.run(srv_rw_primary.list_tools())) == 5
+
+    # CHATVAULT_MCP_READ_ONLY=1 overrides WECHAT_MCP_READ_ONLY=0
+    monkeypatch.setenv("WECHAT_MCP_READ_ONLY", "0")
+    monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "1")
+    srv_ro_primary = create_mcp_server(reader=test_reader, toolsets="all")
+    assert len(asyncio.run(srv_ro_primary.list_tools())) == 32
+
+
+@pytest.mark.asyncio
+async def test_stdio_mcp_toolsets_and_read_only_enforcement(tmp_path: Path) -> None:
+    """Real stdio ClientSession enforces --toolsets and fail-closed --read-only over MCP wire."""
+    demo_dir = tmp_path / "demo_ws"
+    base_env = {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "HOME": str(tmp_path),
+    }
+    if sys.platform == "win32":
+        for var in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP", "USERPROFILE"):
+            if var in os.environ:
+                base_env[var] = os.environ[var]
+        base_env["PYTHONUTF8"] = "1"
+
+    # 1. --toolsets minimal --read-only
+    params_minimal = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "chatvault_mcp.cli",
+            "mcp",
+            "--transport",
+            "stdio",
+            "--demo",
+            "--demo-dir",
+            str(demo_dir),
+            "--toolsets",
+            "minimal",
+            "--read-only",
+        ],
+        env=base_env,
+    )
+    async with stdio_client(params_minimal) as (receive, send):
+        async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=15)) as client:
+            await client.initialize()
+            listed = await client.list_tools()
+            names = {t.name for t in listed.tools}
+            assert len(names) == 7
+            assert "wechat_core_health" in names
+            assert "wechat_core_send_text" not in names
+
+            ok_res = await client.call_tool("wechat_core_health", {})
+            assert not ok_res.isError
+
+            blocked_res = await client.call_tool(
+                "wechat_core_send_text",
+                {"target": "wxid_alice", "body": "blocked", "idempotency_key": "k1"},
+            )
+            assert blocked_res.isError
+
+    # 2. WECHAT_MCP_READ_ONLY=1 overrides --toolsets outbound fail-closed
+    params_ro_env = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "chatvault_mcp.cli",
+            "mcp",
+            "--transport",
+            "stdio",
+            "--demo",
+            "--demo-dir",
+            str(demo_dir),
+            "--toolsets",
+            "outbound",
+        ],
+        env={**base_env, "WECHAT_MCP_READ_ONLY": "1"},
+    )
+    async with stdio_client(params_ro_env) as (receive, send):
+        async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=15)) as client:
+            await client.initialize()
+            listed = await client.list_tools()
+            assert {t.name for t in listed.tools} == {"wechat_core_operation_get"}
+            blocked_send = await client.call_tool(
+                "wechat_core_send_text",
+                {"target": "wxid_alice", "body": "blocked", "idempotency_key": "k2"},
+            )
+            assert blocked_send.isError
+
+

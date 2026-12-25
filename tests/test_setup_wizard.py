@@ -741,3 +741,67 @@ def test_setup_cli_and_interactive_handle_value_errors_cleanly(
     assert res_interactive_write.exception is None or isinstance(res_interactive_write.exception, SystemExit)
     assert "Error:" in res_interactive_write.output
     assert "corrupt JSON" in res_interactive_write.output
+
+
+def test_setup_wizard_optional_toolsets_and_read_only(tmp_path: Path) -> None:
+    """build_client_snippet, write_client_config, and setup CLI support optional toolsets/read_only while keeping defaults unchanged."""
+    # Default snippet unchanged when toolsets/read_only are omitted
+    default_snip = build_client_snippet("cursor", command="/opt/homebrew/bin/chatvault-mcp")
+    assert default_snip["entry"]["args"] == ["mcp", "--transport", "stdio"]
+
+    # Explicit toolsets + read_only across all supported clients
+    for client in SUPPORTED_CLIENTS:
+        lean = build_client_snippet(
+            client,
+            command="/opt/homebrew/bin/chatvault-mcp",
+            toolsets="minimal, media",
+            read_only=True,
+        )
+        assert lean["entry"]["args"] == [
+            "mcp",
+            "--transport",
+            "stdio",
+            "--toolsets",
+            "minimal,media",
+            "--read-only",
+        ]
+        assert "--toolsets" in lean["snippet"]
+        assert "minimal,media" in lean["snippet"]
+        assert "--read-only" in lean["snippet"]
+
+    # Invalid toolset raises ValueError
+    with pytest.raises(ValueError, match="Unknown toolset"):
+        build_client_snippet("cursor", toolsets="does_not_exist")
+
+    # CLI setup --print, --write, and invalid toolset validation
+    runner = CliRunner()
+    bad = runner.invoke(main, ["setup", "--client", "cursor", "--toolsets", "bad_set", "--print"])
+    assert bad.exit_code == 2
+    assert "Unknown toolset" in bad.output
+
+    target = tmp_path / "cursor_mcp.json"
+    res = runner.invoke(
+        main,
+        [
+            "setup",
+            "--client",
+            "cursor",
+            "--toolsets",
+            "triage",
+            "--read-only",
+            "--write",
+            "--config-path",
+            str(target),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    written = json.loads(target.read_text(encoding="utf-8"))
+    assert written["mcpServers"]["wechat"]["args"] == [
+        "mcp",
+        "--transport",
+        "stdio",
+        "--toolsets",
+        "triage",
+        "--read-only",
+    ]

@@ -963,6 +963,19 @@ def _emit_insecure_no_auth_warning() -> None:
     help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)",
 )
 @click.option(
+    "--toolsets",
+    default=None,
+    envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
+    help="Comma-separated toolsets or presets (e.g. minimal, triage, read,search, media, moments, favorites, recalls, outbound, admin, legacy, core, all)",
+)
+@click.option(
+    "--read-only",
+    is_flag=True,
+    default=False,
+    envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
+    help="Fail-closed read-only mode: omit every non-read-only tool (overrides --toolsets)",
+)
+@click.option(
     "--demo",
     is_flag=True,
     default=False,
@@ -979,6 +992,8 @@ def mcp(
     db_dir: str | None,
     config: str | None,
     core_only: bool,
+    toolsets: str | None,
+    read_only: bool,
     demo: bool,
     demo_dir: str | None,
     connection_profile: Path | None,
@@ -992,10 +1007,17 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 48 tools, 38 core tools or a read-only connection profile."""
+    """Run FastMCP with 48 tools, 38 core tools, composable --toolsets, or a read-only connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
+    from chatvault_mcp.mcp.metadata import is_read_only_tool, parse_toolsets
+
+    if toolsets is not None:
+        try:
+            parse_toolsets(toolsets)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
 
     address = "127.0.0.1" if (host is None or host.lower() == "localhost") else host
     if transport != "stdio" and address not in ("127.0.0.1", "::1"):
@@ -1043,6 +1065,8 @@ def mcp(
         from chatvault_mcp.companion.manager import ConnectionManager
         from chatvault_mcp.mcp.connection import Snapshot, create_connection_server
 
+        if toolsets is not None:
+            raise click.UsageError("--toolsets cannot be combined with --connection-profile; use profile tool flags instead.")
         if demo or demo_dir or db_dir or _resolve_config_path(ctx, config) or transport == "sse":
             raise click.UsageError("Use a connection profile alone over stdio or authenticated Streamable HTTP.")
         try:
@@ -1117,6 +1141,10 @@ def mcp(
                 raise click.ClickException(exc.code) from None
             except (OSError, sqlite3.Error):
                 raise click.ClickException("Sandbox unavailable") from None
+        if read_only:
+            for tool in list(server._tool_manager.list_tools()):
+                if not is_read_only_tool(tool.name):
+                    server.remove_tool(tool.name)
         http_token_file = bound.root / "http-token"
     elif demo:
         from chatvault_mcp.demo import create_demo_workspace
@@ -1134,6 +1162,8 @@ def mcp(
             ws.config,
             reader=HistoryReader(ws.decrypted_dir),
             core_only=core_only,
+            toolsets=toolsets,
+            read_only=read_only,
             demo_mode=True,
         )
     else:
@@ -1151,9 +1181,16 @@ def mcp(
                 cfg,
                 reader=HistoryReader(snapshot_dir),
                 core_only=core_only,
+                toolsets=toolsets,
+                read_only=read_only,
             )
         else:
-            server = create_mcp_server(cfg, core_only=core_only)
+            server = create_mcp_server(
+                cfg,
+                core_only=core_only,
+                toolsets=toolsets,
+                read_only=read_only,
+            )
 
     if connection_profile is None and transport in ("streamable-http", "sse") and not insecure_no_auth and http_token_file is None:
         from chatvault_mcp.mcp.http import default_runtime_dir, ensure_http_token_file
@@ -1162,7 +1199,6 @@ def mcp(
             http_token_file = ensure_http_token_file(default_runtime_dir(runtime_cfg) / "mcp-http-token")
         except ConnectionProblem as exc:
             raise click.ClickException(exc.code) from None
-
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")
@@ -2196,6 +2232,19 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     envvar=click_envvars("CHATVAULT_MCP_CORE_ONLY"),
     help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)",
 )
+@click.option(
+    "--toolsets",
+    default=None,
+    envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
+    help="Comma-separated toolsets or presets to expose on the MCP server",
+)
+@click.option(
+    "--read-only",
+    is_flag=True,
+    default=False,
+    envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
+    help="Fail-closed read-only mode on the MCP server: omit every non-read-only tool",
+)
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
 def serve(
@@ -2209,9 +2258,19 @@ def serve(
     mode: str,
     db_dir: str | None,
     core_only: bool,
+    toolsets: str | None,
+    read_only: bool,
     config: str | None,
 ) -> None:
     """Unified service runner hosting REST API and MCP server."""
+    if toolsets is not None:
+        from chatvault_mcp.mcp.metadata import parse_toolsets
+
+        try:
+            parse_toolsets(toolsets)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
+
     if mode == "mcp":
         ctx.invoke(
             mcp,
@@ -2221,6 +2280,8 @@ def serve(
             db_dir=db_dir,
             config=config,
             core_only=core_only,
+            toolsets=toolsets,
+            read_only=read_only,
             http_token_file=http_token_file,
             insecure_no_auth=insecure_no_auth,
         )
@@ -2298,7 +2359,12 @@ def serve(
                 _emit_insecure_no_auth_warning()
 
         api_app = create_api_app(cfg)
-        mcp_srv = create_mcp_server(cfg, core_only=core_only)
+        mcp_srv = create_mcp_server(
+            cfg,
+            core_only=core_only,
+            toolsets=toolsets,
+            read_only=read_only,
+        )
 
         api_thread = threading.Thread(
             target=lambda: uvicorn.run(api_app, host=bind_host, port=api_p, log_level="warning"),
@@ -3550,6 +3616,17 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
 @click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (38 core tools without legacy aliases)")
+@click.option(
+    "--toolsets",
+    default=None,
+    help="Optional comma-separated --toolsets preset/groups to include in generated client config (e.g. minimal, triage, read,search)",
+)
+@click.option(
+    "--read-only",
+    is_flag=True,
+    default=False,
+    help="Include --read-only in generated client config to disable all non-read-only tools",
+)
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
@@ -3582,6 +3659,8 @@ def setup_cmd(
     demo: bool,
     demo_dir: Optional[str],
     core_only: bool,
+    toolsets: Optional[str],
+    read_only: bool,
     print_only: bool,
     do_write: bool,
     config_path: Optional[str],
@@ -3597,6 +3676,7 @@ def setup_cmd(
     """Guided onboarding checklist and MCP client configuration helper."""
     from chatvault_mcp.bridge_client import validate_outbound_url
     from chatvault_mcp.doctor import run_doctor
+    from chatvault_mcp.mcp.metadata import parse_toolsets
     from chatvault_mcp.privacy import redact_data, redact_sensitive
     from chatvault_mcp.setup_wizard import (
         SUPPORTED_CLIENTS,
@@ -3608,6 +3688,12 @@ def setup_cmd(
         write_client_config,
         write_outbound_config,
     )
+
+    if toolsets is not None:
+        try:
+            parse_toolsets(toolsets)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
 
     resolved_cfg = _resolve_config_path(ctx, config_file)
 
@@ -3674,6 +3760,8 @@ def setup_cmd(
                     chosen_client,
                     demo=demo,
                     core_only=use_core_only,
+                    toolsets=toolsets,
+                    read_only=read_only,
                     demo_dir=demo_dir,
                     transport=transport,
                     http_url=http_url,
@@ -3689,6 +3777,8 @@ def setup_cmd(
                         config_path=Path(config_path) if config_path else None,
                         demo=demo,
                         core_only=use_core_only,
+                        toolsets=toolsets,
+                        read_only=read_only,
                         demo_dir=demo_dir,
                         transport=transport,
                         http_url=http_url,
@@ -3822,6 +3912,8 @@ def setup_cmd(
                     config_path=Path(config_path) if config_path else None,
                     demo=demo,
                     core_only=core_only,
+                    toolsets=toolsets,
+                    read_only=read_only,
                     demo_dir=demo_dir,
                     transport=transport,
                     http_url=http_url,
@@ -3835,6 +3927,8 @@ def setup_cmd(
                     client,
                     demo=demo,
                     core_only=core_only,
+                    toolsets=toolsets,
+                    read_only=read_only,
                     demo_dir=demo_dir,
                     transport=transport,
                     http_url=http_url,
@@ -3857,6 +3951,8 @@ def setup_cmd(
                 client,
                 demo=demo,
                 core_only=core_only,
+                toolsets=toolsets,
+                read_only=read_only,
                 demo_dir=demo_dir,
                 transport=transport,
                 http_url=http_url,

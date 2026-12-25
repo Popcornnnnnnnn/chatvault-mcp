@@ -40,7 +40,7 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
-from chatvault_mcp.env import get_env
+from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
@@ -69,7 +69,13 @@ from chatvault_mcp.mcp.media_enrichment import (
     normalize_enrich_media,
     summarize_enrichment,
 )
-from chatvault_mcp.mcp.metadata import CORE_SERVER_INSTRUCTIONS, tool_annotation_for
+from chatvault_mcp.mcp.metadata import (
+    CORE_SERVER_INSTRUCTIONS,
+    READ_ONLY_SERVER_INSTRUCTIONS,
+    TOOLSETS,
+    resolve_allowed_tools,
+    tool_annotation_for,
+)
 from chatvault_mcp.mcp.progress import (
     check_cancelled,
     report_progress,
@@ -178,16 +184,41 @@ def create_mcp_server(
     outbound_ledger: Optional[OutboundLedger] = None,
     media_manager: Optional[MediaManager] = None,
     *,
+    toolsets: Optional[Union[str, Iterable[str]]] = None,
+    read_only: Optional[bool] = None,
     demo_mode: bool = False,
 ) -> FastMCP:
-    """Create and configure the FastMCP server (48 tools by default, or 38 when core_only=True)."""
+    """Create and configure the FastMCP server (48 tools by default, or filtered via core_only/toolsets/read_only)."""
     if core_only is None:
-        raw_core = (get_env("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
+        raw_core = (get_env_raw("CHATVAULT_MCP_CORE_ONLY") or "").strip().lower()
         resolved_core_only = raw_core in ("1", "true", "yes", "on")
     else:
         resolved_core_only = bool(core_only)
 
-    server = FastMCP("wechat", instructions=CORE_SERVER_INSTRUCTIONS)
+    if read_only is None:
+        raw_read_only = (get_env_raw("CHATVAULT_MCP_READ_ONLY") or "").strip().lower()
+        resolved_read_only = raw_read_only in ("1", "true", "yes", "on")
+    else:
+        resolved_read_only = bool(read_only)
+
+    if toolsets is None:
+        raw_toolsets = get_env_raw("CHATVAULT_MCP_TOOLSETS")
+        resolved_toolsets: Optional[Union[str, Iterable[str]]] = (
+            raw_toolsets.strip() if raw_toolsets is not None and raw_toolsets.strip() else None
+        )
+    else:
+        resolved_toolsets = toolsets
+
+    allowed_tools = resolve_allowed_tools(
+        resolved_toolsets,
+        core_only=resolved_core_only,
+        read_only=resolved_read_only,
+    )
+
+    instructions = (
+        READ_ONLY_SERVER_INSTRUCTIONS if resolved_read_only else CORE_SERVER_INSTRUCTIONS
+    )
+    server = FastMCP("wechat", instructions=instructions)
     sync_handlers: Dict[str, Callable[..., Any]] = {}
 
     def _register_tool(
@@ -195,9 +226,14 @@ def create_mcp_server(
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             tool_name = name or fn.__name__
+            annotation = tool_annotation_for(tool_name)
+            if tool_name not in allowed_tools:
+                return fn
+            if resolved_read_only and annotation.readOnlyHint is not True:
+                return fn
             return server.tool(
                 name=name,
-                annotations=tool_annotation_for(tool_name),
+                annotations=annotation,
                 **kwargs,
             )(fn)
 
@@ -3939,10 +3975,10 @@ def create_mcp_server(
         return safe(_impl)
 
     # -----------------------------------------------------------------------
-    # 10 Legacy Alias Tools (omitted when core_only=True)
+    # 10 Legacy Alias Tools (omitted when excluded by core_only / toolsets)
     # -----------------------------------------------------------------------
 
-    if not resolved_core_only:
+    if allowed_tools & TOOLSETS["legacy"]:
         @_register_tool()
         def wechat_stats(refresh: bool = False) -> dict:
             """Compatibility alias for local history statistics; refresh is explicit."""
@@ -4345,12 +4381,15 @@ def create_mcp_server(
             return f"Could not gather group digest for '{group}': {err.get('message', '')}"
 
     # Attach TOOL_REQUIRED and sync execution helper
-    active_tool_required = (
-        {k: v for k, v in TOOL_REQUIRED.items() if k.startswith("wechat_core_")}
-        if resolved_core_only
-        else TOOL_REQUIRED
-    )
+    active_tool_required = {
+        k: v for k, v in TOOL_REQUIRED.items() if k in allowed_tools
+    }
+    for name in list(sync_handlers):
+        if name not in active_tool_required:
+            del sync_handlers[name]
     server.TOOL_REQUIRED = active_tool_required
+    server.read_only = resolved_read_only
+    server.allowed_tools = allowed_tools
 
     def call_tool_sync(
         name: str, arguments: Optional[Dict[str, Any]] = None

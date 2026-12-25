@@ -13,8 +13,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Declarative MCP tool annotations and server workflow instructions."""
+"""Declarative MCP tool annotations, composable toolsets, and server workflow instructions."""
 from __future__ import annotations
+
+from typing import Iterable
 
 from mcp.types import ToolAnnotations
 
@@ -53,6 +55,11 @@ CORE_SERVER_INSTRUCTIONS = (
     "3. Prefer `latest=True`, `compact=True`, `max_chars`, and `cursor` pagination (`next_cursor`) to keep payloads concise.\n"
     "4. Respect privacy hide-lists (`excluded=True`) and use `redact=True` when sharing timeline or imported archive snippets externally.\n"
     "5. For outbound messaging, prefer `draft_only=True` unless the user explicitly authorized sending. Reuse the original `idempotency_key` with `wechat_core_operation_get` and `wechat_core_reconcile`, and never auto-replay `submitted` or `unknown` outcomes."
+)
+
+READ_ONLY_SERVER_INSTRUCTIONS = (
+    CORE_SERVER_INSTRUCTIONS
+    + "\n6. Read-only mode is active: all mutating and outbound tools are disabled on this server."
 )
 
 CONNECTION_SERVER_INSTRUCTIONS = (
@@ -171,3 +178,202 @@ def tool_annotation_for(name: str) -> ToolAnnotations:
     if name not in TOOL_ANNOTATIONS:
         raise KeyError(f"Unregistered MCP tool annotation: {name}")
     return TOOL_ANNOTATIONS[name]
+
+
+def is_read_only_tool(name: str) -> bool:
+    """Fail-closed check: True only when *name* is explicitly annotated with readOnlyHint=True."""
+    annotation = TOOL_ANNOTATIONS.get(name)
+    return bool(annotation is not None and annotation.readOnlyHint is True)
+
+
+# Disjoint atomic toolsets partitioning 100% of the 48 main server tools (38 core + 10 legacy).
+TOOLSETS: dict[str, frozenset[str]] = {
+    "read": frozenset(
+        {
+            "wechat_core_health",
+            "wechat_core_sessions",
+            "wechat_core_stats",
+            "wechat_core_contacts",
+            "wechat_core_group_members",
+            "wechat_core_resolve_session",
+            "wechat_core_messages",
+            "wechat_core_context",
+            "wechat_core_unread",
+            "wechat_core_dossier",
+            "wechat_core_timeline",
+        }
+    ),
+    "search": frozenset(
+        {
+            "wechat_core_search",
+            "wechat_core_search_all",
+            "wechat_core_imported_search",
+        }
+    ),
+    "favorites": frozenset(
+        {
+            "wechat_core_favorites",
+        }
+    ),
+    "moments": frozenset(
+        {
+            "wechat_core_moments",
+            "wechat_core_moments_search",
+            "wechat_core_moments_image_export",
+            "wechat_core_moments_cache_export",
+        }
+    ),
+    "recalls": frozenset(
+        {
+            "wechat_core_recalls",
+            "wechat_core_recall_stats",
+        }
+    ),
+    "media": frozenset(
+        {
+            "wechat_core_media_status",
+            "wechat_core_media_inbox",
+            "wechat_core_download_original",
+            "wechat_core_media_operation",
+            "wechat_core_media_retention",
+            "wechat_core_media_export",
+            "wechat_core_audio_derive",
+            "wechat_core_image_derive",
+        }
+    ),
+    "outbound": frozenset(
+        {
+            "wechat_core_send_text",
+            "wechat_core_reply_quote",
+            "wechat_core_operation_get",
+            "wechat_core_reconcile",
+            "wechat_core_queue_control",
+        }
+    ),
+    "admin": frozenset(
+        {
+            "wechat_core_sync_history",
+            "wechat_core_refresh",
+            "wechat_core_import_zip",
+            "wechat_core_events",
+        }
+    ),
+    "legacy": frozenset(
+        {
+            "wechat_stats",
+            "wechat_chats",
+            "wechat_messages",
+            "wechat_search",
+            "wechat_contacts",
+            "wechat_sync",
+            "wechat_moments",
+            "wechat_moments_search",
+            "wechat_moments_image_export",
+            "wechat_moments_cache_export",
+        }
+    ),
+}
+
+_MINIMAL_TOOLS: frozenset[str] = frozenset(
+    {
+        "wechat_core_health",
+        "wechat_core_sessions",
+        "wechat_core_resolve_session",
+        "wechat_core_messages",
+        "wechat_core_context",
+        "wechat_core_search_all",
+        "wechat_core_unread",
+    }
+)
+
+_TRIAGE_TOOLS: frozenset[str] = _MINIMAL_TOOLS | frozenset(
+    {
+        "wechat_core_dossier",
+        "wechat_core_timeline",
+        "wechat_core_search",
+    }
+)
+
+_CORE_TOOLS: frozenset[str] = frozenset().union(
+    *(tools for name, tools in TOOLSETS.items() if name != "legacy")
+)
+
+_ALL_MAIN_TOOLS: frozenset[str] = frozenset().union(*TOOLSETS.values())
+
+# Curated composite presets and backwards-compatible aliases.
+TOOLSET_PRESETS: dict[str, frozenset[str]] = {
+    "minimal": _MINIMAL_TOOLS,
+    "triage": _TRIAGE_TOOLS,
+    "default": _TRIAGE_TOOLS,
+    "social": TOOLSETS["moments"] | TOOLSETS["favorites"],
+    "ops": TOOLSETS["admin"],
+    "core": _CORE_TOOLS,
+    "all": _ALL_MAIN_TOOLS,
+}
+
+VALID_TOOLSET_NAMES: frozenset[str] = frozenset(TOOLSETS) | frozenset(TOOLSET_PRESETS)
+
+
+def parse_toolsets(spec: str | Iterable[str]) -> tuple[str, ...]:
+    """Parse and validate a comma-separated string or iterable of toolset/preset names."""
+    raw_items: list[str] = []
+    if isinstance(spec, str):
+        raw_items.extend(spec.split(","))
+    else:
+        for entry in spec:
+            if not isinstance(entry, str):
+                raise ValueError(f"Toolset name must be a string, got {type(entry).__name__}")
+            raw_items.extend(entry.split(","))
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        token = item.strip().lower()
+        if not token:
+            continue
+        if token not in seen:
+            seen.add(token)
+            normalized.append(token)
+
+    valid_list = ", ".join(sorted(VALID_TOOLSET_NAMES))
+    if not normalized:
+        raise ValueError(f"Empty toolsets specification. Valid toolsets: {valid_list}")
+
+    unknown = [name for name in normalized if name not in VALID_TOOLSET_NAMES]
+    if unknown:
+        raise ValueError(
+            f"Unknown toolset(s): {', '.join(unknown)}. Valid toolsets: {valid_list}"
+        )
+    return tuple(normalized)
+
+
+def resolve_allowed_tools(
+    toolsets: str | Iterable[str] | None = None,
+    *,
+    core_only: bool = False,
+    read_only: bool = False,
+) -> frozenset[str]:
+    """Resolve the exact set of enabled main-server tools for the given filters.
+
+    - ``toolsets=None`` preserves backwards compatibility: 48 tools (or 38 with ``core_only=True``).
+    - ``core_only=True`` always excludes legacy alias tools.
+    - ``read_only=True`` applies fail-closed filtering on ``ToolAnnotations.readOnlyHint is True``,
+      overriding any requested mutating/outbound toolset.
+    """
+    if toolsets is None:
+        selected = _CORE_TOOLS if core_only else _ALL_MAIN_TOOLS
+    else:
+        names = parse_toolsets(toolsets)
+        union_tools: set[str] = set()
+        for name in names:
+            if name in TOOLSETS:
+                union_tools.update(TOOLSETS[name])
+            else:
+                union_tools.update(TOOLSET_PRESETS[name])
+        selected = frozenset(union_tools)
+        if core_only:
+            selected = selected & _CORE_TOOLS
+
+    if read_only:
+        selected = frozenset(name for name in selected if is_read_only_tool(name))
+    return selected

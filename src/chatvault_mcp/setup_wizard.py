@@ -33,6 +33,7 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from chatvault_mcp.mcp.metadata import parse_toolsets
 from chatvault_mcp.private_files import _reject_path_symlinks, open_private_input, private_output
 from chatvault_mcp.privacy import redact_sensitive
 
@@ -144,6 +145,8 @@ def build_client_snippet(
     command: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
+    toolsets: Optional[str | Sequence[str]] = None,
+    read_only: bool = False,
     demo_dir: Optional[str] = None,
     transport: str = "stdio",
     http_url: Optional[str] = None,
@@ -163,6 +166,7 @@ def build_client_snippet(
 
     server_name = "wechat-demo" if demo else "wechat"
     cfg_path = default_client_config_path(client, home=home, platform=platform, env=env)
+    normalized_toolsets = parse_toolsets(toolsets) if toolsets is not None else None
 
     if norm_transport == "streamable-http":
         if client == "claude-desktop":
@@ -203,6 +207,10 @@ def build_client_snippet(
         args: List[str] = ["mcp", "--transport", "stdio"]
         if core_only:
             args.append("--core-only")
+        if normalized_toolsets is not None:
+            args.extend(["--toolsets", ",".join(normalized_toolsets)])
+        if read_only:
+            args.append("--read-only")
         if demo:
             args.append("--demo")
             if demo_dir:
@@ -245,6 +253,8 @@ def write_client_config(
     command: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
+    toolsets: Optional[str | Sequence[str]] = None,
+    read_only: bool = False,
     demo_dir: Optional[str] = None,
     transport: str = "stdio",
     http_url: Optional[str] = None,
@@ -264,6 +274,8 @@ def write_client_config(
         command=command,
         demo=demo,
         core_only=core_only,
+        toolsets=toolsets,
+        read_only=read_only,
         demo_dir=demo_dir,
         transport=transport,
         http_url=http_url,

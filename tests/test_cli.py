@@ -244,6 +244,67 @@ def test_cli_mcp_demo_envvar_and_blank_config_file(
         mock_server.run.assert_called_once_with(transport="stdio")
 
 
+def test_cli_mcp_and_serve_toolsets_read_only_forwarding_and_validation(
+    cli_runner: CliRunner,
+) -> None:
+    """mcp and serve validate --toolsets fail-fast and forward --toolsets/--read-only + env vars."""
+    # Invalid toolset fails fast before starting server
+    bad_mcp = cli_runner.invoke(main, ["mcp", "--toolsets", "not_a_real_toolset"])
+    assert bad_mcp.exit_code == 2
+    assert "Unknown toolset(s): not_a_real_toolset" in bad_mcp.output
+
+    bad_serve = cli_runner.invoke(main, ["serve", "--mode", "mcp", "--toolsets", "bogus"])
+    assert bad_serve.exit_code == 2
+    assert "Unknown toolset(s): bogus" in bad_serve.output
+
+    # Explicit flags forwarded on mcp
+    with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp:
+        mock_create_mcp.return_value = MagicMock()
+        res = cli_runner.invoke(main, ["mcp", "--toolsets", "read,search", "--read-only"])
+        assert res.exit_code == 0, res.output
+        assert mock_create_mcp.call_args.kwargs["toolsets"] == "read,search"
+        assert mock_create_mcp.call_args.kwargs["read_only"] is True
+
+    # Env precedence on mcp: CHATVAULT_MCP_* overrides WECHAT_MCP_*
+    with patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp:
+        mock_create_mcp.return_value = MagicMock()
+        res_env = cli_runner.invoke(
+            main,
+            ["mcp"],
+            env={
+                "WECHAT_MCP_TOOLSETS": "minimal",
+                "CHATVAULT_MCP_TOOLSETS": "triage",
+                "WECHAT_MCP_READ_ONLY": "0",
+                "CHATVAULT_MCP_READ_ONLY": "1",
+            },
+        )
+        assert res_env.exit_code == 0, res_env.output
+        assert mock_create_mcp.call_args.kwargs["toolsets"] == "triage"
+        assert mock_create_mcp.call_args.kwargs["read_only"] is True
+
+    # Forwarding through serve --mode mcp and --mode all
+    with (
+        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
+        patch("threading.Thread"),
+        patch("uvicorn.run"),
+    ):
+        mock_create_mcp.return_value = MagicMock()
+        res_serve_mcp = cli_runner.invoke(
+            main, ["serve", "--mode", "mcp", "--toolsets", "triage", "--read-only"]
+        )
+        assert res_serve_mcp.exit_code == 0, res_serve_mcp.output
+        assert mock_create_mcp.call_args.kwargs["toolsets"] == "triage"
+        assert mock_create_mcp.call_args.kwargs["read_only"] is True
+
+        res_serve_all = cli_runner.invoke(
+            main, ["serve", "--mode", "all", "--toolsets", "read,search", "--read-only"]
+        )
+        assert res_serve_all.exit_code == 0, res_serve_all.output
+        assert mock_create_mcp.call_args.kwargs["toolsets"] == "read,search"
+        assert mock_create_mcp.call_args.kwargs["read_only"] is True
+
+
 
 def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
     cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

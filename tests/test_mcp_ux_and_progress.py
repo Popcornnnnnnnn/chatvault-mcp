@@ -47,7 +47,14 @@ from chatvault_mcp.mcp.metadata import (
     LOCAL_JOB_ACTION,
     LOCAL_STATE_IDEMPOTENT,
     READ_ONLY_LOCAL,
+    READ_ONLY_SERVER_INSTRUCTIONS,
     TOOL_ANNOTATIONS,
+    TOOLSET_PRESETS,
+    TOOLSETS,
+    VALID_TOOLSET_NAMES,
+    is_read_only_tool,
+    parse_toolsets,
+    resolve_allowed_tools,
     tool_annotation_for,
 )
 from chatvault_mcp.mcp.progress import (
@@ -573,5 +580,199 @@ async def test_cooperative_cancellation_stops_worker_and_search_all(
         allow_continue.set()
         await asyncio.sleep(0.05)
         assert not index_called.is_set()
+    finally:
+        reader.close()
+
+
+def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
+    """Every one of the 48 main tools maps to exactly one atomic toolset; presets stay in sync."""
+    all_main_tools = set(TOOL_REQUIRED.keys())
+    assert len(all_main_tools) == 48
+
+    seen: set[str] = set()
+    for group_name, members in TOOLSETS.items():
+        assert members, f"Toolset {group_name!r} must not be empty"
+        overlap = seen & members
+        assert not overlap, f"Duplicate tools across atomic toolsets ({group_name}): {overlap}"
+        seen.update(members)
+
+    assert seen == all_main_tools, (
+        f"Toolset registry drift: missing={all_main_tools - seen}, extra={seen - all_main_tools}"
+    )
+
+    # Exact counts per atomic toolset
+    expected_group_counts = {
+        "read": 11,
+        "search": 3,
+        "favorites": 1,
+        "moments": 4,
+        "recalls": 2,
+        "media": 8,
+        "outbound": 5,
+        "admin": 4,
+        "legacy": 10,
+    }
+    assert {k: len(v) for k, v in TOOLSETS.items()} == expected_group_counts
+
+    # Exact counts per preset/alias
+    expected_preset_counts = {
+        "minimal": 7,
+        "triage": 10,
+        "default": 10,
+        "social": 5,
+        "ops": 4,
+        "core": 38,
+        "all": 48,
+    }
+    assert {k: len(v) for k, v in TOOLSET_PRESETS.items()} == expected_preset_counts
+    for preset_name, members in TOOLSET_PRESETS.items():
+        assert members.issubset(all_main_tools), f"Preset {preset_name!r} contains unknown tools"
+
+    assert TOOLSET_PRESETS["default"] == TOOLSET_PRESETS["triage"]
+    assert TOOLSET_PRESETS["ops"] == TOOLSETS["admin"]
+    assert TOOLSET_PRESETS["social"] == (TOOLSETS["moments"] | TOOLSETS["favorites"])
+    assert TOOLSET_PRESETS["all"] == all_main_tools
+    assert all(name.startswith("wechat_core_") for name in TOOLSET_PRESETS["core"])
+    assert VALID_TOOLSET_NAMES == (set(TOOLSETS) | set(TOOLSET_PRESETS))
+
+    # Fail-closed read-only check
+    assert is_read_only_tool("wechat_core_health") is True
+    assert is_read_only_tool("wechat_core_send_text") is False
+    assert is_read_only_tool("wechat_core_sync_history") is False
+    assert is_read_only_tool("wechat_media_job_start") is False
+    assert is_read_only_tool("wechat_nonexistent_tool") is False
+
+    # Parsing normalization and invalid errors
+    assert parse_toolsets(" READ , search , read ") == ("read", "search")
+    assert parse_toolsets(["minimal", "media"]) == ("minimal", "media")
+    for bad in ("", "   ", ",,,", "bogus", "read,unknown_group"):
+        with pytest.raises(ValueError):
+            parse_toolsets(bad)
+
+
+def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) -> None:
+    """--toolsets cuts tools/list payload dramatically and --read-only strictly enforces readOnlyHint."""
+    cfg, reader = _build_multi_session_reader(tmp_path)
+    try:
+        full_server = create_mcp_server(config=cfg, reader=reader, core_only=False)
+        core_server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+        minimal_ro_server = create_mcp_server(
+            config=cfg, reader=reader, toolsets="minimal", read_only=True
+        )
+        triage_server = create_mcp_server(config=cfg, reader=reader, toolsets="triage")
+        read_search_server = create_mcp_server(config=cfg, reader=reader, toolsets="read,search")
+        all_ro_server = create_mcp_server(
+            config=cfg, reader=reader, toolsets="all", read_only=True
+        )
+        outbound_ro_server = create_mcp_server(
+            config=cfg, reader=reader, toolsets="outbound", read_only=True
+        )
+        admin_ro_server = create_mcp_server(
+            config=cfg, reader=reader, toolsets="admin", read_only=True
+        )
+        media_ro_server = create_mcp_server(
+            config=cfg, reader=reader, toolsets="media", read_only=True
+        )
+
+        def _serialized_size(tools: list[Any]) -> int:
+            return len(
+                json.dumps([t.model_dump(by_alias=True, exclude_none=True) for t in tools])
+            )
+
+        full_tools = asyncio.run(full_server.list_tools())
+        core_tools = asyncio.run(core_server.list_tools())
+        minimal_tools = asyncio.run(minimal_ro_server.list_tools())
+        triage_tools = asyncio.run(triage_server.list_tools())
+        read_search_tools = asyncio.run(read_search_server.list_tools())
+        all_ro_tools = asyncio.run(all_ro_server.list_tools())
+        outbound_ro_tools = asyncio.run(outbound_ro_server.list_tools())
+        admin_ro_tools = asyncio.run(admin_ro_server.list_tools())
+        media_ro_tools = asyncio.run(media_ro_server.list_tools())
+
+        assert len(full_tools) == 48
+        assert len(core_tools) == 38
+
+        # minimal + read-only: <= 10 tools and >= 75% serialized payload reduction vs --core-only
+        assert len(minimal_tools) == 7
+        assert len(minimal_tools) <= 10
+        core_bytes = _serialized_size(core_tools)
+        minimal_bytes = _serialized_size(minimal_tools)
+        reduction_vs_core = 1.0 - (minimal_bytes / core_bytes)
+        assert reduction_vs_core >= 0.75, f"Expected >=75% reduction, got {reduction_vs_core:.1%}"
+        assert {t.name for t in minimal_tools}.isdisjoint(TOOLSETS["outbound"])
+
+        # triage preset: <= 12 tools and large cut vs all
+        assert len(triage_tools) == 10
+        assert len(triage_tools) <= 12
+        assert _serialized_size(triage_tools) < _serialized_size(full_tools) * 0.35
+
+        # Composable read,search
+        assert {t.name for t in read_search_tools} == (TOOLSETS["read"] | TOOLSETS["search"])
+        assert len(read_search_tools) == 14
+
+        # Fail-closed --read-only across all, outbound, admin, media
+        assert all_ro_server.instructions == READ_ONLY_SERVER_INSTRUCTIONS
+        assert full_server.instructions == CORE_SERVER_INSTRUCTIONS
+        assert len(all_ro_tools) == 32
+        assert all(t.annotations is not None and t.annotations.readOnlyHint is True for t in all_ro_tools)
+
+        forbidden_writes = {
+            "wechat_core_send_text",
+            "wechat_core_reply_quote",
+            "wechat_core_reconcile",
+            "wechat_core_queue_control",
+            "wechat_core_sync_history",
+            "wechat_core_refresh",
+            "wechat_core_import_zip",
+            "wechat_core_download_original",
+            "wechat_core_media_export",
+            "wechat_core_audio_derive",
+            "wechat_core_image_derive",
+            "wechat_core_moments_image_export",
+            "wechat_core_moments_cache_export",
+            "wechat_sync",
+            "wechat_moments_image_export",
+            "wechat_moments_cache_export",
+        }
+        assert {t.name for t in all_ro_tools}.isdisjoint(forbidden_writes)
+        assert {t.name for t in outbound_ro_tools} == {"wechat_core_operation_get"}
+        assert {t.name for t in admin_ro_tools} == {"wechat_core_events"}
+        assert {t.name for t in media_ro_tools} == {
+            "wechat_core_media_status",
+            "wechat_core_media_inbox",
+            "wechat_core_media_operation",
+            "wechat_core_media_retention",
+        }
+
+        # Excluded tools cannot be invoked via sync helper OR async FastMCP call_tool
+        sync_blocked = all_ro_server.call_tool_sync(
+            "wechat_core_send_text",
+            {"target": "wxid_alice", "body": "hi", "idempotency_key": "k1"},
+        )
+        assert sync_blocked["error_type"] == "ToolNotFound"
+
+        with pytest.raises(Exception):
+            asyncio.run(
+                all_ro_server.call_tool(
+                    "wechat_core_send_text",
+                    {"target": "wxid_alice", "body": "hi", "idempotency_key": "k1"},
+                )
+            )
+        with pytest.raises(Exception):
+            asyncio.run(all_ro_server.call_tool("wechat_core_sync_history", {}))
+
+        # Preserve compact=False default on read/search tools (steady compatibility)
+        by_name = {t.name: t for t in full_tools}
+        for tool_name in (
+            "wechat_core_messages",
+            "wechat_core_search",
+            "wechat_core_search_all",
+        ):
+            compact_prop = by_name[tool_name].inputSchema["properties"]["compact"]
+            assert compact_prop.get("default") is False, f"{tool_name} compact default drifted"
+
+        # resolve_allowed_tools respects core_only intersection
+        assert len(resolve_allowed_tools("all", core_only=True)) == 38
+        assert len(resolve_allowed_tools("all", core_only=True, read_only=True)) == 25
     finally:
         reader.close()
