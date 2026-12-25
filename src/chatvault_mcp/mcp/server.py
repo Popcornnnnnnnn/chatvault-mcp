@@ -16,6 +16,7 @@
 """FastMCP server registering exactly 48 tools (38 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import inspect
@@ -51,6 +52,11 @@ from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_mark
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
+from chatvault_mcp.mcp.elicitation import (
+    client_supports_elicitation,
+    elicit_send_confirmation,
+    preflight_send_policy,
+)
 from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CORE_SERVER_INSTRUCTIONS, tool_annotation_for
 from chatvault_mcp.mcp.progress import (
@@ -82,6 +88,7 @@ from chatvault_mcp.reply.receipts import account_scope, operation_view
 from chatvault_mcp.reply.reconcile import check_history
 from chatvault_mcp.send import (
     SendAdapterConfig,
+    approve_and_send as _approve_and_send,
     resolve_outbound_ledger_path,
     send_text as _send_text,
 )
@@ -2433,13 +2440,12 @@ def create_mcp_server(
                 return None
         return clean_hit
 
-    @_register_tool()
-    def wechat_core_import_zip(
+    def _sync_wechat_core_import_zip(
         zip_path: str,
         session_name: Optional[str] = None,
     ) -> dict:
-        """Import a WeChat 4.1.13+ merge-forward ZIP safely into the configured private SQLite archive."""
         def _impl() -> dict:
+            check_cancelled()
             if not isinstance(zip_path, str) or not zip_path.strip() or "\x00" in zip_path:
                 raise ValueError("zip_path must be a non-empty file path")
             zp = Path(zip_path).expanduser()
@@ -2448,17 +2454,40 @@ def create_mcp_server(
             if not zp.is_file():
                 raise FileNotFoundError("ZIP archive file not found")
             archive_db, media_dir = _resolve_imported_paths()
+            check_cancelled()
+            report_progress(1, total=3, message="Validating and importing ZIP archive...")
             res = import_forward_zip(
                 zp,
                 archive_db,
                 media_dir=media_dir,
                 session_label=session_name,
             )
+            check_cancelled()
+            report_progress(2, total=3, message="ZIP archive imported.")
             return {
                 "schema": "wechat.core.v1",
                 **res,
             }
         return safe(_impl)
+
+    sync_handlers["wechat_core_import_zip"] = _sync_wechat_core_import_zip
+
+    @_register_tool()
+    async def wechat_core_import_zip(
+        zip_path: str,
+        session_name: Optional[str] = None,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        """Import a WeChat 4.1.13+ merge-forward ZIP safely into the configured private SQLite archive."""
+        return await run_sync_with_progress(
+            ctx,
+            lambda: _sync_wechat_core_import_zip(
+                zip_path=zip_path,
+                session_name=session_name,
+            ),
+            start_message="Importing merge-forward ZIP archive...",
+            done_message="ZIP import complete.",
+        )
 
     @_register_tool()
     def wechat_core_imported_search(
@@ -2713,17 +2742,17 @@ def create_mcp_server(
             }
         return safe(_impl)
 
-    @_register_tool()
-    def wechat_core_moments_image_export(
+    def _sync_wechat_core_moments_image_export(
         tid: int,
         media_id: Optional[str] = None,
         quality: str = "full",
         refresh: bool = False,
     ) -> dict:
-        """Export or decode a Moments (朋友圈) photo to a local readable image file."""
         def _impl() -> dict:
+            check_cancelled()
             if refresh:
                 reader.refresh()
+                check_cancelled()
             policy = _get_privacy_policy()
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
@@ -2735,18 +2764,45 @@ def create_mcp_server(
                         "tid": tid,
                         "excluded": True,
                     }
+            check_cancelled()
+            report_progress(1, total=2, message="Decoding and exporting Moments image...")
             out_dir = (
                 config.media_export_dir / "moments"
                 if (config is not None and config.media_export_dir is not None)
                 else None
             )
-            return moments_reader.export_image(
+            res = moments_reader.export_image(
                 tid,
                 media_id=media_id,
                 output_dir=out_dir,
                 prefer_thumb=(quality != "full"),
             )
+            check_cancelled()
+            return res
         return safe(_impl)
+
+    sync_handlers["wechat_core_moments_image_export"] = _sync_wechat_core_moments_image_export
+
+    @_register_tool()
+    async def wechat_core_moments_image_export(
+        tid: int,
+        media_id: Optional[str] = None,
+        quality: str = "full",
+        refresh: bool = False,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        """Export or decode a Moments (朋友圈) photo to a local readable image file."""
+        return await run_sync_with_progress(
+            ctx,
+            lambda: _sync_wechat_core_moments_image_export(
+                tid=tid,
+                media_id=media_id,
+                quality=quality,
+                refresh=refresh,
+            ),
+            start_message="Exporting Moments image...",
+            done_message="Moments image export complete.",
+        )
 
     def _sync_wechat_core_moments_cache_export(
         limit: int = 10, refresh: bool = False
@@ -3167,8 +3223,7 @@ def create_mcp_server(
             return out
         return safe(_impl)
 
-    @_register_tool()
-    def wechat_core_media_export(
+    def _sync_wechat_core_media_export(
         resource_id: str,
         session: str,
         source_server_id: str,
@@ -3178,19 +3233,24 @@ def create_mcp_server(
         page_start: int = 1,
         page_limit: int = 10,
     ) -> dict:
-        """Export unchanged local bytes to a private configured directory; optionally extract document text when extract_text=True."""
         def _impl() -> dict:
+            total_steps = 3 if extract_text else 2
+            check_cancelled()
             _ensure_fresh(refresh)
+            check_cancelled()
             blocked = _enforce_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
+            report_progress(1, total=total_steps, message="Exporting local media bytes...")
             res = active_media.export_media(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
             )
+            check_cancelled()
             if not extract_text:
                 return res
+            report_progress(2, total=total_steps, message="Extracting document text...")
             out_res = dict(res)
             if res.get("media_type") == "file" and res.get("exported_path"):
                 eff_chars = max(100, min(int(max_chars), 100_000))
@@ -3208,8 +3268,40 @@ def create_mcp_server(
                     "format": str(res.get("media_type") or "unknown"),
                     "error": "extract_text is only supported for file attachments",
                 }
+            check_cancelled()
             return out_res
         return safe(_impl)
+
+    sync_handlers["wechat_core_media_export"] = _sync_wechat_core_media_export
+
+    @_register_tool()
+    async def wechat_core_media_export(
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+        refresh: bool = False,
+        extract_text: bool = False,
+        max_chars: int = 20000,
+        page_start: int = 1,
+        page_limit: int = 10,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        """Export unchanged local bytes to a private configured directory; optionally extract document text when extract_text=True."""
+        return await run_sync_with_progress(
+            ctx,
+            lambda: _sync_wechat_core_media_export(
+                resource_id=resource_id,
+                session=session,
+                source_server_id=source_server_id,
+                refresh=refresh,
+                extract_text=extract_text,
+                max_chars=max_chars,
+                page_start=page_start,
+                page_limit=page_limit,
+            ),
+            start_message="Exporting local media...",
+            done_message="Media export complete.",
+        )
 
     def _sync_wechat_core_audio_derive(
         resource_id: str,
@@ -3397,15 +3489,14 @@ def create_mcp_server(
             done_message="Image derivation complete.",
         )
 
-    @_register_tool()
-    def wechat_core_send_text(
+    def _sync_wechat_core_send_text(
         body: str,
         idempotency_key: str,
         target: str,
         draft_only: bool = False,
         display_name: str = "",
+        require_elicitation: bool = False,
     ) -> dict:
-        """Send or stage text. Inspect submitted or unknown outcomes by the original key. Do not resend."""
         if demo_mode:
             return safe_error(
                 PermissionError("Outbound messaging is disabled in demo mode."),
@@ -3416,17 +3507,150 @@ def create_mcp_server(
                 raise ValueError("idempotency_key is required")
             existing_ledger = _get_outbound_ledger(create=False)
             ledger_path = None if existing_ledger is not None else _resolve_ledger_path()
-            return _send_text(
+            effective_draft = bool(draft_only or require_elicitation)
+            res = _send_text(
                 target=target,
                 body=body,
                 idempotency_key=idempotency_key,
                 config=config,
                 ledger=existing_ledger,
                 ledger_path=ledger_path,
-                draft_only=draft_only,
+                draft_only=effective_draft,
                 display_name=display_name or None,
             )
+            if require_elicitation and not draft_only:
+                res = dict(res)
+                res["elicitation_fallback"] = "draft_only"
+            return res
         return safe(_impl)
+
+    sync_handlers["wechat_core_send_text"] = _sync_wechat_core_send_text
+
+    @_register_tool()
+    async def wechat_core_send_text(
+        body: str,
+        idempotency_key: str,
+        target: str,
+        draft_only: bool = False,
+        display_name: str = "",
+        require_elicitation: bool = False,
+        ctx: Optional[Context] = None,
+    ) -> dict:
+        """Send or stage text with capability-checked MCP Elicitation confirmation. Inspect submitted or unknown outcomes by the original key. Do not resend."""
+        if demo_mode:
+            return safe_error(
+                PermissionError("Outbound messaging is disabled in demo mode."),
+                error_type="DemoModeSendDisabled",
+            )
+        if draft_only or not client_supports_elicitation(ctx):
+            return await asyncio.to_thread(
+                _sync_wechat_core_send_text,
+                body=body,
+                idempotency_key=idempotency_key,
+                target=target,
+                draft_only=draft_only,
+                display_name=display_name,
+                require_elicitation=require_elicitation,
+            )
+
+        try:
+            existing_ledger = _get_outbound_ledger(create=False)
+            ledger_path = None if existing_ledger is not None else _resolve_ledger_path()
+            _, needs_policy_approval, skip_elicitation = await asyncio.to_thread(
+                preflight_send_policy,
+                target=target,
+                body=body,
+                idempotency_key=idempotency_key,
+                config=config,
+                ledger=existing_ledger,
+            )
+            if skip_elicitation:
+                return await asyncio.to_thread(
+                    _send_text,
+                    target=target,
+                    body=body,
+                    idempotency_key=idempotency_key,
+                    config=config,
+                    ledger=existing_ledger,
+                    ledger_path=ledger_path,
+                    draft_only=False,
+                    display_name=display_name or None,
+                )
+
+            resolved_display = (display_name or "").strip()
+            if not resolved_display:
+                privacy_policy = _get_privacy_policy()
+                allow_lookup = privacy_policy.is_empty
+                if not allow_lookup:
+                    meta_index = _build_session_meta_index(privacy_policy)
+                    allow_lookup = not is_target_excluded(
+                        privacy_policy, target.strip(), meta_index
+                    )
+                if allow_lookup:
+                    resolved_display = _resolve_recall_display_name(target.strip(), {})
+                    if resolved_display == target.strip():
+                        resolved_display = ""
+
+            outcome = await elicit_send_confirmation(
+                ctx,
+                target=target,
+                body=body,
+                idempotency_key=idempotency_key,
+                display_name=resolved_display,
+                approval_required=needs_policy_approval,
+            )
+            if outcome.status == "unsupported":
+                return await asyncio.to_thread(
+                    _sync_wechat_core_send_text,
+                    body=body,
+                    idempotency_key=idempotency_key,
+                    target=target,
+                    draft_only=False,
+                    display_name=display_name,
+                    require_elicitation=require_elicitation,
+                )
+            if outcome.status != "confirmed":
+                return {
+                    "schema": "wechat.core.v1",
+                    "status": "cancelled_by_user",
+                    "target": target.strip(),
+                    "idempotency_key": idempotency_key.strip(),
+                    "deduplicated": False,
+                    "elicitation_action": outcome.action,
+                    "result": "cancelled by user via MCP elicitation",
+                }
+
+            res = await asyncio.to_thread(
+                _send_text,
+                target=target,
+                body=outcome.body,
+                idempotency_key=idempotency_key,
+                config=config,
+                ledger=existing_ledger,
+                ledger_path=ledger_path,
+                draft_only=False,
+                display_name=display_name or None,
+            )
+            if (
+                res.get("status") == "awaiting_approval"
+                and not res.get("deduplicated")
+                and not str(res.get("result") or "").startswith("bridge_approval_required:")
+            ):
+                active_ledger = existing_ledger or _get_outbound_ledger(create=False)
+                res = await asyncio.to_thread(
+                    _approve_and_send,
+                    idempotency_key.strip(),
+                    config=config,
+                    ledger=active_ledger,
+                    ledger_path=None if active_ledger is not None else ledger_path,
+                )
+            out = dict(res)
+            out["elicitation_confirmed"] = True
+            if outcome.edited:
+                out["body_edited"] = True
+            return out
+        except Exception as error:
+            return safe_error(error)
 
     @_register_tool()
     def wechat_core_reply_quote(
@@ -3639,7 +3863,7 @@ def create_mcp_server(
             refresh: bool = False,
         ) -> dict:
             """Compatibility alias for Moments photo export."""
-            return wechat_core_moments_image_export(
+            return _sync_wechat_core_moments_image_export(
                 tid=tid, media_id=media_id, quality=quality, refresh=refresh
             )
 
