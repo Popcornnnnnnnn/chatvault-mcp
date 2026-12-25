@@ -80,7 +80,11 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
     "secret": null,
     "timeout_seconds": 10.0,
     "include_self": true,
-    "include_raw_content": false
+    "include_raw_content": false,
+    "max_attempts": 5,
+    "retry_backoff_seconds": 2.0,
+    "retry_backoff_max_seconds": 60.0,
+    "dead_letter_path": null
   },
   "excluded_contacts": [],
   "excluded_groups": [],
@@ -130,6 +134,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_WEBHOOK_TIMEOUT` | `10.0` | Per-delivery timeout in seconds |
 | `CHATVAULT_WEBHOOK_INCLUDE_SELF` | `1` (`true`) | Include newly synced outgoing messages (`wxid` equals the configured account) |
 | `CHATVAULT_WEBHOOK_INCLUDE_RAW` | `0` (`false`) | Include the raw decrypted message content/XML as `raw_content` |
+| `CHATVAULT_WEBHOOK_MAX_ATTEMPTS` | `5` | Maximum total delivery attempts per message, including the first attempt (`1`–`100`) |
+| `CHATVAULT_WEBHOOK_RETRY_BACKOFF` | `2.0` | Initial exponential retry delay in seconds |
+| `CHATVAULT_WEBHOOK_RETRY_BACKOFF_MAX` | `60.0` | Maximum retry delay in seconds |
+| `CHATVAULT_WEBHOOK_DEAD_LETTER_PATH` | `<runtime_dir>/message-webhook-dead-letter.jsonl` | Private JSONL sink for messages that exhaust all attempts |
 | `CHATVAULT_SEND_MIN_TARGET_INTERVAL` | `10.0` | Minimum seconds between consecutive sends to the same target |
 | `CHATVAULT_SEND_MIN_GLOBAL_INTERVAL` | `3.0` | Minimum seconds between any two outbound sends |
 | `CHATVAULT_SEND_MAX_PER_MINUTE` | `3` | Sliding 60s outbound send limit |
@@ -340,7 +348,7 @@ Set `webhook.url` (or `CHATVAULT_WEBHOOK_URL`) while running `chatvault-mcp sync
 - structured `message.mini_program` metadata for mini-program app messages (types 33/36/44 or `weappinfo`), including title, description, app name, appid, username, and sanitized page path;
 - optional `message.raw_content` when `include_raw_content` is enabled.
 
-Privacy exclusions (`excluded_contacts`, `excluded_groups`, `excluded_tags`) are applied before delivery. Deliveries use no redirects; any non-2xx response or transport error leaves the cursor in place so the same `event_id` is retried on the next watch tick. The durable private (`0600`) cursor lives at `<runtime_dir>/message-webhook-state.json`. Optional `token` is sent as `Authorization: Bearer ...`; optional `secret` produces `X-WeChat-Webhook-Signature: sha256=<hex>` over `<X-WeChat-Webhook-Timestamp>.<raw-body>`.
+Privacy exclusions (`excluded_contacts`, `excluded_groups`, `excluded_tags`) are applied before delivery. Deliveries use no redirects. A non-2xx response or transport error keeps the cursor in place and schedules the same `event_id` for retry using exponential backoff: `retry_backoff_seconds * 2^(attempt-1)`, capped by `retry_backoff_max_seconds`. `max_attempts` defaults to `5` and counts the initial attempt. After the final failed attempt, the complete payload and failure metadata are appended to the owner-only (`0600`) dead-letter JSONL file (default `<runtime_dir>/message-webhook-dead-letter.jsonl`) and the cursor advances so later messages are not blocked. Dead-letter records use `schema: "wechat.core.message-webhook-dead-letter.v1"`. The durable private (`0600`) cursor/retry state lives at `<runtime_dir>/message-webhook-state.json`. Optional `token` is sent as `Authorization: Bearer ...`; optional `secret` produces `X-WeChat-Webhook-Signature: sha256=<hex>` over `<X-WeChat-Webhook-Timestamp>.<raw-body>`.
 
 ## Troubleshooting & FAQ
 

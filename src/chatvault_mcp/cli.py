@@ -879,10 +879,15 @@ def sync(
             try:
                 watch_reader.refresh()
                 w_res = webhook_dispatcher.poll_once()
-                if w_res.get("delivered") or w_res.get("failed"):
+                if (
+                    w_res.get("delivered")
+                    or w_res.get("failed")
+                    or w_res.get("dead_lettered")
+                ):
                     click.echo(
                         f"  webhook: delivered={w_res.get('delivered', 0)} "
-                        f"failed={w_res.get('failed', 0)}"
+                        f"failed={w_res.get('failed', 0)} "
+                        f"dead_lettered={w_res.get('dead_lettered', 0)}"
                     )
             except Exception as exc:
                 click.echo(f"  webhook warning: {type(exc).__name__}", err=True)

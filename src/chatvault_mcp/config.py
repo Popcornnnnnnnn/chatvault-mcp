@@ -139,6 +139,10 @@ class Config:
     webhook_timeout_seconds: float = 10.0
     webhook_include_self: bool = True
     webhook_include_raw_content: bool = False
+    webhook_max_attempts: int = 5
+    webhook_retry_backoff_seconds: float = 2.0
+    webhook_retry_backoff_max_seconds: float = 60.0
+    webhook_dead_letter_path: Optional[Path] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -211,6 +215,12 @@ class Config:
             "webhook_timeout_seconds": self.webhook_timeout_seconds,
             "webhook_include_self": self.webhook_include_self,
             "webhook_include_raw_content": self.webhook_include_raw_content,
+            "webhook_max_attempts": self.webhook_max_attempts,
+            "webhook_retry_backoff_seconds": self.webhook_retry_backoff_seconds,
+            "webhook_retry_backoff_max_seconds": self.webhook_retry_backoff_max_seconds,
+            "webhook_dead_letter_path": str(self.webhook_dead_letter_path)
+            if self.webhook_dead_letter_path
+            else None,
         }
 
     @classmethod
@@ -627,8 +637,8 @@ def _extract_webhook_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     webhook_cfg = dict(nested) if isinstance(nested, dict) else {}
 
     def _pick(env_name: str, *json_keys: str, default: Any = None) -> Any:
-        raw = get_env(env_name)
-        if raw is not None:
+        raw = os.environ.get(env_name)
+        if raw is not None and raw != "":
             return raw
         for key in json_keys:
             if key in webhook_cfg and webhook_cfg[key] is not None:
@@ -680,6 +690,72 @@ def _extract_webhook_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise WeChatConfigError("webhook_timeout_seconds must be greater than zero")
     webhook_timeout_seconds = min(max(webhook_timeout_seconds, 0.1), 120.0)
 
+    raw_attempts = _pick(
+        "CHATVAULT_WEBHOOK_MAX_ATTEMPTS",
+        "max_attempts",
+        "webhook_max_attempts",
+        default=5,
+    )
+    try:
+        webhook_max_attempts = parse_non_negative_int(
+            raw_attempts, name="webhook_max_attempts"
+        )
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+    if webhook_max_attempts < 1:
+        raise WeChatConfigError("webhook_max_attempts must be at least 1")
+    webhook_max_attempts = min(webhook_max_attempts, 100)
+
+    raw_backoff = _pick(
+        "CHATVAULT_WEBHOOK_RETRY_BACKOFF",
+        "retry_backoff_seconds",
+        "webhook_retry_backoff_seconds",
+        default=2.0,
+    )
+    try:
+        webhook_retry_backoff_seconds = parse_non_negative_float(
+            raw_backoff, name="webhook_retry_backoff_seconds"
+        )
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+    webhook_retry_backoff_seconds = min(webhook_retry_backoff_seconds, 3600.0)
+
+    raw_backoff_max = _pick(
+        "CHATVAULT_WEBHOOK_RETRY_BACKOFF_MAX",
+        "retry_backoff_max_seconds",
+        "webhook_retry_backoff_max_seconds",
+        default=60.0,
+    )
+    try:
+        webhook_retry_backoff_max_seconds = parse_non_negative_float(
+            raw_backoff_max, name="webhook_retry_backoff_max_seconds"
+        )
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+    webhook_retry_backoff_max_seconds = min(webhook_retry_backoff_max_seconds, 86_400.0)
+    if webhook_retry_backoff_max_seconds < webhook_retry_backoff_seconds:
+        raise WeChatConfigError(
+            "webhook_retry_backoff_max_seconds must be greater than or equal to webhook_retry_backoff_seconds"
+        )
+
+    raw_dead_letter = _pick(
+        "CHATVAULT_WEBHOOK_DEAD_LETTER_PATH",
+        "dead_letter_path",
+        "webhook_dead_letter_path",
+        default=None,
+    )
+    webhook_dead_letter_path: Optional[Path] = None
+    if raw_dead_letter is not None:
+        if not isinstance(raw_dead_letter, str):
+            raise WeChatConfigError(
+                f"Invalid webhook_dead_letter_path configuration: expected string or null, got {type(raw_dead_letter).__name__}"
+            )
+        cleaned_dead_letter = raw_dead_letter.strip()
+        if cleaned_dead_letter:
+            webhook_dead_letter_path = _no_symlink_parent(
+                Path(cleaned_dead_letter), source="webhook_dead_letter_path"
+            )
+
     def _bool_value(env_name: str, *json_keys: str, default: bool) -> bool:
         raw = _pick(env_name, *json_keys, default=default)
         try:
@@ -704,6 +780,10 @@ def _extract_webhook_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
             "webhook_include_raw_content",
             default=False,
         ),
+        "webhook_max_attempts": webhook_max_attempts,
+        "webhook_retry_backoff_seconds": webhook_retry_backoff_seconds,
+        "webhook_retry_backoff_max_seconds": webhook_retry_backoff_max_seconds,
+        "webhook_dead_letter_path": webhook_dead_letter_path,
     }
 
 
