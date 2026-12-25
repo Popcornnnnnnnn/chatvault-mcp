@@ -1832,7 +1832,7 @@ def create_mcp_server(
                 **reconstructed,
                 "freshness": int(time.time()),
             }
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
     @_register_tool()
     def wechat_core_context(
@@ -2194,7 +2194,7 @@ def create_mcp_server(
                 between=between,
                 redact=redact,
             )
-        return safe(_impl)
+        return safe_untrusted(_impl, ingest_toxic_flow=False)
 
     @_register_tool()
     def wechat_core_favorites(
