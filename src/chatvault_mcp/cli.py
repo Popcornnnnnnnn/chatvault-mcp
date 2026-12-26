@@ -4133,8 +4133,8 @@ class _SetupCommand(click.Command):
 @click.option(
     "--transport",
     type=click.Choice(["stdio", "streamable-http"]),
-    default="stdio",
-    show_default=True,
+    default=None,
+    show_default="stdio",
     help="MCP transport for generated client config snippets",
 )
 @click.option(
@@ -4144,24 +4144,23 @@ class _SetupCommand(click.Command):
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only to omit legacy tool aliases")
+@click.option("--core-only/--no-core-only", default=None, help="Omit legacy tool aliases; keep existing setting if omitted")
 @click.option(
     "--toolsets",
     default=None,
     help="Optional comma-separated --toolsets preset/groups to include in generated client config (e.g. minimal, triage, read,search)",
 )
 @click.option(
-    "--read-only",
-    is_flag=True,
-    default=False,
-    help="Include --read-only in generated client config to disable all non-read-only tools",
+    "--read-only/--no-read-only",
+    default=None,
+    help="Disable non-read-only tools; keep existing setting if omitted",
 )
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
     help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
 )
-@click.option("--replace", is_flag=True, help="Allow --write to replace a different server with the same name")
+@click.option("--replace", is_flag=True, help="Allow --write to replace another server or relax existing restrictions")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
 @click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
 @click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
@@ -4187,13 +4186,13 @@ class _SetupCommand(click.Command):
 def setup_cmd(
     ctx: click.Context,
     client: Optional[str],
-    transport: str,
+    transport: Optional[str],
     http_url: Optional[str],
     demo: bool,
     demo_dir: Optional[str],
-    core_only: bool,
+    core_only: Optional[bool],
     toolsets: Optional[str],
-    read_only: bool,
+    read_only: Optional[bool],
     print_only: bool,
     do_write: bool,
     replace: bool,
@@ -4253,7 +4252,7 @@ def setup_cmd(
         toolsets=toolsets, read_only=read_only, transport=transport, http_url=http_url,
     )
 
-    def save_client(name: str) -> Optional[dict[str, Any]]:
+    def save_client(name: str, snippet: Optional[str] = None) -> Optional[dict[str, Any]]:
         approved = None
         try:
             while True:
@@ -4268,6 +4267,11 @@ def setup_cmd(
                     # Do not hold the file lock while the user reviews the change.
                     click.echo(conflict.diff)
                     if not click.confirm("Replace this server and save a backup?", default=False):
+                        if conflict.losses:
+                            click.echo("No changes made. Existing restrictions and options preserved.")
+                        else:
+                            click.echo("No changes made. Merge this snippet manually:")
+                            click.echo(snippet)
                         return None
                     approved = conflict
         except (FileExistsError, TimeoutError) as exc:
@@ -4288,6 +4292,8 @@ def setup_cmd(
     def show_changes(result: dict[str, Any]) -> None:
         if result["changed_fields"]:
             click.echo(f"Changed fields: {', '.join(result['changed_fields'])}")
+            if result["removed_restrictions_or_options"]:
+                click.echo(f"Removed restrictions or options: {', '.join(result['removed_restrictions_or_options'])}")
         else:
             click.echo("Already configured. No changes made.")
         if result.get("backup_path"):
@@ -4363,7 +4369,8 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
+            if core_only is None:
+                client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
                 snip = build_client_snippet(chosen_client, **client_options)
             except ValueError as exc:
@@ -4371,11 +4378,8 @@ def setup_cmd(
             if snip["writable"] and click.confirm(
                 f"Write config to {config_path or snip['config_path']} (backs up changes)?", default=True
             ):
-                res = save_client(chosen_client)
-                if res is None:
-                    click.echo("No changes made. Merge this snippet manually:")
-                    click.echo(snip["snippet"])
-                else:
+                res = save_client(chosen_client, snip["snippet"])
+                if res is not None:
                     show_changes(res)
                     click.secho(f"    Configured {res['config_path']}. Restart your MCP client.", fg="green")
             else:
@@ -4503,8 +4507,10 @@ def setup_cmd(
             if outbound_res is not None:
                 res["outbound"] = outbound_res
             if print_only:
-                snip = build_client_snippet(client, **client_options)
-                click.echo(snip["snippet"])
+                # Print the merged launch options, never the user's existing env block.
+                servers = {res["server_name"]: res["entry"]}
+                snippet = {"mcp": {"servers": servers}} if client == "openclaw" else {"mcpServers": servers}
+                click.echo(json.dumps(snippet, ensure_ascii=False, indent=2))
                 return
             if as_json:
                 click.echo(json.dumps(res, ensure_ascii=False, indent=2))
