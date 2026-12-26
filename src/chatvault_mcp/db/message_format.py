@@ -338,21 +338,32 @@ def _format_appmsg(
             out["reply_to_server_id"] = q_svrid_str
         return out
 
-    if app_type == 8:
-        return {"text": "[表情]", "kind": "sticker", "is_compact_summary": True}
-
-    if app_type == 62:
-        return {"text": "[拍一拍]", "kind": "pat", "is_compact_summary": True}
-
-    if app_type in (53, 87):
-        if app_type == 53:
-            kind, prefix, detail = "solitaire", "[接龙]", title
-        else:
-            kind, prefix = "group_announcement", "[群公告]"
+    if app_type in (8, 53, 62, 87):
+        kind, prefix = {
+            8: ("sticker", "[表情]"),
+            53: ("solitaire", "[接龙]"),
+            62: ("pat", "[拍一拍]"),
+            87: ("group_announcement", "[群公告]"),
+        }[app_type]
+        candidates = [title, des]
+        if app_type == 87:
             record = _safe_parse_xml(_findtext_any(appmsg, "announcement"))
-            detail = _findtext_any(record, ".//dataitem[@datatype='1']/datadesc") if record is not None else ""
-        if _XML_TAG_RE.search(detail) or _SENSITIVE_ATTR_RE.search(detail):
-            detail = ""
+            if record is not None:
+                candidates.insert(0, _findtext_any(record, ".//dataitem[@datatype='1']/datadesc"))
+
+        detail = ""
+        for label in candidates:
+            if not label or label == prefix or _SENSITIVE_ATTR_RE.search(label):
+                continue
+            # Announcements also use angle brackets around Chinese headings.
+            if re.search(r"<[A-Za-z/!?_][^>]*>", label):
+                continue
+            if app_type == 8 and re.search(r"(?i)\.gif$|^[a-f0-9]{32,}$", label):
+                continue
+            if app_type == 62 and re.search(r"(?i)wxid_|@chatroom|\$\{|\{\{", label):
+                continue
+            detail = label
+            break
         return {
             "text": _truncate_text(f"{prefix} {detail}".strip(), max_chars),
             "kind": kind,
@@ -445,9 +456,10 @@ def _format_appmsg(
 
     # 6. Transfer / Red packet
     if app_type in (2000, 2001):
-        detail = _findtext_any(
+        memo = _findtext_any(appmsg, "wcpayinfo/pay_memo")
+        fee = _findtext_any(appmsg, "wcpayinfo/feedesc")
+        detail = " ".join(dict.fromkeys(part for part in (memo, fee) if part)) or _findtext_any(
             appmsg,
-            "wcpayinfo/pay_memo",
             "wcpayinfo/receivertitle",
             "wcpayinfo/sendertitle",
         ) or title or des

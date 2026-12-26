@@ -1451,8 +1451,17 @@ def test_video_sender_only_fills_blank_mapping(tmp_path):
     (87, "<announcement><![CDATA[<recordinfo><datalist><dataitem datatype='1'>"
          "<datadesc>Meeting</datadesc></dataitem></datalist></recordinfo>]]></announcement>",
          "group_announcement", "[群公告] Meeting"),
-    (2000, "<wcpayinfo><feedesc>hidden</feedesc><receivertitle>Thanks</receivertitle></wcpayinfo>",
-           "transfer_or_red_packet", "[转账/红包] Thanks"),
+    (8, "<title>12345678.gif</title><des>Smile</des>", "sticker", "[表情] Smile"),
+    (53, "<des>Lunch</des>", "solitaire", "[接龙] Lunch"),
+    (62, "<title>A tickled B</title><patinfo><template>hidden</template></patinfo>", "pat", "[拍一拍] A tickled B"),
+    (62, "<des>A 拍了拍 B</des>", "pat", "[拍一拍] A 拍了拍 B"),
+    (62, "<patinfo><template>${hidden} tickled B</template></patinfo>", "pat", "[拍一拍]"),
+    (87, "<title>&lt;通知&gt; Reminder</title>", "group_announcement", "[群公告] <通知> Reminder"),
+    (87, "<title>Reminder</title>", "group_announcement", "[群公告] Reminder"),
+    (2000, "<wcpayinfo><feedesc>￥8</feedesc><receivertitle>Thanks</receivertitle></wcpayinfo>",
+           "transfer_or_red_packet", "[转账/红包] ￥8"),
+    (2000, "<wcpayinfo><pay_memo>Lunch</pay_memo><feedesc>￥8</feedesc></wcpayinfo>",
+           "transfer_or_red_packet", "[转账/红包] Lunch ￥8"),
 ])
 def test_compact_app_variants(subtype, payload, kind, summary):
     result = format_message_for_agent(f"<msg><appmsg><type>{subtype}</type>{payload}</appmsg></msg>\0", 49)
