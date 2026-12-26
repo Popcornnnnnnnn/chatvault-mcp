@@ -1889,8 +1889,8 @@ class MultimodalIndex:
                     text = (decompress_content(r[4], r[6], r[5]) or "").strip()
                     if text:
                         shard_tag = forced_shard or r[7] or "main"
-                        sender_wxid, sender_name = reader.sender.resolve(
-                            shard_tag, r[8] or 0
+                        sender_wxid, sender_name = reader.sender.resolve_message(
+                            shard_tag, r[8] or 0, r[2] or 0, text
                         )
                         raw_type = r[2] or 0
                         base_type = (

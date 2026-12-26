@@ -192,6 +192,17 @@ class SenderResolver:
                 return username
             return info["remark"] or info["nick_name"] or info["alias"] or username
 
+    def resolve_message(self, shard_tag: str, real_sender_id: int, raw_type: int, content: str) -> Tuple[str, str]:
+        """Resolve before filtering. Missing Name2Id entries can also return a numeric fallback."""
+        actor, display = self.resolve(shard_tag, real_sender_id)
+        if (raw_type & 0xFFFFFFFF) == 43 and (not actor or actor == str(real_sender_id)):
+            from chatvault_mcp.db.message_format import extract_video_sender
+
+            recovered = extract_video_sender(content)
+            if recovered:
+                return recovered, self.resolve_display_name(recovered)
+        return actor, display
+
     def resolve(self, shard_tag: Optional[str], real_sender_id: int) -> Tuple[str, str]:
         """Return tuple of (sender_wxid, display_name) from a consistent cache generation."""
         with self._lock:

@@ -735,6 +735,11 @@ class PrivacyPolicy:
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
         )
         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
+        # Older index entries may predate sender recovery and contain only a snippet.
+        if str(meta.get("type")) == "43" and hit.get("source_kind") == "chat":
+            actor = str(meta.get("sender_wxid") or "").strip()
+            if not actor or actor.isdigit():
+                return True
         sess_id = str(hit.get("session") or meta.get("table") or "").strip()
         if sess_id:
             s_meta = meta_lookup.get(sess_id) or {}

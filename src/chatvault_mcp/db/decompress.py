@@ -158,6 +158,12 @@ def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
     return b"".join(chunks)[:cap], True
 
 
+def clean_content(value: Any) -> str:
+    """Drop WCDB terminators after decoding, never inside a payload."""
+    text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value or "")
+    return text.rstrip("\x00")
+
+
 def decompress_content(
     content: Any,
     wc_ct: Optional[int] = None,
@@ -183,7 +189,7 @@ def decompress_content(
             decomp, truncated = _decompress_zlib_with_fallback(compress_col, cap)
             if truncated:
                 return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
-            return decomp.decode("utf-8", errors="replace")
+            return clean_content(decomp)
         except Exception:
             return "[Decompression Failed]"
 
@@ -192,7 +198,7 @@ def decompress_content(
         encoded = content.encode("utf-8", errors="replace")
         if len(encoded) > cap:
             return truncate_utf8_bytes(encoded, cap) + "... [TRUNCATED]"
-        return content
+        return clean_content(content)
 
     # 3. None or empty
     if content is None or content == b"":
@@ -208,7 +214,7 @@ def decompress_content(
                 decomp, truncated = _decompress_zstd_bounded(content, cap)
                 if truncated:
                     return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
-                return decomp.decode("utf-8", errors="replace")
+                return clean_content(decomp)
             except Exception:
                 return "[Decompression Failed]"
 
@@ -218,7 +224,7 @@ def decompress_content(
                 decomp, truncated = _decompress_zlib_with_fallback(content, cap)
                 if truncated:
                     return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
-                return decomp.decode("utf-8", errors="replace")
+                return clean_content(decomp)
             except Exception:
                 return "[Decompression Failed]"
 
@@ -227,7 +233,7 @@ def decompress_content(
             decoded = content.decode("utf-8")
             if len(content) > cap:
                 return truncate_utf8_bytes(content, cap) + "... [TRUNCATED]"
-            return decoded
+            return clean_content(decoded)
         except UnicodeDecodeError:
             return "[Binary Data]"
 

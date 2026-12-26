@@ -208,6 +208,8 @@ def classify_noise_reason(
         app_type = extract_app_type(
             msg.get("content"), sub_type=sub_type, sender_wxid=sender_wxid
         )
+        if app_type == 8:
+            return "sticker"
         if app_type in (2000, 2001):
             return "red_packet_or_transfer"
         return None

@@ -1009,6 +1009,10 @@ def _is_favorite_excluded(
     return False
 
 
+def _favorite_hash(fav: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(fav, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+
+
 def _sync_favorites_into_vault(
     favorites: Sequence[Mapping[str, Any]],
     *,
@@ -1055,11 +1059,10 @@ def _sync_favorites_into_vault(
 
         lid = _safe_int(fav.get("local_id") or fav.get("fav_id"), 0)
         ut = _safe_int(fav.get("update_time") or fav.get("create_time"), 0)
-        fav_key = str(lid) if lid else hashlib.sha256(
-            json.dumps(fav, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()[:12]
+        legacy = fav.pop("_legacy_favorite", None)
+        fav_key = str(lid) if lid else _favorite_hash(fav)
 
-        if fav_key in synced_id_set:
+        if fav_key in synced_id_set or (not lid and legacy and _favorite_hash(legacy) in synced_id_set):
             skipped_existing += 1
             continue
 
@@ -1338,6 +1341,15 @@ def sync_obsidian_vault(
             if isinstance(raw_stored_ids, list)
             else None
         )
+        # Old ID-less watermarks hashed the terminal WCDB NUL as part of the body.
+        if seen_last_second_ids and any(key.startswith("h:") for key in seen_last_second_ids):
+            for msg in sorted_msgs:
+                ts, server_id, local_id = _message_watermark(msg)
+                if server_id or local_id or ts != stored_entry.get("last_create_time"):
+                    continue
+                legacy = dict(msg, content=_extract_msg_text(msg) + "\0")
+                if _message_canonical_id(legacy) in seen_last_second_ids:
+                    seen_last_second_ids.add(_message_canonical_id(msg))
         new_msgs = [
             m
             for m in sorted_msgs

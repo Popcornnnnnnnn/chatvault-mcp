@@ -24,6 +24,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.private_files import _make_private_directory, private_output
 from chatvault_mcp.reports.html_reports import (
     _esc,
@@ -99,7 +100,7 @@ def _safe_relative_audio_path(raw_path: Any) -> str:
 
 def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
     """Extract structured reply quote, merged-forward items, or link info from XML/dict."""
-    raw = _extract_msg_text(msg).strip()
+    raw = clean_content(_extract_msg_text(msg)).strip()
     result: Dict[str, Any] = {
         "text": raw,
         "reply_to": None,
@@ -165,7 +166,7 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
     dataitems = appmsg.findall(".//datalist/dataitem")
     if not dataitems and record_xml.startswith("<"):
         try:
-            rec_root = ET.fromstring(record_xml)
+            rec_root = ET.fromstring(clean_content(record_xml))
             dataitems = rec_root.findall(".//datalist/dataitem")
         except (ET.ParseError, ValueError):
             dataitems = []
