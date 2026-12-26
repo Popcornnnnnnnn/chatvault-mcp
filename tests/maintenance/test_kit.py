@@ -135,6 +135,7 @@ def test_offline_report_cannot_assert_client_support(tmp_path, changed):
     path = source / kit.REPORT
     raw = json.dumps({**report, **changed}).encode()
     path.write_bytes(raw)
+    path.chmod(0o600)
     with pytest.raises(kit.InvalidBuild, match="verification scope"):
         kit.check_output(source, contents.digest(raw))
 

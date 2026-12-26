@@ -51,7 +51,7 @@ from chatvault_mcp.crypto.sync import (
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.mcp.server import create_mcp_server
-from chatvault_mcp.watcher.kqueue import VnodeWatch
+from chatvault_mcp.watcher.kqueue import HAS_KQUEUE, VnodeWatch
 
 
 def _seed_decrypted_snapshot(
@@ -127,7 +127,7 @@ def _seed_decrypted_snapshot(
         db.commit()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="kqueue EVFILT_VNODE watcher is macOS/BSD-only")
+@pytest.mark.skipif(not HAS_KQUEUE, reason="requires kqueue EVFILT_VNODE")
 def test_vnode_watch_wechat4_subdirectories_and_flat_compat(tmp_path: Path):
     db_storage = tmp_path / "db_storage"
     for sub in ("message", "session", "contact"):
