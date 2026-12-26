@@ -16,6 +16,7 @@
 """Client config snippet generator and safe merger (`chatvault-mcp setup`)."""
 from __future__ import annotations
 
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -143,6 +144,7 @@ def build_client_snippet(
     client: str,
     *,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -214,7 +216,10 @@ def build_client_snippet(
         if demo:
             args.append("--demo")
             if demo_dir:
-                args.extend(["--demo-dir", str(demo_dir)])
+                args.extend(["--demo-dir", str(Path(demo_dir).expanduser().absolute())])
+        elif config_file:
+            # A GUI client usually starts the server from a different working directory.
+            args.extend(["--config", str(Path(config_file).expanduser().absolute())])
 
         entry = {"command": exe, "args": args}
 
@@ -251,6 +256,7 @@ def write_client_config(
     *,
     config_path: Optional[Path] = None,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -272,6 +278,7 @@ def write_client_config(
     info = build_client_snippet(
         client,
         command=command,
+        config_file=config_file,
         demo=demo,
         core_only=core_only,
         toolsets=toolsets,
@@ -284,21 +291,22 @@ def write_client_config(
         env=env,
     )
     target = (
-        Path(config_path).expanduser().resolve()
+        Path(config_path).expanduser().absolute()
         if config_path is not None
         else default_client_config_path(client, home=home, platform=platform, env=env)
     )
     assert target is not None
+    target = _reject_path_symlinks(target, check_leaf=True)
 
     data: Dict[str, Any] = {}
     backup_path: Optional[Path] = None
-    raw_text: Optional[str] = None
+    original: Optional[bytes] = None
     if target.exists():
         if not target.is_file():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
-        raw_text = target.read_text(encoding="utf-8")
+        original = target.read_bytes()
         try:
-            loaded = json.loads(raw_text)
+            loaded = json.loads(original.decode("utf-8"))
         except ValueError as exc:
             raise ValueError(f"Refusing to overwrite corrupt JSON config: {target}") from exc
         if not isinstance(loaded, dict):
@@ -330,15 +338,28 @@ def write_client_config(
         elif not isinstance(servers, dict):
             raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
 
-    if raw_text is not None:
-        backup_path = target.with_name(target.name + ".bak")
-        with private_output(backup_path, "w") as bak:
-            bak.write(raw_text)
+    name = info["server_name"]
+    if name in servers:
+        if servers[name] != info["entry"]:
+            raise ValueError(
+                f"Server `{name}` already has different settings. No changes made. "
+                "Use `--print` instead of `--write` to review and merge manually."
+            )
+    else:
+        if original is not None:
+            # A previous setup (e.g. demo before live) may already own the first backup.
+            for index in count():
+                suffix = f".bak.{index}" if index else ".bak"
+                backup_path = target.with_name(target.name + suffix)
+                if not os.path.lexists(backup_path):
+                    break
+            with private_output(backup_path, replace=False) as bak:
+                bak.write(original)
 
-    servers[info["server_name"]] = info["entry"]
-    with private_output(target, "w") as out:
-        json.dump(data, out, indent=2)
-        out.write("\n")
+        servers[name] = info["entry"]
+        with private_output(target, "w", replace=original is not None) as out:
+            json.dump(data, out, indent=2)
+            out.write("\n")
 
     return {
         "client": client,
@@ -741,19 +762,26 @@ def write_outbound_config(
     }
 
 
+def storage_hints(doctor_report: Dict[str, Any]) -> List[str]:
+    """Keep missing installation, sign-in and denied access distinct in setup."""
+    checks = _index_doctor_checks(doctor_report)
+    if checks.get("full_disk_access", {}).get("status") == "info":
+        return []  # macOS-specific checks are not applicable on other platforms.
+    hints = []
+    for name in ("wechat_app", "full_disk_access"):
+        check = checks.get(name, {})
+        if check.get("status") in ("fail", "warn") and check.get("hint"):
+            hints.append(f"{check.get('summary', '')} — {check['hint']}")
+    return hints
+
+
 def build_onboarding_steps(doctor_report: Dict[str, Any]) -> List[str]:
     """Build an ordered, plain-English onboarding checklist from a `run_doctor()` report."""
     by_id = _index_doctor_checks(doctor_report)
     rec = recommend_onboarding_path(doctor_report)
     if rec["key_strategy"] == "forward_zip" and by_id.get("imported_archive", {}).get("status") == "ok":
         return ["Search the imported conversations with wechat_core_imported_search or run chatvault-mcp setup --verify."]
-    raw_steps: List[str] = []
-
-    fda = by_id.get("full_disk_access", {})
-    if fda.get("status") in ("fail", "warn") and rec["key_strategy"] != "forward_zip":
-        raw_steps.append(
-            "Grant Full Disk Access to your terminal/IDE in System Settings -> Privacy & Security -> Full Disk Access (and sign into WeChat 4.x once)."
-        )
+    raw_steps = [] if rec["ready_for_query"] else storage_hints(doctor_report)
 
     keys = by_id.get("keys_file", {})
     if keys.get("status") in ("fail", "warn"):
