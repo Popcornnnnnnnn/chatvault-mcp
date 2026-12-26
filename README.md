@@ -5,7 +5,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%E5%AE%9E%E9%AA%8C-lightgrey)](#平台与版本支持)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%2F%20Linux%20%E6%B5%8B%E8%AF%95%E4%B8%AD-lightgrey)](#平台与版本支持)
 [![MCP 工具 50/40](https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-50%20%2F%2040-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
@@ -13,7 +13,7 @@
 
 - **数据留在本机**：解密、索引和搜索都在本地完成，没有遥测。你接入的 AI 会看到它查到的内容，是否联网取决于你用的模型。
 - **默认只读**：不修改聊天客户端，不改原始数据。发送消息要你自己开启。
-- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 还在实验阶段。
+- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 和 Linux 在测试阶段：目前只用模拟数据测过，需要自备数据库密钥。
 
 装好后，可以直接这样问：
 
@@ -82,7 +82,7 @@
 | **导出** | 导出为 Obsidian、HTML、CSV 或 JSONL |
 | **发送消息**（需开启） | 先存草稿再由你确认，或通过官方 iLink Bot 发给白名单里的一对一会话 |
 | **自动回复**（需开启） | 按你写的规则回复，带白名单、频率限制和人工审核队列 |
-| **通话助手**（实验） | 你接听后，用本机语音询问来意并记录。仅限 macOS，需要虚拟声卡，尚未完成真机验证 |
+| **通话助手**（实验） | macOS 手动接听，默认本地处理、静音接听，需要另装尚未随包发布的驱动。可显式选择 `--route speaker` 外放。用 `--view` 实时查看双方对话，逐字稿默认不保存，启用 `--save-transcript` 后文本只保存在本机。可选 GPT-Live 会把通话音频发给 OpenAI，约 0.05 美元/分钟。即使 `store:false`，滥用监测数据仍可能保留最多 30 天。请按当地规定告知来电人并取得必要同意。[设置](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### 隐私和接入
 
@@ -198,17 +198,19 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ## 平台与版本支持
 
-**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** Ubuntu 与 Windows CI 测试仅使用合成数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。macOS 4.2.2 主窗口禁止截图（`NSWindowSharingNone` / `kCGWindowSharingState=0`），仅影响截图/GUI 工具，不影响本地库读取、同步、MCP 与 REST。
+**macOS 客户端 4.2.2（270861）**：已有配置可以继续读库。全新配置能否首次访问本地库仍[待验证](CONTRIBUTING.md#client-update-checks)。该版本主窗口禁止截图，不影响已有配置读库。
 
-| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1（仅合成/CI） |
-| --- | --- | --- | --- | --- |
-| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 禁截图不影响读取） | 支持（仅合成/CI） |
-| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | LLDB / Shadow | 仅 BYOK 导入（Phase 2 规划） |
-| V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | BYOK / 手动指定 |
-| 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 |
-| 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 |
-| Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel |
-| 外发消息 | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink 桥接 |
+**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** 两个平台都在测试阶段，自动测试只使用模拟数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。
+
+| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，仅模拟数据） | Linux（测试中，仅模拟数据） |
+| --- | --- | --- | --- | --- | --- |
+| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 仅验证已有配置读库） | 支持 | 支持 |
+| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | 4.2.2 待验证 | 自备密钥导入 | 自备密钥导入 |
+| V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | 自备或手动指定 | 自备或手动指定 |
+| 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 | 有 `sns.db` 可读 |
+| 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 | 轮询，暂无自启 |
+| Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel | 可用 Tesseract；`pilk` 可选 |
+| 外发消息 | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink 桥接 | 未验证 |
 
 ### Windows 后台同步
 
