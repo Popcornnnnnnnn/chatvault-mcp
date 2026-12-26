@@ -34,6 +34,18 @@ class ChatVaultMCP(FastMCP):
         super().remove_tool(name)
         self.sync_handlers.pop(name, None)
 
+    async def list_resources(self) -> list[types.Resource]:
+        resources = await super().list_resources()
+        push = getattr(self, "_wechat_event_push", None)
+        if push and push.privacy_active and push.privacy_active():
+            # Group names themselves are private. This also handles a policy
+            # enabled after the static resources were initially registered.
+            resources = [
+                r for r in resources
+                if str(r.uri) not in push.resources or await push.discoverable(r.uri)
+            ]
+        return resources
+
     async def list_tools(self) -> list[types.Tool]:
         tools = await super().list_tools()
         for tool in tools:

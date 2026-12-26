@@ -109,7 +109,11 @@ from chatvault_mcp.privacy_scope import (
     filter_paged_items,
     filter_recall,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    filter_index_hit,
+    scoped_recall_stats,
+    scoped_index_stats,
+    media_source_visible,
+    visible_event_page,
     is_moment_author_excluded,
     is_moment_finder_excluded,
     is_session_excluded,
@@ -2892,6 +2896,11 @@ def create_mcp_server(
         """Report recall archive coverage: indexed messages, recall rows and their sources."""
         def _impl() -> dict:
             if recall_archive is not None:
+                policy = _get_privacy_policy()
+                if not policy.is_empty:
+                    return {"schema": "wechat.core.v1", **scoped_recall_stats(
+                        policy, recall_archive, _build_session_meta_index(policy)
+                    )}
                 stats = recall_archive.get_recall_stats()
                 return {
                     "schema": "wechat.core.v1",
@@ -3224,9 +3233,9 @@ def create_mcp_server(
                                 )
                             )
 
-                    idx_hits = filter_paged_items(
+                    idx_hits = filter_transform_paged_items(
                         _fetch_idx_page,
-                        lambda hit: is_index_hit_visible(policy, hit, meta_index),
+                        lambda hit: filter_index_hit(policy, hit, meta_index, query),
                         limit=eff_limit,
                         offset=0,
                         max_batch=200,
@@ -4126,7 +4135,7 @@ def create_mcp_server(
         limit: int = 100,
         refresh: bool = False,
     ) -> dict:
-        """Poll a configured event journal. Persist the decimal next_cursor after processing; duplicates are possible."""
+        """Poll journal events. Reuse decimal next_cursor with the same group and privacy policy only."""
         def _impl() -> dict:
             if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
                 raise InvalidCursor("Invalid event cursor; use the decimal next_cursor from the previous poll")
@@ -4146,8 +4155,11 @@ def create_mcp_server(
                     hint="Use snapshot reads or connect to a server with an event journal.",
                 )
             policy = _get_privacy_policy()
-            if not policy.is_empty and is_target_excluded(policy, group, _build_session_meta_index(policy)):
-                return {**result, "excluded": True}
+            if not policy.is_empty:
+                return {**result, **visible_event_page(
+                    policy, journal, group, _build_session_meta_index(policy),
+                    cursor=cursor, limit=max(1, min(limit, 1000)),
+                )}
             if journal is None:
                 return result
 
@@ -4177,12 +4189,11 @@ def create_mcp_server(
             policy = _get_privacy_policy()
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
-                if is_target_excluded(policy, group, meta_index):
+                if not media_source_visible(policy, reader, group, source_server_id, meta_index):
                     return {
                         "schema": "wechat.core.v1",
                         "media_schema": "wechat.media.v1",
                         "recipient": group,
-                        "server_id": source_server_id,
                         "found_message": False,
                         "media_type": None,
                         "media_bytes_available": False,
@@ -4197,22 +4208,6 @@ def create_mcp_server(
                 verify_after_open=verify_after_open,
             )
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
-
-    def _media_item_visible(
-        policy: PrivacyPolicy,
-        item: Mapping[str, Any],
-        meta_index: SessionMetaIndex,
-    ) -> bool:
-        sess = str(item.get("session") or "").strip()
-        if sess and is_session_excluded(policy, sess, meta_index):
-            return False
-        sender_id = str(item.get("sender_wxid") or "").strip()
-        sender_name = str(item.get("sender") or "").strip()
-        if (sender_id or sender_name) and is_session_excluded(
-            policy, sender_id, meta_index, extra_display=sender_name, is_group=False
-        ):
-            return False
-        return True
 
     @_register_tool()
     def wechat_core_media_inbox(
@@ -4248,7 +4243,9 @@ def create_mcp_server(
             items = [
                 it
                 for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
+                if isinstance(it, Mapping) and media_source_visible(
+                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
+                )
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
@@ -4282,11 +4279,17 @@ def create_mcp_server(
             error_type="NotImplementedError",
         )
 
-    def _enforce_session(policy: PrivacyPolicy, session: str) -> Optional[Dict[str, Any]]:
+    def _enforce_session(
+        policy: PrivacyPolicy, session: str, *, media_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         if policy.is_empty:
             return None
         meta_index = _build_session_meta_index(policy)
-        if is_target_excluded(policy, session, meta_index):
+        excluded = (
+            is_target_excluded(policy, session, meta_index) if media_id is None
+            else not media_source_visible(policy, reader, session, media_id, meta_index)
+        )
+        if excluded:
             return safe_error(
                 PermissionError("Session is excluded by privacy policy."),
                 error_type="PrivacyPolicyExcluded",
@@ -4339,7 +4342,9 @@ def create_mcp_server(
             items = [
                 it
                 for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
+                if isinstance(it, Mapping) and media_source_visible(
+                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
+                )
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
@@ -4368,7 +4373,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Exporting local media bytes...")
@@ -4449,7 +4454,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Decoding voice audio to WAV...")
@@ -4535,7 +4540,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             res = active_media.derive_image(
@@ -5177,7 +5182,22 @@ def create_mcp_server(
             return _sync_wechat_core_moments_cache_export(limit=limit, refresh=refresh)
 
     # Attach event push resource subscription
-    install_event_push(server, journal=journal)
+    def _event_head(group: str) -> dict:
+        policy = _get_privacy_policy()
+        if policy.is_empty:
+            if journal and hasattr(journal, "head"):
+                return journal.head(group)
+            return {"group": group, "change_token": "token_0", "head_cursor": "0"}
+        page = visible_event_page(policy, journal, group, _build_session_meta_index(policy))
+        if page.get("excluded"):
+            return {"excluded": True}
+        cursor = page["head_cursor"]
+        return {"head_cursor": cursor, "change_token": f"token_{cursor}"}
+
+    install_event_push(
+        server, journal=journal, head_reader=_event_head,
+        privacy_active=lambda: not _get_privacy_policy().is_empty,
+    )
 
     # Native MCP Resources & Resource Templates (read-only JSON)
     @server.resource(
@@ -5251,7 +5271,8 @@ def create_mcp_server(
     )
     def resource_index_stats() -> str:
         def _impl() -> dict:
-            return multimodal_index.stats()
+            policy = _get_privacy_policy()
+            return scoped_index_stats(policy, multimodal_index, _build_session_meta_index(policy))
         return json.dumps(safe(_impl), ensure_ascii=False)
 
     def _build_open_loops_digest(days: int = 14) -> str:
