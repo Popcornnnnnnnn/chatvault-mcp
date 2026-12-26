@@ -849,7 +849,7 @@ def _node_source_ids_and_names(node: Mapping[str, Any]) -> Tuple[List[str], List
             chat_ids.append(val)
     names = [
         val for raw in (*node.get("_source_names", ()), *(node.get(k) for k in (
-            "source_name", "from_name", "sender", "sender_name", "author", "chat_name")))
+            "source_name", "from_name", "sender", "sender_name", "author")))
         if (val := str(raw or "").strip())
     ]
     return person_ids, chat_ids, names
@@ -965,53 +965,24 @@ def _placeholder_favorite(fav: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _chat_record_needs_placeholder(
-    policy: PrivacyPolicy,
-    fav: Mapping[str, Any],
-    meta: MetaSource,
-) -> bool:
-    from chatvault_mcp.privacy import _forward_needs_redaction, _unescape_bounded, strip_invisible_controls
+def _visible_record_items(policy, fav, meta_map, name_index):
+    """Project the same checked XML as messages, including any nested records."""
+    from chatvault_mcp.db.favorites import _parse_record_items
 
-    meta_map, name_index, _ = _unwrap_meta(meta)
-    resolved_name_index = (
-        name_index if name_index is not None else policy.build_name_meta_index(meta_map)
-    )
-    sid = str(fav.get("chat") or fav.get("from_user") or "").strip()
+    if fav.get("parse_error"):
+        return []
+    if raw := fav.get("_raw_xml"):
+        root = policy.filter_record_xml(raw, meta_map, name_index)
+        return [] if root is None else _parse_record_items(root)
 
-    def excluded(value: str, uid: str = "", room: str = "") -> bool:
-        name = strip_invisible_controls(_unescape_bounded(value)).strip()
-        clean_uid = strip_invisible_controls(_unescape_bounded(uid)).strip()
-        return policy._is_person_excluded(
-            clean_uid, name, meta_map, resolved_name_index, room or sid
-        )
-
-    def known_person(uid: str) -> bool:
-        entry = meta_map.get(uid)
-        return bool(entry and entry.get("is_contact", True) and not entry.get("is_group"))
-
-    raw_xml = fav.get("_raw_xml")
-    if isinstance(raw_xml, str) and raw_xml.strip():
-        return _forward_needs_redaction(
-            raw_xml,
-            excluded,
-            excluded_id=lambda uid: excluded("", uid),
-            is_favorite=True,
-            known_person=known_person,
-            room_excluded=lambda name, room: excluded(name, room=room),
-        )
-    raw_items = fav.get("items")
-    if not isinstance(raw_items, list) or not raw_items:
-        return True
-    for sub in raw_items:
-        if not isinstance(sub, Mapping):
-            return True
-        person_ids, chat_ids, name_vals = _node_source_ids_and_names(sub)
-        if any(excluded("", v) for v in chat_ids) or any(excluded("", v) for v in person_ids):
-            return True
-        identified = person_ids and any(known_person(v) for v in person_ids)
-        if not identified and (not name_vals or any(excluded(v) for v in name_vals)):
-            return True
-    return False
+    # Dossier projections can already have had internal XML stripped.
+    items = fav.get("items") or []
+    for item in items:
+        if not isinstance(item, Mapping) or policy.record_author_hidden(
+            *_node_source_ids_and_names(item), meta_map, name_index
+        ):
+            return []
+    return items
 
 
 def query_visible_favorites(
@@ -1045,8 +1016,9 @@ def query_visible_favorites(
     tag_needle = (tag or "").strip().lower()
     visible: List[Dict[str, Any]] = []
     for item in items:
-        if needle and not FavoritesReader.matches_query(item, needle):
-            continue
+        if needle and (policy.is_empty or not _is_chat_record_favorite(item)):
+            if not FavoritesReader.matches_query(item, needle):
+                continue
         cleaned = filter_favorite(policy, item, meta, query=needle)
         if cleaned is None:
             continue
@@ -1122,17 +1094,19 @@ def filter_favorite(
     ):
         return None
 
-    if is_chat_record and _chat_record_needs_placeholder(policy, fav, meta):
-        if query and query.strip():
-            return None
-        return _placeholder_favorite(fav)
-
     meta_map, name_index, _ = _unwrap_meta(meta)
     resolved_name_index = (
         name_index if name_index is not None else policy.build_name_meta_index(meta_map)
     )
+    if is_chat_record:
+        items = _visible_record_items(policy, fav, meta_map, resolved_name_index)
+        if not items:
+            return None if query and query.strip() else _placeholder_favorite(fav)
+        bodies = [" ".join(filter(None, (item.get("title"), item.get("description")))) for item in items]
+        fav = dict(fav, items=items, title="聊天记录", description=" | ".join(bodies[:3])[:140],
+                   text="\n".join(["聊天记录", *bodies]))
     out = strip_internal_favorite_fields(dict(fav))
-    content_modified = False
+    content_modified = is_chat_record
 
     # Scrub quoted reply or embedded <refermsg> from excluded authors across text fields.
     quoted_obj = out.get("quoted")
@@ -1635,7 +1609,7 @@ def filter_index_hit(
     favorites_reader: Optional[Any] = None,
     favorites_cache: Optional[Dict[str, Any]] = None,
     semantic: bool = False,
-    verified_sources: Optional[dict[tuple[str, str], int]] = None,
+    verified_sources: Optional[dict[tuple[str, str], tuple[int, int]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Recheck stored chat XML, derived media, and semantic Favorites; lexical favorites bypass index."""
     if policy.is_empty:
@@ -1663,7 +1637,10 @@ def filter_index_hit(
 
     if hit.get("source_kind") in _DERIVED_MEDIA:
         key = (hit.get("session"), str(hit.get("source_id")))
-        if not verified_sources or verified_sources.get(key) != _DERIVED_MEDIA[hit["source_kind"]]:
+        source = (verified_sources or {}).get(key)
+        if not source or source[0] != _DERIVED_MEDIA[hit["source_kind"]]:
+            return None
+        if hit.get("created_at") and hit["created_at"] != source[1]:
             return None
     if not _index_source_visible(policy, hit, meta):
         return None
@@ -1676,12 +1653,15 @@ def filter_index_hit(
                 continue
             # This also rechecks a lexical or vector match after any redaction.
             clean = policy.filter_message(
-                {"content": text}, mapping, _name_index=names, query=query, session=hit.get("session") or ""
+                {"content": text, "title": None}, mapping, _name_index=names, query=query, session=hit.get("session") or ""
             )
             if clean is None:
                 return None
-            if clean["content"] != text:
+            if clean["content"] != text or clean.get("title"):
                 out[key] = clean["content"]
+                out.pop("title", None)
+                if clean.get("title"):
+                    out["title"] = clean["title"]
                 if key != "snippet":
                     out.pop("snippet", None)
     return out
@@ -1721,8 +1701,11 @@ def filter_index_batch(
             actor = str(row.get("sender_wxid") or "").strip()
             if key in seen:
                 verified.pop(key, None)
-            elif actor and not actor.isdecimal() and media_source_visible(policy, reader, *key, meta, item=row):
-                verified[key] = row["type"]
+            elif (actor and not actor.isdecimal()) or (
+                actor == "0" and policy._is_known_direct_chat(row, meta.meta_map)
+            ):
+                if media_source_visible(policy, reader, *key, meta, item=row):
+                    verified[key] = (row["type"], row["create_time"])
             seen.add(key)
     return [
         filter_index_hit(
@@ -1999,16 +1982,14 @@ def filter_dossier_payload(
 
     out = dict(built)
     if isinstance(out.get("direct_messages"), list):
+        # DossierBuilder has already sanitized the complete XML before clipping to 300 chars.
         out["direct_messages"] = [
-            filtered_dm
-            for filtered_dm in (
-                policy.filter_message(
-                    dm, session=c_uname, session_meta_map=meta_map, _name_index=resolved_name_index
-                )
-                for dm in out["direct_messages"]
-                if isinstance(dm, Mapping)
+            dm for dm in out["direct_messages"] if isinstance(dm, Mapping)
+            and not policy._is_person_excluded(
+                str(dm.get("sender_wxid") or (c_uname if dm.get("sender") == "contact" else "")),
+                str(dm.get("sender_name") or dm.get("sender") or ""),
+                meta_map, resolved_name_index, c_uname,
             )
-            if filtered_dm is not None
         ]
 
     if isinstance(out.get("candidates"), list):
