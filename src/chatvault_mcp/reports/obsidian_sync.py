@@ -247,14 +247,14 @@ def _message_watermark(msg: Mapping[str, Any]) -> Tuple[int, int, int]:
 
 
 def _message_canonical_id(msg: Mapping[str, Any]) -> str:
-    """Stable per-message identity for same-second deduplication."""
+    """Stable per-message identity for same-second deduplication (hashes full content)."""
     sid = _safe_int(msg.get("server_id"), 0)
     if sid != 0:
         return f"s:{sid}"
     lid = _safe_int(msg.get("local_id"), 0)
     if lid != 0:
         return f"l:{lid}"
-    msg = binding_message(dict(msg))
+    msg = binding_message(dict(msg), truncate_legacy=False)
     ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
     payload = json.dumps(
         {
@@ -1402,20 +1402,12 @@ def sync_obsidian_vault(
         sorted_msgs = _sort_messages_for_sync(visible_msgs)
         stored_entry = sessions_state.get(sid)
         raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
-        seen_last_second_ids: Optional[set[str]] = (
-            {str(x) for x in raw_stored_ids if str(x)}
+        stored_ids: Optional[List[str]] = (
+            [str(x) for x in raw_stored_ids if str(x)]
             if isinstance(raw_stored_ids, list)
             else None
         )
-        # Old ID-less watermarks hashed the terminal WCDB NUL as part of the body.
-        if seen_last_second_ids and any(key.startswith("h:") for key in seen_last_second_ids):
-            for msg in sorted_msgs:
-                ts, server_id, local_id = _message_watermark(msg)
-                if server_id or local_id or ts != stored_entry.get("last_create_time"):
-                    continue
-                legacy = dict(msg, content=_extract_msg_text(msg) + "\0")
-                if _message_canonical_id(legacy) in seen_last_second_ids:
-                    seen_last_second_ids.add(_message_canonical_id(msg))
+        seen_last_second_ids = set(stored_ids) if stored_ids is not None else None
         new_msgs = [
             m
             for m in sorted_msgs
@@ -1571,8 +1563,8 @@ def sync_obsidian_vault(
             else (0, 0, 0)
         )
         if stored_entry is not None:
-            if isinstance(raw_stored_ids, list):
-                next_last_second_ids: List[str] = [str(x) for x in raw_stored_ids if str(x)]
+            if stored_ids is not None:
+                next_last_second_ids: List[str] = list(stored_ids)
             else:
                 next_last_second_ids = []
                 prev_sid = _safe_int(stored_entry.get("last_server_id"), 0)

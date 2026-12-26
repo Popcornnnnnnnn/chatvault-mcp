@@ -26,21 +26,12 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 import unicodedata
 from xml.parsers.expat import ExpatError
-from xml.etree.ElementTree import ParseError
+from xml.etree.ElementTree import Element, ParseError
 
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
 _REFERMSG_OPEN_CLOSE_RE = re.compile(r"<(/?)refermsg\b([^>]*)>", re.IGNORECASE)
-_REFERMSG_FROM_RE = re.compile(
-    r"<fromusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</fromusr>", re.DOTALL | re.IGNORECASE
-)
-_REFERMSG_CHATUSR_RE = re.compile(
-    r"<chatusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</chatusr>", re.DOTALL | re.IGNORECASE
-)
-_REFERMSG_DISP_RE = re.compile(
-    r"<displayname>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</displayname>", re.DOTALL | re.IGNORECASE
-)
 _QUOTED_REPLY_SPEAKER_RE = re.compile(r"\[回复\s+([^:\[\]：]{1,80})(?:\s*[:：]|\])")
-_SESSION_SUMMARY_SPEAKER_RE = re.compile(r"^([^:\n：]{1,80})[:：]\s*")
+
 
 # Strip BiDi embeddings/overrides/isolates (U+202A-U+202E, U+2066-U+2069),
 # Arabic Letter Mark (U+061C), LRM/RLM (U+200E-U+200F), Word Joiner (U+2060),
@@ -71,16 +62,13 @@ def _unescape_bounded(text: str, *, max_rounds: int = 6) -> str:
 
 _FORWARD_RE = re.compile(
     r"(?:<|&(?:amp;)*lt;)(?:recorditem\b|recordinfo\b|dataitem\b|"
-    r"type(?:>|&(?:amp;)*gt;)\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|&))", re.I
+    r"type(?:>|&(?:amp;)*gt;)\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|&|$))", re.I
 )
-_FORWARD_ID_TAGS = frozenset({
-    "sourceusername", "sourceusr", "fromusr", "fromusername", "hashusername",
-    "chatusr", "realchatname", "username", "sourcechatname",
-})
-_FORWARD_NAME_TAGS = frozenset({
-    "sourcename", "srcdisplayname", "displayname", "sender",
-})
-_FORWARD_AUTHOR = _FORWARD_ID_TAGS | _FORWARD_NAME_TAGS
+_FORWARD_CHAT_TAGS = frozenset({"realchatname", "sourcechatname", "chatroom", "chatroomid"})
+_FORWARD_ID_TAGS = _FORWARD_CHAT_TAGS | {
+    "sourceusername", "sourceusr", "fromusr", "fromusername", "hashusername", "chatusr", "username",
+}
+_FORWARD_NAME_TAGS = frozenset({"sourcename", "srcdisplayname", "displayname", "sender"})
 _FORWARD_HIDDEN = "[聊天记录] [内容已隐藏]"
 
 
@@ -91,20 +79,60 @@ class ForwardPreview(str):
     source: str
 
 
+def _summary_hidden(
+    line: str, excluded: Callable[[str], bool], verified: Optional[dict[str, set[str]]] = None,
+) -> bool:
+    # Names themselves can contain colons. Never split datadesc (message body).
+    for i, ch in enumerate(line[:256]):
+        if ch not in ":：" or not excluded(line[:i]):
+            continue
+        if verified:
+            # Previews may abbreviate a body. Never authorize unrelated lines by name alone.
+            bodies = verified.get(_normalize_text(line[:i]), ())
+            preview = line[i + 1:].strip().rstrip(".…")
+            if preview and any(body.startswith(preview) for body in bodies):
+                continue
+        return True
+    return False
+
+
+def _forward_sources(node: Element, checked: set[Element]) -> tuple[list[str], list[str], list[str]]:
+    """Collect only this item's sources. Room fields cannot establish the speaker."""
+    people, rooms, names = [], [], []
+    for parent in (node, *node.findall("dataitemsource")):
+        for child in parent:
+            tag = child.tag.rsplit("}", 1)[-1].lower()
+            if tag not in _FORWARD_ID_TAGS and tag not in _FORWARD_NAME_TAGS:
+                continue
+            checked.add(child)
+            value = strip_invisible_controls(_unescape_bounded(child.text or "")).strip()
+            if not value:
+                continue
+            if tag in _FORWARD_NAME_TAGS:
+                names.append(value)
+            elif tag in _FORWARD_CHAT_TAGS or value.endswith(_GROUP_SUFFIXES):
+                rooms.append(value)
+            else:
+                people.append(value)
+    return people, rooms, names
+
+
 def _forward_needs_redaction(
     text: str,
     excluded: Callable[[str], bool],
     *,
     excluded_id: Optional[Callable[[str], bool]] = None,
     is_favorite: bool = False,
+    known_person: Optional[Callable[[str], bool]] = None,
+    room_excluded: Optional[Callable[[str, str], bool]] = None,
 ) -> bool:
-    """Check all copies of a record as one unit. Summaries and counts can duplicate nested data."""
+    """Check a complete forward or quote, including nested records and duplicated previews."""
     from chatvault_mcp.db.doc_parser import safe_xml_fromstring
     from chatvault_mcp.db.message_format import strip_group_sender_prefix
 
     check_id = excluded_id or excluded
 
-    def inspect(raw: str, depth: int, *, record: bool = False, favorite: bool = False) -> bool:
+    def inspect(raw: str, depth: int, *, record: bool = False, previews=None) -> bool:
         if depth > 8:
             return True
         # Decode only the envelope at this level. Globally unescaping would corrupt
@@ -117,46 +145,48 @@ def _forward_needs_redaction(
         root = safe_xml_fromstring(raw)
         if record and root.tag.lower() not in ("recordinfo", "datalist", "dataitem", "msg", "appmsg"):
             return True
-        checked_nodes: set[int] = set()
-        found_dataitem = False
+        checked = set()
+        verified = {} if previews is None else previews
+        summaries = []
+        found_item = False
         for node in root.iter():
             tag = node.tag.rsplit("}", 1)[-1].lower()
             value = (node.text or "").strip()
-            if tag == "dataitem":
-                found_dataitem = True
-                id_vals: List[str] = []
-                name_vals: List[str] = []
-                for parent in (node, *node.findall("dataitemsource")):
-                    for child in parent:
-                        ctag = child.tag.rsplit("}", 1)[-1].lower()
-                        cval = (child.text or "").strip()
-                        if ctag in _FORWARD_ID_TAGS:
-                            checked_nodes.add(id(child))
-                            if cval:
-                                id_vals.append(cval)
-                        elif ctag in _FORWARD_NAME_TAGS:
-                            checked_nodes.add(id(child))
-                            if cval:
-                                name_vals.append(cval)
-                # Explicit visible IDs take precedence over shared display names;
-                # name-only items check all names; unattributed items fail closed.
-                if not id_vals and not name_vals:
+            if tag in ("dataitem", "refermsg"):
+                if tag == "dataitem":
+                    found_item = True
+                people, rooms, names = _forward_sources(node, checked)
+                if tag == "dataitem" and not people and not names:
                     return True
-                if any(check_id(v) for v in id_vals):
+                if any(check_id(uid) for uid in people) or any(check_id(room) for room in rooms):
                     return True
-                if not id_vals and any(excluded(v) for v in name_vals):
-                    return True
-                continue
-            if id(node) not in checked_nodes and value:
+                identified = people and (not known_person or any(known_person(uid) for uid in people))
+                if not identified:
+                    if rooms and room_excluded:
+                        if any(room_excluded(name, room) for name in names for room in rooms):
+                            return True
+                    elif any(excluded(name) for name in names):
+                        return True
+                elif tag == "dataitem" and names:
+                    body = (node.findtext("datadesc") or "").strip()
+                    if body:
+                        for name in names:
+                            verified.setdefault(_normalize_text(name), set()).add(body)
+            if node not in checked and value:
                 if tag in _FORWARD_ID_TAGS and check_id(value):
                     return True
                 if tag in _FORWARD_NAME_TAGS and excluded(value):
                     return True
-            if tag in ("des", "desc", "datadesc") and (":" in value or "：" in value):
-                for line in _unescape_bounded(value).splitlines():
-                    speaker = re.split(r"[:：]", line, maxsplit=1)
-                    if len(speaker) == 2 and excluded(speaker[0]):
+            if tag == "title" and root.tag.lower() != "refermsg":
+                title = _unescape_bounded(value)
+                if excluded(title):
+                    return True
+                if title.endswith("的聊天记录"):
+                    names = title.removesuffix("的聊天记录")
+                    if excluded(names) or any(excluded(part) for part in re.split(r"和|与|、| and ", names)):
                         return True
+            if tag in ("des", "desc"):
+                summaries.extend(_unescape_bounded(value).splitlines())
             if tag == "datalist" and any(child.tag.lower() != "dataitem" for child in node):
                 return True
             if tag == "recorditem" and not value:
@@ -164,15 +194,17 @@ def _forward_needs_redaction(
                     child.tag.lower() not in ("recordinfo", "datalist", "dataitem") for child in node
                 ):
                     return True
-            if value and (tag in ("recorditem", "recordxml") or _FORWARD_RE.search(value)):
-                if inspect(value, depth + 1, record=tag in ("recorditem", "recordxml")):
-                    return True
-        if favorite and not found_dataitem:
+            nested_record = tag in ("recorditem", "recordxml")
+            if value and (nested_record or "<" in value or "&" in value):
+                if nested_record or _FORWARD_RE.search(value) or "refermsg" in value.lower():
+                    if inspect(value, depth + 1, record=nested_record, previews=verified if nested_record else None):
+                        return True
+        if is_favorite and depth == 0 and not found_item:
             return True
-        return False
+        return any(_summary_hidden(line, excluded, verified) for line in summaries)
 
     try:
-        return inspect(text, 0, favorite=is_favorite)
+        return inspect(text, 0)
     except (ParseError, ExpatError, ValueError, RecursionError):
         return True
 
@@ -523,28 +555,26 @@ class PrivacyPolicy:
         )
         last_sender = str(out.get("last_msg_sender") or "").strip()
         summary = str(out.get("summary") or "")
+        room = str(sess.get("username") or "")
         hide_preview = False
         if last_sender and self._is_person_excluded(
-            last_sender, last_sender, meta_lookup, name_index
+            last_sender, last_sender, meta_lookup, name_index, room
         ):
             hide_preview = True
-        if not hide_preview and summary:
-            m = _SESSION_SUMMARY_SPEAKER_RE.match(summary)
-            if m:
-                speaker = m.group(1).strip()
-                if speaker and self._is_person_excluded(
-                    speaker, speaker, meta_lookup, name_index
-                ):
-                    hide_preview = True
-        if not hide_preview and ("<" in summary or "&" in summary) and _FORWARD_RE.search(summary):
-            clean = self.filter_message({"content": summary}, meta_lookup, _name_index=name_index)
+        known = meta_lookup.get(last_sender)
+        if not hide_preview and summary and not (known and known.get("is_contact", True)):
+            hide_preview = _summary_hidden(summary, lambda speaker: self._is_person_excluded(
+                "", speaker, meta_lookup, name_index, room
+            ))
+        if not hide_preview and ("<" in summary or "&" in summary):
+            clean = self.filter_message({"content": summary}, meta_lookup, _name_index=name_index, session=room)
             hide_preview = not clean or clean["content"] != summary
         if hide_preview:
             if summary:
                 out["summary"] = "[已隐藏]"
             if last_sender:
                 out["last_msg_sender"] = ""
-        return out, bool(hide_preview and summary)
+        return out, hide_preview
 
     def sanitize_session(
         self,
@@ -576,31 +606,10 @@ class PrivacyPolicy:
                 for s in sess_list
                 if str(s.get("username") or s.get("session_id") or s.get("session") or "")
             }
-        name_index = self.build_name_meta_index(meta_lookup)
-        kept: List[Dict[str, Any]] = []
-        for sess in sess_list:
-            sid = str(sess.get("username") or sess.get("session_id") or sess.get("session") or "")
-            display = str(sess.get("display_name") or "")
-            remark = str(sess.get("remark") or "")
-            nick_name = str(sess.get("nick_name") or sess.get("nickname") or "")
-            alias = str(sess.get("alias") or "")
-            tags = sess.get("tags") if sess.get("tags") is not None else sess.get("labels")
-            is_grp = sess.get("is_group")
-            if not self.is_excluded(
-                sid,
-                display_name=display,
-                remark=remark,
-                tags=tags,
-                nick_name=nick_name,
-                alias=alias,
-                is_group=is_grp if isinstance(is_grp, bool) else None,
-            ):
-                kept.append(
-                    self.sanitize_session(
-                        sess, session_meta_map=meta_lookup, _name_index=name_index
-                    )
-                )
-        return kept
+        from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_session
+
+        index = SessionMetaIndex(dict(meta_lookup))
+        return [row for sess in sess_list if (row := filter_session(self, sess, index)) is not None]
 
     def build_name_meta_index(
         self, session_meta_map: Optional[Mapping[str, Mapping[str, Any]]]
@@ -610,14 +619,17 @@ class PrivacyPolicy:
         name_index: Dict[str, List[Mapping[str, Any]]] = {}
         seen_by_key: Dict[str, set[str]] = {}
         for meta_val in meta_lookup.values():
-            if not isinstance(meta_val, Mapping) or meta_val.get("is_group") is True:
+            if not isinstance(meta_val, Mapping):
                 continue
             uname = str(meta_val.get("username") or "").strip()
             dedup_id = uname or str(id(meta_val))
             names = [meta_val.get(key) for key in (
                 "username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname",
             )]
-            names.extend(meta_val.get("group_aliases") or ())
+            names.extend(
+                f"{pair[0]}\0{pair[1]}" if isinstance(pair, (tuple, list)) else pair
+                for pair in meta_val.get("group_aliases") or ()
+            )
             for candidate in names:
                 val = _normalize_text(candidate)
                 if not val:
@@ -635,6 +647,7 @@ class PrivacyPolicy:
         name: str,
         meta_lookup: Mapping[str, Mapping[str, Any]],
         name_index: Mapping[str, List[Mapping[str, Any]]],
+        room: str = "",
     ) -> bool:
         """Check whether a sender or quoted author is excluded by id or display name."""
         uid = wxid.strip()
@@ -650,13 +663,18 @@ class PrivacyPolicy:
                 tags=meta.get("tags"),
                 nick_name=str(meta.get("nick_name") or meta.get("nickname") or ""),
                 alias=str(meta.get("alias") or ""),
-                is_group=False,
+                is_group=meta.get("is_group", False),
             ):
                 return True
+            if meta and meta.get("is_contact", True) and not meta.get("is_group"):
+                return False
         if disp:
-            if self.is_excluded("", display_name=disp, is_group=False):
+            if self.is_excluded(disp, display_name=disp, is_group=False):
                 return True
-            for cand in name_index.get(_normalize_text(disp), ()):
+            candidates = name_index.get(_normalize_text(disp), ())
+            if room:
+                candidates = (*candidates, *name_index.get(_normalize_text(f"{room}\0{disp}"), ()))
+            for cand in candidates:
                 c_uid = str(cand.get("username") or "").strip()
                 if self.is_excluded(
                     c_uid,
@@ -665,7 +683,7 @@ class PrivacyPolicy:
                     tags=cand.get("tags"),
                     nick_name=str(cand.get("nick_name") or cand.get("nickname") or ""),
                     alias=str(cand.get("alias") or ""),
-                    is_group=False,
+                    is_group=cand.get("is_group", False),
                 ):
                     return True
         return False
@@ -676,6 +694,7 @@ class PrivacyPolicy:
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+        session: str = "",
         query: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Filter one message and redact embedded quotes and forwarded records."""
@@ -694,7 +713,7 @@ class PrivacyPolicy:
             or msg.get("chatroom")
             or msg.get("chatroom_id")
             or msg.get("table")
-            or ""
+            or session
         )
         meta = meta_lookup.get(sid) or {}
         display = str(
@@ -728,67 +747,39 @@ class PrivacyPolicy:
 
         sender_wxid = str(msg.get("sender_wxid") or "").strip()
         sender_name = str(msg.get("sender") or msg.get("sender_name") or "").strip()
-        if sender_wxid or sender_name:
-            if sender_wxid:
-                sender_meta: Mapping[str, Any] = meta_lookup.get(sender_wxid) or {}
-                s_remark = str(
-                    sender_meta.get("remark") or ("" if sid else (msg.get("remark") or ""))
-                )
-                s_nick = str(
-                    sender_meta.get("nick_name")
-                    or sender_meta.get("nickname")
-                    or ("" if sid else (msg.get("nick_name") or msg.get("nickname") or ""))
-                )
-                s_alias = str(
-                    sender_meta.get("alias") or ("" if sid else (msg.get("alias") or ""))
-                )
-                s_tags = sender_meta.get("tags")
-                if s_tags is None and not sid:
-                    s_tags = msg.get("tags")
-                if self.is_excluded(
-                    sender_wxid,
-                    display_name=sender_name,
-                    remark=s_remark,
-                    tags=s_tags,
-                    nick_name=s_nick,
-                    alias=s_alias,
-                    is_group=False,
-                ):
-                    return None
-            if sender_name and self._is_person_excluded("", sender_name, meta_lookup, name_index):
-                return None
+        if self._is_person_excluded(sender_wxid, sender_name, meta_lookup, name_index, sid):
+            return None
+        if sender_wxid and not sid and self.is_excluded(
+            sender_wxid, remark=remark, nick_name=nick_name, alias=alias, tags=tags, is_group=False
+        ):
+            return None
 
         out = dict(msg)
         content = out.get("content")
         source = content.source if isinstance(content, ForwardPreview) else content
+
+        def excluded(value: str, uid: str = "", room: str = "") -> bool:
+            name = strip_invisible_controls(_unescape_bounded(value)).strip()
+            uid = strip_invisible_controls(_unescape_bounded(uid)).strip()
+            return self._is_person_excluded(uid, name, meta_lookup, name_index, room or sid)
+
+        def check_xml(xml: str) -> bool:
+            def known_person(uid: str) -> bool:
+                entry = meta_lookup.get(uid)
+                return bool(entry and entry.get("is_contact", True) and not entry.get("is_group"))
+
+            return _forward_needs_redaction(
+                xml, excluded, excluded_id=lambda uid: excluded("", uid), known_person=known_person,
+                room_excluded=lambda name, room: excluded(name, room=room),
+            )
+
         if isinstance(source, str) and (
             isinstance(content, ForwardPreview) or msg.get("sub_type") in (19, "19")
-            or (("<" in source or "&" in source) and _FORWARD_RE.search(source))
+            or (("<" in source or "&" in source) and (
+                _FORWARD_RE.search(source) or ("<appmsg" in source and "</appmsg>" not in source)
+            ))
         ):
-            def excluded(value: str) -> bool:
-                name = strip_invisible_controls(_unescape_bounded(value)).strip()
-                entry = meta_lookup.get(name) or {}
-                if entry.get("is_group") and self.is_excluded(
-                    name, display_name=entry.get("display_name", ""), remark=entry.get("remark", ""),
-                    nick_name=entry.get("nick_name", ""), alias=entry.get("alias", ""), is_group=True,
-                ):
-                    return True
-                return self._is_person_excluded(name, name, meta_lookup, name_index)
-
-            def excluded_id(value: str) -> bool:
-                uid = strip_invisible_controls(_unescape_bounded(value)).strip()
-                entry = meta_lookup.get(uid) or {}
-                return self.is_excluded(
-                    uid,
-                    display_name=str(entry.get("display_name") or ""),
-                    remark=str(entry.get("remark") or ""),
-                    tags=entry.get("tags"),
-                    nick_name=str(entry.get("nick_name") or entry.get("nickname") or ""),
-                    alias=str(entry.get("alias") or ""),
-                    is_group=entry.get("is_group") if isinstance(entry.get("is_group"), bool) else None,
-                )
-
-            if _forward_needs_redaction(source, excluded, excluded_id=excluded_id):
+            if check_xml(source):
                 if query and query.strip():
                     return None
                 for field in ("snippet", "title", "description", "summary", "quoted", "reply_to_server_id"):
@@ -808,11 +799,11 @@ class PrivacyPolicy:
             if q_content and "[回复" in q_content:
                 for sp_m in _QUOTED_REPLY_SPEAKER_RE.finditer(q_content):
                     sp_name = sp_m.group(1).strip()
-                    if sp_name and self._is_person_excluded("", sp_name, meta_lookup, name_index):
+                    if sp_name and excluded(sp_name):
                         nested_quoted_excluded = True
                         break
             if (
-                ((q_wxid or q_name) and self._is_person_excluded(q_wxid, q_name, meta_lookup, name_index))
+                ((q_wxid or q_name) and excluded(q_name, q_wxid))
                 or nested_quoted_excluded
             ):
                 out.pop("quoted", None)
@@ -822,24 +813,9 @@ class PrivacyPolicy:
         if isinstance(content_val, str) and "refermsg" in content_val.lower():
             encoded = "<refermsg" not in content_val.lower()
 
-            def _block_references_excluded(block: str) -> bool:
-                decoded = _unescape_bounded(block)
-                for from_m in _REFERMSG_FROM_RE.finditer(decoded):
-                    q_from = from_m.group(1).strip()
-                    if q_from and self._is_person_excluded(q_from, "", meta_lookup, name_index):
-                        return True
-                for chatusr_m in _REFERMSG_CHATUSR_RE.finditer(decoded):
-                    q_chatusr = chatusr_m.group(1).strip()
-                    if q_chatusr and self._is_person_excluded(q_chatusr, "", meta_lookup, name_index):
-                        return True
-                for disp_m in _REFERMSG_DISP_RE.finditer(decoded):
-                    q_disp = disp_m.group(1).strip()
-                    if q_disp and self._is_person_excluded("", q_disp, meta_lookup, name_index):
-                        return True
-                return False
-
             content_val, xml_redacted = _scrub_refermsg_blocks(
-                _unescape_bounded(content_val) if encoded else content_val, _block_references_excluded
+                _unescape_bounded(content_val) if encoded else content_val,
+                check_xml,
             )
             if not xml_redacted and encoded:
                 content_val = out["content"]
@@ -849,12 +825,13 @@ class PrivacyPolicy:
 
         if (
             not quote_redacted
+            and not (isinstance(quoted_obj, Mapping) and quoted_obj.get("sender_wxid") in meta_lookup)
             and isinstance(out.get("content"), str)
             and "[回复" in out["content"]
         ):
             for sp_m in _QUOTED_REPLY_SPEAKER_RE.finditer(out["content"]):
                 sp_name = sp_m.group(1).strip()
-                if sp_name and self._is_person_excluded("", sp_name, meta_lookup, name_index):
+                if sp_name and excluded(sp_name):
                     out.pop("quoted", None)
                     quote_redacted = True
                     break
@@ -864,7 +841,8 @@ class PrivacyPolicy:
             if isinstance(out.get("content"), str) and "[回复" in out["content"]:
                 out["content"] = _strip_quoted_reply_prefix(out["content"])
             q_str = query.strip() if isinstance(query, str) else ""
-            if q_str and q_str.casefold() not in str(out.get("content") or "").casefold():
+            searchable = str(out.get("content") or "").replace("[回复 已隐藏]", "").replace("<refermsg/>", "")
+            if q_str and q_str.casefold() not in searchable.casefold():
                 return None
             if "snippet" in out and isinstance(out.get("snippet"), str):
                 scrubbed_content = str(out.get("content") or "")
@@ -886,6 +864,7 @@ class PrivacyPolicy:
         messages: Iterable[Mapping[str, Any]],
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
+        session: str = "",
         query: Optional[str] = None,
         name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
     ) -> List[Dict[str, Any]]:
@@ -903,7 +882,7 @@ class PrivacyPolicy:
                 msg,
                 session_meta_map=session_meta_map,
                 _name_index=resolved_name_index,
-                query=query,
+                query=query, session=session,
             )
             if filtered is not None:
                 kept.append(filtered)
@@ -960,7 +939,7 @@ class PrivacyPolicy:
             uid = str(meta.get(wk) or "").strip()
             uname = str(meta.get(nk) or "").strip()
             if (uid or uname) and self._is_person_excluded(
-                uid, uname, meta_lookup, name_index
+                uid, uname, meta_lookup, name_index, sess_id
             ):
                 return True
         for disp_key in ("chat_name", "session_display_name"):

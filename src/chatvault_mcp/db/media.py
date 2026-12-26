@@ -1121,11 +1121,22 @@ class MediaManager:
         exact = [item for item in resources if item["_svr_id"] == server_id]
         return exact or resources
 
+    visible: Optional[Callable[[dict], bool]] = None
+
+    def scoped(self, visible: Callable[[dict], bool], sessions: Callable[[], list[str]]) -> "MediaManager":
+        """Scope every source read to the request without mutating the shared manager."""
+        from copy import copy
+
+        manager = copy(self)
+        manager.visible = visible
+        manager.sessions = sessions
+        return manager
+
     def _resolve_message_and_resources(
         self, session: str, source_server_id: str, *, status_only: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
         msg = self.reader.get_message_by_server_id(session, source_server_id)
-        if msg is None:
+        if msg is None or (self.visible and not self.visible(msg)):
             return None, {"is_media": False, "media_type": "unknown", "md5_candidates": [], "expected_size": 0}, []
 
         ref = self.parse_media_reference(msg)
@@ -1382,7 +1393,9 @@ class MediaManager:
     ) -> list[dict]:
         limit = max(1, min(_safe_int(limit, 50), 200))
         candidates = self.reader.iter_media_messages(
-            session=session, since=since, until=until, limit=limit
+            session=session, since=since, until=until, limit=limit,
+            **({"visible": self.visible, "allowed_sessions": None if session else self.sessions()}
+               if self.visible else {}),
         )
         items: list[dict] = []
         scan = _AttachmentScan(_LIST_HASH_BYTES)

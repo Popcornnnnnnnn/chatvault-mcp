@@ -22,18 +22,22 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import sanitize_public_url
-from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.db.shards import consistent_read
+from chatvault_mcp.privacy import ForwardPreview, PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
     SessionMetaIndex,
     filter_favorite,
     filter_moment_post,
+    filter_session,
+    is_session_excluded,
+    recent_visible_messages,
 )
 
 logger = logging.getLogger("chatvault_mcp.db.dossier")
@@ -197,104 +201,18 @@ class DossierBuilder:
         self.recall_archive = recall_archive
         self.favorites_reader = favorites_reader
         self.self_wxid = self_wxid
-        self.privacy_policy = privacy_policy
+        self.privacy_policy = privacy_policy or PrivacyPolicy()
 
-    def _build_privacy_lookup(
-        self,
-    ) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]]:
-        """Build fail-closed contact tag and metadata maps for dossier privacy enforcement."""
-        if self.privacy_policy is None or self.privacy_policy.is_empty:
-            return {}, {}
-        meta_index = SessionMetaIndex.build(
-            self.reader, include_chats=True, policy=self.privacy_policy
-        )
-        tags_by_user: Dict[str, Tuple[str, ...]] = {}
-        meta_by_user: Dict[str, Dict[str, Any]] = {}
-        for uname, row in meta_index.meta_map.items():
-            if not uname:
-                continue
-            meta_by_user[uname] = dict(row)
-            row_tags = row.get("tags")
-            if row_tags:
-                tags_by_user[uname] = tuple(str(t) for t in row_tags if str(t).strip())
-        return tags_by_user, meta_by_user
-
-    def _is_excluded(
-        self,
-        identifier: str,
-        *,
-        display_name: str = "",
-        remark: str = "",
-        nick_name: str = "",
-        alias: str = "",
-        is_group: Optional[bool] = None,
-        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
-        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> bool:
-        if self.privacy_policy is None or self.privacy_policy.is_empty:
-            return False
-        ident = _coerce_text(identifier).strip()
-        if not ident:
-            return False
-        meta = (meta_by_user or {}).get(ident, {})
-        resolved_is_group = (
-            ident.endswith(("@chatroom", "@im.chatroom"))
-            if is_group is None
-            else is_group
-        )
-        return self.privacy_policy.is_excluded(
-            ident,
-            display_name=display_name or _coerce_text(meta.get("display_name")),
-            remark=remark or _coerce_text(meta.get("remark")),
-            nick_name=nick_name or _coerce_text(meta.get("nick_name")),
-            alias=alias or _coerce_text(meta.get("alias")),
-            tags=(tags_by_user or {}).get(ident, ()),
-            is_group=resolved_is_group,
-        )
-
-    def _is_person_excluded(
-        self,
-        person_id: str,
-        display_name: str,
-        *,
-        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
-        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
-    ) -> bool:
-        if self.privacy_policy is None or self.privacy_policy.is_empty:
-            return False
-        pid = _coerce_text(person_id).strip()
-        dname = _coerce_text(display_name).strip()
-        if (pid or dname) and self._is_excluded(
-            pid,
-            display_name=dname,
-            is_group=False,
-            tags_by_user=tags_by_user,
-            meta_by_user=meta_by_user,
-        ):
-            return True
-        if not pid and dname:
-            dname_cf = dname.casefold()
-            for uname, meta in (meta_by_user or {}).items():
-                if any(
-                    _coerce_text(meta.get(k)).strip().casefold() == dname_cf
-                    for k in ("username", "display_name", "remark", "nick_name", "alias")
-                ):
-                    if self._is_excluded(
-                        uname,
-                        is_group=False,
-                        tags_by_user=tags_by_user,
-                        meta_by_user=meta_by_user,
-                    ):
-                        return True
-        return False
-
-    def resolve_contact(self, query: str, limit: int = 10) -> Dict[str, Any]:
+    def resolve_contact(
+        self, query: str, limit: int = 10, *, meta: Optional[SessionMetaIndex] = None,
+    ) -> Dict[str, Any]:
         """Resolve a contact query (username, remark, nick_name, or alias) into ranked candidates."""
         limit = max(1, min(_safe_int(limit, 10), 200))
         needle = _coerce_text(query).strip()
         if not needle:
             return {"query": query, "found": False, "primary": None, "candidates": []}
 
+        meta = meta or SessionMetaIndex.build(self.reader, policy=self.privacy_policy)
         needle_low = needle.lower()
         candidates_by_user: Dict[str, Dict[str, Any]] = {}
 
@@ -364,24 +282,17 @@ class DossierBuilder:
                                 "alias": "",
                             },
                         )
-                        existing["last_timestamp"] = chat.get("last_timestamp") or 0
-                        existing["last_summary"] = chat.get("summary") or ""
+                        row = filter_session(self.privacy_policy, chat, meta)
+                        if row is not None and ("last_timestamp" in row or self.privacy_policy.is_empty):
+                            existing["last_timestamp"] = row.get("last_timestamp") or 0
+                            existing["last_summary"] = row.get("summary") or ""
             except Exception as exc:
                 logger.debug("list_chats error during dossier resolve: %s", exc)
 
-        tags_by_user, meta_by_user = self._build_privacy_lookup()
         ranked = [
             cand
             for cand in sorted(candidates_by_user.values(), key=_score_candidate)
-            if not self._is_excluded(
-                str(cand.get("username") or ""),
-                display_name=str(cand.get("display_name") or ""),
-                remark=str(cand.get("remark") or ""),
-                nick_name=str(cand.get("nick_name") or ""),
-                alias=str(cand.get("alias") or ""),
-                tags_by_user=tags_by_user,
-                meta_by_user=meta_by_user,
-            )
+            if filter_session(self.privacy_policy, cand, meta) is not None
         ][:limit]
         return {
             "query": query,
@@ -395,8 +306,7 @@ class DossierBuilder:
         contact_username: str,
         since_ts: Optional[int],
         *,
-        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
-        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
+        index: SessionMetaIndex,
     ) -> List[Dict[str, Any]]:
         contact_db = getattr(self.reader, "contact_db", None)
         if (
@@ -410,7 +320,9 @@ class DossierBuilder:
 
         chat_meta: Dict[str, Dict[str, Any]] = {}
         list_chats = getattr(self.reader, "list_chats", None)
-        if callable(list_chats):
+        if not self.privacy_policy.is_empty:
+            chat_meta = index.sessions
+        elif callable(list_chats):
             try:
                 offset = 0
                 for _ in range(20):
@@ -450,28 +362,13 @@ class DossierBuilder:
                 if not {"chat_room", "chatroom_member"}.issubset(tables):
                     return []
 
-                member_ids: List[int] = []
-                if "contact" in tables:
-                    for r in db.execute(
-                        "SELECT id FROM contact WHERE username = ?;",
-                        (contact_username,),
-                    ).fetchall():
-                        if r[0] is not None and not isinstance(r[0], bool):
-                            try:
-                                member_ids.append(int(r[0]))
-                            except (TypeError, ValueError):
-                                continue
-                if "name2id" in tables:
-                    for r in db.execute(
-                        "SELECT rowid FROM name2id WHERE username = ?;",
-                        (contact_username,),
-                    ).fetchall():
-                        if r[0] is not None and not isinstance(r[0], bool):
-                            try:
-                                member_ids.append(int(r[0]))
-                            except (TypeError, ValueError):
-                                continue
-                unique_ids = sorted(set(member_ids))
+                if not tables.intersection({"contact", "name2id"}):
+                    return []
+                source = "name2id" if "name2id" in tables else "contact"
+                column = "rowid" if source == "name2id" else "id"
+                unique_ids = [row[0] for row in db.execute(
+                    f"SELECT {column} FROM {source} WHERE username = ?", (contact_username,)
+                )]
                 if not unique_ids:
                     return []
 
@@ -512,22 +409,26 @@ class DossierBuilder:
                         continue
                     meta = chat_meta.get(room_uname, {})
                     disp_name = _coerce_text(meta.get("display_name")) or _coerce_text(r["room_name"]) or room_uname
-                    if self._is_excluded(
-                        room_uname,
-                        display_name=disp_name,
-                        remark=_coerce_text(r["room_remark"]),
-                        nick_name=_coerce_text(r["room_nick"]),
-                        is_group=True,
-                        tags_by_user=tags_by_user,
-                        meta_by_user=meta_by_user,
-                    ):
+                    session = filter_session(self.privacy_policy, {
+                        **meta, "username": room_uname, "display_name": disp_name,
+                        "remark": r["room_remark"], "nick_name": r["room_nick"], "is_group": True,
+                    }, index)
+                    if session is None:
                         continue
+                    count = _safe_int(r["member_count"], 0)
+                    if not self.privacy_policy.is_empty:
+                        count = sum(not is_session_excluded(self.privacy_policy, m[0], index)
+                                    for m in db.execute(
+                                        f"SELECT u.username FROM chatroom_member cm JOIN {source} u "
+                                        f"ON u.{column}=cm.member_id WHERE cm.room_id=?", (r["room_id"],)
+                                    ))
                     groups.append(
                         {
                             "username": room_uname,
                             "display_name": disp_name,
-                            "member_count": _safe_int(r["member_count"], 0),
-                            "last_timestamp": _safe_int(meta.get("last_timestamp"), 0),
+                            "member_count": count,
+                            **({"last_timestamp": _safe_int(session.get("last_timestamp"), 0)}
+                               if "last_timestamp" in session or self.privacy_policy.is_empty else {}),
                             "recent_contact_messages": 0,
                         }
                     )
@@ -535,7 +436,7 @@ class DossierBuilder:
             logger.debug("Shared groups query error: %s", exc)
             return []
 
-        groups.sort(key=lambda g: g["last_timestamp"], reverse=True)
+        groups.sort(key=lambda g: g.get("last_timestamp", 0), reverse=True)
 
         # Sample recent activity from this person in up to top 5 active shared groups
         get_messages = getattr(self.reader, "get_messages", None)
@@ -543,7 +444,7 @@ class DossierBuilder:
             for grp in groups[:5]:
                 try:
                     tail = self._fetch_recent_messages(
-                        grp["username"], max_messages=60, since_ts=since_ts
+                        grp["username"], max_messages=60, since_ts=since_ts, index=index
                     )
                     authored = [
                         m for m in tail if m.get("sender_wxid") == contact_username
@@ -565,20 +466,35 @@ class DossierBuilder:
         username: str,
         *,
         max_messages: int,
+        index: SessionMetaIndex,
         since_ts: Optional[int],
     ) -> List[Dict[str, Any]]:
         get_messages = getattr(self.reader, "get_messages", None)
         if not callable(get_messages):
             return []
+        if not self.privacy_policy.is_empty and hasattr(self.reader, "fetch_message_keyset_batch"):
+            return recent_visible_messages(
+                self.reader, self.privacy_policy, username, index, max_messages, since=since_ts,
+            )
         probe = get_messages(username, limit=1, offset=0, since_time=since_ts)
         total = _safe_int(probe.get("total") if isinstance(probe, dict) else 0, 0)
         if total <= 0:
             return []
-        offset = max(0, total - max_messages)
-        page = get_messages(username, limit=max_messages, offset=offset, since_time=since_ts)
-        raw_msgs = page.get("messages") if isinstance(page, dict) else []
-        return [m for m in (raw_msgs or []) if isinstance(m, dict)]
+        visible = []
+        while total and len(visible) < max_messages:
+            offset = max(0, total - max_messages)
+            page = get_messages(username, limit=total - offset, offset=offset, since_time=since_ts)
+            rows = page.get("messages") if isinstance(page, dict) else []
+            batch = [m for m in (rows or []) if isinstance(m, dict)]
+            if self.privacy_policy.is_empty:
+                return batch
+            visible[:0] = self.privacy_policy.filter_messages(
+                batch, index.meta_map, name_index=index.name_index, session=username
+            )
+            total = offset
+        return visible[-max_messages:]
 
+    @consistent_read
     def build(
         self,
         contact_query: str,
@@ -591,7 +507,8 @@ class DossierBuilder:
         max_messages = max(1, min(_safe_int(max_messages, 100), 500))
         since_ts = int(time.time()) - days * 86400 if days > 0 else None
 
-        resolution = self.resolve_contact(contact_query)
+        privacy_meta_index = SessionMetaIndex.build(self.reader, policy=self.privacy_policy)
+        resolution = self.resolve_contact(contact_query, meta=privacy_meta_index)
         primary = resolution.get("primary")
         if not primary:
             return {
@@ -614,48 +531,34 @@ class DossierBuilder:
 
         username = primary["username"]
         display_name = primary["display_name"]
-        tags_by_user, meta_by_user = self._build_privacy_lookup()
-        filter_meta_map: Dict[str, Dict[str, Any]] = {}
-        name_index: Dict[str, List[Mapping[str, Any]]] = {}
-        privacy_meta_index = SessionMetaIndex.empty()
-        if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-            for u, u_meta in meta_by_user.items():
-                row_meta = dict(u_meta)
-                if u in tags_by_user:
-                    row_meta["tags"] = list(tags_by_user[u])
-                row_meta.setdefault("username", u)
-                filter_meta_map[u] = row_meta
-            for u, u_tags in tags_by_user.items():
-                if u not in filter_meta_map:
-                    filter_meta_map[u] = {"username": u, "tags": list(u_tags)}
-            name_index = self.privacy_policy.build_name_meta_index(filter_meta_map)
-            privacy_meta_index = SessionMetaIndex(
-                meta_map=filter_meta_map, name_index=name_index
-            )
-
         # 1. Direct Messages (chronological tail up to max_messages)
-        probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
-            username, limit=1, offset=0, since_time=since_ts
-        )
-        dm_total_in_window = _safe_int(probe_all.get("total") if isinstance(probe_all, dict) else 0, 0)
+        if not self.privacy_policy.is_empty and hasattr(self.reader, "count_messages"):
+            dm_total_in_window = self.reader.count_messages(
+                username, since_time=since_ts,
+                include_sender=lambda uid, name: self.privacy_policy.filter_message(
+                    {"sender_wxid": uid, "sender": name}, privacy_meta_index.meta_map,
+                    _name_index=privacy_meta_index.name_index, session=username,
+                ) is not None,
+            )
+        else:
+            probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
+                username, limit=1, offset=0, since_time=since_ts
+            )
+            dm_total_in_window = _safe_int(probe_all.get("total") if isinstance(probe_all, dict) else 0, 0)
         chrono_msgs = self._fetch_recent_messages(
-            username, max_messages=max_messages, since_ts=since_ts
+            username, max_messages=max_messages, since_ts=since_ts, index=privacy_meta_index
         )
-        if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-            chrono_msgs = [
-                fm
-                for fm in (
-                    self.privacy_policy.filter_message(
-                        m,
-                        session_meta_map=filter_meta_map,
-                        _name_index=name_index,
-                    )
-                    for m in chrono_msgs
-                )
-                if fm is not None
-            ]
         first_seen = _safe_int(chrono_msgs[0].get("create_time"), 0) if chrono_msgs else None
         last_seen = _safe_int(chrono_msgs[-1].get("create_time"), 0) if chrono_msgs else None
+
+        def dm_content(message: dict) -> str:
+            text = _coerce_text(message.get("content"))
+            if not self.privacy_policy.is_empty and len(text) > 300 and message.get("type") == 49:
+                # Preserve the already checked XML for the final MCP/HTTP policy pass.
+                preview = ForwardPreview(text[:300])
+                preview.source = text
+                return preview
+            return text[:300]
 
         dm_preview = [
             {
@@ -665,7 +568,7 @@ class DossierBuilder:
                 "sender_name": _coerce_text(m.get("sender")) or display_name,
                 "type": _safe_int(m.get("type"), 0),
                 "type_name": _coerce_text(m.get("type_name")),
-                "content": _coerce_text(m.get("content"))[:300],
+                "content": dm_content(m),
             }
             for m in reversed(chrono_msgs[-30:])
             if isinstance(m, dict)
@@ -680,8 +583,7 @@ class DossierBuilder:
         shared_groups = self._collect_shared_groups(
             username,
             since_ts=since_ts,
-            tags_by_user=tags_by_user,
-            meta_by_user=meta_by_user,
+            index=privacy_meta_index,
         )
 
         # 4. Shared media / files
@@ -690,14 +592,16 @@ class DossierBuilder:
         if callable(iter_media):
             try:
                 raw_media = iter_media(session=username, since=since_ts or 0, limit=25)
-                for m in raw_media[:25]:
+                for m in raw_media:
+                    if len(shared_media) >= 25:
+                        break
                     if not isinstance(m, dict):
                         continue
                     if self.privacy_policy is not None and not self.privacy_policy.is_empty:
                         m = self.privacy_policy.filter_message(
                             m,
-                            session_meta_map=filter_meta_map,
-                            _name_index=name_index,
+                            session_meta_map=privacy_meta_index.meta_map,
+                            _name_index=privacy_meta_index.name_index,
                         )
                         if m is None:
                             continue
@@ -819,32 +723,25 @@ class DossierBuilder:
                             limit=15, chatroom=username, since=since_ts
                         )
                     )
+                from chatvault_mcp.watcher.recall_merge import (
+                    collect_known_usernames,
+                    filter_recall_dict,
+                )
+
+                known_u = collect_known_usernames(self.reader, privacy_meta_index.meta_map)
+                recall_db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
                 for rec in raw_recalls:
                     if not isinstance(rec, dict):
                         recalls_list.append(rec)
                         continue
-                    rec_chat = _coerce_text(
-                        rec.get("chatroom") or rec.get("chatroom_id") or rec.get("session")
-                    ).strip()
-                    rec_sender_wxid = _coerce_text(rec.get("sender_wxid")).strip()
-                    rec_sender_name = _coerce_text(rec.get("sender") or rec.get("sender_name")).strip()
-                    if (
-                        self._is_excluded(
-                            rec_chat, tags_by_user=tags_by_user, meta_by_user=meta_by_user
-                        )
-                        or self._is_person_excluded(
-                            rec_sender_wxid,
-                            rec_sender_name,
-                            tags_by_user=tags_by_user,
-                            meta_by_user=meta_by_user,
-                        )
-                    ):
-                        continue
                     if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-                        filtered_rec = self.privacy_policy.filter_message(
+                        filtered_rec = filter_recall_dict(
                             rec,
-                            session_meta_map=filter_meta_map,
-                            _name_index=name_index,
+                            reader=self.reader,
+                            policy=self.privacy_policy,
+                            meta_index=privacy_meta_index.meta_map,
+                            known_usernames=known_u,
+                            db_cache=recall_db_cache,
                         )
                         if filtered_rec is None:
                             continue
@@ -873,17 +770,13 @@ class DossierBuilder:
                         if cleaned_fav is None:
                             continue
                         f = cleaned_fav
-                    if self._is_excluded(
-                        from_user,
-                        display_name=_coerce_text(f.get("from_name")),
+                    if is_session_excluded(
+                        self.privacy_policy, from_user, privacy_meta_index,
+                        extra_display=_coerce_text(f.get("from_name")),
                         is_group=False,
-                        tags_by_user=tags_by_user,
-                        meta_by_user=meta_by_user,
-                    ) or self._is_excluded(
-                        chat_user,
-                        display_name=_coerce_text(f.get("chat_name")),
-                        tags_by_user=tags_by_user,
-                        meta_by_user=meta_by_user,
+                    ) or is_session_excluded(
+                        self.privacy_policy, chat_user, privacy_meta_index,
+                        extra_display=_coerce_text(f.get("chat_name")),
                     ):
                         continue
                     favorites_list.append(

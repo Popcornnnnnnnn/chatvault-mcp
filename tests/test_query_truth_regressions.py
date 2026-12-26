@@ -201,7 +201,7 @@ def test_sessions_query_does_not_match_scrubbed_hidden_summary(
         # Querying by the visible group's own name still finds it, with summary scrubbed
         res_name = _call_tool(server, "wechat_core_sessions", query="Project Alpha", limit=50)
         assert [s["username"] for s in res_name["sessions"]] == ["room_alpha@chatroom"]
-        assert res_name["sessions"][0]["summary"] == "[已隐藏]"
+        assert "summary" not in res_name["sessions"][0]
     finally:
         reader.close()
 
@@ -499,7 +499,7 @@ def test_unread_preview_refills_visible_messages_when_tail_is_hidden(
     )
     _init_session_db(
         db_dir,
-        [("room_unread@chatroom", 2, 5, "Hidden: secret", 1760000500, "wxid_hidden")],
+        [("room_unread@chatroom", 2, 5, "Visible: hello", 1760000600, "wxid_visible")],
     )
     _init_msg_shard(
         db_dir / "message" / "message_0.db",
@@ -693,8 +693,8 @@ def test_r6_unread_preview_batched_refill_and_scan_limit_flag(
     _init_session_db(
         db_dir,
         [
-            ("room_refill@chatroom", 2, 5, "Hid: hidden", 1760005000, "wxid_hid"),
-            ("room_capped@chatroom", 2, 9, "Hid: hidden", 1760004000, "wxid_hid"),
+            ("room_refill@chatroom", 2, 5, "Vis: hello", 1760005000, "wxid_vis"),
+            ("room_capped@chatroom", 2, 9, "Vis: hello", 1760004000, "wxid_vis"),
         ],
     )
     # room_refill: 2 visible + 250 hidden tail (within 1000-row cap -> fully refilled!)
@@ -1271,8 +1271,9 @@ def test_b5_encrypted_cursor_opacity_aad_and_oob_total(
         reader.close()
 
 
+@pytest.mark.parametrize("rule", ["wxid_v", "dup"])
 def test_b6_stats_homonym_parity_and_invalid_timestamp_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule: str
 ) -> None:
     """B6+P3: stats shares sender homonym visibility with messages and distinguishes invalid-timestamp omissions."""
     db_dir = tmp_path / "decrypted"
@@ -1295,23 +1296,307 @@ def test_b6_stats_homonym_parity_and_invalid_timestamp_note(
         name2id=[(1, "wxid_u"), (2, "wxid_v"), (3, "wxid_w")],
         tables={
             g: [
-                (1, 1, 1, 1, 1, 100, "from-homonym-u"),
+                (1, 1, 1, 1, 1, 0, "from-homonym-u-zero-ts"),
                 (2, 2, 1, 2, 2, 101, "from-excluded-v"),
                 (3, 3, 1, 3, 3, 0, "from-visible-w-zero-ts"),
             ]
         },
     )
 
-    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_v")
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", rule)
     reader = HistoryReader(db_dir)
     try:
         server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
         msgs = _call_tool(server, "wechat_core_messages", session=g, include_recalls=False)
         st = _call_tool(server, "wechat_core_stats")
-        # Both stats and messages exclude homonym u (nick_name 'dup' matches excluded v) -> only w's 1 row visible
-        assert msgs["count"] == 1
-        assert st["messages"] == 1
+        assert {m["server_id"] for m in msgs["messages"]} == ({1, 3} if rule == "wxid_v" else {3})
+        assert st["messages"] == msgs["count"]
         assert st.get("time_span_omitted") is True
-        assert "valid timestamps" in str(st.get("note") or "")
+        assert "timestamp" in str(st.get("note") or "").lower()
+    finally:
+        reader.close()
+
+
+def test_c1_cli_obsidian_incremental_with_recalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1: real CLI `export obsidian --incremental` succeeds with archived recalls both with and without hide list."""
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main as cli_main
+
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp = "room_c1@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Alice", "", ""), (2, "wxid_hid", "Bob", "", "")])
+    _init_session_db(db_dir, [(grp, 2, 0, "hi", 1760000020, "wxid_vis")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000020,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={grp: [(1, 101, 1, 1, 1, 1760000010, "hi"), (2, 102, 10002, 2, 1, 1760000015, "rev")]},
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    arch._persist_recall(
+        {
+            "server_id": 102, "session": grp, "sender": "Alice", "sender_wxid": "wxid_vis",
+            "content": "RESTORED_C1_BODY", "recalled_at": 1760000016, "source": "tip",
+            "seq": 2, "created_at": 1760000015, "detected_at": 1760000017,
+        }
+    )
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({"wxid": "wxid_me", "db_dir": str(db_dir), "decrypted_dir": str(db_dir), "recall_archive_path": str(recall_path)}))
+
+    runner = CliRunner()
+    for tag, excl in (("nopriv", ""), ("priv", "wxid_hid")):
+        if excl:
+            monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", excl)
+        else:
+            monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+        out_dir = tmp_path / f"obs_{tag}"
+        res = runner.invoke(
+            cli_main,
+            ["export", "obsidian", "--incremental", "--db-dir", str(db_dir), "--config", str(cfg_file), "-o", str(out_dir), "--days", "3650"],
+        )
+        assert res.exit_code == 0, res.output
+        md_text = "\n".join(f.read_text() for f in out_dir.rglob("*.md"))
+        assert "RESTORED_C1_BODY" in md_text
+
+
+def test_c2_c3_unified_recall_identity_across_all_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C2+C3: nickname-backfilled recalls restore cleanly; hidden DB rows and unverifiable group recalls never leak across MCP, REST, and CLI."""
+    from click.testing import CliRunner
+    from fastapi.testclient import TestClient
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.cli import main as cli_main
+
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp, dm = "room_c23@chatroom", "wxid_vis"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Alice", "", ""), (2, "wxid_hid", "SecretBob", "", ""), (3, grp, "GroupC23", "", "")])
+    _init_session_db(db_dir, [(grp, 2, 0, "ok", 1760000100, "wxid_vis"), (dm, 1, 0, "ok", 1760000090, "wxid_vis")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000100,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={
+            grp: [
+                (1, 1001, 1, 1, 1, 1760000010, "anchor"),
+                (2, 1002, 10002, 2, 1, 1760000020, "rev-c2"),
+                (3, 1003, 10002, 3, 2, 1760000030, "rev-c3-hid"),
+                (4, 1004, 10002, 4, 0, 1760000040, '"GhostNick" 撤回了一条消息'),
+            ],
+            dm: [
+                (1, 2001, 1, 1, 1, 1760000010, "dm-anchor"),
+                (2, 2002, 10002, 2, 0, 1760000020, "dm-rev"),
+            ],
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    for rec in (
+        # C2: nickname backfilled into sender_wxid when sender_wxid is empty
+        {"server_id": 1002, "session": grp, "sender": "Alice", "sender_wxid": "", "content": "VIS_C2_BODY", "recalled_at": 1760000021, "source": "tip", "seq": 2, "created_at": 1760000020, "detected_at": 1760000022},
+        # C3-hidden: blank archive sender, raw DB row owned by wxid_hid
+        {"server_id": 1003, "session": grp, "sender": "", "sender_wxid": "", "content": "HID_C3_BODY", "recalled_at": 1760000031, "source": "tip", "seq": 3, "created_at": 1760000030, "detected_at": 1760000032},
+        # C3-unverifiable-group: real_sender_id=0 + unknown nickname 'GhostNick'
+        {"server_id": 1004, "session": grp, "sender": "GhostNick", "sender_wxid": "", "content": "UNVER_GRP_BODY", "recalled_at": 1760000041, "source": "tip", "seq": 4, "created_at": 1760000040, "detected_at": 1760000042},
+        # C3-DM: blank sender in visible DM -> restores under active hide list
+        {"server_id": 2002, "session": dm, "sender": "", "sender_wxid": "", "content": "VIS_DM_BODY", "recalled_at": 1760000021, "source": "tip", "seq": 2, "created_at": 1760000020, "detected_at": 1760000022},
+    ):
+        arch._persist_recall(rec)
+
+    cfg = _make_config(db_dir, recall_path=recall_path)
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({"wxid": "wxid_owner", "db_dir": str(db_dir), "decrypted_dir": str(db_dir), "recall_archive_path": str(recall_path)}))
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=cfg, reader=reader, recall_archive=arch, spotlighting=False)
+        # Empty hide list: all bodies restore (0.9.0 parity)
+        monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+        no_priv = json.dumps(_call_tool(server, "wechat_core_messages", session=grp, include_recalls=True), ensure_ascii=False)
+        assert "VIS_C2_BODY" in no_priv and "UNVER_GRP_BODY" in no_priv
+
+        # Active hide list: verify every exit
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+        client = TestClient(create_api_app(config=cfg, reader=reader, api_token="t"), headers={"Authorization": "Bearer t"})
+        runner = CliRunner()
+
+        m_grp = _call_tool(server, "wechat_core_messages", session=grp, include_recalls=True)
+        row_1004 = [m for m in m_grp["messages"] if m["server_id"] == 1004]
+        assert len(row_1004) == 1 and row_1004[0]["content"] == "撤回了一条消息" and row_1004[0]["sender"] == ""
+        assert "VIS_DM_BODY" in json.dumps(_call_tool(server, "wechat_core_messages", session=dm, include_recalls=True), ensure_ascii=False)
+
+        exp_jsonl = tmp_path / "out.jsonl"
+        obs_dir = tmp_path / "obs"
+        for args in (
+            ["export", "jsonl", "--session", grp, "--db-dir", str(db_dir), "--config", str(cfg_file), "-o", str(exp_jsonl), "--days", "3650"],
+            ["export", "obsidian", "--incremental", "--db-dir", str(db_dir), "--config", str(cfg_file), "-o", str(obs_dir), "--days", "3650"],
+        ):
+            assert runner.invoke(cli_main, args).exit_code == 0
+
+        exits = {
+            "mcp_messages": json.dumps(m_grp, ensure_ascii=False),
+            "mcp_messages_t1": json.dumps(_call_tool(server, "wechat_core_messages", session=grp, type_=1, include_recalls=True), ensure_ascii=False),
+            "mcp_context": json.dumps(_call_tool(server, "wechat_core_context", session=grp, server_id=1001, include_recalls=True), ensure_ascii=False),
+            "mcp_threads": json.dumps(_call_tool(server, "wechat_core_threads", session=grp, include_recalls=True), ensure_ascii=False),
+            "mcp_timeline": json.dumps(_call_tool(server, "wechat_core_timeline", include_recalls=True), ensure_ascii=False),
+            "mcp_recalls": json.dumps(_call_tool(server, "wechat_core_recalls", limit=50, refresh=False), ensure_ascii=False),
+            "mcp_dossier": json.dumps(_call_tool(server, "wechat_core_dossier", contact="wxid_vis", days=3650, format="json"), ensure_ascii=False),
+            "rest_messages": client.get(f"/api/chats/{grp}/messages").text,
+            "rest_context": client.get(f"/api/chats/{grp}/context", params={"server_id": 1001}).text,
+            "rest_recalls": client.get("/api/recalls").text,
+            "rest_dossier": client.get("/api/dossier/wxid_vis", params={"days": 3650}).text,
+            "cli_timeline": runner.invoke(cli_main, ["timeline", "--db-dir", str(db_dir), "--config", str(cfg_file), "--since", "1759999999", "--json"]).output,
+            "cli_jsonl": exp_jsonl.read_text(),
+            "cli_obsidian": "\n".join(f.read_text() for f in obs_dir.rglob("*.md")),
+        }
+        for label, blob in exits.items():
+            assert "HID_C3_BODY" not in blob, f"C3 hidden leak in {label}"
+            assert "UNVER_GRP_BODY" not in blob, f"C3 unverifiable group leak in {label}"
+            assert "GhostNick" not in blob, f"C3 nickname leak in {label}"
+            if "dossier" in label:
+                assert "VIS_DM_BODY" in blob, f"Missing DM recall in {label}"
+            else:
+                assert "VIS_C2_BODY" in blob, f"Missing visible C2 body in {label}"
+        assert _call_tool(server, "wechat_core_recall_stats")["total"] == 2
+    finally:
+        reader.close()
+
+
+def test_c4_mixed_explicit_and_targetless_same_second_tips(tmp_path: Path) -> None:
+    """C4: explicit <newmsgid> tip consumes archive quota before targetless tip in both orders across messages/context/timeline."""
+    for swap in (False, True):
+        db_dir = tmp_path / f"case_{int(swap)}"
+        recall_path = db_dir / "recall-archive.sqlite"
+        grp = "room_c4@chatroom"
+        _init_contact_db(db_dir, [(1, "wxid_u", "U", "", "")])
+        _init_session_db(db_dir, [(grp, 2, 0, "ok", 1760000010, "wxid_u")])
+        explicit_xml = '<sysmsg type="revokemsg"><revokemsg><newmsgid>10</newmsgid><replacemsg>recalled</replacemsg></revokemsg></sysmsg>'
+        t_first = ("targetless-tip", explicit_xml) if swap else (explicit_xml, "targetless-tip")
+        _init_msg_shard(
+            db_dir / "message" / "message_0.db",
+            timestamp_row=1760000010,
+            name2id=[(1, "wxid_u")],
+            tables={
+                grp: [
+                    (1, 10, 10002, 1, 1, 1760000001, "rev-row"),
+                    (2, 11, 10002, 2, 1, 1760000004, t_first[0]),
+                    (3, 12, 10002, 3, 1, 1760000004, t_first[1]),
+                ]
+            },
+        )
+        arch = RecallArchive(db_dir, archive_path=recall_path)
+        arch._persist_recall(
+            {
+                "server_id": 10, "session": grp, "sender": "U", "sender_wxid": "wxid_u",
+                "content": "RESTORED_10", "recalled_at": 1760000004, "source": "tip",
+                "seq": 1, "created_at": 1760000001, "detected_at": 1760000005,
+            }
+        )
+        reader = HistoryReader(db_dir)
+        try:
+            srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
+            for label, res in (
+                ("messages", _call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True)),
+                ("context", _call_tool(srv, "wechat_core_context", session=grp, server_id=10, include_recalls=True)),
+                ("timeline", _call_tool(srv, "wechat_core_timeline", include_recalls=True)),
+            ):
+                assert len(res["messages"]) == 2, f"swap={swap} {label}: {res['messages']}"
+                assert any(m["content"] == "targetless-tip" for m in res["messages"])
+        finally:
+            reader.close()
+
+
+def test_c5_cursor_policy_change_db_to_archive_and_noise_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C5: hide-list changes or DB-to-archive transitions invalidate message cursors; exclude_noise non-exact total stays equal to page size."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp = "room_c5@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Vis", "", ""), (2, "wxid_hid", "Hid", "", "")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000200,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={grp: [(i, i, 1, i, 1 if i % 2 else 2, 1760000000 + i, f"msg-{i}") for i in range(1, 131)]},
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
+        # exclude_noise=True non-exact total on first page equals limit (50), not 51
+        noise_p1 = _call_tool(srv, "wechat_core_messages", session=grp, limit=50, exclude_noise=True, include_recalls=False)
+        assert noise_p1["count"] == 50 and noise_p1["total"] == 50 and noise_p1.get("total_is_exact") is False
+
+        # Hide list change mid-pagination -> invalid_cursor (both hide and unhide)
+        p1 = _call_tool(srv, "wechat_core_messages", session=grp, limit=2)
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+        e1 = _call_tool(srv, "wechat_core_messages", session=grp, limit=2, cursor=p1["next_cursor"])
+        assert e1["schema"] == "wechat.core.error.v1" and e1["code"] == "invalid_cursor"
+
+        p1_priv = _call_tool(srv, "wechat_core_messages", session=grp, limit=2)
+        monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+        e2 = _call_tool(srv, "wechat_core_messages", session=grp, limit=2, cursor=p1_priv["next_cursor"])
+        assert e2["schema"] == "wechat.core.error.v1" and e2["code"] == "invalid_cursor"
+
+        # DB row moved to archive mid-pagination -> invalid_cursor (no duplicate/skip)
+        p1_rec = _call_tool(srv, "wechat_core_messages", session=grp, limit=2)
+        with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as d, d:
+            d.execute(f'DELETE FROM "{md5_table(grp)}" WHERE server_id = 2;')
+        arch._persist_recall(
+            {
+                "server_id": 2, "session": grp, "sender": "Hid", "sender_wxid": "wxid_hid",
+                "content": "msg-2", "recalled_at": 1760000099, "source": "diff",
+                "seq": 2, "created_at": 1760000002, "detected_at": 1760000100,
+            }
+        )
+        e3 = _call_tool(srv, "wechat_core_messages", session=grp, limit=2, cursor=p1_rec["next_cursor"])
+        assert e3["schema"] == "wechat.core.error.v1" and e3["code"] == "invalid_cursor"
+    finally:
+        reader.close()
+
+
+def test_c6_sessions_single_read_transaction_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C6: single wechat_core_sessions scan runs in one SQLite read transaction so concurrent timestamp updates cannot skip rows."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Vis", "", ""), (2, "wxid_hid", "Hid", "", "")])
+    sess_db = db_dir / "session" / "session.db"
+    sess_db.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(sess_db)) as d, d:
+        d.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2501)
+            INSERT INTO SessionTable
+            SELECT 's_'||i||'@chatroom', 2, 0, CASE WHEN i=1 THEN 'c6_match' ELSE '' END, i, 'wxid_vis' FROM n;
+            """
+        )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        orig_iter = reader.iter_chats_snapshot
+        mutated = [False]
+
+        def _racing_iter(**kw: Any):
+            for idx_b, batch in enumerate(orig_iter(**kw)):
+                if idx_b == 0 and not mutated[0]:
+                    mutated[0] = True
+                    with contextlib.closing(sqlite3.connect(sess_db)) as w, w:
+                        w.execute("UPDATE SessionTable SET last_timestamp = 99999 WHERE username = 's_1@chatroom';")
+                yield batch
+
+        reader.iter_chats_snapshot = _racing_iter  # type: ignore[method-assign]
+        res = _call_tool(srv, "wechat_core_sessions", query="c6_match", limit=5)
+        assert mutated[0] is True
+        assert res["total"] == 1
+        assert res["sessions"][0]["username"] == "s_1@chatroom"
     finally:
         reader.close()

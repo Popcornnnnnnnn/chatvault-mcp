@@ -101,8 +101,8 @@ class EventPush:
                 "recovery": "query_persisted_cursor_without_automatic_reset",
             }
 
-        if head.get("excluded"):
-            return {"schema": SCHEMA, "state": "unavailable", "excluded": True}
+        if self.privacy_active and self.privacy_active() and (head.get("excluded") or head.get("head_cursor") == "0"):
+            return {"schema": SCHEMA, "state": "unavailable", "head_cursor": "0"}
         head = dict(head)
         head.pop("subscription_scope", None)
         return {

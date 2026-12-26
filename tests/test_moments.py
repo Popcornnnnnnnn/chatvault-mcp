@@ -1260,6 +1260,21 @@ def test_moments_round3_hidden_finder_unified_and_dat_video_recheck(tmp_path, mo
     (url_dir / url_hash[2:]).write_bytes(_v2(trail_jpg))
     res_p18 = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
     assert res_p18.get("schema") != "wechat.core.error.v1" and res_p18["count"] == 0
+
+    # R4-#7: opaque-named V2 DAT decrypting to visible image exports via decoded body MD5,
+    # while opaque-named V2 DAT decrypting to unattributable image is rejected.
+    with sqlite3.connect(dec / "sns" / "sns.db") as sdb:
+        sdb.execute("DELETE FROM SnsTimeLine WHERE tid = 805")
+        sdb.commit()
+    (url_dir / url_hash[2:]).unlink()
+    opaque_dir = container / "cache" / "2026-12" / "Sns" / "Img" / "ef"
+    opaque_dir.mkdir(parents=True, exist_ok=True)
+    unknown_jpg = vis_jpg.replace(b"\x7f\xff\xd9", b"\x7e\xff\xd9")
+    (opaque_dir / ("a" * 30)).write_bytes(_v2(vis_jpg))
+    (opaque_dir / ("b" * 30)).write_bytes(_v2(unknown_jpg))
+    res_r4 = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_r4["count"] == 1 and res_r4["skipped_unattributable"] == 1
+    assert Path(res_r4["exported"][0]["path"]).read_bytes() == vis_jpg
     reader.shards.close()
 
 

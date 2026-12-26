@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import functools
 import hashlib
 import logging
 import os
@@ -38,6 +39,26 @@ _SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
 def md5_table(username: str) -> str:
     """Generate Msg_<hash> table name from talker username."""
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+
+
+class SnapshotUnstable(sqlite3.OperationalError):
+    """The databases were replaced during every attempt to read them."""
+
+
+def consistent_read(method):
+    """Run a multi-step read through its reader's ``read_consistently``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        reader = getattr(self, "reader", self)
+        if not hasattr(type(reader), "read_consistently"):
+            return method(self, *args, **kwargs)
+        # A rerun must see the same arguments, so one-shot iterators are stored first.
+        args = tuple(tuple(a) if isinstance(a, Iterator) else a for a in args)
+        kwargs = {k: tuple(v) if isinstance(v, Iterator) else v for k, v in kwargs.items()}
+        return reader.read_consistently(lambda: method(self, *args, **kwargs))
+
+    return wrapper
 
 
 def _shard_label(shard_path: Path, fallback_idx: int) -> str:
@@ -266,6 +287,18 @@ class ShardManager:
                 self._connection = self._init_connection()
             self._pin_fresh = self._pins > 0
             return self._connection
+
+    def connection_is_current(self) -> bool:
+        """Whether the open connection still reads the shard files now on disk."""
+        with self._lock:
+            return self._connection is not None and self._shard_state == self._shard_fingerprints(
+                self.discover_shards()
+            )
+
+    def pin_is_stale(self) -> bool:
+        """Whether this thread's own outer pin holds a connection to files since replaced."""
+        with self._lock:
+            return self._pins > 0 and self._connection is not None and not self.connection_is_current()
 
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""

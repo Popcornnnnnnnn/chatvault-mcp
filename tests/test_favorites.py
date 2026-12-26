@@ -402,7 +402,7 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp.server import create_mcp_server
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_index_hit_visible
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_index_hit
     from chatvault_mcp.social.local import View, snapshot
     from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
@@ -482,8 +482,8 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
         "backend": "favorite_xml",
         "metadata": {"from_user": "wxid_alice", "chat": "wxid_alice"},
     }
-    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=fav_reader) is False
-    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=None) is False
+    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=fav_reader) is None
+    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=None) is None
 
     cfg = Config(
         db_dir=tmp_path / "raw_db",
@@ -573,12 +573,21 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         "<datadesc>SecretBeta</datadesc></dataitem>"
         "</datalist></favitem>"
     )
-    # 2: visible chat_record using sourceusername + shared nickname + top preview (P1-4, P1-7)
+    # 2: visible chat_record using sourceusername + shared nickname + top preview + sub-item URL (P1-4, P1-7, R4-#5)
     vis_xml = (
         "<favitem type='17'><title>Clean Record</title><desc>TopPreview</desc><datalist>"
-        "<dataitem datatype='1'><sourcename>SharedNick</sourcename>"
-        "<dataitemsource><sourceusername>wxid_alice</sourceusername></dataitemsource>"
+        "<dataitem datatype='5'><sourcename>SharedNick</sourcename>"
+        "<dataitemsource><sourceusername>wxid_alice</sourceusername><realchatname>room@chatroom</realchatname></dataitemsource>"
+        "<weburlitem><link>https://example.org/sub</link></weburlitem>"
         "<datadesc>VisibleSourceUser</datadesc></dataitem>"
+        "</datalist></favitem>"
+    )
+    # 5: group ID as inner fromusr must NOT become from_user or mask hidden sourcename (R4-#2)
+    group_hidden_xml = (
+        "<favitem type='17'><title>GroupHidden</title><datalist>"
+        "<dataitem datatype='1'><sourcename>SecretMember</sourcename>"
+        "<dataitemsource><fromusr>room@chatroom</fromusr></dataitemsource>"
+        "<datadesc>GroupMaskBody</datadesc></dataitem>"
         "</datalist></favitem>"
     )
     # 3: nested dataitem/weburlitem (P1-5)
@@ -603,6 +612,7 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         fdb.execute("INSERT INTO fav_db_item VALUES(2, 602, 17, 1710000200, ?, 's2', 'wxid_alice', 'room@chatroom', 0);", (vis_xml,))
         fdb.execute("INSERT INTO fav_db_item VALUES(3, 603, 5, 1710000300, ?, 's3', 'wxid_alice', '', 0);", (web_xml,))
         fdb.execute("INSERT INTO fav_db_item VALUES(4, 604, 17, 1710000400, ?, 's4', 'wxid_alice', 'room@chatroom', 0);", (conflict_name_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(5, 605, 17, 1710000500, ?, 's5', 'wxid_alice', 'room@chatroom', 0);", (group_hidden_xml,))
         fdb.commit()
 
     reader = HistoryReader(dec)
@@ -629,6 +639,13 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
 
     p2 = filter_favorite(policy, fav_reader.get_by_local_id(2), meta)
     assert p2 is not None and not p2.get("redacted") and len(p2["items"]) == 1
+    assert p2["items"][0]["url"] == "https://example.org/sub"
+
+    # R4-#2: group ID never becomes from_user, and hidden sourcename still triggers placeholder
+    raw5 = fav_reader.get_by_local_id(5)
+    assert raw5 is not None and not raw5["items"][0].get("from_user") and raw5["items"][0]["chat"] == "room@chatroom"
+    p5 = filter_favorite(policy, raw5, meta)
+    assert p5 is not None and p5.get("redacted") is True and p5["items"] == []
 
     p4 = filter_favorite(policy, fav_reader.get_by_local_id(4), meta)
     assert p4 is not None and p4.get("redacted") is True and p4["items"] == []
@@ -646,16 +663,27 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         # P1-7: visible chat_record with top preview hits BOTH direct and index
         assert len(client.get("/api/favorites", params={"q": "VisibleSourceUser"}).json()["favorites"]) == 1
         assert len(client.get("/api/index/search", params={"q": "VisibleSourceUser"}).json()["results"]) == 1
-        # P1-2: scoped stats counts visible indexed favorites (2 and 3)
-        assert client.get("/api/index/stats").json()["total"] == 2
-        # P1-1: after editing local_id=1 to visible text, stale index hit for old hidden text is rejected
+        # Under a hide list, scoped index stats omit favorites (favorites_omitted=True)
+        idx_stats = client.get("/api/index/stats").json()
+        assert idx_stats["total"] == 0 and idx_stats["favorites_omitted"] is True
+        # P1-3: placeholder never exposes server_id or matches tags
+        assert "server_id" not in p1
+        assert client.get("/api/favorites", params={"tag": "anytag"}).json()["total"] == 0
+        # P1-1 & R4-#1: after editing local_id=1 to keep a shared word ("Team"), index + joint search
+        # return ONLY live fields (zero stale indexed text/url/metadata/timestamp) and reject old-only terms.
         with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
             fdb.execute(
-                "UPDATE fav_db_item SET content=? WHERE local_id=1",
-                ("<favitem type='1'><title>EditedPublic</title></favitem>",),
+                "UPDATE fav_db_item SET type=1, update_time=1710009999, content=? WHERE local_id=1",
+                ("<favitem type='1'><title>Team LiveTitle</title><desc>LiveOnlyBody</desc></favitem>",),
             )
             fdb.commit()
         assert client.get("/api/index/search", params={"q": "SecretBeta"}).json()["results"] == []
+        shared_idx = client.get("/api/index/search", params={"q": "Team"}).json()["results"]
+        assert len(shared_idx) == 1 and shared_idx[0]["title"] == "Team LiveTitle"
+        assert shared_idx[0]["created_at"] == 1710009999 and "SecretBeta" not in str(shared_idx[0])
+        shared_joint = server.call_tool_sync("wechat_core_search_all", {"query": "Team", "include_index": True})
+        assert len(shared_joint["favorite_results"]) == 1 and len(shared_joint["index_results"]) == 1
+        assert "SecretBeta" not in str(shared_joint)
         # Semantic mode requires indexed content == current visible content
         stale_hit = {"doc_key": "fav:1", "source_kind": "favorite", "source_id": "1",
                      "backend": "favorite_xml", "title": "Team Sync Record", "text": "old"}
@@ -670,4 +698,14 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         res_hid = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/SecretBeta"))[0].content)
         res_abs = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/NoSuchToken99"))[0].content)
         assert (res_hid["total"], res_hid["has_more"]) == (0, False) == (res_abs["total"], res_abs["has_more"])
+        # R4-#1: non-favorite index exceeding scan cap omits exact total and sets total_omitted=True
+        from chatvault_mcp.privacy_scope import search_scoped_index
+
+        class _EndlessChatIdx:
+            def exists(self): return True
+            def search(self, query, *, limit=20, offset=0, **_kw):
+                return {"available": True, "results": [{"doc_key": f"c:{offset + i}", "source_kind": "chat", "session": "wxid_alice", "text": query, "created_at": 1710000000 - offset - i} for i in range(limit)]}
+
+        inexact = search_scoped_index(policy, _EndlessChatIdx(), fav_reader, meta, "EndlessTok", kind="chat", limit=5, offset=0)
+        assert "total" not in inexact and inexact["total_omitted"] is True and inexact["has_more"] is True
     reader.shards.close()

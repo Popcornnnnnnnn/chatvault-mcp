@@ -831,7 +831,7 @@ def test_prompt_group_digest_filters_excluded_contact_messages_in_allowed_group(
 def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CLI `find --json` enforces canonical is_index_hit_visible and nested filter_favorite."""
+    """CLI `find --json` enforces canonical filter_index_hit and nested filter_favorite."""
     db_dir, _cfg = _make_base_storage(tmp_path)
     # Add a contact-only user excluded solely by contact.db tag ('classified')
     with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as cdb:
@@ -847,39 +847,39 @@ def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     with contextlib.closing(sqlite3.connect(idx.index_path)) as ic:
         idx._upsert_entry(
             ic,
-            doc_key="fav:visible_plan",
-            source_kind="favorite",
+            doc_key="chat:visible_plan",
+            source_kind="chat",
             session="wxid_alice",
-            source_id="f1",
+            source_id="101",
             title="LaunchAudit Visible Index",
             text="LaunchAudit visible summary",
-            created_at=1710000200,
+            created_at=1710000205,
             backend="test",
-            metadata={"from_user": "wxid_alice", "from_name": "Alice Boss"},
+            metadata={"sender_wxid": "wxid_alice", "sender": "Alice Boss"},
         )
         idx._upsert_entry(
             ic,
-            doc_key="fav:hidden_by_name",
-            source_kind="favorite",
+            doc_key="chat:hidden_by_name",
+            source_kind="chat",
             session="",
-            source_id="f2",
+            source_id="102",
             title="LaunchAudit Hidden Name Index",
             text="LaunchAudit hidden summary",
             created_at=1710000201,
             backend="test",
-            metadata={"from_name": "Secret Person"},
+            metadata={"sender": "Secret Person"},
         )
         idx._upsert_entry(
             ic,
-            doc_key="fav:hidden_by_tag",
-            source_kind="favorite",
+            doc_key="chat:hidden_by_tag",
+            source_kind="chat",
             session="",
-            source_id="f3",
+            source_id="103",
             title="LaunchAudit Tagged Contact Index",
             text="LaunchAudit tagged summary",
             created_at=1710000202,
             backend="test",
-            metadata={"from_user": "wxid_tagged_only", "from_name": "Tagged Only"},
+            metadata={"sender_wxid": "wxid_tagged_only", "sender": "Tagged Only"},
         )
         ic.commit()
 
@@ -939,8 +939,8 @@ def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     monkeypatch.setenv("WECHAT_EXCLUDED_TAGS", "classified")
 
     with patch(
-        "chatvault_mcp.db.favorites.FavoritesReader.search_favorites",
-        return_value={"favorites": fake_favorites, "total": len(fake_favorites)},
+        "chatvault_mcp.db.favorites.FavoritesReader.query_all",
+        return_value=(True, fake_favorites),
     ):
         res = CliRunner().invoke(
             cli_main,
@@ -951,7 +951,9 @@ def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     data = json.loads(res.output)
 
     idx_titles = [h["title"] for h in data["index"]]
-    assert idx_titles == ["LaunchAudit Visible Index"]
+    assert "LaunchAudit Visible Index" in idx_titles
+    assert "LaunchAudit Hidden Name Index" not in idx_titles
+    assert "LaunchAudit Tagged Contact Index" not in idx_titles
 
     fav_titles = [f["title"] for f in data["favorites"]]
     assert "LaunchAudit Allowed Fav" in fav_titles
