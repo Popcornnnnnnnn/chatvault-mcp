@@ -888,13 +888,10 @@ class FavoritesReader:
         """Search parsed text, titles, descriptions, tags, URLs, and senders in favorites."""
         limit = max(1, min(_safe_int(limit, 20) or 20, 500))
         offset = max(0, _safe_int(offset, 0) or 0)
-        needle = (query or "").strip().lower()
-        if not needle:
+        if not (query or "").strip():
             return self.list_favorites(limit=limit, offset=offset, type_filter=type_filter, tag=tag)
 
-        available, items = self._load_filtered_items(type_filter=type_filter, tag=tag)
-        matched = [item for item in items if self.matches_query(item, needle)]
-
+        available, matched = self.query_all(query=query, type_filter=type_filter, tag=tag)
         total = len(matched)
         page = matched[offset : offset + limit]
         return {
@@ -938,6 +935,21 @@ class FavoritesReader:
         except sqlite3.Error as exc:
             logger.debug("Error looking up favorite local_id=%s: %s", lid, exc)
             return None
+
+    def query_all(
+        self,
+        query: str = "",
+        *,
+        type_filter: Optional[Union[int, str]] = None,
+        tag: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """Load and filter all matching favorites in one pass (for privacy filtering + exact paging)."""
+        available, items = self._load_filtered_items(
+            type_filter=type_filter, tag=tag, since=since, until=until
+        )
+        return available, [item for item in items if self.matches_query(item, query)]
 
     def iter_all(self, batch_size: int = 200, *, for_export: bool = False) -> Iterator[Dict[str, Any]]:
         """Yield all favorite items in single pass for indexing."""

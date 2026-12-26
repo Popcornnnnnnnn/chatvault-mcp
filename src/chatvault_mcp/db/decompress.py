@@ -21,8 +21,6 @@ import logging
 from typing import Any, Optional, Tuple
 import zlib
 
-from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
-
 try:
     import zstandard
 except ImportError:
@@ -35,10 +33,8 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZLIB_MAGIC = b"\x78"
 _ZSTD_READ_CHUNK = 32 * 1024
 
-# Maximum allowed size for decompressed message content, aligned with
-# MAX_MESSAGE_XML_BYTES (2 MiB) so large merged-forward XMLs are not pre-truncated
-# while still bounding zstd/zlib decompression against decompression bombs.
-MAX_CONTENT_BYTES: int = MAX_MESSAGE_XML_BYTES
+# Maximum allowed size for decompressed text (256 KiB default; export paths pass 2 MiB explicitly)
+MAX_CONTENT_BYTES: int = 256 * 1024
 
 # WCDB column type compression flags
 WCDB_CT_PLAIN: int = 0

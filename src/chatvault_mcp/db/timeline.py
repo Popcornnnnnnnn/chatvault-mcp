@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
 from chatvault_mcp.cursors import InvalidCursor
-from chatvault_mcp.db.decompress import _decode_content
+from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES, _decode_content
 from chatvault_mcp.db.message_format import extract_reply_to_server_id
 from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time, resolve_source
 from chatvault_mcp.db.shards import md5_table
@@ -285,6 +285,7 @@ class TimelineReader:
         session_display_name: str,
         is_group: bool,
         forced_shard: Optional[str] = None,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
     ) -> Dict[str, Any]:
         keys = set(row.keys())
         if forced_shard is not None:
@@ -295,7 +296,9 @@ class TimelineReader:
         real_sender = row["real_sender_id"] or 0
 
         wc_ct = row["WCDB_CT_message_content"] if "WCDB_CT_message_content" in keys else None
-        decoded = _decode_content(row["message_content"], wc_ct, row["compress_content"])
+        decoded = _decode_content(
+            row["message_content"], wc_ct, row["compress_content"], max_bytes=max_content_bytes
+        )
 
         raw_type = row["local_type"] or 0
         sender_wxid, sender_name, content = resolve_source(
@@ -354,6 +357,7 @@ class TimelineReader:
         fixed_shard: Optional[str] = None,
         exclude_noise: bool = False,
         noise_keys_out: Optional[List[Tuple[int, str, int, str]]] = None,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
     ) -> Tuple[List[Dict[str, Any]], bool]:
         """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
         if not _MSG_TABLE_NAME_RE.fullmatch(tname):
@@ -473,6 +477,7 @@ class TimelineReader:
                     session_display_name=session_display_name,
                     is_group=is_group,
                     forced_shard=fixed_shard,
+                    max_content_bytes=max_content_bytes,
                 )
                 for r in rows
             ]
@@ -516,6 +521,7 @@ class TimelineReader:
                     session_display_name=session_display_name,
                     is_group=is_group,
                     forced_shard=fixed_shard,
+                    max_content_bytes=max_content_bytes,
                 )
                 if privacy_policy is not None:
                     filtered_msg = privacy_policy.filter_message(
@@ -595,6 +601,7 @@ class TimelineReader:
         redact_urls: bool = False,
         session: Optional[str] = None,
         exclude_noise: bool = False,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
     ) -> Dict[str, Any]:
         """Query chronological messages across all eligible decrypted chat sessions."""
         norm_order = (order or "desc").strip().lower()
@@ -838,6 +845,7 @@ class TimelineReader:
                                             noise_keys_out=(
                                                 skipped_noise_keys if exclude_noise else None
                                             ),
+                                            max_content_bytes=max_content_bytes,
                                         )
                                         session_msgs.extend(slice_msgs)
                                         if capped:
@@ -874,6 +882,7 @@ class TimelineReader:
                                             noise_keys_out=(
                                                 skipped_noise_keys if exclude_noise else None
                                             ),
+                                            max_content_bytes=max_content_bytes,
                                         )
                                         session_msgs.extend(ov_msgs)
                                         if ov_capped:

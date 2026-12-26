@@ -1069,6 +1069,9 @@ def test_p2_favorites_name_fallback_exclusion_and_total(
         def search_favorites(self, query: str, **kwargs):
             return self.list_favorites(**kwargs)
 
+        def query_all(self, **kwargs):
+            return True, list(self._items)
+
     monkeypatch.setattr("chatvault_mcp.mcp.server.FavoritesReader", _FakeFavoritesReader)
     server = create_mcp_server(reader=reader)
 

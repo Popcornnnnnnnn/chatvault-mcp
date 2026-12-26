@@ -1444,7 +1444,8 @@ def test_r1_large_merged_forward_plain_and_zstd_across_cli_exports_and_mcp_cap(
     from chatvault_mcp.reports.exporters import export_obsidian_markdown
     from chatvault_mcp.reports.obsidian_sync import load_obsidian_watermark
 
-    assert MAX_CONTENT_BYTES == MAX_MESSAGE_XML_BYTES
+    assert MAX_CONTENT_BYTES == 256 * 1024
+    assert MAX_MESSAGE_XML_BYTES == 2 * 1024 * 1024
 
     cfg, reader = _build_synthetic_db(tmp_path)
     reader.close()
@@ -1586,13 +1587,16 @@ def test_r1_large_merged_forward_plain_and_zstd_across_cli_exports_and_mcp_cap(
     )
     assert Path(direct_res["path"]).read_text(encoding="utf-8").count("> - [2026-04-01 ") == 120
 
-    # Decompression bomb guard: >2 MiB zstd stream is bounded and truncated cleanly
-    bomb = zstd.ZstdCompressor().compress(b"B" * (MAX_CONTENT_BYTES + 2 * 1024 * 1024))
-    bomb_out = decompress_content(bomb, wc_ct=4)
-    assert bomb_out.endswith("... [TRUNCATED]")
-    assert len(bomb_out.encode("utf-8")) <= MAX_CONTENT_BYTES + 32
+    # Decompression bomb guard: >256 KiB default and >2 MiB export cap both truncate cleanly
+    bomb = zstd.ZstdCompressor().compress(b"B" * (MAX_MESSAGE_XML_BYTES + 2 * 1024 * 1024))
+    bomb_default = decompress_content(bomb, wc_ct=4)
+    assert bomb_default.endswith("... [TRUNCATED]")
+    assert len(bomb_default.encode("utf-8")) <= MAX_CONTENT_BYTES + 32
+    bomb_export = decompress_content(bomb, wc_ct=4, max_bytes=MAX_MESSAGE_XML_BYTES)
+    assert bomb_export.endswith("... [TRUNCATED]")
+    assert len(bomb_export.encode("utf-8")) <= MAX_MESSAGE_XML_BYTES + 32
 
-    # MCP return body stays bounded (<= 256 KiB per message even when compact=False, max_chars=None)
+    # MCP & HTTP API inherit 256 KiB default naturally without inflating payloads to 2 MiB
     r2 = HistoryReader(cfg.decrypted_dir)
     try:
         mcp = create_mcp_server(config=cfg, reader=r2, spotlighting=True)
@@ -1601,7 +1605,7 @@ def test_r1_large_merged_forward_plain_and_zstd_across_cli_exports_and_mcp_cap(
             {"session": "wxid_alice", "limit": 10, "compact": False},
         )
         for m in mcp_res["messages"]:
-            assert len(m["content"].encode("utf-8")) <= 256 * 1024 + 64
+            assert len(m["content"].encode("utf-8")) <= MAX_CONTENT_BYTES + 64
             assert m["content"].endswith("... [TRUNCATED]")
         mcp_budget = mcp.call_tool_sync(
             "wechat_core_messages",
@@ -1700,16 +1704,17 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
 
     from chatvault_mcp.cli import main as cli_main
 
-    def _walk(cmd: click.Command, prefix: str = "") -> set[str]:
+    def _walk_commands(cmd: click.Command, prefix: str = "") -> dict[str, click.Command]:
         if isinstance(cmd, click.Group):
-            found: set[str] = set()
+            found: dict[str, click.Command] = {}
             for name, sub in cmd.commands.items():
                 full = f"{prefix} {name}".strip()
-                found |= _walk(sub, full)
+                found.update(_walk_commands(sub, full))
             return found
-        return {prefix}
+        return {prefix: cmd}
 
-    all_commands = _walk(cli_main)
+    all_cmd_map = _walk_commands(cli_main)
+    all_commands = set(all_cmd_map)
 
     # Every local-DB reading CLI subcommand MUST enforce PrivacyPolicy & fail closed on corrupt contact.db
     privacy_read_specs: dict[str, list[str]] = {
@@ -1801,6 +1806,36 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
     registered = set(privacy_read_specs) | non_read_commands
     unregistered = all_commands - registered
     assert not unregistered, f"Unregistered CLI command(s) missing privacy classification: {sorted(unregistered)}"
+
+    # Automatically audit non_read_commands to prevent misclassifying a chat/favorite/moment reader
+    import inspect
+
+    forbidden_read_tokens = (
+        "TimelineReader",
+        "FavoritesReader",
+        "MomentsReader",
+        "DossierBuilder",
+        "RelationshipAnalyzer",
+        "OpenLoopsTracker",
+        "list_call_records",
+    )
+    documented_non_read_exceptions: dict[str, str] = {
+        "index": "Builds local private FTS5/vector index; privacy filtering runs at query time.",
+        "triggers check": "Read-only watch trigger evaluator; has dedicated fail-closed privacy tests.",
+    }
+    for cmd_name in sorted(non_read_commands):
+        cmd_obj = all_cmd_map.get(cmd_name)
+        if cmd_obj is None or cmd_obj.callback is None or cmd_name in documented_non_read_exceptions:
+            continue
+        try:
+            src_text = inspect.getsource(cmd_obj.callback)
+        except OSError:
+            continue
+        for token in forbidden_read_tokens:
+            assert token not in src_text, (
+                f"CLI `{cmd_name}` is classified as non-read but references `{token}`; "
+                "move it to privacy_read_specs or document the exception."
+            )
 
     cfg, reader = _build_synthetic_db(tmp_path)
     reader.close()
@@ -1979,3 +2014,160 @@ def test_mcp_http_127_0_0_1_accepts_localhost_alias() -> None:
         )
         == 403
     )
+
+
+def test_r9_policy_provider_reuses_canonical_config_parser_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from chatvault_mcp.privacy_scope import PolicyProvider
+
+    cfg_file = tmp_path / "config.json"
+
+    def _write(**kw: object) -> None:
+        cfg_file.write_text(json.dumps(kw), encoding="utf-8")
+
+    _write(privacy={"excluded_contacts": ["wxid_hidden_u"]})
+    provider = PolicyProvider(config_path=cfg_file, env={})
+    assert provider.get().excluded_contacts == ("wxid_hidden_u",)
+
+    # Invalid privacy section type must fail closed with PrivacyMetadataError, never fall back to empty
+    _write(privacy=1)
+    with pytest.raises(PrivacyMetadataError):
+        provider.get()
+
+    # Invalid list entry type must fail closed with PrivacyMetadataError
+    _write(privacy={"excluded_contacts": [123]})
+    with pytest.raises(PrivacyMetadataError):
+        provider.get()
+
+    # Top-level excluded_contacts takes priority over nested privacy.excluded_contacts (matching load_config)
+    _write(excluded_contacts=["wxid_hidden_u"], privacy={"excluded_contacts": []})
+    assert provider.get().excluded_contacts == ("wxid_hidden_u",)
+
+    # MCP server started before disk config edit must see updated disk policy on very first call
+    cfg, reader = _build_synthetic_db(tmp_path / "mcp_live")
+    _write(decrypted_dir=str(cfg.decrypted_dir), wxid=cfg.wxid, privacy={"excluded_contacts": []})
+    cfg.config_file = cfg_file
+    try:
+        mcp = create_mcp_server(config=cfg, reader=reader)
+        _write(
+            decrypted_dir=str(cfg.decrypted_dir),
+            wxid=cfg.wxid,
+            privacy={"excluded_contacts": ["wxid_secret_bob"]},
+        )
+        sess_res = mcp.call_tool_sync("wechat_core_sessions", {"limit": 20})
+        assert all(s["username"] != "wxid_secret_bob" for s in sess_res["sessions"])
+    finally:
+        reader.close()
+
+
+def test_r10_v090_bound_message_and_idless_obsidian_watermark_compat(tmp_path: Path) -> None:
+    from chatvault_mcp.db.decompress import decompress_content
+    from chatvault_mcp.media_jobs.catalog import BoundMessage, fingerprint
+    from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
+
+    big = "x" * 560_000
+    full_msg = {
+        "content": big,
+        "session": "wxid_alice",
+        "server_id": 1,
+        "type": 49,
+        "sender_wxid": "wxid_alice",
+        "create_time": 1700000700,
+    }
+    old_msg = {**full_msg, "content": decompress_content(big, max_bytes=262_144)}
+
+    bound = BoundMessage(
+        session="wxid_alice", source_id="1", fingerprint=fingerprint(old_msg)
+    )
+    assert bound.fingerprint == fingerprint(full_msg)
+
+    vault = tmp_path / "v090_vault"
+    r1 = export_obsidian_incremental(
+        "wxid_alice", [{**old_msg, "server_id": 0, "local_id": 0}], vault
+    )
+    r2 = export_obsidian_incremental(
+        "wxid_alice", [{**full_msg, "server_id": 0, "local_id": 0}], vault
+    )
+    assert r1["new_message_count"] == 1
+    assert r2["new_message_count"] == 0
+
+
+def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
+    tmp_path: Path,
+) -> None:
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main as cli_main
+
+    cfg, reader = _build_synthetic_db(tmp_path / "favs")
+    d = cfg.decrypted_dir
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "decrypted_dir": str(d),
+                "wxid": cfg.wxid,
+                "excluded_tags": ["unused"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg.config_file = cfg_file
+    cfg.excluded_tags = ["unused"]
+
+    with sqlite3.connect(d / "favorite" / "favorite.db") as conn:
+        conn.executemany(
+            'INSERT INTO fav_db_item VALUES(?,?,5,?,?,"","","",0)',
+            [(i, i + 500, 1700000600 + i, "<favitem/>") for i in range(3, 2502)],
+        )
+        conn.commit()
+
+    runner = CliRunner()
+    try:
+        # CLI favorites: invariant total=2501 across different limits at offset=2500
+        for lim in (20, 50):
+            res = runner.invoke(
+                cli_main,
+                [
+                    "-c",
+                    str(cfg_file),
+                    "favorites",
+                    "--db-dir",
+                    str(d),
+                    "--json",
+                    "--offset",
+                    "2500",
+                    "--limit",
+                    str(lim),
+                ],
+            )
+            assert res.exit_code == 0, res.output
+            data = json.loads(res.output)
+            assert data["total"] == 2501
+            assert len(data["favorites"]) == 1
+            assert data["has_more"] is False
+
+        # MCP wechat_core_favorites: invariant total=2501
+        mcp = create_mcp_server(config=cfg, reader=reader)
+        for lim in (20, 50):
+            m_res = mcp.call_tool_sync(
+                "wechat_core_favorites", {"offset": 2500, "limit": lim}
+            )
+            assert m_res["total"] == 2501
+            assert len(m_res["favorites"]) == 1
+            assert m_res["has_more"] is False
+
+        # REST /api/favorites: invariant total=2501
+        app = create_api_app(cfg, reader=reader, api_token=_TEST_TOKEN)
+        with TestClient(app) as client:
+            for lim in (20, 50):
+                a_res = client.get(
+                    "/api/favorites",
+                    params={"offset": 2500, "limit": lim},
+                    headers={"Authorization": f"Bearer {_TEST_TOKEN}"},
+                ).json()
+                assert a_res["total"] == 2501
+                assert len(a_res["favorites"]) == 1
+                assert a_res["has_more"] is False
+    finally:
+        reader.close()

@@ -45,7 +45,6 @@ from chatvault_mcp.config import (
 from chatvault_mcp.cursors import InvalidCursor, parse_snapshot_cursor
 from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
-from chatvault_mcp.db.decompress import truncate_utf8_bytes
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
 from chatvault_mcp.db.favorites import FavoritesReader, strip_internal_favorite_fields
@@ -200,53 +199,6 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_moments_image_export": ["tid"],
     "wechat_moments_cache_export": [],
 }
-
-_MAX_MCP_CONTENT_BYTES = 256 * 1024
-_MCP_CAPPED_TEXT_KEYS = frozenset(
-    {
-        "content",
-        "body",
-        "text",
-        "original_content",
-        "recalled_content",
-        "quote_content",
-        "quoted_content",
-        "description",
-        "markdown",
-    }
-)
-
-
-def _cap_mcp_payload_content(payload: Any, *, max_bytes: int = _MAX_MCP_CONTENT_BYTES) -> Any:
-    """Bound individual message text fields returned over MCP so 2 MiB DB payloads cannot bloat tool JSON."""
-    if isinstance(payload, dict):
-        changed = False
-        out: Dict[str, Any] = {}
-        for k, v in payload.items():
-            if k in _MCP_CAPPED_TEXT_KEYS and isinstance(v, str):
-                if len(v) * 4 > max_bytes:
-                    enc = v.encode("utf-8", errors="replace")
-                    if len(enc) > max_bytes:
-                        out[k] = truncate_utf8_bytes(enc, max_bytes) + "... [TRUNCATED]"
-                        changed = True
-                        continue
-                out[k] = v
-            else:
-                nv = _cap_mcp_payload_content(v, max_bytes=max_bytes)
-                if nv is not v:
-                    changed = True
-                out[k] = nv
-        return out if changed else payload
-    if isinstance(payload, list):
-        changed = False
-        out_list = []
-        for item in payload:
-            ni = _cap_mcp_payload_content(item, max_bytes=max_bytes)
-            if ni is not item:
-                changed = True
-            out_list.append(ni)
-        return out_list if changed else payload
-    return payload
 
 
 def create_mcp_server(
@@ -546,11 +498,10 @@ def create_mcp_server(
     ) -> Any:
         if isinstance(payload, Mapping) and payload.get("schema") == "wechat.core.error.v1":
             return payload
-        bounded = _cap_mcp_payload_content(payload)
         if ingest_toxic_flow:
-            active_toxic_guard.record_payload(bounded, default_session=source_session)
+            active_toxic_guard.record_payload(payload, default_session=source_session)
         return apply_spotlighting(
-            bounded,
+            payload,
             enabled=resolved_spotlighting,
             mode=resolved_spotlighting_mode,
         )
@@ -2541,15 +2492,17 @@ def create_mcp_server(
                 )
             else:
                 meta_index = _build_session_meta_index(policy)
-                paged = filter_transform_paged_items(
-                    _fetch,
-                    lambda item: filter_favorite(policy, item, meta_index, query=query),
-                    limit=eff_limit,
-                    offset=eff_offset,
-                    max_batch=500,
+                _, all_items = favorites_reader.query_all(
+                    query=query, type_filter=fav_type, tag=tag
                 )
-                favs, has_more = paged.items, paged.has_more
-                total_out = len(favs)
+                visible = [
+                    cleaned
+                    for item in all_items
+                    if (cleaned := filter_favorite(policy, item, meta_index, query=query)) is not None
+                ]
+                total_out = len(visible)
+                favs = visible[eff_offset : eff_offset + eff_limit]
+                has_more = (eff_offset + len(favs)) < total_out
             return {
                 "schema": "wechat.core.v1",
                 "available": True,

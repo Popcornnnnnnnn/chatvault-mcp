@@ -2700,6 +2700,7 @@ def dossier_cmd(
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
     from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.moments import MomentsReader
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -2849,6 +2850,7 @@ def favorites_cmd(
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
@@ -2880,31 +2882,14 @@ def favorites_cmd(
                     for fav in res["favorites"]
                 ]
         else:
-            available = fav_reader.available()
-            visible: list[dict[str, Any]] = []
-            if available:
-                scan_offset = 0
-                batch_size = min(500, max(limit * 4, 100))
-                for _ in range(25):
-                    batch_res = (
-                        fav_reader.search_favorites(
-                            query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                        )
-                        if query.strip()
-                        else fav_reader.list_favorites(
-                            limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                        )
-                    )
-                    rows = list(batch_res.get("favorites") or [])
-                    if not rows:
-                        break
-                    for fav in rows:
-                        cleaned = filter_favorite(policy, fav, meta_index, query=query)
-                        if cleaned is not None:
-                            visible.append(cleaned)
-                    if len(rows) < batch_size:
-                        break
-                    scan_offset += len(rows)
+            available, all_items = fav_reader.query_all(
+                query=query, type_filter=fav_type, tag=tag
+            )
+            visible = [
+                cleaned
+                for fav in all_items
+                if (cleaned := filter_favorite(policy, fav, meta_index, query=query)) is not None
+            ]
             page = visible[offset : offset + limit]
             res = {
                 "available": available,
@@ -3612,6 +3597,7 @@ def index_cmd(
     import tempfile
 
     from chatvault_mcp.db.embeddings import build_embedding_client
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
@@ -3754,6 +3740,7 @@ def find_cmd(
 ) -> None:
     """Search across chat history, parsed Favorites, and the FTS5 + semantic multimodal index (enforces PrivacyPolicy)."""
     from chatvault_mcp.db.embeddings import build_embedding_client
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -4888,15 +4875,19 @@ def _fetch_cli_messages(
     redact: bool,
     include_hidden: bool,
     include_recalls: bool = True,
+    max_content_bytes: Optional[int] = None,
 ) -> tuple[Optional[Config], Path, list[dict[str, Any]], dict[str, Any], Any, dict[str, dict[str, Any]]]:
     """Load DB context, enforce PrivacyPolicy, and fetch bounded messages cleanly."""
     import sqlite3
     import time
 
+    from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+    from chatvault_mcp.privacy import redact_message
     from chatvault_mcp.privacy_scope import PolicyProvider
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
+
+    eff_content_bytes = MAX_CONTENT_BYTES if max_content_bytes is None else max_content_bytes
 
     if limit < 1:
         raise click.ClickException("Invalid --limit: must be >= 1.")
@@ -4948,6 +4939,7 @@ def _fetch_cli_messages(
                 redact=(False if defer_redact else redact),
                 include_hidden=include_hidden,
                 session=target_uname,
+                max_content_bytes=eff_content_bytes,
             )
             batch = list(res.get("messages") or [])
             res_meta = res.get("meta") or {}
@@ -5447,6 +5439,7 @@ def report_favorites_cmd(
     import sqlite3
     import time
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import redact_message, redact_text
@@ -5849,6 +5842,8 @@ def export_obsidian_cmd(
     if all_favorites:
         raise click.ClickException("--all-favorites requires --incremental.")
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
+
     eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
@@ -5864,6 +5859,7 @@ def export_obsidian_cmd(
         redact=redact,
         include_hidden=include_hidden,
         include_recalls=include_recalls,
+        max_content_bytes=MAX_MESSAGE_XML_BYTES,
     )
     active_policy = None if include_hidden else policy
 
@@ -5978,6 +5974,7 @@ def _run_obsidian_incremental_cmd(
     import tempfile
     import time
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
@@ -6096,6 +6093,7 @@ def _run_obsidian_incremental_cmd(
                     redact=False,
                     include_hidden=include_hidden,
                     session=sid,
+                    max_content_bytes=MAX_MESSAGE_XML_BYTES,
                 )
                 batch = list(res.get("messages") or [])
                 collected.extend(batch)
@@ -6273,6 +6271,7 @@ def _run_file_export_cmd(
     as_json: bool,
 ) -> None:
     """Shared implementation for file-based private exporters (html, csv, jsonl)."""
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.reports.exporters import (
         export_jsonl,
         export_offline_html_transcript,
@@ -6293,6 +6292,7 @@ def _run_file_export_cmd(
         redact=redact,
         include_hidden=include_hidden,
         include_recalls=include_recalls,
+        max_content_bytes=MAX_MESSAGE_XML_BYTES,
     )
     active_policy = None if include_hidden else policy
 
