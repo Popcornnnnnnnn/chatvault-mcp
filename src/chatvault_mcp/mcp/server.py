@@ -344,6 +344,9 @@ def create_mcp_server(
         recall_dir if recall_dir is not None else Path("decrypted"),
         container_dir=config.wechat_base_dir if config else None,
         account_id=config.wxid if config else None,
+        image_aes_key=config.image_aes_key if config else None,
+        image_xor_key=config.image_xor_key if config else None,
+        keys_file=config.keys_file if config else None,
     )
     active_media = media_manager or MediaManager(
         reader=reader,
@@ -3216,6 +3219,46 @@ def create_mcp_server(
             scan_offset += len(posts_list)
         return None
 
+    def _scrub_moment_post(
+        policy: PrivacyPolicy,
+        post: Mapping[str, Any],
+        meta_index: Any,
+    ) -> Optional[Dict[str, Any]]:
+        if is_moment_author_excluded(policy, post, meta_index):
+            return None
+        cleaned = dict(post)
+        raw_comments = post.get("comments")
+        if isinstance(raw_comments, list):
+            visible_comments: List[Dict[str, Any]] = []
+            for comment in raw_comments:
+                if not isinstance(comment, Mapping):
+                    continue
+                if is_moment_author_excluded(policy, comment, meta_index):
+                    continue
+                c_copy = dict(comment)
+                reply_to = str(c_copy.get("reply_to") or "").strip()
+                if reply_to and is_target_excluded(
+                    policy, reply_to, meta_index, is_group=False
+                ):
+                    c_copy["reply_to"] = ""
+                    c_copy["reply_comment_id"] = ""
+                visible_comments.append(c_copy)
+            cleaned["comments"] = visible_comments
+            if "comment_count" in cleaned:
+                cleaned["comment_count"] = len(visible_comments)
+        raw_likes = post.get("likes")
+        if isinstance(raw_likes, list):
+            visible_likes = [
+                dict(like)
+                for like in raw_likes
+                if isinstance(like, Mapping)
+                and not is_moment_author_excluded(policy, like, meta_index)
+            ]
+            cleaned["likes"] = visible_likes
+            if "like_count" in cleaned:
+                cleaned["like_count"] = len(visible_likes)
+        return cleaned
+
     @_register_tool()
     def wechat_core_moments(
         limit: int = 20,
@@ -3264,9 +3307,9 @@ def create_mcp_server(
                     )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            paged = filter_transform_paged_items(
                 _fetch_moments_page,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                lambda p: _scrub_moment_post(policy, p, meta_index),
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
@@ -3330,9 +3373,9 @@ def create_mcp_server(
                     )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            paged = filter_transform_paged_items(
                 _fetch_moments_search,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                lambda p: _scrub_moment_post(policy, p, meta_index),
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
@@ -3489,6 +3532,11 @@ def create_mcp_server(
                     if isinstance(media_item, Mapping):
                         _add_token(media_item.get("id"), post)
                         _add_token(media_item.get("md5"), post)
+                        _add_token(media_item.get("videomd5"), post)
+                        lp = media_item.get("live_photo")
+                        if isinstance(lp, Mapping):
+                            _add_token(lp.get("id"), post)
+                            _add_token(lp.get("md5"), post)
 
             known_users_by_token: Dict[str, List[str]] = {}
             candidate_users = set(meta_map.keys()) | {
@@ -3503,6 +3551,19 @@ def create_mcp_server(
 
             skipped_excluded = 0
             skipped_unattributable = 0
+            video_hash_posts: Dict[str, List[Mapping[str, Any]]] = {}
+
+            def _file_md5(path_obj: Path) -> Optional[str]:
+                try:
+                    if path_obj.is_symlink() or not path_obj.is_file():
+                        return None
+                    digest = hashlib.md5()
+                    with path_obj.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            digest.update(chunk)
+                    return digest.hexdigest().lower()
+                except OSError:
+                    return None
 
             def _allow_cache_item(item: Mapping[str, Any]) -> bool:
                 nonlocal skipped_excluded, skipped_unattributable
@@ -3513,9 +3574,31 @@ def create_mcp_server(
                     return False
                 p = Path(str(raw_path))
                 keys = {k for k in (p.name.lower(), p.stem.lower()) if k}
+                if len(p.parent.name) == 2 and len(p.stem) == 30:
+                    keys.add(f"{p.parent.name.lower()}{p.stem.lower()}")
                 matched_posts: List[Mapping[str, Any]] = []
                 for k in keys:
                     matched_posts.extend(token_to_posts.get(k, ()))
+                if not matched_posts and item.get("kind") == "video":
+                    fmd5 = _file_md5(p)
+                    if fmd5:
+                        matched_posts.extend(token_to_posts.get(fmd5, ()))
+                        if matched_posts:
+                            video_hash_posts[f"{p.parent.name.lower()}{p.stem.lower()}"] = list(
+                                matched_posts
+                            )
+                elif not matched_posts and item.get("kind") == "video_cover":
+                    pair_key = f"{p.parent.name.lower()}{p.stem.lower()}"
+                    paired = video_hash_posts.get(pair_key)
+                    if paired is None:
+                        sibling_mp4 = p.with_suffix(".mp4")
+                        fmd5 = _file_md5(sibling_mp4)
+                        if fmd5:
+                            paired = list(token_to_posts.get(fmd5, ()))
+                            if paired:
+                                video_hash_posts[pair_key] = paired
+                    if paired:
+                        matched_posts.extend(paired)
                 if matched_posts:
                     if any(
                         is_moment_author_excluded(policy, post, meta_index)

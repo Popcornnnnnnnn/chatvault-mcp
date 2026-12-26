@@ -233,9 +233,19 @@ def _parse_fav_xml(content: Any) -> Dict[str, Any]:
     if size_el is not None:
         result["file_size"] = _safe_int(size_el.text)
 
-    dur_el = root.find(".//duration")
-    if dur_el is not None:
-        result["duration"] = _safe_int(dur_el.text)
+    dur_val: Optional[int] = None
+    for di_dur in root.findall(".//datalist/dataitem/duration"):
+        parsed_dur = _safe_int(di_dur.text)
+        if parsed_dur is not None and parsed_dur > 0:
+            dur_val = parsed_dur
+            break
+    if dur_val is None:
+        dur_el = root.find(".//duration")
+        if dur_el is not None:
+            parsed_dur = _safe_int(dur_el.text)
+            if parsed_dur is not None and parsed_dur > 0:
+                dur_val = parsed_dur
+    result["duration"] = dur_val
 
     md5_el = root.find(".//fullmd5")
     if md5_el is not None and (md5_el.text or "").strip():
@@ -261,15 +271,33 @@ def _parse_fav_xml(content: Any) -> Dict[str, Any]:
         item_desc = (di.findtext("datadesc") or "").strip()
         item_fmt = (di.findtext("datafmt") or "").strip()
         item_md5 = (di.findtext("fullmd5") or "").strip()
-        if item_title or item_desc or item_fmt:
-            sub_items.append(
-                {
-                    "title": item_title,
-                    "description": item_desc,
-                    "data_format": item_fmt,
-                    "full_md5": item_md5,
-                }
-            )
+        item_type = (di.attrib.get("datatype") or "").strip()
+        item_size = _safe_int(di.findtext("fullsize"))
+        item_dur = _safe_int(di.findtext("duration"))
+        if item_dur is not None and item_dur <= 0:
+            item_dur = None
+        if (
+            item_title
+            or item_desc
+            or item_fmt
+            or item_md5
+            or item_type
+            or item_size is not None
+            or item_dur is not None
+        ):
+            entry: Dict[str, Any] = {
+                "title": item_title,
+                "description": item_desc,
+                "data_format": item_fmt,
+                "full_md5": item_md5,
+            }
+            if item_type:
+                entry["data_type"] = item_type
+            if item_size is not None:
+                entry["file_size"] = item_size
+            if item_dur is not None:
+                entry["duration"] = item_dur
+            sub_items.append(entry)
 
     result["title"] = titles[0] if titles else ""
     desc_parts = [d for d in descs if d != result["title"]]
@@ -367,7 +395,27 @@ class FavoritesReader:
             logger.debug("Tag lookup failed on favorite.db: %s", exc)
         return tag_map
 
-    def _row_to_item(self, row: sqlite3.Row, tag_map: Dict[int, List[str]]) -> Dict[str, Any]:
+    def _load_name_id_map(self, conn: sqlite3.Connection, tables: set[str]) -> Dict[int, str]:
+        if "Name2Id" not in tables:
+            return {}
+        name_map: Dict[int, str] = {}
+        try:
+            rows = conn.execute("SELECT rowid, user_name FROM Name2Id;").fetchall()
+            for r in rows:
+                rid = _safe_int(r[0])
+                uname = _coerce_text(r[1]).strip()
+                if rid is not None and uname:
+                    name_map[rid] = uname
+        except sqlite3.Error as exc:
+            logger.debug("Name2Id lookup failed on favorite.db: %s", exc)
+        return name_map
+
+    def _row_to_item(
+        self,
+        row: sqlite3.Row,
+        tag_map: Dict[int, List[str]],
+        name_id_map: Optional[Dict[int, str]] = None,
+    ) -> Dict[str, Any]:
         cols = set(row.keys())
         local_id = (_safe_int(row["local_id"], 0) or 0) if "local_id" in cols else 0
         server_id = (_safe_int(row["server_id"], 0) or 0) if "server_id" in cols else 0
@@ -378,8 +426,16 @@ class FavoritesReader:
 
         parsed = _parse_fav_xml(content)
         raw_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
+        if not raw_from and name_id_map and "fromusr_id" in cols:
+            from_id = _safe_int(row["fromusr_id"])
+            if from_id is not None:
+                raw_from = name_id_map.get(from_id, "")
         from_user = raw_from or parsed["from_user"] or ""
         raw_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
+        if not raw_chat and name_id_map and "realchatname_id" in cols:
+            chat_id = _safe_int(row["realchatname_id"])
+            if chat_id is not None:
+                raw_chat = name_id_map.get(chat_id, "")
         chat = raw_chat or parsed["chat"] or ""
 
         tags = list(tag_map.get(local_id, []))
@@ -494,7 +550,8 @@ class FavoritesReader:
                     params,
                 ).fetchall()
                 tag_map = self._load_tag_map(conn, tables)
-                items = [self._row_to_item(row, tag_map) for row in rows]
+                name_id_map = self._load_name_id_map(conn, tables)
+                items = [self._row_to_item(row, tag_map, name_id_map) for row in rows]
         except sqlite3.Error as exc:
             logger.debug("Error reading favorite.db: %s", exc)
             return False, []

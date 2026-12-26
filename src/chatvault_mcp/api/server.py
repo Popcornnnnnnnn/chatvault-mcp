@@ -254,7 +254,12 @@ def create_api_app(
     multimodal_index = MultimodalIndex(base_data_dir)
     try:
         moments_reader = MomentsReader(
-            base_data_dir, container_dir=config.wechat_base_dir if config else None
+            base_data_dir,
+            container_dir=config.wechat_base_dir if config else None,
+            account_id=config.wxid if config else None,
+            image_aes_key=config.image_aes_key if config else None,
+            image_xor_key=config.image_xor_key if config else None,
+            keys_file=config.keys_file if config else None,
         )
     except Exception:
         moments_reader = None
