@@ -16,7 +16,8 @@
 """Cross-platform private filesystem helpers, APFS clone/copy unification, and safe file replace."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextvars import ContextVar
 import ctypes
 from functools import lru_cache
 import os
@@ -35,6 +36,7 @@ _CLONEFILE_LOCK = threading.Lock()
 _CLONEFILE_FN: Any = None
 _CLONEFILE_CHECKED = False
 
+_SUSPENDED_TARGET: ContextVar[Optional[Path]] = ContextVar("suspended_replace_target", default=None)
 _REPLACE_HOOKS_LOCK = threading.RLock()
 _REPLACE_HOOKS: dict[int, Tuple[weakref.ReferenceType[Any], Callable[[Any, Path], AbstractContextManager[bool]]]] = {}
 
@@ -267,6 +269,22 @@ def _live_replace_suspenders() -> List[Tuple[int, Any, Callable[[Any, Path], Abs
     return alive
 
 
+@contextmanager
+def suspend_replace_readers(dst: Path):
+    """On Windows release readers across both sidecar removal and replacement."""
+    if sys.platform != "win32":
+        yield
+        return
+    with ExitStack() as stack:
+        for _, target, suspender in _live_replace_suspenders():
+            stack.enter_context(suspender(target, dst))
+        token = _SUSPENDED_TARGET.set(dst)
+        try:
+            yield
+        finally:
+            _SUSPENDED_TARGET.reset(token)
+
+
 def _is_retryable_replace_error(exc: OSError) -> bool:
     winerror = getattr(exc, "winerror", None)
     if winerror in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
@@ -298,7 +316,9 @@ def safe_replace(
     for attempt in range(attempts):
         released_any = False
         with ExitStack() as stack:
-            for _, target, suspender in _live_replace_suspenders():
+            # A publisher may already hold these locks across sidecar cleanup.
+            hooks = () if _SUSPENDED_TARGET.get() == dst else _live_replace_suspenders()
+            for _, target, suspender in hooks:
                 try:
                     released = stack.enter_context(suspender(target, dst))
                     if released:

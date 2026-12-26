@@ -861,7 +861,8 @@ def sync(
             click.echo(
                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
                 f"synced={cycle_summary.synced} up_to_date={cycle_summary.up_to_date} "
-                f"skipped={cycle_summary.skipped} failed={cycle_summary.failed}"
+                f"skipped={cycle_summary.skipped} failed={cycle_summary.failed} "
+                f"source_busy={cycle_summary.source_busy} using_previous_snapshot={cycle_summary.using_previous_snapshot}"
             )
             if trigger_engine is not None and trigger_reader is not None:
                 try:

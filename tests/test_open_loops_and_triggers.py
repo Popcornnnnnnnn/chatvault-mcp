@@ -519,16 +519,12 @@ def test_cli_open_loops_triggers_check_and_sync_watch_wiring(
     # Verify sync --watch --triggers invokes WatchTriggerEngine on cycle
     called: List[int] = []
 
-    class _DummySummary:
-        synced = 1
-        up_to_date = 0
-        skipped = 0
-        failed = 0
+    from chatvault_mcp.crypto.sync import SyncSummary
 
     def _fake_watch(manager: Any, **kwargs: Any) -> None:
         on_cycle = kwargs.get("on_cycle")
         assert callable(on_cycle)
-        on_cycle(_DummySummary(), "kqueue")
+        on_cycle(SyncSummary(synced=1), "kqueue")
         called.append(1)
 
     monkeypatch.setenv("WECHAT_DB_DIR", str(tmp_path))
