@@ -201,3 +201,56 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `chatvault-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mcp-transport sse|streamable-http] [--http-token-file FILE] [--insecure-no-auth] [--mode all|mcp|api] [--db-dir DIR] [--core-only] [--toolsets LIST] [--read-only] [--spotlighting/--no-spotlighting] [--spotlighting-mode envelope|delimited] [-c FILE]` — unified service runner (`--mode all` runs REST on `:8300` and secured FastMCP SSE on `:8301` or Streamable HTTP on `:8302/mcp`).
   - `chatvault-mcp recall [-i 2.0] [-a DIR] [--db-dir DIR] [-s ID] [--once] [-c FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
+
+### Watch trigger delivery
+
+With a new state file, the first check records the engine startup second and returns
+`seeded: true`. Subsequent checks include that second. With `--backfill-seconds N`,
+the first check starts immediately at the startup second minus N, inclusive.
+The cutoff persists across restarts and applies to newly discovered chats.
+
+Each check scans oldest first, normally handling up to 40 new messages per chat
+plus up to 40 due retries. It remembers completed messages over the latest 300
+seconds to catch out-of-order arrivals. This window never extends the initial
+backfill. Future timestamps are delivered normally but cannot advance the
+window past the current clock. Invalid timestamps are skipped and counted in
+`skipped_invalid`. If the clock moves backwards, future cooldowns expire and
+retry deadlines more than 320 seconds ahead are rescheduled.
+
+Under storage pressure the engine closes the oldest complete seconds first, so very
+late arrivals can be skipped. The engine reserves space for retries before
+dispatch. When pending retries or an unfinished second prevent compaction
+within 512 KiB, checks log a warning and return `deferred: true`. New rows
+stay in the source for a later check while outstanding retries continue. If a
+single second alone exceeds the limit, it cannot drain without more space.
+A non-match or a message suppressed by cooldown is final, as in 0.9.0.
+
+Delivery is **at least once** with bounded retries. Each successful action is
+checkpointed atomically. If the process dies between delivery and the checkpoint,
+one action can replay. Deduplicate webhook requests by `event_id`, which is stable
+for the rule, chat and message. Each action gets up to eight attempts, including
+the first. Subsequent checks retry after delays of 5, 10, 20, 40, 80, 160 and
+320 seconds, even across restarts. The final attempt is due no sooner than
+10 minutes and 35 seconds after the first. The eighth failure logs a warning and
+appears in the JSON result as `outcome: "abandoned"` and an `abandoned` count.
+Retries recheck privacy and matching rules. They do not repeat successful actions
+or compete with new messages for the same batch limit. A deleted message,
+hidden conversation or removed rule abandons its pending actions.
+
+The engine remembers both server identity and shard-local identity (shard,
+local ID and timestamp). A server acknowledgement does not retrigger a local
+message. Before acknowledgement, copies in distinct shards with no server ID
+can trigger separately because local IDs are not unique across shards.
+
+Checks sharing a state file hold its lock through dispatch and checkpointing.
+A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
+operation and other processes wait up to 15 seconds for the lock. There is no
+wall-clock deadline for an entire batch.
+
+When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
+old cursor second as completed because old and new rows within it cannot be
+distinguished. Later seconds are scanned normally. Corrupt or unknown state
+is renamed with a `.corrupt-<timestamp>` suffix. Removing state while a watcher
+is running also resets its cutoff to the current second. The engine logs a warning,
+returns it in `warning` and restarts at the current second without backfill.
+A dry run leaves the original file in place and sends nothing.

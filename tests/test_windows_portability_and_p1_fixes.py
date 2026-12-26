@@ -408,7 +408,7 @@ def test_trigger_notify_returns_unsupported_on_non_darwin(
     rule = TriggerRule(name="urgent", keywords=("urgent",), action="notify")
     engine = WatchTriggerEngine(_DummyReader(), [rule], state_path=tmp_path / "state.json")
 
-    monkeypatch.setattr("chatvault_mcp.watcher.triggers.shutil.which", lambda _name: None)
+    monkeypatch.setattr("chatvault_mcp.platform.notifier.shutil.which", lambda _name: None)
     monkeypatch.setattr("chatvault_mcp.watcher.triggers.sys.platform", "win32")
 
     outcome = engine._dispatch_action(

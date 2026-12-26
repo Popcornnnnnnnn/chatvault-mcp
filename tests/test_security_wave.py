@@ -1309,13 +1309,14 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
         )
 
         # --- Part A: Same-second late arrival (smaller server_id), out-of-order, restart & parser stability ---
+        base_t = 1760001000
+        monkeypatch.setattr(triggers_mod.time, "time", lambda: base_t - 300)
         state_a = tmp_path / "state_a.json"
         eng = WatchTriggerEngine(
             reader, [rule], state_path=state_a, lookback_seconds=300
         )
         assert eng.evaluate_once()["seeded"] is True
 
-        base_t = 1760001000
         _insert_alice_msg(101, 500, base_t, "ALERT first-in-second")
         r1 = eng.evaluate_once(changed_sessions=["wxid_alice"])
         assert [e["server_id"] for e in r1["events"]] == [500]
@@ -1370,6 +1371,7 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
 
         # --- Part C: Metadata outage -> >40 backlog -> recovery drains in ascending batches with 0 loss/dupes ---
         policy = PrivacyPolicy(excluded_tags=("secret",))
+        monkeypatch.setattr(triggers_mod.time, "time", lambda: base_t + 6)
         state_backlog = tmp_path / "state_backlog.json"
         eng_bl = WatchTriggerEngine(
             reader,
@@ -1411,18 +1413,23 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
         assert sids_b1 + sids_b2 == expected_sids
 
         # --- Part D: Window pruning & state file size cap ---
+        monkeypatch.setattr(triggers_mod.time, "time", lambda: backlog_start + 2001)
         _insert_alice_msg(400, 9001, backlog_start + 2000, "ALERT far-future")
         r_prune = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
         assert [e["server_id"] for e in r_prune["events"]] == [9001]
         saved = json.loads(state_backlog.read_text(encoding="utf-8"))
         # All earlier backlog keys (< far_future - 300) were pruned
-        assert list(saved["processed_keys"]["wxid_alice"].keys()) == ["s:9001"]
+        assert set(saved["sessions"]["wxid_alice"]["done"]) == {"s:9001", f"l:main:400:{backlog_start + 2000}"}
 
-        monkeypatch.setattr(triggers_mod, "_MAX_STATE_FILE_BYTES", 512)
         for j in range(1, 30):
             _insert_alice_msg(500 + j, 9100 + j, backlog_start + 2001, f"ALERT cap-{j}")
-        eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
-        assert state_backlog.stat().st_size <= 512
+        with monkeypatch.context() as pressure:
+            pressure.setattr(triggers_mod, "_MAX_STATE_FILE_BYTES", 512)
+            first = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+            assert first["deferred"] and state_backlog.stat().st_size <= 512
+            assert eng_bl.evaluate_once(changed_sessions=["wxid_alice"])["fired"] == 0
+        resumed = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in first["events"] + resumed["events"]] == list(range(9101, 9130))
     finally:
         reader.close()
 
