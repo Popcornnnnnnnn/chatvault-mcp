@@ -134,5 +134,5 @@ def test_failed_aggregate_never_hides_matches_or_poisons_cache(tmp_path):
         db.set_authorizer(deny_count)
         assert len(reader.search_messages("match")) == 2
         assert TimelineReader(reader).query_timeline(query="match")["count"] == 2
-        db.set_authorizer(None)
+        db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)  # Python 3.10 cannot unset it
         assert reader.get_stats()["messages"] == 2
