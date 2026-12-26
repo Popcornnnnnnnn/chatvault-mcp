@@ -745,7 +745,8 @@ def keys(
 @main.command()
 @click.option("--force", "-f", is_flag=True, help="Force sync even if up to date")
 @click.option("--refresh", is_flag=True, help="Open Moments briefly so WeChat fetches the latest timeline")
-@click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage via kqueue for incremental sync")
+@click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage for incremental sync")
+@click.option("--scheduled", is_flag=True, hidden=True)
 @click.option("--core-only", is_flag=True, help="Sync only core query databases (session, contact, message shards)")
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts in --watch mode")
 @click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds) in --watch mode")
@@ -763,6 +764,7 @@ def sync(
     force: bool,
     refresh: bool,
     watch: bool,
+    scheduled: bool,
     core_only: bool,
     debounce_ms: int,
     fallback_interval: float,
@@ -782,7 +784,14 @@ def sync(
             click.secho("  Warning: could not trigger a Moments refresh", fg="yellow")
     config_file = _resolve_config_path(ctx, config)
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
+        if scheduled:
+            from chatvault_mcp.windows_task import task_config
+
+            if not config_file:
+                raise ValueError("Scheduled sync requires --config.")
+            cfg = task_config(Path(config_file))
+        else:
+            cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
     except Exception as e:
         click.echo(f"Error loading configuration: {e}", err=True)
         sys.exit(1)
@@ -5759,7 +5768,22 @@ def export_jsonl_cmd(
 
 @main.group("daemon")
 def daemon_group() -> None:
-    """Manage background macOS LaunchAgent continuous sync (`sync --watch`)."""
+    """Manage continuous sync with macOS LaunchAgents or Windows Task Scheduler."""
+
+
+@daemon_group.command("task")
+@click.argument("operation", type=click.Choice(["install", "status", "stop", "uninstall"]))
+@click.option("--label", default="default", show_default=True, help="Per-user Windows task label")
+@click.option("--config", "-c", type=click.Path(path_type=Path, dir_okay=False))
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def daemon_task(ctx, operation, label, config, as_json):
+    """Manage a Windows logon task. Install with --config and repeat install to resume."""
+    from chatvault_mcp.windows_task import manage
+
+    path = _resolve_config_path(ctx, config)
+    result = manage(operation, label, Path(path) if path else None)
+    click.echo(json.dumps(result) if as_json else "  ".join(f"{k}={v}" for k, v in result.items()))
 
 
 @daemon_group.command("install")

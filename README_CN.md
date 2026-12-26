@@ -52,7 +52,7 @@
 | 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | LLDB / Shadow | 仅 BYOK 导入（Phase 2 规划） |
 | V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | BYOK / 手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 |
-| 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询回退（无 LaunchAgent） |
+| 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 |
 | Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel |
 | 外发消息 | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink 桥接 |
 
@@ -69,6 +69,16 @@
 - **不支持普通好友/群聊的后台静默发送**：官方 iLink Bot 仅覆盖 1:1 Bot 对话与机主指令。
 - **不支持原生引用回复发送与远端原图拉取**：引用回复发送与远端原图拉取明确返回 `NotImplementedError`。
 - **不上传云端、无遥测**：所有密钥、解密快照、索引与导出文件均以 `0600`/`0700` 保存在本机。
+
+### Windows 后台同步
+
+仅通过合成数据测试，尚未验证 Windows 真实桌面聊天客户端。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
+
+使用包含 `pythonw.exe` 的固定 Python 环境。普通用户运行
+`chatvault-mcp daemon task install --config "C:\ChatVault\config.json"` 即可立即启动，并在登录时自动启动。
+任务计划程序每分钟检查一次，进程退出后自动重新启动，运行中不会重复启动。
+用 `daemon task status --json` 查看进程状态，`daemon task stop` 停止并禁用自动启动，重新执行安装命令即可恢复。
+更换配置路径或删除 Python 前先运行 `daemon task uninstall`。多账号分别指定不同的 `--label`，同一账号的各命令使用相同标签。
 
 ## 多实例与多账号隔离
 
