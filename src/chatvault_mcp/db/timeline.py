@@ -167,9 +167,9 @@ class TimelineReader:
     def _collect_session_metadata(self) -> List[Dict[str, Any]]:
         """Gather unique chat sessions enriched with contact remark/nick/alias/tags."""
         sender = getattr(self.reader, "sender", None)
-        if sender is not None:
+        if sender is not None and hasattr(sender, "_ensure_loaded"):
             try:
-                (sender.reload_if_changed if hasattr(sender, "reload_if_changed") else sender._ensure_loaded)()
+                sender._ensure_loaded()
             except Exception as exc:
                 logger.debug("Sender pre-load warning: %s", exc)
 
@@ -526,7 +526,7 @@ class TimelineReader:
                     filtered_msg = privacy_policy.filter_message(
                         msg,
                         session_meta_map=session_meta_map,
-                        _name_index=name_index,
+                        _name_index=name_index, query=query_norm,
                     )
                     if filtered_msg is None:
                         continue
@@ -796,22 +796,12 @@ class TimelineReader:
                                     s_uname = str(s_meta.get("username") or "").strip()
                                     if s_uname and s_uname not in session_meta_map:
                                         session_meta_map[s_uname] = dict(s_meta)
-                                name_index = privacy_meta_index.name_index
                                 name_index = active_policy.build_name_meta_index(session_meta_map)
                             need_count = clamped_limit + 1
-                            use_bounds = hasattr(shards, "get_table_time_bounds") and (
-                                (since_val == 0 and until_val is None)
-                                or (hasattr(shards, "has_cached_table_time_bounds") and shards.has_cached_table_time_bounds())
-                            )
+                            use_bounds = hasattr(shards, "get_table_time_bounds") and ((since_val == 0 and until_val is None) or (hasattr(shards, "has_cached_table_time_bounds") and shards.has_cached_table_time_bounds()))
                             table_bounds = shards.get_table_time_bounds() if use_bounds else {}
                             table_shards_map = getattr(shards, "_table_shards", {})
-                            ordered_sessions = (
-                                sorted(
-                                    included_sessions,
-                                    key=lambda s: (0, 0) if (b := table_bounds.get(s["username"] if s["username"].startswith("Msg_") else md5_table(s["username"]))) is None or b[0] is None or b[1] is None else (1, -b[1] if norm_order == "desc" else b[0]),
-                                )
-                                if table_bounds else included_sessions
-                            )
+                            ordered_sessions = sorted(included_sessions, key=lambda s: (0, 0) if (b := table_bounds.get(s["username"] if s["username"].startswith("Msg_") else md5_table(s["username"]))) is None or b[0] is None or b[1] is None else (1, -b[1] if norm_order == "desc" else b[0])) if table_bounds else included_sessions
                             top_ts_heap: List[int] = []
                             for sess in ordered_sessions:
                                 uname = sess["username"]
@@ -821,11 +811,7 @@ class TimelineReader:
                                     had_error = True
                                     continue
                                 overflow_entries = overflow_tables.get(tname, ())
-                                exists_anywhere = (
-                                    (tname in table_shards_map or bool(overflow_entries))
-                                    if table_shards_map
-                                    else (shards.table_exists_anywhere(tname) if hasattr(shards, "table_exists_anywhere") else shards.table_exists(tname))
-                                )
+                                exists_anywhere = (tname in table_shards_map or bool(overflow_entries)) if table_shards_map else (shards.table_exists_anywhere(tname) if hasattr(shards, "table_exists_anywhere") else shards.table_exists(tname))
                                 if not exists_anywhere:
                                     sessions_skipped += 1
                                     continue
@@ -837,10 +823,7 @@ class TimelineReader:
                                         eff_since = max(eff_since, top_ts_heap[0])
                                     elif proven:
                                         eff_until = -top_ts_heap[0] if eff_until is None else min(eff_until, -top_ts_heap[0])
-                                if proven and b is not None and (
-                                    b == (0, 0) or (eff_since > 0 and b[1] < eff_since) or (eff_until is not None and b[0] > eff_until)
-                                    or (cursor_key is not None and ((norm_order == "desc" and b[0] > cursor_key[0]) or (norm_order == "asc" and b[1] < cursor_key[0])))
-                                ):
+                                if proven and b is not None and (b == (0, 0) or (eff_since > 0 and b[1] < eff_since) or (eff_until is not None and b[0] > eff_until) or (cursor_key is not None and ((norm_order == "desc" and b[0] > cursor_key[0]) or (norm_order == "asc" and b[1] < cursor_key[0])))):
                                     sessions_scanned += 1
                                     continue
                                 in_attached = shards.table_exists(tname)

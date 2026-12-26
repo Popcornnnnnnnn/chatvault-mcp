@@ -82,13 +82,16 @@ def _privacy_metadata_click_exception(exc: Exception) -> click.ClickException:
 
 
 class _ChatVaultGroup(click.Group):
-    """Root CLI group that converts PrivacyMetadataError into a redacted ClickException."""
+    """Root CLI group that turns known read failures into a ClickException."""
 
     def invoke(self, ctx: click.Context) -> Any:
+        from chatvault_mcp.db.shards import SnapshotUnstable
         from chatvault_mcp.privacy_scope import PrivacyMetadataError
 
         try:
             return super().invoke(ctx)
+        except SnapshotUnstable as exc:
+            raise click.ClickException(str(exc)) from exc
         except PrivacyMetadataError as exc:
             raise _privacy_metadata_click_exception(exc) from exc
 
@@ -2701,7 +2704,6 @@ def dossier_cmd(
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
     from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.moments import MomentsReader
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -2851,11 +2853,15 @@ def favorites_cmd(
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
-    from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.db.favorites import (
+        FavoritesReader,
+        normalize_favorites_pagination,
+        strip_internal_favorite_fields,
+    )
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
 
+    eff_limit, eff_offset = normalize_favorites_pagination(limit, offset, max_limit=500)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
@@ -2866,15 +2872,13 @@ def favorites_cmd(
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         if policy.is_empty:
-            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
-
             if query.strip():
                 res = fav_reader.search_favorites(
-                    query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    query, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             else:
                 res = fav_reader.list_favorites(
-                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             if isinstance(res, dict) and isinstance(res.get("favorites"), list):
                 res = dict(res)
@@ -2891,15 +2895,15 @@ def favorites_cmd(
                 for fav in all_items
                 if (cleaned := filter_favorite(policy, fav, meta_index, query=query)) is not None
             ]
-            page = visible[offset : offset + limit]
+            page = visible[eff_offset : eff_offset + eff_limit]
             res = {
                 "available": available,
                 "favorites": page,
                 "count": len(page),
                 "total": len(visible),
-                "offset": offset,
-                "limit": limit,
-                "has_more": (offset + len(page)) < len(visible),
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "has_more": (eff_offset + len(page)) < len(visible),
             }
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -3599,7 +3603,6 @@ def index_cmd(
     import tempfile
 
     from chatvault_mcp.db.embeddings import build_embedding_client
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
@@ -3612,7 +3615,7 @@ def index_cmd(
     idx = MultimodalIndex(data_dir)
 
     def index_stats():
-        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy))
+        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy), reader)
 
     if stats_only:
         summary = {"stats": index_stats()}
@@ -3742,7 +3745,6 @@ def find_cmd(
 ) -> None:
     """Search across chat history, parsed Favorites, and the FTS5 + semantic multimodal index (enforces PrivacyPolicy)."""
     from chatvault_mcp.db.embeddings import build_embedding_client
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -3751,7 +3753,7 @@ def find_cmd(
         PrivacyMetadataError,
         SessionMetaIndex,
         filter_favorite,
-        filter_index_hit,
+        filter_index_batch,
         is_session_excluded,
         is_target_excluded,
         resolve_meta_matches_by_name,
@@ -3868,16 +3870,9 @@ def find_cmd(
             else []
         )
         if not policy.is_empty:
-            idx_hits = [
-                clean
-                for hit in raw_idx
-                if (
-                    clean := filter_index_hit(
-                        policy, hit, meta_index, query, favorites_reader=fav_reader
-                    )
-                )
-                is not None
-            ][:limit]
+            idx_hits = [hit for hit in filter_index_batch(
+                policy, reader, raw_idx, meta_index, query, favorites_reader=fav_reader
+            ) if hit is not None][:limit]
             fav_hits = [
                 cleaned
                 for cleaned in (
@@ -3940,64 +3935,11 @@ def resolve_cmd(
 ) -> None:
     """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
+    from chatvault_mcp.privacy_scope import resolve_visible_session
 
     cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
-        policy = PrivacyPolicy.from_env_and_config(cfg)
-        if policy.is_empty:
-            res = reader.resolve_session(query, limit=limit)
-        else:
-            meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-            fetch_lim = min(100, max(limit * 4, 20))
-            raw_res = reader.resolve_session(query, limit=fetch_lim)
-            visible_cands = []
-            for cand in raw_res.get("candidates") or []:
-                uname = str(cand.get("username") or "")
-                if is_session_excluded(
-                    policy,
-                    uname,
-                    meta_index,
-                    extra_display=str(cand.get("display_name") or ""),
-                    extra_remark=str(cand.get("remark") or ""),
-                    extra_nick=str(cand.get("nick_name") or ""),
-                    extra_alias=str(cand.get("alias") or ""),
-                    is_group=cand.get("is_group") if isinstance(cand.get("is_group"), bool) else None,
-                ):
-                    continue
-                visible_cands.append(cand)
-                if len(visible_cands) >= limit:
-                    break
-            needle_l = (query or "").strip().lower()
-            if not visible_cands:
-                res = {
-                    "query": query,
-                    "found": False,
-                    "ambiguous": False,
-                    "session": None,
-                    "display_name": None,
-                    "is_group": False,
-                    "candidates": [],
-                }
-            else:
-                first = visible_cands[0]
-                first_uname = str(first.get("username") or "").lower()
-                first_alias = str(first.get("alias") or "").lower()
-                ambiguous = (
-                    False
-                    if (len(visible_cands) == 1 or first_uname == needle_l or (first_alias and first_alias == needle_l))
-                    else (first.get("match_type") == visible_cands[1].get("match_type"))
-                )
-                winner = None if ambiguous else first
-                res = {
-                    "query": query,
-                    "found": True,
-                    "ambiguous": ambiguous,
-                    "session": winner.get("username") if winner else None,
-                    "display_name": winner.get("display_name") if winner else None,
-                    "is_group": bool(winner.get("is_group")) if winner else False,
-                    "candidates": visible_cands,
-                }
+        res = resolve_visible_session(reader, PrivacyPolicy.from_env_and_config(cfg), query, limit)
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -4103,14 +4045,14 @@ def context_cmd(
                         filter_message_fn=(
                             None
                             if policy.is_empty
-                            else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                            else lambda m: policy.filter_message(m, session=target_session, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
         if not policy.is_empty and msgs:
-            msgs = policy.filter_messages(msgs, session_meta_map=meta_map)
+            msgs = policy.filter_messages(msgs, session=target_session, session_meta_map=meta_map)
         anchor_index: Optional[int] = None
         for idx, msg in enumerate(msgs):
             if isinstance(msg, dict) and (
@@ -4968,7 +4910,7 @@ def _fetch_cli_messages(
                 filter_message_fn=(
                     None
                     if (include_hidden or policy.is_empty)
-                    else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                    else lambda m: policy.filter_message(m, session=target_uname, session_meta_map=meta_map)
                 ),
                 reader=reader,
             )
@@ -5443,7 +5385,6 @@ def report_favorites_cmd(
     import sqlite3
     import time
 
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import redact_message, redact_text
@@ -5984,7 +5925,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_session
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
@@ -6053,8 +5994,8 @@ def _run_obsidian_incremental_cmd(
                     meta_map[k] = dict(v)
             visible_sessions = (
                 all_sessions
-                if include_hidden
-                else policy.filter_sessions(all_sessions, session_meta_map=meta_map)
+                if privacy_meta is None
+                else [row for sess in all_sessions if (row := filter_session(policy, sess, privacy_meta))]
             )
             excluded_count = len(all_sessions) - len(visible_sessions)
             for s in visible_sessions:
@@ -6125,7 +6066,7 @@ def _run_obsidian_incremental_cmd(
                         filter_message_fn=(
                             None
                             if (include_hidden or cur_policy.is_empty)
-                            else lambda m: cur_policy.filter_message(m, session_meta_map=meta_map)
+                            else lambda m: cur_policy.filter_message(m, session=sid, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
@@ -6678,7 +6619,7 @@ def threads_cmd(
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
-                        session_meta_map=meta_index.meta_map,
+                        session=target_session, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
                     if fm is None:

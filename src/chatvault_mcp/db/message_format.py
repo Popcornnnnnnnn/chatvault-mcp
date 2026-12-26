@@ -505,7 +505,7 @@ def format_message_for_agent(
 
     if base_type == 49:
         fmt = _format_appmsg(body, root, sub_type, max_chars=max_chars, depth=_depth)
-        if fmt["kind"] == "merged_forward" or "recorditem" in body.lower():
+        if root is None or sub_type == 19 or fmt["kind"] == "merged_forward" or "recorditem" in body.lower():
             preview = ForwardPreview(fmt["text"])
             preview.source = body
             fmt["text"] = preview

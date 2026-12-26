@@ -56,7 +56,7 @@ class ShadowSearch:
         self._tables: list[str] = []
         self._viable: bool | None = None
 
-    def _snapshot(self, paths: list[Path]) -> tuple:
+    def _snapshot(self, paths: list[Path], shard_state: tuple = ()) -> tuple:
         state = []
         for path in [self.path, *paths]:
             wal = Path(f"{path}-wal")
@@ -70,33 +70,37 @@ class ShadowSearch:
                         return ()
                     continue
                 state.append((source, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
-        return tuple(state)
+        return (*state, shard_state) if shard_state else tuple(state)
 
-    def needs_viability_check(self, paths: list[Path]) -> bool:
-        state = self._snapshot(paths) if self.path.is_file() else ()
-        return bool(state) and (self._viable is None or state != self._state)
+    def _reset(self) -> None:
+        self._state, self._verified, self._viable = (), None, None
+        self.shards.clear()
 
-    def check_viable(self, paths: list[Path], sample_table_counts: dict[str, int]) -> bool:
+    def _sync_state(self, paths: list[Path], shard_state: tuple) -> tuple:
+        state = self._snapshot(paths, shard_state) if self.path.is_file() else ()
+        if not state or state != self._state:
+            self._reset()
+            self._state = state
+        return state
+
+    def check_viable(self, paths: list[Path], sample_counts_fn, shard_state: tuple = ()) -> bool:
         """Check whether FTS shadow tables can plausibly mirror Msg_* 1:1."""
         try:
-            state = self._snapshot(paths) if self.path.is_file() else ()
-            if not state or state != self._state:
-                self._state, self._verified, self._viable = state, None, (False if not state else None)
-                self.shards.clear()
-            if self._viable is not None:
-                return self._viable
+            state = self._sync_state(paths, shard_state)
+            if not state or self._viable is not None:
+                return bool(state and self._viable)
+            sample_counts = [(t, c) for t, c in (sample_counts_fn() if callable(sample_counts_fn) else sample_counts_fn).items() if c > 0]
             with contextlib.closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
                 tables = [n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'") if re.fullmatch(r"message_fts_v4_[0-9]+_content", n)]
-                if not tables or len(tables) > 64:
-                    self._viable = False
-                elif not sample_table_counts:
-                    self._viable = True
-                else:
-                    sids = {md5_table(n): i for i, n in db.execute("SELECT rowid, username FROM name2id") if isinstance(n, str) and n}
-                    nonzero = [(t, c) for t, c in sample_table_counts.items() if c > 0]
-                    self._viable = not nonzero or any((sid := sids.get(t)) is not None and sum(int((db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone() or (0,))[0] or 0) for tbl in tables) == c for t, c in nonzero)
-                self._tables, self._verified = (tables, self._verified) if self._viable else ([], {})
-            return bool(self._viable)
+                sids = {md5_table(n): i for i, n in db.execute("SELECT rowid, username FROM name2id") if isinstance(n, str) and n} if tables and len(tables) <= 64 else {}
+                viable = bool(tables) and len(tables) <= 64 and (
+                    not sample_counts or any((sid := sids.get(t)) is not None and sum(int((db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone() or (0,))[0] or 0) for tbl in tables) == c for t, c in sample_counts)
+                )
+            if state != self._snapshot(paths, shard_state):
+                self._reset()
+                return False
+            self._viable, self._tables, self._verified = viable, (tables if viable else []), (self._verified if viable else {})
+            return viable
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
             self._viable, self._verified = False, {}
             return False
@@ -136,34 +140,30 @@ class ShadowSearch:
             return {}
         return verified
 
-    def candidates(self, paths: list[Path], query: str) -> dict[str, set[int]]:
+    def candidates(self, paths: list[Path], query: str, shard_state: tuple = ()) -> dict[str, set[int]]:
         """A missing table always means full scan, including on overflow or invalidation."""
         try:
-            state = self._snapshot(paths) if self.path.is_file() else ()
-            if not state or state != self._state:
-                self._state = state
-                self.shards.clear()
-                self._verified = None
-                self._viable = None
-            if not state or not self.shards or self._viable is False:
-                return {}
-            if self._verified is not None and not self._verified:
+            state = self._sync_state(paths, shard_state)
+            if not state or not self.shards or self._viable is False or (self._verified is not None and not self._verified):
                 return {}
             with contextlib.closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
                 # Match Python's Unicode case conversion for validation and lookups.
                 db.create_function("normalized", 1, str.lower, deterministic=True)
                 db.execute("BEGIN")
-                if self._verified is None:
-                    self._verified = self._verify(db)
-                if not self._verified:
+                verified = self._verify(db) if self._verified is None else self._verified
+                if state != self._snapshot(paths, shard_state):
+                    self._state, self._verified, self._viable = (), None, None
                     return {}
-                hits: dict[str, set[int]] = {name: set() for name in self._verified.values()}
+                self._verified = verified
+                if not verified:
+                    return {}
+                hits: dict[str, set[int]] = {name: set() for name in verified.values()}
                 count = 0
                 for table in self._tables:
                     for sid, lid in db.execute(
                         f'SELECT c4, c1 FROM "{table}" WHERE instr(normalized(c0), ?)>0', (query,)
                     ):
-                        name = self._verified.get(sid)
+                        name = verified.get(sid)
                         if name not in hits:
                             continue
                         hits[name].add(lid)
@@ -172,11 +172,9 @@ class ShadowSearch:
                             del hits[name]
                         if count > _MAX_IDS:
                             return {}
-                return hits if state == self._snapshot(paths) else {}
+                return hits if state == self._snapshot(paths, shard_state) else {}
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
-            self._state = ()
-            self._verified = None
-            self._viable = None
+            self._reset()
             return {}
 
     def needs_coverage(self) -> bool:

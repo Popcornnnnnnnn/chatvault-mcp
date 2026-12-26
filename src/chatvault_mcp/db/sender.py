@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional, Tuple
-
-from chatvault_mcp.db.shards import sqlite_file_fingerprint
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("chatvault_mcp.db.sender")
 
@@ -43,9 +42,9 @@ class SenderResolver:
         self._name2id_cache: Dict[str, Dict[int, str]] = {}
         self._contact_cache: Dict[str, Dict[str, str]] = {}
         self._loaded = False
-        self._source_state: Tuple[Any, ...] = ()
+        self._source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
 
-    def _compute_source_state(self) -> Tuple[Any, ...]:
+    def _compute_source_state(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
         targets: List[Path] = [self.contact_db]
         if self.msg_dir.exists():
             shards = []
@@ -55,7 +54,14 @@ class SenderResolver:
                     shards.append((int(m.group(1)), p))
             shards.sort(key=lambda x: x[0])
             targets.extend(p for _, p in shards)
-        return tuple(sqlite_file_fingerprint(p) for p in targets)
+        fps: List[Tuple[Path, int, int, int, int]] = []
+        for p in targets:
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                fps.append((p, 0, 0, -1, -1))
+        return tuple(fps)
 
     def reload(self) -> None:
         """Reload contact and Name2Id caches via atomic dict swap under lock."""

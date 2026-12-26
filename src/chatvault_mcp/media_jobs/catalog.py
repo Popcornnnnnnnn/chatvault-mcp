@@ -25,7 +25,7 @@ from chatvault_mcp.companion.profile import (
     private_bytes,
 )
 from chatvault_mcp.db.media_crypto import MAX_MEDIA_BYTES
-from chatvault_mcp.db.reader import binding_message
+from chatvault_mcp.db.reader import binding_message, legacy_binding_messages
 from chatvault_mcp.media_jobs.model import MediaKind, Reference
 from chatvault_mcp.messaging.assets import media_type
 from chatvault_mcp.messaging.model import digest
@@ -87,12 +87,13 @@ class BoundMessage(StrictRecord):
     fingerprint: SHA
 
     def check(self, message: dict) -> None:
-        if self.fingerprint != fingerprint(message) or self.session != message["session"]:
+        if self.session != message["session"] or self.fingerprint not in (
+            _fingerprint_bound(variant) for variant in legacy_binding_messages(message)
+        ):
             raise ConnectionProblem("source_changed")
 
 
-def fingerprint(message: dict) -> str:
-    message = binding_message(message)
+def _fingerprint_bound(message: dict) -> str:
     return digest(
         message["session"],
         str(message["server_id"]),
@@ -101,6 +102,10 @@ def fingerprint(message: dict) -> str:
         message["sender_wxid"],
         message["content"],
     )
+
+
+def fingerprint(message: dict) -> str:
+    return _fingerprint_bound(binding_message(message))
 
 
 class Note(BoundMessage):

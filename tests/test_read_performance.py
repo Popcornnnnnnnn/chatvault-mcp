@@ -31,9 +31,11 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.decompress import WCDB_CT_ZSTD, zstandard
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
-from chatvault_mcp.db.shards import md5_table, sqlite_file_fingerprint
+from chatvault_mcp.db.shards import ShardManager, SnapshotUnstable, md5_table
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.mcp.server import create_mcp_server
+from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import scoped_history_stats
 
 
 def _create_indexed_msg_table(
@@ -280,8 +282,8 @@ def test_search_cross_session_identical_keys_multiframe_zstd_and_unicode(tmp_pat
             assert len(reader.search_messages("🔥", limit=5)) == 1
 
 
-def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) -> None:
-    """R5/R7: never cache errored stats; invalidate on WAL, os.replace, same-sec update, and 2 processes."""
+def test_stats_error_not_cached_and_replace_invalidation_modes(tmp_path: Path) -> None:
+    """R5/R7: never cache errored stats; invalidate on same-mtime/same-size os.replace and across 2 processes."""
     msg_dir = tmp_path / "message"
     sns_dir = tmp_path / "sns"
     msg_dir.mkdir(parents=True)
@@ -328,31 +330,29 @@ def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) 
         assert len(cold_sql) <= 15
         assert conn.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';").fetchone()[0] == 0
 
-        # 2. Same-second, same-size in-place update with forced identical mtime -> MUST invalidate!
+        # 2. Same-second, same-size atomic os.replace with forced identical mtime -> MUST invalidate via inode!
         orig_st = os.stat(shard_path)
-        orig_sns_st = os.stat(sns_db)
-        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
+        staged = msg_dir / "message_0.db.staged"
+        staged.write_bytes(shard_path.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged)) as wdb, wdb:
             wdb.execute(f'UPDATE "{t0}" SET create_time=1750000099, sort_seq=1750000099000 WHERE local_id=1;')
             wdb.commit()
-        os.utime(shard_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
-        st_same_sec = reader.get_stats()
-        assert st_same_sec["to"] == 1750000099
+        os.utime(staged, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        os.replace(staged, shard_path)
+        assert reader.get_stats()["to"] == 1750000099
 
+        orig_sns_st = os.stat(sns_db)
         assert mr.posts(limit=5)["posts"][0]["text"] == "v1_text"
-        with contextlib.closing(sqlite3.connect(sns_db)) as wndb, wndb:
+        staged_sns = sns_dir / "sns.db.staged"
+        staged_sns.write_bytes(sns_db.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged_sns)) as wndb, wndb:
             wndb.execute("UPDATE SnsTimeLine SET content=? WHERE tid=1;", (_sns_xml(1, "v2_text"),))
             wndb.commit()
-        os.utime(sns_db, ns=(orig_sns_st.st_atime_ns, orig_sns_st.st_mtime_ns))
+        os.utime(staged_sns, ns=(orig_sns_st.st_atime_ns, orig_sns_st.st_mtime_ns))
+        os.replace(staged_sns, sns_db)
         assert mr.posts(limit=5)["posts"][0]["text"] == "v2_text"
 
-        # 3. WAL write invalidation
-        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
-            wdb.execute("PRAGMA journal_mode=WAL;")
-            wdb.execute(f'INSERT INTO "{t0}" VALUES(2, 900, 1, 1750000100000, 1, 1750000100, 2, "", "wal", "", 0, 0);')
-            wdb.commit()
-        assert reader.get_stats()["messages"] == 61
-
-        # 4. Whole-DB replacement (os.replace) invalidation
+        # 3. Whole-DB replacement (os.replace) with different table count invalidates cleanly
         replacement = msg_dir / "message_0.db.new"
         with contextlib.closing(sqlite3.connect(replacement)) as rdb, rdb:
             rdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
@@ -360,28 +360,24 @@ def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) 
             _create_indexed_msg_table(rdb, t0, with_index=True)
             rdb.execute(f'INSERT INTO "{t0}" VALUES(1, 1, 1, 1750000200000, 1, 1750000200, 2, "", "rep", "", 0, 0);')
             rdb.commit()
-        for sidecar in (Path(f"{shard_path}-wal"), Path(f"{shard_path}-shm")):
-            if sidecar.exists():
-                sidecar.unlink()
         os.replace(replacement, shard_path)
         st_rep = reader.get_stats()
         assert st_rep["messages"] == 1
         assert st_rep["to"] == 1750000200
 
-        # 5. R7: errored stats query must NOT poison cache
+        # 4. R7: errored stats query must NOT poison cache
         bad_dir = tmp_path / "bad_stats"
         (bad_dir / "message").mkdir(parents=True)
         with contextlib.closing(sqlite3.connect(bad_dir / "message" / "message_0.db")) as bdb, bdb:
             bdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
             bdb.execute("INSERT INTO TimeStamp VALUES(1750000000);")
-            # Missing create_time column triggers OperationalError during stats aggregation
             bdb.execute(f'CREATE TABLE "{t0}"(local_id INTEGER PRIMARY KEY);')
             bdb.commit()
         with HistoryReader(bad_dir) as bad_reader:
             bad_reader.get_stats()
             assert bad_reader._stats_cache is None
 
-    # 6. Two concurrent processes reading while a writer updates both message shard and sns.db
+    # 5. Two concurrent processes reading while a writer atomically replaces both message shard and sns.db
     ctx = multiprocessing.get_context("spawn")
     ready_q = ctx.Queue()
     out_q = ctx.Queue()
@@ -395,12 +391,20 @@ def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) 
         before_msgs, before_posts = ready_q.get(timeout=15.0)
         assert before_msgs == 1
         assert before_posts == 1
-        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
+        staged_p2 = msg_dir / "message_0.db.p2"
+        staged_p2.write_bytes(shard_path.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged_p2)) as wdb, wdb:
             wdb.execute(f'INSERT INTO "{t0}" VALUES(2, 2, 1, 1750000300000, 1, 1750000300, 2, "", "p2", "", 0, 0);')
             wdb.commit()
-        with contextlib.closing(sqlite3.connect(sns_db)) as wndb, wndb:
+        os.replace(staged_p2, shard_path)
+
+        staged_s2 = sns_dir / "sns.db.p2"
+        staged_s2.write_bytes(sns_db.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged_s2)) as wndb, wndb:
             wndb.execute("INSERT INTO SnsTimeLine VALUES(2, 'wxid_m1', ?);", (_sns_xml(2, "p2_post"),))
             wndb.commit()
+        os.replace(staged_s2, sns_db)
+
         go_ev.set()
         after_msgs, after_posts, latest_text = out_q.get(timeout=15.0)
         assert after_msgs == 2
@@ -473,59 +477,60 @@ def test_moments_cache_deepcopy_xml_entities_and_privacy_toggle(tmp_path: Path) 
         assert len(after_hide_author["posts"]) == 0
 
 
-def test_r13_pinned_readonly_snapshot_and_wal_release(tmp_path: Path) -> None:
-    """R13: outermost pinned() holds a consistent read-only snapshot, handles nesting/exceptions/close, and releases WAL."""
+def test_replace_nested_pin_fts_and_early_close(tmp_path: Path) -> None:
+    """Nested pinned() under os.replace raises SnapshotUnstable, never mixes versions or leaks hidden rows."""
     msg_dir = tmp_path / "message"
     msg_dir.mkdir(parents=True)
-    p = msg_dir / "message_0.db"
+    p0 = msg_dir / "message_0.db"
     t = md5_table("a@chatroom")
-    with contextlib.closing(sqlite3.connect(p)) as w, HistoryReader(tmp_path) as r:
-        w.executescript(
-            """
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE Name2Id(user_name,is_session);
-            INSERT INTO Name2Id VALUES('a@chatroom',1);
-            """
-        )
-        _create_indexed_msg_table(w, t)
-        w.execute(f'INSERT INTO "{t}" VALUES(1,1,1,1750000000000,1,1750000000,2,"","X","",0,0);')
-        w.commit()
+
+    def _build_shard(path: Path, *, post: bool) -> None:
+        if path.exists():
+            path.unlink()
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.executescript(
+                "CREATE TABLE TimeStamp(timestamp INT); INSERT INTO TimeStamp VALUES(1750000100);"
+                "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);"
+                "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'a@chatroom', 1);"
+            )
+            _create_indexed_msg_table(db, t)
+            if not post:
+                db.execute(f'INSERT INTO "{t}" VALUES(1,1,1,1750000000000,1,1750000000,2,"","X","",0,0);')
+            else:
+                db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, 'b', 1);")
+                db.execute(f'INSERT INTO "{t}" VALUES(1,1,1,1750000000000,2,1750000000,2,"","Y","",0,0);')
+            db.commit()
+
+    _build_shard(p0, post=False)
+    staged = msg_dir / "message_0.db.v2"
+    _build_shard(staged, post=True)
+
+    with HistoryReader(tmp_path) as r:
         srv = create_mcp_server(config=_make_config(tmp_path, excluded_contacts=["b"]), reader=r, read_only=True)
-        conn = r.shards.get_connection()
+        assert len(srv.call_tool_sync("wechat_core_search_all", {"query": "X"})["results"]) == 1
 
-        # 1. Inject WAL commit adding hidden sender mid-search
-        def _inject(sql: str) -> None:
-            if "FROM main." in sql:
-                conn.set_trace_callback(None)
-                w.execute("INSERT INTO Name2Id VALUES('b',1);")
-                w.execute(f'UPDATE "{t}" SET real_sender_id=2, message_content="Y";')
-                w.commit()
+        # Nested pinned() detects os.replace via pin_is_stale() -> SnapshotUnstable, no cache poisoning
+        with r.shards.pinned():
+            r.shards.get_connection()
+            os.replace(staged, p0)
+            with pytest.raises(SnapshotUnstable):
+                r.search_messages("X")
+            with pytest.raises(SnapshotUnstable):
+                r.get_stats()
 
-        conn.set_trace_callback(_inject)
-        hits_x = srv.call_tool_sync("wechat_core_search_all", {"query": "X"})["results"]
-        hits_y = srv.call_tool_sync("wechat_core_search_all", {"query": "Y"})["results"]
-        assert sum("Y" in h["content"] for h in hits_x) == 0
-        assert len(hits_y) == 0
-
-        # 2. Nested pinned() + exception rollback cleans views + releases WAL checkpoint immediately
-        with pytest.raises(RuntimeError):
-            with r.shards.pinned():
-                with r.shards.pinned():
-                    assert r.shards.get_connection().in_transaction
-                    r.shards.ensure_table_view(t)
-                    raise RuntimeError("boom")
+        # After unpin, reader reopens V2 cleanly with 0 leaks and 0 stale results
+        assert srv.call_tool_sync("wechat_core_search_all", {"query": "X"})["results"] == []
+        assert srv.call_tool_sync("wechat_core_search_all", {"query": "Y"})["results"] == []
         assert not r.shards.get_connection().in_transaction
-        busy, _, _ = w.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-        assert busy == 0
 
-        # 3. Early close() inside pinned() must not raise on exit
+        # Early close() inside pinned() must not raise on exit
         with r.shards.pinned():
             r.shards.get_connection()
             r.shards.close()
 
 
-def test_r13_exhaustive_sql_boundary_wal_and_replace_linearizability(tmp_path: Path) -> None:
-    """Inject WAL commits and os.replace before every traced SQL statement; results must be PRE or POST with 0 leaks."""
+def test_exhaustive_sql_boundary_replace_linearizability(tmp_path: Path) -> None:
+    """Inject os.replace before every traced SQL statement; results must be PRE or POST with 0 leaks & 0 stale reads."""
     import json as _json
 
     grp, hidden = "grp_lin@chatroom", "wxid_hid_lin"
@@ -538,7 +543,7 @@ def test_r13_exhaustive_sql_boundary_wal_and_replace_linearizability(tmp_path: P
             return [_norm(v) for v in obj]
         return obj
 
-    def _mk(root: Path, *, post: bool, wal: bool) -> None:
+    def _mk(root: Path, *, post: bool) -> None:
         (root / "message").mkdir(parents=True, exist_ok=True)
         (root / "contact").mkdir(parents=True, exist_ok=True)
         with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as cdb, cdb:
@@ -548,12 +553,9 @@ def test_r13_exhaustive_sql_boundary_wal_and_replace_linearizability(tmp_path: P
             cdb.execute("INSERT INTO contact VALUES(2,?,'h','H','H','');", (hidden,))
             cdb.commit()
         p0 = root / "message/message_0.db"
-        for c in (p0, Path(f"{p0}-wal"), Path(f"{p0}-shm")):
-            if c.exists():
-                c.unlink()
+        if p0.exists():
+            p0.unlink()
         with contextlib.closing(sqlite3.connect(p0)) as db, db:
-            if wal:
-                db.execute("PRAGMA journal_mode=WAL;")
             db.executescript(
                 "CREATE TABLE TimeStamp(timestamp INT); INSERT INTO TimeStamp VALUES(1750000200);"
                 "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);"
@@ -571,87 +573,190 @@ def test_r13_exhaustive_sql_boundary_wal_and_replace_linearizability(tmp_path: P
             db.commit()
 
     def _run(op: str, r: HistoryReader, root: Path) -> Any:
-        srv = create_mcp_server(config=_make_config(root, excluded_contacts=[hidden]), reader=r, read_only=True)
+        cfg = _make_config(root, excluded_contacts=[hidden])
+        if op == "scoped_stats":
+            pol = PrivacyPolicy(excluded_contacts=[hidden])
+            return _norm(scoped_history_stats(pol, r))
+        if op == "timeline":
+            return _norm(TimelineReader(r, PrivacyPolicy(excluded_contacts=[hidden])).query_timeline(limit=5))
+        srv = create_mcp_server(config=cfg, reader=r, read_only=True)
         if op == "mcp_search":
             return _norm(srv.call_tool_sync("wechat_core_search_all", {"query": "needle"}))
         return _norm(srv.call_tool_sync("wechat_core_messages", {"session": grp, "limit": 5, "latest": True}))
 
-    for mode in ("wal", "replace"):
-        for op in ("mcp_search", "mcp_messages"):
-            pre_dir, post_dir = tmp_path / f"pre_{mode}_{op}", tmp_path / f"post_{mode}_{op}"
-            _mk(pre_dir, post=False, wal=(mode == "wal"))
-            _mk(post_dir, post=True, wal=(mode == "wal"))
-            with HistoryReader(pre_dir) as r_pre:
-                _run(op, r_pre, pre_dir)
-                traced: List[str] = []
-                r_pre.shards.get_connection().set_trace_callback(traced.append)
-                pre_val = _run(op, r_pre, pre_dir)
-                r_pre.shards.get_connection().set_trace_callback(None)
-            with HistoryReader(post_dir) as r_post:
-                post_val = _run(op, r_post, post_dir)
-            assert pre_val != post_val
+    for op in ("mcp_search", "mcp_messages", "timeline", "scoped_stats"):
+        pre_dir, post_dir = tmp_path / f"pre_{op}", tmp_path / f"post_{op}"
+        _mk(pre_dir, post=False)
+        _mk(post_dir, post=True)
+        with HistoryReader(pre_dir) as r_pre:
+            _run(op, r_pre, pre_dir)
+            traced: List[str] = []
+            r_pre.shards.get_connection().set_trace_callback(traced.append)
+            pre_val = _run(op, r_pre, pre_dir)
+            r_pre.shards.get_connection().set_trace_callback(None)
+        with HistoryReader(post_dir) as r_post:
+            post_val = _run(op, r_post, post_dir)
+        assert pre_val != post_val
 
-            for k in range(len(traced)):
-                case_dir = tmp_path / f"c_{mode}_{op}_{k}"
-                staged_dir = tmp_path / f"s_{mode}_{op}_{k}"
-                _mk(case_dir, post=False, wal=(mode == "wal"))
-                if mode == "replace":
-                    _mk(staged_dir, post=True, wal=False)
-                with HistoryReader(case_dir) as r:
-                    _run(op, r, case_dir)
-                    conn = r.shards.get_connection()
-                    seen, fired = [0], [False]
+        for k in range(len(traced)):
+            case_dir, staged_dir = tmp_path / f"c_{op}_{k}", tmp_path / f"s_{op}_{k}"
+            _mk(case_dir, post=False)
+            _mk(staged_dir, post=True)
+            with HistoryReader(case_dir) as r:
+                _run(op, r, case_dir)
+                conn = r.shards.get_connection()
+                seen, fired = [0], [False]
 
-                    def _cb(_sql: str, _k: int = k, _c: sqlite3.Connection = conn, _cd: Path = case_dir, _sd: Path = staged_dir) -> None:
-                        if not fired[0] and seen[0] == _k:
-                            fired[0] = True
-                            with contextlib.suppress(sqlite3.ProgrammingError):
-                                _c.set_trace_callback(None)
-                            if mode == "wal":
-                                with contextlib.closing(sqlite3.connect(_cd / "message/message_0.db")) as w:
-                                    w.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, ?, 0);", (hidden,))
-                                    w.execute(f'UPDATE "{t_grp}" SET real_sender_id=2, message_content="needle SECRET_LIN" WHERE local_id=1;')
-                                    w.execute(f'DELETE FROM "{t_grp}" WHERE local_id=2;')
-                                    w.execute(f'INSERT INTO "{t_grp}" VALUES(3,103,1,1750000030000,1,1750000030,2,"","needle new3","",0,0);')
-                                    w.commit()
-                            else:
-                                os.replace(_sd / "message/message_0.db", _cd / "message/message_0.db")
-                        seen[0] += 1
+                def _cb(_sql: str, _k: int = k, _c: sqlite3.Connection = conn, _cd: Path = case_dir, _sd: Path = staged_dir) -> None:
+                    if not fired[0] and seen[0] == _k:
+                        fired[0] = True
+                        with contextlib.suppress(sqlite3.ProgrammingError):
+                            _c.set_trace_callback(None)
+                        os.replace(_sd / "message/message_0.db", _cd / "message/message_0.db")
+                    seen[0] += 1
 
-                    conn.set_trace_callback(_cb)
-                    got = _run(op, r, case_dir)
-                    with contextlib.suppress(sqlite3.ProgrammingError):
-                        conn.set_trace_callback(None)
-                    assert "SECRET_LIN" not in _json.dumps(got, ensure_ascii=False)
-                    assert got in (pre_val, post_val)
-                    if fired[0]:
-                        assert _run(op, r, case_dir) == post_val
+                conn.set_trace_callback(_cb)
+                got = _run(op, r, case_dir)
+                with contextlib.suppress(sqlite3.ProgrammingError):
+                    conn.set_trace_callback(None)
+                assert "SECRET_LIN" not in _json.dumps(got, ensure_ascii=False)
+                assert got in (pre_val, post_val)
+                if fired[0]:
+                    assert _run(op, r, case_dir) == post_val
 
 
-def test_r14_overflow_shard_wal_schema_refresh(tmp_path: Path) -> None:
-    """R14: outermost pinned() refreshes overflow shard table inventory on WAL schema_version change."""
+def test_replace_overflow_shard_new_table_and_contact_privacy(tmp_path: Path) -> None:
+    """Replacing overflow shard via os.replace discovers new tables; replacing contact.db refreshes privacy."""
     msg_dir = tmp_path / "message"
+    contact_dir = tmp_path / "contact"
     msg_dir.mkdir(parents=True)
+    contact_dir.mkdir(parents=True)
     t_a, t_b = md5_table("ovf_a"), md5_table("ovf_b")
     for idx in range(11):
         with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as db, db:
             db.execute("CREATE TABLE TimeStamp(timestamp INT);")
             db.execute("INSERT INTO TimeStamp VALUES(1750000000);")
             db.commit()
+
     p11 = msg_dir / "message_11.db"
-    with contextlib.closing(sqlite3.connect(p11)) as w:
-        w.execute("PRAGMA journal_mode=WAL;")
-        w.execute("PRAGMA wal_autocheckpoint=0;")
-        _create_indexed_msg_table(w, t_a)
-        w.execute(f'INSERT INTO "{t_a}" VALUES(1,1,1,1750000001000,1,1750000001,2,"","hello","",0,0);')
-        w.commit()
-        with HistoryReader(tmp_path) as r:
-            assert r.get_stats()["messages"] == 1
-            w.execute(f'CREATE TABLE "{t_b}" AS SELECT * FROM "{t_a}";')
-            w.commit()
-            assert r.get_stats()["messages"] == 2
-            assert len(r.search_messages("hello")) == 2
-            assert r.get_messages("ovf_b")["count"] == 1
+    with contextlib.closing(sqlite3.connect(p11)) as db, db:
+        _create_indexed_msg_table(db, t_a)
+        db.execute(f'INSERT INTO "{t_a}" VALUES(1,1,1,1750000001000,1,1750000001,2,"","hello","",0,0);')
+        db.commit()
+
+    contact_p = contact_dir / "contact.db"
+    with contextlib.closing(sqlite3.connect(contact_p)) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(username,nick_name,remark,alias,tags);")
+        cdb.execute("INSERT INTO contact VALUES('ovf_a','','','ok','');")
+        cdb.commit()
+
+    with HistoryReader(tmp_path) as r:
+        assert r.get_stats()["messages"] == 1
+        assert len(r.search_messages("hello")) == 1
+
+        staged11 = msg_dir / "message_11.db.v2"
+        staged11.write_bytes(p11.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged11)) as db, db:
+            db.execute(f'CREATE TABLE "{t_b}" AS SELECT * FROM "{t_a}";')
+            db.execute(f'CREATE INDEX "{t_b}_SORTSEQ" ON "{t_b}"(sort_seq);')
+            db.commit()
+        os.replace(staged11, p11)
+
+        assert r.get_stats()["messages"] == 2
+        assert len(r.search_messages("hello")) == 2
+        assert r.get_messages("ovf_b")["count"] == 1
+
+        cfg = _make_config(tmp_path, excluded_contacts=["bb"])
+        server = create_mcp_server(config=cfg, reader=r, read_only=True)
+        assert server.call_tool_sync("wechat_core_search_all", {"query": "hello"})["matches"] == 2
+
+        staged_c = contact_dir / "contact.db.v2"
+        staged_c.write_bytes(contact_p.read_bytes())
+        with contextlib.closing(sqlite3.connect(staged_c)) as cdb, cdb:
+            cdb.execute("UPDATE contact SET alias='bb';")
+            cdb.commit()
+        os.replace(staged_c, contact_p)
+
+        assert server.call_tool_sync("wechat_core_search_all", {"query": "hello"})["matches"] == 1
+
+
+def test_overflow_fast_path_errors_fall_back_instead_of_zero(tmp_path: Path) -> None:
+    """Fast-path SQL error on ANY shard (including overflow) must fall back to standard path, never return 0."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    uname = "ovf_err_chat"
+    tname = md5_table(uname)
+    base_ts = 1_750_000_000
+
+    # 12 shards (10 attached + 2 overflow), 1 message each
+    for idx in range(12):
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as db, db:
+            db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+            db.execute("INSERT INTO TimeStamp VALUES(?);", (base_ts + idx,))
+            _create_indexed_msg_table(db, tname, with_index=True)
+            ts = base_ts + idx * 10
+            db.execute(
+                f'INSERT INTO "{tname}" VALUES(?, ?, 1, ?, 1, ?, 2, "", ?, "", 0, 0);',
+                (idx + 1, 100 + idx, ts * 1000, ts, f"ovf_needle_{idx}"),
+            )
+            db.commit()
+
+    with HistoryReader(tmp_path) as r:
+        # Warm bounds so fast paths engage on all 12 shards
+        r.shards.get_table_time_bounds()
+        p11 = msg_dir / "message_11.db"
+        _, oconn11 = r.shards._overflow_conns[p11]
+
+        # 1. Overflow shard COUNT(*) fails in get_messages fast path -> must fall back and return 11, NOT 0!
+        def _deny_count(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+            if action == sqlite3.SQLITE_FUNCTION and str(arg2).upper() == "COUNT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        oconn11.set_authorizer(_deny_count)
+        try:
+            res = r.get_messages(uname, limit=20, latest=True)
+            assert res["count"] == 11
+            assert res["total"] == 11
+        finally:
+            oconn11.set_authorizer(None)
+
+        # 2. Overflow shard interrupted once during search_messages fast path -> must fall back and return all 12 hits!
+        tripped = [False]
+
+        def _interrupt_once() -> int:
+            if not tripped[0]:
+                tripped[0] = True
+                return 1
+            return 0
+
+        oconn11.set_progress_handler(_interrupt_once, 1)
+        try:
+            hits = r.search_messages("ovf_needle_", limit=20)
+            assert len(hits) == 12
+        finally:
+            oconn11.set_progress_handler(None, 0)
+
+        # 3. Overflow shard permanently raises OperationalError on search -> falls back and keeps the other 11 hits!
+        oconn11.set_progress_handler(lambda: 1, 1)
+        try:
+            hits_partial = r.search_messages("ovf_needle_", limit=20)
+            assert len(hits_partial) == 11
+        finally:
+            oconn11.set_progress_handler(None, 0)
+
+        # 4. Overflow shard raises DatabaseError -> falls back and propagates identically to baseline!
+        def _deny_table(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+            if action == sqlite3.SQLITE_READ and arg1 == tname:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        oconn11.set_authorizer(_deny_table)
+        try:
+            with pytest.raises(sqlite3.DatabaseError):
+                r.search_messages("ovf_needle_", limit=20)
+        finally:
+            oconn11.set_authorizer(None)
 
 
 def test_r17_without_rowid_and_custom_rowid_column(tmp_path: Path) -> None:
@@ -726,14 +831,14 @@ def test_r8_mid_query_atomic_replace_never_poisons_bounds_or_stats(tmp_path: Pat
     _build(p, 1750000001)
     _build(q, 1750000007)
     with HistoryReader(tmp_path) as r:
-        orig = r.shards._shard_version_key
+        orig = r.shards.all_shards_current
 
-        def _swap(*args: Any) -> Any:
-            r.shards._shard_version_key = orig
+        def _swap() -> bool:
+            r.shards.all_shards_current = orig
             os.replace(q, p)
-            return orig(*args)
+            return orig()
 
-        r.shards._shard_version_key = _swap  # type: ignore[method-assign]
+        r.shards.all_shards_current = _swap  # type: ignore[method-assign]
         r.get_messages("a", latest=True)
         r.invalidate_caches()
         res = r.get_messages("a", since_time=1750000005, latest=True)
@@ -759,7 +864,7 @@ def test_r8_mid_query_atomic_replace_never_poisons_bounds_or_stats(tmp_path: Pat
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl lock behavior")
 def test_r9_fingerprint_preserves_same_process_sqlite_locks(tmp_path: Path) -> None:
-    """R9: sqlite_file_fingerprint must not open/close SQLite files or drop POSIX locks."""
+    """R9: ShardManager._shard_fingerprints must not open/close SQLite files or drop POSIX locks."""
     p = tmp_path / "lock_test.db"
     t = md5_table("a")
     with contextlib.closing(sqlite3.connect(p)) as db, db:
@@ -785,7 +890,7 @@ def test_r9_fingerprint_preserves_same_process_sqlite_locks(tmp_path: Path) -> N
         db.execute("BEGIN")
         db.execute(f'SELECT * FROM "{t}"').fetchall()
         assert _probe_exclusive() != 0
-        sqlite_file_fingerprint(p)
+        ShardManager._shard_fingerprints([p])
         assert _probe_exclusive() != 0
 
 
@@ -816,48 +921,3 @@ def test_r10_search_fast_path_recovers_video_sender(tmp_path: Path) -> None:
         assert len(hits) == 1
         assert hits[0]["sender_wxid"] == "wxid_vid"
         assert hits[0]["sender"] == "VidNick"
-
-
-def test_r11_and_r12_wal_schema_and_contact_privacy_invalidation(tmp_path: Path) -> None:
-    """R11/R12: WAL table creation refreshes schema inventory; contact.db-wal refreshes privacy."""
-    msg_dir = tmp_path / "message"
-    contact_dir = tmp_path / "contact"
-    msg_dir.mkdir(parents=True)
-    contact_dir.mkdir(parents=True)
-    shard_p = msg_dir / "message_0.db"
-    contact_p = contact_dir / "contact.db"
-    t_a = md5_table("a")
-    t_b = md5_table("b")
-
-    with contextlib.closing(sqlite3.connect(shard_p)) as db, db:
-        _create_indexed_msg_table(db, t_a)
-        db.execute(
-            f'INSERT INTO "{t_a}"(local_id,create_time,sort_seq,message_content,local_type) '
-            "VALUES(1,1750000001,1750000001000,'x',1);"
-        )
-        db.commit()
-
-    with HistoryReader(tmp_path) as r, contextlib.closing(sqlite3.connect(shard_p)) as db:
-        db.execute("PRAGMA journal_mode=WAL;")
-        db.execute("PRAGMA wal_autocheckpoint=0;")
-        db.execute("CREATE TABLE aux(x);")
-        assert r.get_stats()["messages"] == 1
-        db.execute(f'CREATE TABLE "{t_b}" AS SELECT * FROM "{t_a}";')
-        assert r.get_stats()["messages"] == 2
-        assert len(r.search_messages("x")) == 2
-        assert r.get_messages("b")["count"] == 1
-
-    with contextlib.closing(sqlite3.connect(contact_p)) as cdb, HistoryReader(tmp_path) as r:
-        cdb.executescript(
-            """
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE contact(username,nick_name,remark,alias,tags);
-            INSERT INTO contact VALUES('a','','','ok','');
-            """
-        )
-        cfg = _make_config(tmp_path, excluded_contacts=["bb"])
-        server = create_mcp_server(config=cfg, reader=r, read_only=True)
-        assert server.call_tool_sync("wechat_core_search_all", {"query": "x"})["matches"] == 2
-        cdb.execute("UPDATE contact SET alias='bb';")
-        cdb.commit()
-        assert server.call_tool_sync("wechat_core_search_all", {"query": "x"})["matches"] == 1

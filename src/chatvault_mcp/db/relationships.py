@@ -33,6 +33,7 @@ from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
     SessionMetaIndex,
+    filter_session,
     is_session_excluded,
     is_target_excluded,
 )
@@ -865,7 +866,16 @@ class RelationshipAnalyzer:
         )
 
         raw_contacts, raw_rooms, raw_room_members = self._load_contacts_and_groups()
-        session_ts = self._load_session_timestamps()
+        if has_policy:
+            session_ts = {}
+            for uname, raw in meta_index.sessions.items():
+                session = filter_session(policy, raw, meta_index)
+                if session is not None and "last_timestamp" in session:
+                    session_ts[uname] = _safe_int(session["last_timestamp"], 0)
+                elif uname in raw_rooms:
+                    raw_rooms[uname].pop("last_timestamp", None)
+        else:
+            session_ts = self._load_session_timestamps()
 
         # Enrich rooms from session.db in case a chatroom exists in SessionTable
         for uname, ts in session_ts.items():
@@ -961,7 +971,7 @@ class RelationshipAnalyzer:
         # Sort each contact's visible shared groups deterministically by recency desc, username asc
         for rlist in contact_to_rooms.values():
             if len(rlist) > 1:
-                rlist.sort(key=lambda rg: (-visible_rooms[rg]["last_timestamp"], rg))
+                rlist.sort(key=lambda rg: (-visible_rooms[rg].get("last_timestamp", 0), rg))
 
         return (
             meta_index,
@@ -1091,7 +1101,7 @@ class RelationshipAnalyzer:
         rooms_b = set(contact_to_rooms.get(user_b, ()))
         mutual_room_ids = sorted(
             rooms_a & rooms_b,
-            key=lambda rg: (-visible_rooms[rg]["last_timestamp"], rg),
+            key=lambda rg: (-visible_rooms[rg].get("last_timestamp", 0), rg),
         )
 
         total_co_activity = 0
@@ -1341,7 +1351,7 @@ class RelationshipAnalyzer:
                     "username": runame,
                     "display_name": g_display,
                     "member_count": rinfo["member_count"],
-                    "last_timestamp": rinfo["last_timestamp"],
+                    **({"last_timestamp": rinfo["last_timestamp"]} if "last_timestamp" in rinfo else {}),
                     "contact_a_messages": a_msgs,
                     "contact_b_messages": b_msgs,
                     "co_activity_count": g_co_activity,
@@ -1573,7 +1583,7 @@ class RelationshipAnalyzer:
                     "username": runame,
                     "display_name": r_disp,
                     "member_count": rinfo["member_count"],
-                    "last_timestamp": rinfo["last_timestamp"],
+                    **({"last_timestamp": rinfo["last_timestamp"]} if "last_timestamp" in rinfo else {}),
                 }
             )
 

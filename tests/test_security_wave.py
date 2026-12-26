@@ -59,7 +59,7 @@ from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
     SessionMetaIndex,
-    is_index_hit_visible,
+    filter_index_hit,
 )
 from chatvault_mcp.reply.ledger import OutboundLedger
 from chatvault_mcp.reply.models import OutboundRequest
@@ -320,7 +320,7 @@ def test_multimodal_index_search_filters_excluded_favorite_tags(tmp_path: Path) 
             "session": "wxid_alice",
             "metadata": {"tags": ["secret"], "from_user": "wxid_alice"},
         }
-        assert is_index_hit_visible(policy, hit, SessionMetaIndex.empty()) is False
+        assert filter_index_hit(policy, hit, SessionMetaIndex.empty()) is None
 
         # Verify through REST API /api/index/search
         app = create_api_app(config=cfg, reader=reader, api_token=_TEST_TOKEN)
@@ -2026,6 +2026,8 @@ def test_mcp_http_127_0_0_1_accepts_localhost_alias() -> None:
 def test_r9_policy_provider_reuses_canonical_config_parser_and_fails_closed(
     tmp_path: Path,
 ) -> None:
+    from types import SimpleNamespace
+
     from chatvault_mcp.privacy_scope import PolicyProvider
 
     cfg_file = tmp_path / "config.json"
@@ -2036,6 +2038,34 @@ def test_r9_policy_provider_reuses_canonical_config_parser_and_fails_closed(
     _write(privacy={"excluded_contacts": ["wxid_hidden_u"]})
     provider = PolicyProvider(config_path=cfg_file, env={})
     assert provider.get().excluded_contacts == ("wxid_hidden_u",)
+
+    # Permission revocation on cached config must fail closed, then recover on restore
+    if os.name == "posix" and os.geteuid() != 0:
+        cfg_file.chmod(0)
+        try:
+            with pytest.raises(PrivacyMetadataError):
+                provider.get()
+        finally:
+            cfg_file.chmod(0o600)
+        assert provider.get().excluded_contacts == ("wxid_hidden_u",)
+
+    # Unlinking an explicit config_path or an existing startup config_file BEFORE first get() fails closed
+    ephemeral = tmp_path / "ephemeral.json"
+    ephemeral.write_text(json.dumps({"excluded_contacts": ["wxid_hidden_u"]}), encoding="utf-8")
+    p_explicit = PolicyProvider(config_path=ephemeral, env={})
+    p_existing = PolicyProvider(SimpleNamespace(config_file=ephemeral), env={})
+    ephemeral.unlink()
+    with pytest.raises(PrivacyMetadataError):
+        p_explicit.get()
+    with pytest.raises(PrivacyMetadataError):
+        p_existing.get()
+    ephemeral.write_text(json.dumps({"excluded_contacts": ["wxid_hidden_u"]}), encoding="utf-8")
+    assert p_explicit.get().excluded_contacts == ("wxid_hidden_u",)
+    assert p_existing.get().excluded_contacts == ("wxid_hidden_u",)
+
+    # Non-existent default config_file at startup still returns empty policy
+    p_absent = PolicyProvider(SimpleNamespace(config_file=tmp_path / "never_created.json"), env={})
+    assert p_absent.get().is_empty
 
     # Invalid privacy section type must fail closed with PrivacyMetadataError, never fall back to empty
     _write(privacy=1)
@@ -2069,35 +2099,89 @@ def test_r9_policy_provider_reuses_canonical_config_parser_and_fails_closed(
 
 
 def test_r10_v090_bound_message_and_idless_obsidian_watermark_compat(tmp_path: Path) -> None:
-    from chatvault_mcp.db.decompress import decompress_content
+    from chatvault_mcp.db.decompress import (
+        TRUNCATED_SUFFIX,
+        decompress_content,
+        legacy_zstd_truncated_variant,
+    )
     from chatvault_mcp.media_jobs.catalog import BoundMessage, fingerprint
     from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
 
-    big = "x" * 560_000
-    full_msg = {
-        "content": big,
+    # Multibyte UTF-8 boundary: no double truncation, exact parity + v0.9.0 zstd fast-path variant accepted
+    big_mb = "a" * 262_143 + "界" * 40
+    base = {
         "session": "wxid_alice",
         "server_id": 1,
         "type": 49,
         "sender_wxid": "wxid_alice",
         "create_time": 1700000700,
     }
-    old_msg = {**full_msg, "content": decompress_content(big, max_bytes=262_144)}
+    full_msg = {**base, "content": big_mb}
+    old_canonical = {**base, "content": decompress_content(big_mb, max_bytes=262_144)}
+    zstd_variant_text = legacy_zstd_truncated_variant(old_canonical["content"], 262_144)
+    assert zstd_variant_text == "a" * 262_143 + "\ufffd" + TRUNCATED_SUFFIX
+    old_zstd_fast = {**base, "content": zstd_variant_text}
 
-    bound = BoundMessage(
-        session="wxid_alice", source_id="1", fingerprint=fingerprint(old_msg)
+    # 1) Canonical fingerprint matches full message (True); BoundMessage.check accepts both canonical & zstd variant
+    assert fingerprint(old_canonical) == fingerprint(full_msg)
+    BoundMessage(session="wxid_alice", source_id="1", fingerprint=fingerprint(old_canonical)).check(
+        full_msg
     )
-    assert bound.fingerprint == fingerprint(full_msg)
+    BoundMessage(session="wxid_alice", source_id="1", fingerprint=fingerprint(old_zstd_fast)).check(
+        full_msg
+    )
+    # New writes only emit canonical fingerprint (never the \ufffd variant)
+    assert fingerprint(full_msg) != fingerprint(old_zstd_fast)
 
-    vault = tmp_path / "v090_vault"
-    r1 = export_obsidian_incremental(
-        "wxid_alice", [{**old_msg, "server_id": 0, "local_id": 0}], vault
+    # 2) ID-less Obsidian upgrade from v0.9.0 truncated (canonical & zstd variant) -> (1, 0)
+    for tag, seed_msg in (("canon", old_canonical), ("zstd", old_zstd_fast)):
+        vault = tmp_path / f"v090_vault_{tag}"
+        r1 = export_obsidian_incremental(
+            "wxid_alice", [{**seed_msg, "server_id": 0, "local_id": 0}], vault
+        )
+        r2 = export_obsidian_incremental(
+            "wxid_alice", [{**full_msg, "server_id": 0, "local_id": 0}], vault
+        )
+        assert (r1["new_message_count"], r2["new_message_count"]) == (1, 0)
+
+    # 3) Two distinct ID-less messages sharing >256 KiB prefix must NOT collapse -> (1, 1)
+    distinct_vault = tmp_path / "distinct_long_vault"
+    msg_a = {**base, "server_id": 0, "local_id": 0, "content": "x" * 262_144 + "a"}
+    msg_b = {**base, "server_id": 0, "local_id": 0, "content": "x" * 262_144 + "b"}
+    d1 = export_obsidian_incremental("wxid_alice", [msg_a], distinct_vault)
+    d2 = export_obsidian_incremental("wxid_alice", [msg_a, msg_b], distinct_vault)
+    assert (d1["new_message_count"], d2["new_message_count"]) == (1, 1)
+
+    # 4) One-to-one legacy watermark upgrade + immediate persistence + boundary-only candidates:
+    #    expected outputs: (1, 0, 1), (1, 0), (1, 1)
+    from chatvault_mcp.reports.obsidian_sync import (
+        DEFAULT_WATERMARK_FILENAME,
+        _message_canonical_id,
+        load_obsidian_watermark,
     )
-    r2 = export_obsidian_incremental(
-        "wxid_alice", [{**full_msg, "server_id": 0, "local_id": 0}], vault
-    )
-    assert r1["new_message_count"] == 1
-    assert r2["new_message_count"] == 0
+
+    def _emit(sub: str, *texts: str) -> int:
+        rows = [
+            {"create_time": 1700000700, "sender": "u", "type": 1, "content": t}
+            for t in texts
+        ]
+        return export_obsidian_incremental("u", rows, tmp_path / sub)["new_message_count"]
+
+    s = TRUNCATED_SUFFIX
+    a_txt = "x" * 262_144 + "a"
+    b_txt = "x" * 262_144 + "b"
+    edge_txt = "x" * 262_140 + s
+
+    assert _emit("wm_a", decompress_content(a_txt)) == 1
+    assert _emit("wm_a", a_txt) == 0
+    wm_after_upgrade = load_obsidian_watermark(tmp_path / "wm_a" / DEFAULT_WATERMARK_FILENAME)
+    assert wm_after_upgrade["sessions"]["u"]["last_second_ids"] == [
+        _message_canonical_id({"create_time": 1700000700, "sender": "u", "type": 1, "content": a_txt})
+    ]
+    assert _emit("wm_a", a_txt, b_txt) == 1
+
+    assert (_emit("wm_b", decompress_content(edge_txt)), _emit("wm_b", edge_txt)) == (1, 0)
+    assert (_emit("wm_c", "ok\ufffd" + s), _emit("wm_c", "ok\ufffd" + s, "ok" + s)) == (1, 1)
 
 
 def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
@@ -2108,8 +2192,8 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
 
     cfg, reader = _build_synthetic_db(tmp_path / "favs")
     d = cfg.decrypted_dir
-    cfg_file = tmp_path / "config.json"
-    cfg_file.write_text(
+    cfg_hidden = tmp_path / "config_hidden.json"
+    cfg_hidden.write_text(
         json.dumps(
             {
                 "decrypted_dir": str(d),
@@ -2119,7 +2203,12 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
         ),
         encoding="utf-8",
     )
-    cfg.config_file = cfg_file
+    cfg_empty = tmp_path / "config_empty.json"
+    cfg_empty.write_text(
+        json.dumps({"decrypted_dir": str(d), "wxid": cfg.wxid}),
+        encoding="utf-8",
+    )
+    cfg.config_file = cfg_hidden
     cfg.excluded_tags = ["unused"]
 
     with sqlite3.connect(d / "favorite" / "favorite.db") as conn:
@@ -2131,13 +2220,35 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
 
     runner = CliRunner()
     try:
+        # CLI favorites: identical normalized results with and without hide list for edge bounds
+        for lim, off, exp_lim, exp_off in (
+            (-1, 0, 1, 0),
+            (0, 0, 1, 0),
+            (1, -1, 1, 0),
+            (501, 0, 500, 0),
+        ):
+            r_empty = runner.invoke(
+                cli_main,
+                ["-c", str(cfg_empty), "favorites", "--db-dir", str(d), "--json", "--limit", str(lim), "--offset", str(off)],
+            )
+            r_hidden = runner.invoke(
+                cli_main,
+                ["-c", str(cfg_hidden), "favorites", "--db-dir", str(d), "--json", "--limit", str(lim), "--offset", str(off)],
+            )
+            assert r_empty.exit_code == 0 and r_hidden.exit_code == 0
+            d_empty, d_hidden = json.loads(r_empty.output), json.loads(r_hidden.output)
+            assert d_empty["limit"] == d_hidden["limit"] == exp_lim
+            assert d_empty["offset"] == d_hidden["offset"] == exp_off
+            assert len(d_empty["favorites"]) == len(d_hidden["favorites"]) == exp_lim
+            assert d_empty["total"] == d_hidden["total"] == 2501
+
         # CLI favorites: invariant total=2501 across different limits at offset=2500
         for lim in (20, 50):
             res = runner.invoke(
                 cli_main,
                 [
                     "-c",
-                    str(cfg_file),
+                    str(cfg_hidden),
                     "favorites",
                     "--db-dir",
                     str(d),
@@ -2154,7 +2265,7 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
             assert len(data["favorites"]) == 1
             assert data["has_more"] is False
 
-        # MCP wechat_core_favorites: invariant total=2501
+        # MCP wechat_core_favorites: invariant total=2501 & 200 cap parity with/without hide list
         mcp = create_mcp_server(config=cfg, reader=reader)
         for lim in (20, 50):
             m_res = mcp.call_tool_sync(
@@ -2163,8 +2274,10 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
             assert m_res["total"] == 2501
             assert len(m_res["favorites"]) == 1
             assert m_res["has_more"] is False
+        m_cap = mcp.call_tool_sync("wechat_core_favorites", {"limit": 501, "offset": -5})
+        assert m_cap["limit"] == 200 and m_cap["offset"] == 0 and len(m_cap["favorites"]) == 200
 
-        # REST /api/favorites: invariant total=2501
+        # REST /api/favorites: invariant total=2501 and 422 preserved on out-of-range query params
         app = create_api_app(cfg, reader=reader, api_token=_TEST_TOKEN)
         with TestClient(app) as client:
             for lim in (20, 50):
@@ -2176,5 +2289,163 @@ def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
                 assert a_res["total"] == 2501
                 assert len(a_res["favorites"]) == 1
                 assert a_res["has_more"] is False
+            for bad_params in ({"limit": 0}, {"limit": 501}, {"offset": -1}):
+                bad_resp = client.get(
+                    "/api/favorites",
+                    params=bad_params,
+                    headers={"Authorization": f"Bearer {_TEST_TOKEN}"},
+                )
+                assert bad_resp.status_code == 422
     finally:
         reader.close()
+
+
+def test_r13_html_export_search_hits_long_body_and_tail_merged_items_without_duplicating_body(
+    tmp_path: Path,
+) -> None:
+    import re
+    import shutil
+    import subprocess
+
+    from chatvault_mcp.reports.exporters import export_offline_html_transcript
+
+    n1 = "NEEDLE_TAIL_AFTER_4096"
+    n2 = "NEEDLE_MERGED_100TH_ITEM"
+    n3 = "NEEDLE_LARGE_60TH_ITEM"
+
+    long_body = "x" * 5000 + f" {n1}"
+    xml_100 = _build_merged_forward_xml(100, body_pad_bytes=40, title="100-Item Forward").replace(
+        "Item-100 ", f"Item-100 {n2} "
+    )
+    xml_60_big = _build_merged_forward_xml(60, body_pad_bytes=9150, title="60-Item Big Forward").replace(
+        "Item-60 ", f"Item-60 {n3} "
+    )
+    xml_adj = (
+        "<msg><appmsg><type>19</type><title>Adj</title><recorditem>"
+        "&lt;recordinfo&gt;&lt;datalist&gt;"
+        "&lt;dataitem&gt;&lt;sourcename&gt;FirstUser&lt;/sourcename&gt;&lt;datadesc&gt;AlphaTail&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;dataitem&gt;&lt;sourcename&gt;BetaHead&lt;/sourcename&gt;&lt;datadesc&gt;SecondBody&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+        "</recorditem></appmsg></msg>"
+    )
+    assert n2 in xml_100 and n3 in xml_60_big
+    assert len(xml_60_big.encode("utf-8")) > 550_000
+
+    out_html = export_offline_html_transcript(
+        "Alice",
+        [
+            {"local_id": 1, "server_id": 101, "create_time": 1760000100, "sender": "Alice", "content": long_body},
+            {"local_id": 2, "server_id": 102, "create_time": 1760000200, "sender": "Alice", "content": xml_100},
+            {"local_id": 3, "server_id": 103, "create_time": 1760000300, "sender": "Alice", "content": xml_60_big},
+            {"local_id": 4, "server_id": 123, "create_time": 1760000400, "sender": "Alice", "content": "45678"},
+            {"local_id": 5, "server_id": 124, "create_time": 1760000500, "sender": "Alice", "content": xml_adj},
+        ],
+        tmp_path / "search_test.html",
+    )
+    html_text = out_html.read_text(encoding="utf-8")
+
+    # data-search holds only short metadata, never duplicates body/merged content
+    data_attrs = re.findall(r'data-search="([^"]*)"', html_text)
+    assert len(data_attrs) == 5
+    for attr in data_attrs:
+        assert len(attr) < 200
+        for needle in (n1, n2, n3, "45678", "alphatail"):
+            assert needle.lower() not in attr
+
+    # Execute actual exported applyFilters() in Node.js (verifying per-field matching + 150ms debounce)
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required to verify exported HTML search script"
+    js_probe = r"""
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!scriptMatch) throw new Error('missing script');
+const rows = [];
+const bodyHtml = html.split('<script')[0];
+const parts = bodyHtml.split('<div class="msg-row ');
+for (let i = 1; i < parts.length; i++) {
+  const chunk = parts[i];
+  const mAttr = chunk.match(/data-search="([^"]*)"/);
+  const fieldNodes = [];
+  const fieldRe = /<([a-z]+)[^>]*\bdata-search-field\b[^>]*>([\s\S]*?)<\/\1>/g;
+  let fm;
+  while ((fm = fieldRe.exec(chunk)) !== null) {
+    fieldNodes.push({ textContent: fm[2].replace(/<[^>]+>/g, '') });
+  }
+  const row = {
+    _attr: mAttr ? mAttr[1] : '',
+    textContent: chunk.replace(/<[^>]+>/g, ''),
+    _hidden: false,
+    classList: {
+      add(c) { if (c === 'hidden') row._hidden = true; },
+      remove(c) { if (c === 'hidden') row._hidden = false; },
+    },
+    getAttribute(k) { return k === 'data-search' ? this._attr : null; },
+    querySelectorAll(sel) { return sel === '[data-search-field]' ? fieldNodes : []; },
+  };
+  rows.push(row);
+}
+const searchInput = { value: '', _cb: null, addEventListener(e, cb) { if (e === 'input') this._cb = cb; } };
+const root = { _theme: 'light', getAttribute() { return this._theme; }, setAttribute(k, v) { this._theme = v; } };
+const document = {
+  documentElement: root,
+  querySelectorAll(sel) { return sel === '.filterable-item' ? rows : []; },
+  querySelector() { return null; },
+  getElementById(id) { return id === 'search-input' ? searchInput : null; },
+};
+const window = { matchMedia: () => ({ matches: false }) };
+let scheduledDelay = null;
+let scheduledFn = null;
+let clearCount = 0;
+let nextId = 1;
+const setTimeoutStub = (fn, ms) => { scheduledFn = fn; scheduledDelay = ms; return nextId++; };
+const clearTimeoutStub = () => { clearCount += 1; scheduledFn = null; };
+new Function('document', 'window', 'setTimeout', 'clearTimeout', scriptMatch[1])(
+  document, window, setTimeoutStub, clearTimeoutStub
+);
+if (!searchInput._cb) throw new Error('input listener not bound');
+const results = {};
+for (const q of process.argv.slice(2)) {
+  searchInput.value = q;
+  searchInput._cb();
+  if (scheduledDelay < 100 || scheduledDelay > 300) throw new Error('unexpected debounce delay: ' + scheduledDelay);
+  scheduledFn();
+  results[q] = rows.map(r => !r._hidden);
+}
+console.log(JSON.stringify({ results, clearCount, scheduledDelay }));
+"""
+    proc = subprocess.run(
+        [
+            node_bin,
+            "-e",
+            js_probe,
+            str(out_html),
+            n1,
+            n2,
+            n3,
+            "12345678",
+            "123",
+            "45678",
+            "AlphaTailBetaHead",
+            "AlphaTail",
+            "BetaHead",
+            "NONEXISTENT_QUERY_XYZ",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    res = payload["results"]
+    assert payload["scheduledDelay"] == 150
+    assert res[n1] == [True, False, False, False, False]
+    assert res[n2] == [False, True, False, False, False]
+    assert res[n3] == [False, False, True, False, False]
+    # Adjacent fields (msg_id #123 + body 45678) and adjacent merged items must NOT concatenate
+    assert res["12345678"] == [False, False, False, False, False]
+    assert res["123"] == [False, False, False, True, False]
+    assert res["45678"] == [False, False, False, True, False]
+    assert res["AlphaTailBetaHead"] == [False, False, False, False, False]
+    assert res["AlphaTail"] == [False, False, False, False, True]
+    assert res["BetaHead"] == [False, False, False, False, True]
+    assert res["NONEXISTENT_QUERY_XYZ"] == [False, False, False, False, False]

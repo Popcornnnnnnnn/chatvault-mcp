@@ -36,6 +36,8 @@ from chatvault_mcp.db.decompress import (
     _decompress_zstd_bounded,
     clean_content,
     decompress_content,
+    legacy_zstd_truncated_variant,
+    truncate_content_text,
     truncate_utf8_bytes,
     zstandard,
 )
@@ -46,7 +48,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, consistent_read, md5_table, sort_seq_bound_ms, sqlite_file_fingerprint
+from chatvault_mcp.db.shards import ShardManager, SnapshotUnstable, consistent_read, md5_table, sort_seq_bound_ms
 from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -130,7 +132,7 @@ def sanitized_source_text(original: str, cleaned: str) -> str:
     return result
 
 
-def binding_message(message: dict) -> dict:
+def binding_message(message: dict, *, truncate_legacy: bool = True) -> dict:
     """Reconstruct v0.9.0 hash inputs only after visibility checks, never for display."""
     text = message.get("content")
     bound = message
@@ -143,14 +145,26 @@ def binding_message(message: dict) -> dict:
         if text.padding and message.get("type") == 49:
             # The old XML parser could not extract a reply ID from terminated XML.
             bound.pop("reply_to_server_id", None)
-    cur_content = bound.get("content")
-    if isinstance(cur_content, str) and len(cur_content) * 4 > MAX_CONTENT_BYTES:
-        encoded = cur_content.encode("utf-8", errors="replace")
-        if len(encoded) > MAX_CONTENT_BYTES:
-            if bound is message:
-                bound = dict(message)
-            bound["content"] = truncate_utf8_bytes(encoded, MAX_CONTENT_BYTES) + "... [TRUNCATED]"
+    if truncate_legacy:
+        cur_content = bound.get("content")
+        if isinstance(cur_content, str):
+            norm_content = truncate_content_text(cur_content, MAX_CONTENT_BYTES)
+            if norm_content != cur_content:
+                if bound is message:
+                    bound = dict(message)
+                bound["content"] = norm_content
     return bound
+
+
+def legacy_binding_messages(message: dict) -> Tuple[dict, ...]:
+    """Return canonical v0.9.0 binding message plus zstd fast-path variant when applicable."""
+    bound = binding_message(message, truncate_legacy=True)
+    cur_content = bound.get("content")
+    if isinstance(cur_content, str):
+        zstd_var = legacy_zstd_truncated_variant(cur_content, MAX_CONTENT_BYTES)
+        if zstd_var is not None:
+            return (bound, dict(bound, content=zstd_var))
+    return (bound,)
 
 
 MSG_TYPE_NAMES: Dict[int, str] = {
@@ -298,13 +312,13 @@ class HistoryReader:
         self.fts_db = self.msg_dir / "message_fts.db"
         self.contact_db = self.db_dir / "contact" / "contact.db"
         self.session_db = self.db_dir / "session" / "session.db"
+        self.shards = ShardManager(self.msg_dir)
         self.sender = SenderResolver(self.db_dir)
-        self.shards = ShardManager(self.msg_dir, on_snapshot=self.sender.reload_if_changed)
         self._lock = threading.RLock()
         self._table_to_session: Dict[str, Dict[str, Any]] = {}
         self._active_table_order: List[str] = []
         self._table_map_loaded = False
-        self._table_map_source_state: Tuple[Any, ...] = ()
+        self._table_map_source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
         self._shadow = ShadowSearch(self.fts_db)
         self._stats_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
         self._reading = threading.local()
@@ -370,7 +384,7 @@ class HistoryReader:
                     if self.shards.pin_is_stale():
                         break
                     return result
-            raise sqlite3.OperationalError("Databases kept changing during the read. Try again.")
+            raise SnapshotUnstable("Databases kept changing during the read. Try again.")
         finally:
             self._reading.active = False
 
@@ -404,11 +418,15 @@ class HistoryReader:
     # Alias for legacy core protocol
     sync_history = refresh
 
-    def _compute_table_map_source_state(self) -> Tuple[Any, ...]:
-        return (
-            sqlite_file_fingerprint(self.session_db),
-            sqlite_file_fingerprint(self.contact_db),
-        )
+    def _compute_table_map_source_state(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        fps: List[Tuple[Path, int, int, int, int]] = []
+        for p in (self.session_db, self.contact_db):
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                fps.append((p, 0, 0, -1, -1))
+        return tuple(fps)
 
     def _ensure_table_map(self) -> None:
         """Build cached MD5 table -> session/chat metadata mapping and recency order."""
@@ -486,18 +504,13 @@ class HistoryReader:
             "last_timestamp": 0,
         }
 
-    def _compute_stats_version(self) -> Optional[Tuple[Any, ...]]:
-        shards_ver = self.shards.all_shards_version_key()
-        return None if shards_ver is None else (sqlite_file_fingerprint(self.contact_db), sqlite_file_fingerprint(self.session_db), shards_ver)
+    def _stats_identity(self) -> Optional[Tuple[Any, ...]]:
+        return (self._compute_table_map_source_state(), self.shards._shard_state) if self.shards.all_shards_current() else None
 
     @staticmethod
     def _count_shard_tables_batched(conn: sqlite3.Connection, schema: Optional[str], tables: List[str], batch_size: int = 50) -> Tuple[int, Optional[int], Optional[int], bool]:
-        """Compute exact COUNT(*), MIN/MAX(create_time>0) without TEMP VIEWs."""
         total, min_ts, max_ts, all_ok = 0, None, None, True
-        def _expr(t: str) -> str:
-            ref = f'{schema}."{t.replace(chr(34), chr(34) * 2)}"' if schema else f'"{t.replace(chr(34), chr(34) * 2)}"'
-            return f"SELECT COUNT(*) AS c, MIN(CASE WHEN create_time>0 THEN create_time END) AS mn, MAX(CASE WHEN create_time>0 THEN create_time END) AS mx FROM {ref}"
-
+        _expr = lambda t: f'SELECT COUNT(*) AS c, MIN(CASE WHEN create_time>0 THEN create_time END) AS mn, MAX(CASE WHEN create_time>0 THEN create_time END) AS mx FROM {f"{schema}." if schema else ""}"{t.replace(chr(34), chr(34) * 2)}"'  # noqa: E731
         for start in range(0, len(tables), batch_size):
             chunk = tables[start : start + batch_size]
             try:
@@ -523,12 +536,16 @@ class HistoryReader:
         """Return aggregate statistics across chats, messages, and contacts."""
         with self.shards.pinned():
             discovered_shards = self.shards.discover_shards()
-            stats_ver = self._compute_stats_version() if discovered_shards else None
-            cached = self._stats_cache
-            if stats_ver is not None and cached is not None and cached[0] == stats_ver:
-                return dict(cached[1])
-
-            all_ok = True
+            conn, overflow_tables, all_ok = None, {}, True
+            if discovered_shards:
+                try:
+                    conn, overflow_tables = self.shards.get_connection(), self.shards.get_overflow_tables()
+                except Exception as e:
+                    all_ok = False
+                    logger.debug("Error opening message shards for stats: %s", e)
+            stats_ver = self._stats_identity() if conn is not None else None
+            if stats_ver is not None and self._stats_cache is not None and self._stats_cache[0] == stats_ver:
+                return dict(self._stats_cache[1])
             # 1. Contacts count
             contacts_count = 0
             if self.contact_db.exists():
@@ -580,28 +597,13 @@ class HistoryReader:
             timestamps: List[int] = []
 
             try:
-                conn = self.shards.get_connection()
-                overflow_tables = self.shards.get_overflow_tables()
+                if conn is None:
+                    raise sqlite3.OperationalError("No message shard connection")
 
-                for schema in self.shards.attached_schemas():
-                    try:
-                        ts_row = conn.execute(
-                            f"SELECT timestamp FROM {schema}.TimeStamp LIMIT 1;"
-                        ).fetchone()
-                        if ts_row and ts_row[0]:
+                for s_conn, ts_tbl in [(conn, f"{sc}.TimeStamp") for sc in self.shards.attached_schemas()] + [(oc, "TimeStamp") for _, oc in self.shards.iter_overflow_connections()]:
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        if (ts_row := s_conn.execute(f"SELECT timestamp FROM {ts_tbl} LIMIT 1;").fetchone()) and ts_row[0]:
                             timestamps.append(ts_row[0])
-                    except sqlite3.OperationalError:
-                        pass
-
-                for _label, oconn in self.shards.iter_overflow_connections():
-                    try:
-                        ts_row = oconn.execute(
-                            "SELECT timestamp FROM TimeStamp LIMIT 1;"
-                        ).fetchone()
-                        if ts_row and ts_row[0]:
-                            timestamps.append(ts_row[0])
-                    except sqlite3.OperationalError:
-                        pass
 
                 shard_groups: Dict[Any, Tuple[sqlite3.Connection, Optional[str], List[str]]] = {}
                 for tname, schemas in self.shards._table_shards.items():
@@ -633,12 +635,7 @@ class HistoryReader:
                 "to": to_ts,
                 "shard_count": len(discovered_shards),
             }
-            if (
-                all_ok
-                and stats_ver is not None
-                and (msg_max_ts is not None or timestamps)
-                and stats_ver == self._compute_stats_version()
-            ):
+            if all_ok and stats_ver is not None and (msg_max_ts is not None or timestamps) and stats_ver == self._stats_identity():
                 self._stats_cache = (stats_ver, dict(result))
             return result
 
@@ -866,7 +863,8 @@ class HistoryReader:
 
     @consistent_read
     def resolve_session(
-        self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
+        self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None,
+        candidate_filter: Optional[Callable[[dict], Optional[dict]]] = None,
     ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
         limit = max(1, min(int(limit), 100))
@@ -983,12 +981,15 @@ class HistoryReader:
             for uname in contact_cache:
                 _upsert(uname)
 
+        candidates = candidates_map.values()
+        if candidate_filter:
+            candidates = filter(None, map(candidate_filter, candidates))
         ranked = sorted(
-            candidates_map.values(),
+            candidates,
             key=lambda c: (
                 c["_rank"],
                 0 if c["has_history"] else 1,
-                -c["last_timestamp"],
+                -c.get("last_timestamp", 0),
                 c["display_name"].lower(),
                 c["username"],
             ),
@@ -1295,30 +1296,37 @@ class HistoryReader:
             if desc_scan and not sender_low and fetch_cap <= 1000 and not self.shards.table_missing_wcdb_ct(tname):
                 direct_cols = "local_id, server_id, local_type, sort_seq, real_sender_id, create_time, status, source, message_content, compress_content, WCDB_CT_message_content"
                 fast_sources = [(conn, sc, sc, self.shards._shard_labels.get(sc, sc)) for sc in owner_schemas] + [(oc, tag, None, tag) for tag, oc in overflow_entries]
-                fast_tagged: List[Tuple[Any, str]] = []
-                all_fast = True
+                fast_tagged, safe_t, sq_clauses, sq_params = [], tname.replace('"', '""'), list(where_clauses), list(params)
+                for cond, val in (("sort_seq >= ?", sort_seq_bound_ms(since_time) if since_time is not None and since_time > 0 else None), ("sort_seq <= ?", sort_seq_bound_ms(until_time, upper=True) if until_time is not None else None)):
+                    if val is not None:
+                        sq_clauses.append(cond)
+                        sq_params.append(val)
+                sq_where = ("WHERE " + " AND ".join(sq_clauses)) if sq_clauses else ""
                 try:
+                    total_count = 0
                     for s_conn, skey, sc, slabel in fast_sources:
-                        if (s_rows := self.shards.fetch_shard_top_k_by_sort_seq(
-                            s_conn, skey, sc, tname, cols_sql=direct_cols, create_time_idx=5, sort_seq_idx=3,
-                            where_clauses=where_clauses, params=params, limit=fetch_cap, since_time=since_time, until_time=until_time,
-                        )) is None:
-                            all_fast = False
+                        if (sb := self.shards.get_shard_sort_seq_bounds(s_conn, skey, sc, tname)) is None:
                             break
-                        fast_tagged.extend((r, slabel) for r in s_rows)
+                        ref = f'{sc}."{safe_t}"' if sc else f'"{safe_t}"'
+                        if sb != (0, 0) and (since_time is None or since_time <= sb[1]) and (until_time is None or until_time >= sb[0]):
+                            rows = s_conn.execute(f"SELECT {direct_cols} FROM {ref} {sq_where} ORDER BY sort_seq DESC LIMIT ?;", (*sq_params, fetch_cap + 1)).fetchall()
+                            if len(rows) > fetch_cap:
+                                min_ct = min(r[5] for r in rows[:fetch_cap])
+                                if rows[fetch_cap][3] < min_ct * 1000:
+                                    rows = rows[:fetch_cap]
+                                elif (cut_ms := sort_seq_bound_ms(min_ct)) is None:
+                                    break
+                                else:
+                                    rows = s_conn.execute(f"SELECT {direct_cols} FROM {ref} WHERE {' AND '.join([*sq_clauses, 'sort_seq >= ?'])} ORDER BY sort_seq DESC;", (*sq_params, cut_ms)).fetchall()
+                            fast_tagged.extend((r, slabel) for r in rows)
+                        total_count += s_conn.execute(f"SELECT COUNT(*) FROM {ref} {where_sql};", params).fetchone()[0]
+                    else:
+                        fast_tagged.sort(key=_message_key, reverse=True)
+                        tagged_rows = fast_tagged[offset : offset + limit]
+                        messages, batch_max_sid = self._rows_to_messages(list(reversed(tagged_rows)) if (latest and order == "asc") else tagged_rows, compact=compact, max_content_bytes=max_content_bytes)
+                        return {"messages": messages, "count": len(messages), "total": total_count, "offset": offset, "limit": limit, "next_since_id": max(since_id, batch_max_sid), "username": username}
                 except sqlite3.Error:
-                    all_fast = False
-
-                if all_fast:
-                    fast_tagged.sort(key=_message_key, reverse=True)
-                    tagged_rows = fast_tagged[offset : offset + limit]
-                    safe_t = tname.replace('"', '""')
-                    try:
-                        total_count = sum(s_conn.execute(f'SELECT COUNT(*) FROM {f"{sc}." if sc else ""}"{safe_t}" {where_sql};', params).fetchone()[0] for s_conn, _, sc, _ in fast_sources)
-                    except sqlite3.Error:
-                        return empty_result
-                    messages, batch_max_sid = self._rows_to_messages(list(reversed(tagged_rows)) if (latest and order == "asc") else tagged_rows, compact=compact)
-                    return {"messages": messages, "count": len(messages), "total": total_count, "offset": offset, "limit": limit, "next_since_id": max(since_id, batch_max_sid), "username": username}
+                    pass
 
             if in_attached:
                 self.shards.ensure_table_view(tname)
@@ -1791,22 +1799,17 @@ class HistoryReader:
                 return clean_content(mc) if (use_fast_decomp and not cc and type(mc) is str and len(mc) * 4 <= MAX_CONTENT_BYTES) else decomp_fn(mc, wc_ct, cc)
 
             global_order = session is None and max_scan_per_chat is None and order_by_recency
-            candidates, verify = {}, False
+            candidates, verify, shadow_state = {}, False, ()
             if global_order and use_fast_decomp:
-                shards_list = self.shards.discover_shards()
-                current = self.shards.connection_is_current()
-                if current and not where_sql and not sender_low and self._shadow.needs_viability_check(shards_list):
-                    sample_counts = {}
-                    for cand_t in target_tables[:3]:
-                        cnt = 0
-                        for sc_conn, ref in [(conn, f'{sc}."{cand_t}"') for sc in self.shards._table_shards.get(cand_t, ())] + [(oc, f'"{cand_t}"') for _, oc in overflow_tables.get(cand_t, ())]:
-                            with contextlib.suppress(sqlite3.Error):
-                                cnt += int((sc_conn.execute(f"SELECT COUNT(*) FROM {ref};").fetchone() or (0,))[0] or 0)
-                        if cnt > 0:
-                            sample_counts[cand_t] = cnt
-                    self._shadow.check_viable(shards_list, sample_counts)
-                candidates = self._shadow.candidates(shards_list, query_lower) if current else {}
-                verify = current and not where_sql and not sender_low and self._shadow.needs_coverage()
+                shards_list, open_state = self.shards.discover_shards(), self.shards._shard_state
+                if self.shards.all_shards_current() and not where_sql and not sender_low:
+                    def _sample_counts() -> Dict[str, int]:
+                        return {t: c for t in target_tables[:3] if (c := sum(int((s_c.execute(f"SELECT COUNT(*) FROM {ref};").fetchone() or (0,))[0] or 0) for s_c, ref in [(conn, f'{sc}."{t}"') for sc in self.shards._table_shards.get(t, ())] + [(oc, f'"{t}"') for _, oc in overflow_tables.get(t, ())])) > 0}
+                    with contextlib.suppress(sqlite3.Error):
+                        self._shadow.check_viable(shards_list, _sample_counts, open_state)
+                candidates = self._shadow.candidates(shards_list, query_lower, open_state) if self.shards.all_shards_current() else {}
+                verify = self.shards.all_shards_current() and not where_sql and not sender_low and self._shadow.needs_coverage()
+                shadow_state = self._shadow._state if verify else ()
 
             top_k = offset + limit
             narrow_cold = global_order and (since_time is not None or until_time is not None) and not self.shards.has_cached_table_time_bounds()
@@ -1827,9 +1830,7 @@ class HistoryReader:
 
                 top_heap: List[Tuple[Any, ...]] = []
                 hit_seq, heap_bytes, fast_failed = 0, 0, False
-                table_shards_map, shard_labels_map = self.shards._table_shards, self.shards._shard_labels
                 row_cols = "local_id, server_id, local_type, create_time, message_content, compress_content, WCDB_CT_message_content, NULL, real_sender_id, sort_seq"
-
                 for orig_idx, tname in indexed_tables:
                     if fast_failed:
                         break
@@ -1840,14 +1841,14 @@ class HistoryReader:
                             continue
                         if eff_since is not None and b[1] < eff_since:
                             break
-
+                    if self.shards.table_missing_wcdb_ct(tname):
+                        fast_failed = True
+                        break
                     r_sess, r_cname, r_grp = self._resolve_target_meta(tname, session)
                     shard_entries = sorted(
-                        (
-                            ((0, 0) if sb is None else (1, -sb[1]), s_conn, sc, slbl, sb)
-                            for s_conn, skey, sc, slbl in (([(conn, sc, sc, shard_labels_map.get(sc, sc)) for sc in table_shards_map.get(tname, ())] if not self.shards.table_missing_wcdb_ct(tname) else []) + [(oc, lbl, None, lbl) for lbl, oc in overflow_tables.get(tname, ())])
-                            for sb in (self.shards.get_shard_sort_seq_bounds(s_conn, skey, sc, tname, assume_fresh=bool(table_bounds)),)
-                        ),
+                        (((0, 0) if sb is None else (1, -sb[1]), s_c, sc, slbl, sb)
+                         for s_c, skey, sc, slbl in [(conn, sc, sc, self.shards._shard_labels.get(sc, sc)) for sc in self.shards._table_shards.get(tname, ())] + [(oc, lbl, None, lbl) for lbl, oc in overflow_tables.get(tname, ())]
+                         for sb in (self.shards.get_shard_sort_seq_bounds(s_c, skey, sc, tname, assume_fresh=bool(table_bounds)),)),
                         key=lambda x: x[0],
                     )
                     safe_tname = tname.replace('"', '""')
@@ -1859,12 +1860,10 @@ class HistoryReader:
                         s_clauses, s_params = list(where_clauses), list(where_params)
                         low_ts = cur_cutoff if (cur_cutoff is not None and (since_time is None or cur_cutoff > since_time)) else since_time
                         if sb is not None:
-                            if low_ts is not None and low_ts > 0 and (lo_ms := sort_seq_bound_ms(low_ts)) is not None:
-                                s_clauses.append("sort_seq >= ?")
-                                s_params.append(lo_ms)
-                            if until_time is not None and (hi_ms := sort_seq_bound_ms(until_time, upper=True)) is not None:
-                                s_clauses.append("sort_seq <= ?")
-                                s_params.append(hi_ms)
+                            for cond, val in (("sort_seq >= ?", sort_seq_bound_ms(low_ts) if low_ts is not None and low_ts > 0 else None), ("sort_seq <= ?", sort_seq_bound_ms(until_time, upper=True) if until_time is not None else None)):
+                                if val is not None:
+                                    s_clauses.append(cond)
+                                    s_params.append(val)
                         elif cur_cutoff is not None and cur_cutoff > 0:
                             s_clauses.append("create_time >= ?")
                             s_params.append(int(cur_cutoff))
@@ -1892,13 +1891,11 @@ class HistoryReader:
                                     if heap_bytes > 16 * 1024 * 1024:
                                         fast_failed = True
                                         break
-                            except sqlite3.OperationalError:
-                                if s_schema is not None:
-                                    fast_failed = True
-                                    break
+                            except sqlite3.Error:
+                                fast_failed = True
+                                break
                         if fast_failed:
                             break
-
                 if not fast_failed:
                     top_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
                     return [item[3] for item in top_heap[offset : offset + limit]]
@@ -1966,26 +1963,12 @@ class HistoryReader:
                         if query_lower not in normalized:
                             continue
 
-                        hit = self._build_search_hit(
-                            r,
-                            tname=tname,
-                            shard_tag=shard_tag,
-                            resolved_session=resolved_session,
-                            resolved_chat_name=resolved_chat_name,
-                            resolved_is_group=resolved_is_group,
-                            query=query,
-                            query_lower=query_lower,
-                            sender_raw=sender_raw,
-                            sender_low=sender_low,
-                            compact=compact,
-                            content=content,
-                        )
-                        if hit is None:
+                        if (hit := self._build_search_hit(r, tname=tname, shard_tag=shard_tag, resolved_session=resolved_session, resolved_chat_name=resolved_chat_name, resolved_is_group=resolved_is_group, query=query, query_lower=query_lower, sender_raw=sender_raw, sender_low=sender_low, compact=compact, content=content)) is None:
                             continue
 
                         yield key((r, shard_tag)), hit
 
-                    if coverage is not None:
+                    if coverage is not None and self.shards.all_shards_current() and self._shadow._state == shadow_state:
                         self._shadow.shards[tname] = coverage.digest()
 
             # Merge sorted streams with one pending hit per chat. A deep offset
@@ -2249,11 +2232,19 @@ class HistoryReader:
         since: int = 0,
         until: Optional[int] = None,
         limit: int = 50,
+        *,
+        visible: Optional[Callable[[dict], bool]] = None,
+        allowed_sessions: Optional[Iterable[str]] = None,
+        server_ids: Optional[set[int]] = None,
     ) -> List[Dict[str, Any]]:
-        """Return bounded recent media-bearing messages (image/voice/video/file)."""
+        """Read recent visible media or verify a batch of exact index sources."""
+        if server_ids is not None and (not server_ids or not session):
+            return []
         scan_cap = max(1, min(int(limit), 200)) * 4
         if session:
             sessions = [session]
+        elif allowed_sessions is not None:
+            sessions = list(allowed_sessions)[:25]
         else:
             sessions = [c["username"] for c in self.list_chats(limit=25) if c.get("username")]
 
@@ -2265,6 +2256,8 @@ class HistoryReader:
             except Exception:
                 return []
 
+            if server_ids is not None and not self.shards.inventory_complete():
+                return []
             overflow_tables = self.shards.get_overflow_tables()
             for sess in sessions:
                 tname = md5_table(sess)
@@ -2282,62 +2275,44 @@ class HistoryReader:
                     params.append(int(until))
                 where_sql = " AND ".join(clauses)
 
-                tagged_rows = []
+                if server_ids is not None:
+                    where_sql = "server_id IN (" + ",".join("?" for _ in server_ids) + ")"
+                    params = list(server_ids)
+                sources = [(c, tname, "NULL", tag) for tag, c in overflow_entries]
                 if in_attached:
+                    sources.insert(0, (conn, f"v_{tname}", "_shard", "main"))
+                for db, table, shard, fallback in sources:
                     try:
-                        rows = conn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, _shard, real_sender_id
-                            FROM "v_{tname}"
-                            WHERE {where_sql}
-                            ORDER BY create_time DESC
-                            LIMIT ?;
-                            """,
-                            (*params, scan_cap),
-                        ).fetchall()
-                        tagged_rows.extend((r, r[7] or "main") for r in rows)
+                        rows = db.execute(
+                            f"SELECT local_id, server_id, local_type, create_time, message_content, "
+                            f"compress_content, WCDB_CT_message_content, {shard}, real_sender_id "
+                            f'FROM "{table}" WHERE {where_sql} ORDER BY create_time DESC LIMIT ?',
+                            (*params, -1 if visible or server_ids is not None else scan_cap),
+                        )
+                        accepted = 0
+                        for r in rows:
+                            text = decomp_fn(r[4], r[6], r[5])
+                            raw_type = r[2] or 0
+                            tag = r[7] or fallback
+                            actor, display = self.sender.resolve_message(tag, r[8] or 0, raw_type, text)
+                            msg = {
+                                "session": sess, "sender_wxid": actor, "sender": display,
+                                "local_id": r[0], "server_id": r[1],
+                                "type": raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type,
+                                "sub_type": (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0,
+                                "create_time": r[3] or 0, "content": text, "shard": tag,
+                            }
+                            if visible and not visible(msg):
+                                continue
+                            collected.append(msg)
+                            accepted += 1
+                            if server_ids is None and accepted >= scan_cap:
+                                break
                     except sqlite3.OperationalError:
-                        pass
-
-                for shard_tag, oconn in overflow_entries:
-                    try:
-                        rows = oconn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, NULL, real_sender_id
-                            FROM "{tname}"
-                            WHERE {where_sql}
-                            ORDER BY create_time DESC
-                            LIMIT ?;
-                            """,
-                            (*params, scan_cap),
-                        ).fetchall()
-                        tagged_rows.extend((r, shard_tag) for r in rows)
-                    except sqlite3.OperationalError:
-                        pass
-
-                for r, shard_tag in tagged_rows:
-                    text = decomp_fn(r[4], r[6], r[5])
-                    raw_type = r[2] or 0
-                    base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
-                    sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
-                    actor, display = self.sender.resolve_message(shard_tag, r[8] or 0, raw_type, text)
-                    collected.append(
-                        {
-                            "session": sess,
-                            "sender_wxid": actor,
-                            "sender": display,
-                            "local_id": r[0],
-                            "server_id": r[1],
-                            "type": base_type,
-                            "sub_type": sub_type,
-                            "create_time": r[3] or 0,
-                            "content": text,
-                            "shard": shard_tag,
-                        }
-                    )
-
+                        if server_ids is not None:
+                            return []  # Cannot establish uniqueness across shards.
+        if server_ids is not None:
+            return collected
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
 

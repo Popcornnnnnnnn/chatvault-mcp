@@ -1401,13 +1401,11 @@ def test_r2_p2_search_minimal_filters_messages_total_and_session_summary(
 
     sess_res = server.call_tool_sync("wechat_core_sessions", {"limit": 10})
     room_sess = next(s for s in sess_res["sessions"] if s["username"] == "room1@chatroom")
-    assert room_sess["summary"] == "[已隐藏]"
+    assert not {"summary", "last_timestamp", "last_time", "unread_count"}.intersection(room_sess)
     assert room_sess["last_msg_sender"] == ""
 
     unread_res = server.call_tool_sync("wechat_core_unread", {"preview_messages": 2})
-    room_unread = next(s for s in unread_res["unread_sessions"] if s["username"] == "room1@chatroom")
-    assert room_unread["summary"] == "[已隐藏]"
-    assert room_unread["last_msg_sender"] == ""
+    assert all(s["username"] != "room1@chatroom" for s in unread_res["unread_sessions"])
 
     reader.shards.close()
 

@@ -648,7 +648,7 @@ def export_offline_html_transcript(
         if parsed["reply_to"]:
             rt = parsed["reply_to"]
             quote_html = (
-                '<div class="reply-quote">'
+                '<div class="reply-quote" data-search-field>'
                 f"<strong>{_esc(rt['speaker'])}</strong>: {_esc(rt['quote'])}"
                 "</div>"
             )
@@ -657,15 +657,19 @@ def export_offline_html_transcript(
         if parsed["merged_items"]:
             item_divs = "".join(
                 '<div class="merged-item">'
-                f"<strong>{_esc(it['speaker'])}</strong> "
-                + (f'<span class="badge">{_esc(it["time"])}</span> ' if it["time"] else "")
-                + f"<div>{_esc(it['content'])}</div>"
+                f'<strong data-search-field>{_esc(it["speaker"])}</strong> '
+                + (
+                    f'<span class="badge" data-search-field>{_esc(it["time"])}</span> '
+                    if it["time"]
+                    else ""
+                )
+                + f'<div data-search-field>{_esc(it["content"])}</div>'
                 "</div>"
                 for it in parsed["merged_items"]
             )
             merged_html = (
                 '<details class="merged-forward">'
-                f"<summary>{_esc(parsed['merged_title'])} ({len(parsed['merged_items'])})</summary>"
+                f'<summary data-search-field>{_esc(parsed["merged_title"])} ({len(parsed["merged_items"])})</summary>'
                 f"{item_divs}"
                 "</details>"
             )
@@ -673,7 +677,7 @@ def export_offline_html_transcript(
         link_html = ""
         if parsed["url"]:
             link_html = (
-                f'<div><a href="{_esc(parsed["url"])}" target="_blank" '
+                f'<div data-search-field><a href="{_esc(parsed["url"])}" target="_blank" '
                 f'rel="noopener noreferrer">{_esc(parsed["url"])}</a></div>'
             )
 
@@ -688,14 +692,19 @@ def export_offline_html_transcript(
         recalled_cls = " recalled" if is_recalled else ""
         recalled_badge = '<span class="recalled-badge">Recalled</span>' if is_recalled else ""
 
-        search_blob = " ".join(
-            [speaker, time_str, msg_id, parsed["text"][:4096]]
-            + (["recalled"] if is_recalled else [])
-            + [it["content"][:512] for it in parsed["merged_items"][:64]]
-        )[:8192].lower()
+        search_meta = " ".join(
+            part
+            for part in (
+                speaker,
+                time_str,
+                f"#{msg_id}" if msg_id else "",
+                "recalled" if is_recalled else "",
+            )
+            if part
+        ).lower()
 
         rows_html.append(
-            f'<div class="msg-row {side_cls}{recalled_cls} filterable-item" data-search="{_esc(search_blob)}">'
+            f'<div class="msg-row {side_cls}{recalled_cls} filterable-item" data-search="{_esc(search_meta)}">'
             '<div class="msg-meta">'
             f"<strong>{_esc(speaker)}</strong>"
             f"<span>{_esc(time_str)}</span>"
@@ -704,7 +713,7 @@ def export_offline_html_transcript(
             "</div>"
             '<div class="bubble">'
             f"{quote_html}"
-            f"<div>{_esc(parsed['text'])}</div>"
+            f"<div data-search-field>{_esc(parsed['text'])}</div>"
             f"{link_html}{merged_html}{audio_html}"
             "</div>"
             "</div>"

@@ -402,7 +402,7 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp.server import create_mcp_server
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_index_hit_visible
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_index_hit
     from chatvault_mcp.social.local import View, snapshot
     from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
@@ -481,8 +481,8 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
         "backend": "favorite_xml",
         "metadata": {"from_user": "wxid_alice", "chat": "wxid_alice"},
     }
-    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=fav_reader) is False
-    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=None) is False
+    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=fav_reader) is None
+    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=None) is None
 
     cfg = Config(
         db_dir=tmp_path / "raw_db",

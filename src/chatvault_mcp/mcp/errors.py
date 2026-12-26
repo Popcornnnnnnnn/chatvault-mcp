@@ -21,6 +21,7 @@ import time
 from typing import Any, Dict, Optional, Union
 
 from chatvault_mcp.cursors import InvalidCursor
+from chatvault_mcp.db.shards import SnapshotUnstable
 from chatvault_mcp.privacy import redact_data, redact_sensitive
 
 logger = logging.getLogger("chatvault_mcp.mcp.errors")
@@ -63,6 +64,10 @@ def safe_error(
         # Keep the public exception type for clients of the original tools.
         error_type = error_type or "ValueError"
         code = code or "invalid_cursor"
+    if isinstance(error, SnapshotUnstable):
+        error_type = error_type or "OperationalError"
+        code = code or "snapshot_unstable"
+        retryable = True if retryable is None else retryable
     if isinstance(error, Exception):
         err_name = error_type or type(error).__name__
         raw_msg = str(error) or err_name
