@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default image derivation can use a lower-resolution local image when WXGF is unsupported. Explicit variants remain exact. OCR and Obsidian can retry images with no supported local variant.
 - **`doctor` no longer implies WeChat is closed when it hides its window:** WeChat 4.2.2 can drop its main window from the macOS window list. `doctor` now says window capture cannot be checked, lists the possible causes, and states that reading, syncing, and searching local chats are unaffected.
 - **Messages with trailing NUL bytes parse correctly:** Many quoted replies, links, files, mini programs and videos were stored with a trailing NUL that broke XML parsing. Quoted replies now link to the original message, videos show their sender, and stickers, pats, recalls, sign-up lists and group announcements get readable summaries.
-- **Setup protects existing MCP client configuration:** Reruns update ChatVault's own entries, keep custom fields and backups, and refuse unrelated same-named entries unless you pass `--replace`. `--config` is passed through, read-only folders give a clear error, and demo mode only checks synthetic data.
+- **Setup protects existing MCP client configuration:** Reruns update ChatVault's own entries, keep your `--read-only`, `--toolsets`, `--config` and custom fields, and create a backup. Unrelated same-named entries, looser restrictions and incompatible old options need `--replace` or your confirmation. Read-only folders give a clear error, and `--demo` never touches your real account.
 - **Linux data discovery** finds localized Documents folders, home-folder and Flatpak data directories.
 
 ### Changed
