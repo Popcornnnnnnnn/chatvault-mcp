@@ -3,7 +3,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS | Windows Phase 1](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20Phase%201-lightgrey)](#平台与版本支持矩阵)
-[![FastMCP: 48/38 工具](https://img.shields.io/badge/FastMCP-48%20%2F%2038%20Tools-success)](docs/TOOLS.md)
+[![FastMCP: 50/40 工具](https://img.shields.io/badge/FastMCP-50%20%2F%2040%20Tools-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 [English](README.md) | **简体中文**
@@ -35,22 +35,22 @@
 
 | 模块 | 当前支持 | 前提与限制 |
 | --- | --- | --- |
-| **聊天、通讯录、朋友圈、收藏** | 多分片聊天记录、通讯录、群成员、收藏（`favorite.db`）、朋友圈（`sns.db` + ISAAC-64 缓存导出）、跨会话 `timeline`、会前人物简报 `dossier`、未闭环追踪 `open-loops` | macOS 需完全磁盘访问权限与 `keys.json` SQLCipher 4 密钥 |
+| **聊天、通讯录、朋友圈、收藏** | 多分片聊天记录、通讯录、群成员、回复串 `threads`、关系图谱 `crm`、收藏（`favorite.db`）、朋友圈（`sns.db` + ISAAC-64 缓存导出）、`timeline`、`dossier`、`open-loops`、只读通话记录 `calls` | macOS 需完全磁盘访问权限与 `keys.json` SQLCipher 4 密钥 |
 | **防撤回** | 双信号本地归档（`chatvault-mcp recall`、防撤回 MCP 工具、`/api/recalls`），并在消息读取、上下文、时间线与导出中默认按原时间位置静默还原（`include_recalls=True`，可用 `--no-include-recalls` 关闭） | 需在撤回前运行 `chatvault-mcp recall` 监听归档；仅在 ChatVault MCP 查询、时间线与导出中还原，绝不触碰桌面客户端进程或原库 |
 | **密钥提取（`keys`）** | 4.0/4.1 活体 Mach VM 扫描（`--method vm`）、4.2+ 免 sudo LLDB 活体内存扫描（`-m lldb`，无需重启桌面客户端）、免关 SIP APFS 影子副本（`--shadow-bootstrap`）、BYOK 导入/探测（`--import`、`--discover-external`、`--passphrase-file`）、V2 `.dat` 图片密钥离线推导（`--image-keys-only`）、Page 1 HMAC 体检与 Keychain 盐轮换自愈 | 文件可读、开发者设置已启用，都不代表应用允许调试。遇到限制时请保留系统保护。用 `import-zip` 导入合并转发压缩包，并通过导入归档搜索工具检索，仅覆盖已导出的会话。 |
 | **实时同步、检索与导出** | `kqueue` 持续增量同步（`sync --watch`）、macOS LaunchAgent 守护（`daemon`）、MCP 查询前自动保鲜、FTS5 + 本地回环 Ollama/OpenAI 向量 RRF 混合检索、只读监听触发器、免关 SIP 合并转发 ZIP 导入（`import-zip`）、离线 HTML 报表（`report`）、Obsidian/HTML/CSV/JSONL 私有导出（`export`） | 向量检索仅限本地回环；Windows 上 `kqueue` 自动回退为轮询 |
 | **多模态媒体、OCR 与语音转写** | 明文/XOR/V1/V2 `.dat` 图片解码、Apple Vision OCR、MCP 原生看图（`return_image=True`）、SILK v3（`pilk`）与 `OPUS_RAW_V1`（`libopus`）转 WAV、本地 Whisper/自定义 STT、PDFKit/Office 文档正文提取、本地 `.mp4` 视频导出 | 仅处理本地已缓存文件，不从远端服务器补拉；视频暂不自动抽帧建索引 |
-| **MCP 与 REST 接口** | 48 个 FastMCP 工具（`--core-only` 精简为 38 个核心工具）、原生 MCP Resources 与 Prompts、SSE 推送（`:8301`）、Bearer 认证 REST API（`:8300`） | 全链路统一执行故障关闭 `privacy_scope`（屏蔽联系人/群/标签、`--redact` 脱敏）；隐私元数据不可读时 REST 直接返回 HTTP `503` |
-| **多实例 / 多账号隔离** | 多账号独立同步、独立 LaunchAgent、独立 38 工具 MCP 服务（如主号与副号实例）、inode 强绑定 `companion session-counts`、存储隔离检查（`maintenance isolation`）与双号零抢焦点 iLink 后台收发 | 已在 macOS 桌面聊天客户端 4.2.1 实测通过。详见 [多实例与多账号隔离](#多实例与多账号隔离) |
-| **受控外发（默认关闭）** | 4.2+ 默认：官方 1:1 iLink Bot（`setup --outbound --outbound-mode ilink`）+ 草稿暂存（`send --stage`），配套独立外发桥接服务（`v0.3.0+`，详见 [docs/REPLY.md](docs/REPLY.md)）。4.0/4.1 支持桌面 `wxsend`。强制白名单、频率配额、熔断、`send-queue` 审批与 P1 幂等操作回执（`operation_get`、`reconcile`） | 未配置前严格只读；禁群聊、禁 XML；4.2 窗口共享限制导致 `wxsend` 不可用；状态不确定的外发（`submitted`/`unknown`）绝不自动重放 |
+| **MCP 与 REST 接口** | 50 个 FastMCP 工具（`--core-only` 为 40 个核心工具，`--read-only` 为 34 个，或按 `--toolsets` 组合）、8 个 MCP Resources、4 个 Prompts、Streamable HTTP（`:8302/mcp`）、旧版 SSE（`:8301`）、Bearer 认证 REST API（`:8300`） | 全链路统一执行故障关闭 `privacy_scope`（屏蔽联系人/群/标签、`--redact` 脱敏）；隐私元数据不可读时 REST 直接返回 HTTP `503` |
+| **多实例 / 多账号隔离** | 多账号独立同步、独立 LaunchAgent、独立 40 工具 MCP 服务（如主号与副号实例）、inode 强绑定 `companion session-counts`、存储隔离检查（`maintenance isolation`）与双号零抢焦点 iLink 后台收发 | 已在 macOS 桌面聊天客户端 4.2.1 实测通过。详见 [多实例与多账号隔离](#多实例与多账号隔离) |
+| **受控外发（默认关闭）** | 4.2+ 默认：官方 1:1 iLink Bot（`setup --outbound --outbound-mode ilink`）+ 草稿暂存（`send --stage`），配套独立外发桥接服务（`v0.3.0+`，详见 [docs/REPLY.md](docs/REPLY.md)）。4.0/4.1 支持桌面 `wxsend`。强制白名单、频率配额、熔断、`send-queue` 审批与 P1 幂等操作回执（`operation_get`、`reconcile`） | 未配置前严格只读；禁群聊、禁 XML；4.2+（含 4.2.2）主窗口禁止截图（`NSWindowSharingNone`）仅影响 GUI `wxsend`，不影响本地库读取；状态不确定的外发（`submitted`/`unknown`）绝不自动重放 |
 
 ### 平台与版本支持矩阵
 
-**Linux 为实验性支持，尚未使用真实账号验证桌面客户端。** Ubuntu 测试使用合成数据库。登录客户端后，ChatVault 不会自动获得数据库密钥。已有授权且与本机数据库匹配的密钥文件时，可用 `keys --import` 导入。没有密钥时可用 `demo` 体验。
+**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** Ubuntu 与 Windows CI 测试仅使用合成数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。macOS 4.2.2 主窗口禁止截图（`NSWindowSharingNone` / `kCGWindowSharingState=0`），仅影响截图/GUI 工具，不影响本地库读取、同步、MCP 与 REST。
 
-| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 |
+| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1（仅合成/CI） |
 | --- | --- | --- | --- | --- |
-| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持 | 支持（CI 验证） |
+| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 禁截图不影响读取） | 支持（仅合成/CI） |
 | 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | LLDB / Shadow | 仅 BYOK 导入（Phase 2 规划） |
 | V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | BYOK / 手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 |
@@ -62,6 +62,7 @@
 
 - **Swift Companion 与 Streamable HTTP（`:8302/mcp`）**：按账号隔离的只读连接配置（默认 9 工具，可按需开启消息、媒体、社交、桌面只读工具集）、显式本地登记、事件游标与 Bearer Token 轮换。详见 [docs/COMPANION.md](docs/COMPANION.md)。
 - **独立双语桌面工作台**：支持中英文、最多切换 8 个账号视图，用于回复规则试算、撤回/收款/群成员变动核对、本地提醒与维护自检；演练操作仅写合成数据。详见 [docs/DESKTOP.md](docs/DESKTOP.md)。
+- **通话助手（`chatvault-mcp calls`、`chatvault-mcp call-assistant`）**：只读本地通话记录查询与人工接听后的虚拟音频回环筛选。**仅支持 macOS，尚无真实通话验证。**
 - **维护命令与离线构建工具（`chatvault-mcp maintenance`）**：无需账号即可运行启动自检、双号存储隔离校验、版本检查与受控缓存清理。详见 [docs/MAINTENANCE.md](docs/MAINTENANCE.md)。
 
 ### 明确不支持什么
@@ -121,7 +122,7 @@
 ```bash
 chatvault-mcp doctor                                            # 一键检查权限、SIP/LLDB、Page 1 HMAC 与桥接健康
 chatvault-mcp setup --interactive                               # 交互式向导 + --verify + 可选 iLink 桥接
-chatvault-mcp setup --client claude-desktop --write             # 写入 Claude Desktop / Cursor / Codex / Antigravity 配置
+chatvault-mcp setup --client claude-desktop --write             # 写入 JSON 客户端配置（Claude Desktop / Cursor / Antigravity / Windsurf / OpenClaw；Codex / Claude Code 仅支持 --print）
 chatvault-mcp keys -m lldb -o ~/.config/chatvault-mcp/keys.json # 4.2+ 免 sudo LLDB 活体取钥（4.1 可用 -m vm，或 --shadow-bootstrap / --import）
 chatvault-mcp keys --image-keys-only                            # 离线推导 V2 .dat 图片密钥
 chatvault-mcp sync --watch --core-only                          # kqueue 持续增量同步核心库
@@ -139,7 +140,7 @@ chatvault-mcp send filehelper "草稿预览" --stage                # 4.2+ 默�
 chatvault-mcp companion session-counts --config source.json     # inode 强绑定单账号只读会话统计
 chatvault-mcp maintenance diagnose                              # 免登录启动与包完整性自检
 chatvault-mcp maintenance isolation a.json b.json --strict      # 校验多账号存储配置完全隔离
-chatvault-mcp mcp --transport stdio --core-only                 # 启动 FastMCP stdio 服务（38 核心工具；去掉 --core-only 为 48 工具）
+chatvault-mcp mcp --transport stdio --core-only                 # 启动 FastMCP stdio 服务（40 核心工具；去掉 --core-only 为 50 工具）
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301      # 同时启动 REST API (:8300) 与 FastMCP SSE (:8301)
 ```
 
@@ -161,7 +162,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 | 需要什么 | 对应文档 |
 | --- | --- |
-| 全部 48/38 个 FastMCP 工具参数、Resources、Prompts、SSE 与 REST 接口 | [docs/TOOLS.md](docs/TOOLS.md) |
+| 全部 50/40 个 FastMCP 工具参数、Resources、Prompts、Streamable HTTP、SSE 与 REST 接口 | [docs/TOOLS.md](docs/TOOLS.md) |
 | 配置文件、环境变量、隐私范围、REST 认证、客户端接入与 FAQ | [docs/CONFIG.md](docs/CONFIG.md) |
 | 外发消息、iLink 桥接、安全护栏、`send-queue`、P1 操作回执与旧队列迁移 | [docs/REPLY.md](docs/REPLY.md) |
 | 多账号连接配置、Swift Companion、`session-counts` 与 Streamable HTTP | [docs/COMPANION.md](docs/COMPANION.md) |
