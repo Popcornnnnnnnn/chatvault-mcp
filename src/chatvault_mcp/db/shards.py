@@ -24,7 +24,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from chatvault_mcp.platform.fs import register_replace_suspender
 
@@ -32,6 +32,23 @@ logger = logging.getLogger("chatvault_mcp.db.shards")
 
 _EAGER_VIEW_THRESHOLD = 32
 _SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
+_SORT_SEQ_INDEX_RE = re.compile(
+    r"\(\s*\"?sort_seq\"?\s*(?:ASC|DESC)?\s*(?:,|\))",
+    re.IGNORECASE,
+)
+SORT_SEQ_MIN_EPOCH = 1_000_000_000
+SORT_SEQ_MAX_DRIFT_MS = 3_600_000
+SORT_SEQ_MAX_DRIFT_SEC = SORT_SEQ_MAX_DRIFT_MS // 1000
+
+
+def is_sort_seq_ms_aligned(create_time: object, sort_seq: object) -> bool:
+    """Return True if (create_time, sort_seq) follows WeChat 4.x ms-epoch ordering."""
+    if type(create_time) is not int or type(sort_seq) is not int:
+        return False
+    if create_time < SORT_SEQ_MIN_EPOCH:
+        return False
+    diff = sort_seq - create_time * 1000
+    return 0 <= diff <= SORT_SEQ_MAX_DRIFT_MS
 
 
 def md5_table(username: str) -> str:
@@ -70,6 +87,11 @@ class ShardManager:
         self._overflow_tables: Optional[Dict[str, List[Tuple[str, sqlite3.Connection]]]] = None
         self._shard_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
         self._query_only_enabled: bool = False
+        self._sort_seq_indexed: Set[Tuple[str, str]] = set()
+        self._sort_seq_aligned_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
+        self._sort_seq_aligned: Dict[Tuple[str, str], Optional[Tuple[int, int]]] = {}
+        self._table_time_bounds_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
+        self._table_time_bounds: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None
         register_replace_suspender(self, ShardManager.suspend_for_replace)
 
     @property
@@ -191,8 +213,9 @@ class ShardManager:
 
         self._attached_schemas = schemas
 
-        # Discover all Msg_% tables across attached schemas
+        # Discover all Msg_% tables and existing sort_seq indexes across attached schemas
         table_owners: Dict[str, List[str]] = {}
+        sort_seq_indexed: Set[Tuple[str, str]] = set()
         for schema in schemas:
             try:
                 cur = conn.execute(
@@ -201,11 +224,23 @@ class ShardManager:
                 for row in cur.fetchall():
                     tname = row[0]
                     table_owners.setdefault(tname, []).append(schema)
+                idx_cur = conn.execute(
+                    f"SELECT tbl_name, sql FROM {schema}.sqlite_master "
+                    "WHERE type='index' AND tbl_name LIKE 'Msg_%' AND sql IS NOT NULL;"
+                )
+                for tbl_name, idx_sql in idx_cur.fetchall():
+                    if idx_sql and _SORT_SEQ_INDEX_RE.search(idx_sql):
+                        sort_seq_indexed.add((schema, tbl_name))
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                 self._inventory_incomplete = True
                 logger.warning("Error discovering tables in schema %s: %s", schema, e)
 
         self._table_shards = table_owners
+        self._sort_seq_indexed = sort_seq_indexed
+        self._sort_seq_aligned.clear()
+        self._sort_seq_aligned_state = ()
+        self._table_time_bounds = None
+        self._table_time_bounds_state = ()
 
         # Eagerly create TEMP VIEWs only for small DBs; lazy-create on demand for >32 tables
         if len(table_owners) <= _EAGER_VIEW_THRESHOLD:
@@ -351,6 +386,13 @@ class ShardManager:
                     ).fetchall()
                     for row in rows:
                         table_map.setdefault(row[0], []).append((label, oconn))
+                    idx_rows = oconn.execute(
+                        "SELECT tbl_name, sql FROM sqlite_master "
+                        "WHERE type='index' AND tbl_name LIKE 'Msg_%' AND sql IS NOT NULL;"
+                    ).fetchall()
+                    for tbl_name, idx_sql in idx_rows:
+                        if idx_sql and _SORT_SEQ_INDEX_RE.search(idx_sql):
+                            self._sort_seq_indexed.add((label, tbl_name))
                 except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                     self._inventory_incomplete = True
                     logger.warning("Error discovering tables in overflow shard %s: %s", label, e)
@@ -400,6 +442,251 @@ class ShardManager:
                 return True
             return raw_name in self.get_overflow_tables()
 
+    def shard_wal_fingerprints(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        """Return stat fingerprints covering all message shards plus any WAL/journal sidecars."""
+        shards = self.discover_shards()
+        targets: List[Path] = []
+        for p in shards:
+            targets.append(p)
+            targets.append(Path(f"{p}-wal"))
+            targets.append(Path(f"{p}-journal"))
+        return self._shard_fingerprints(targets)
+
+    def _ensure_sort_seq_cache_fresh(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        """Invalidate sort_seq alignment/bounds caches if any shard or WAL changed."""
+        state = self.shard_wal_fingerprints()
+        if state != self._sort_seq_aligned_state:
+            self._sort_seq_aligned.clear()
+            self._sort_seq_aligned_state = state
+        if state != self._table_time_bounds_state:
+            self._table_time_bounds = None
+            self._table_time_bounds_state = state
+        return state
+
+    def mark_sort_seq_unaligned(self, source_key: str, table_name: str) -> None:
+        """Record that a shard-table's sort_seq is not ms-epoch aligned with create_time."""
+        with self._lock:
+            self._sort_seq_aligned[(source_key, table_name)] = None
+            self._table_time_bounds = None
+
+    def get_shard_sort_seq_bounds(
+        self,
+        db_conn: sqlite3.Connection,
+        source_key: str,
+        schema: Optional[str],
+        table_name: str,
+    ) -> Optional[Tuple[int, int]]:
+        """Return (min_lower_ts, max_upper_ts) if shard-table is sort_seq-indexed & ms-aligned.
+
+        Returns (0, 0) for an empty indexed table, or None if not indexed / not ms-aligned.
+        Caller must hold ``self._lock``.
+        """
+        self._ensure_sort_seq_cache_fresh()
+        cache_key = (source_key, table_name)
+        if cache_key in self._sort_seq_aligned:
+            return self._sort_seq_aligned[cache_key]
+        if cache_key not in self._sort_seq_indexed:
+            self._sort_seq_aligned[cache_key] = None
+            return None
+
+        safe_tname = table_name.replace('"', '""')
+        tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
+        try:
+            first_row = db_conn.execute(
+                f"SELECT create_time, sort_seq FROM {tbl_ref} ORDER BY sort_seq ASC LIMIT 1;"
+            ).fetchone()
+            if first_row is None:
+                self._sort_seq_aligned[cache_key] = (0, 0)
+                return (0, 0)
+            last_row = db_conn.execute(
+                f"SELECT create_time, sort_seq FROM {tbl_ref} ORDER BY sort_seq DESC LIMIT 1;"
+            ).fetchone()
+        except sqlite3.Error:
+            self._sort_seq_aligned[cache_key] = None
+            return None
+
+        if last_row is None or not (
+            is_sort_seq_ms_aligned(first_row[0], first_row[1])
+            and is_sort_seq_ms_aligned(last_row[0], last_row[1])
+        ):
+            self._sort_seq_aligned[cache_key] = None
+            return None
+
+        # Because 0 <= sort_seq - create_time * 1000 <= SORT_SEQ_MAX_DRIFT_MS:
+        #   min(create_time) >= (min(sort_seq) - SORT_SEQ_MAX_DRIFT_MS) // 1000
+        #   max(create_time) <= max(sort_seq) // 1000
+        min_lower = max(0, (first_row[1] - SORT_SEQ_MAX_DRIFT_MS) // 1000)
+        max_upper = last_row[1] // 1000
+        bounds = (min_lower, max_upper)
+        self._sort_seq_aligned[cache_key] = bounds
+        return bounds
+
+    def get_table_time_bounds(self) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        """Return cached {table_name: (min_lower_ts, max_upper_ts)} across all shards.
+
+        Tables with any unaligned shard map to (None, None) so callers never prune them.
+        """
+        with self._lock:
+            if not self.discover_shards():
+                return {}
+            conn = self.get_connection()
+            overflow = self.get_overflow_tables() if self._overflow_shards else {}
+            state = self._ensure_sort_seq_cache_fresh()
+            if self._table_time_bounds is not None:
+                return self._table_time_bounds
+
+            bounds_map: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+            all_tables = set(self._table_shards.keys()) | set(overflow.keys())
+            for tname in all_tables:
+                min_lo: Optional[int] = None
+                max_hi: Optional[int] = None
+                unbounded = False
+
+                for schema in self._table_shards.get(tname, ()):
+                    sb = self.get_shard_sort_seq_bounds(conn, schema, schema, tname)
+                    if sb is None:
+                        unbounded = True
+                        break
+                    if sb != (0, 0):
+                        min_lo = sb[0] if min_lo is None else min(min_lo, sb[0])
+                        max_hi = sb[1] if max_hi is None else max(max_hi, sb[1])
+
+                if not unbounded:
+                    for label, oconn in overflow.get(tname, ()):
+                        sb = self.get_shard_sort_seq_bounds(oconn, label, None, tname)
+                        if sb is None:
+                            unbounded = True
+                            break
+                        if sb != (0, 0):
+                            min_lo = sb[0] if min_lo is None else min(min_lo, sb[0])
+                            max_hi = sb[1] if max_hi is None else max(max_hi, sb[1])
+
+                if unbounded:
+                    bounds_map[tname] = (None, None)
+                elif min_lo is None or max_hi is None:
+                    bounds_map[tname] = (0, 0)
+                else:
+                    bounds_map[tname] = (min_lo, max_hi)
+
+            self._table_time_bounds = bounds_map
+            self._table_time_bounds_state = state
+            return bounds_map
+
+    def fetch_shard_top_k_by_sort_seq(
+        self,
+        db_conn: sqlite3.Connection,
+        source_key: str,
+        schema: Optional[str],
+        table_name: str,
+        *,
+        cols_sql: str,
+        local_id_idx: int,
+        create_time_idx: int,
+        sort_seq_idx: int,
+        where_clauses: List[str],
+        params: List[Any],
+        limit: int,
+        descending: bool,
+        since_time: Optional[int] = None,
+        until_time: Optional[int] = None,
+        fallback_cols_sql: Optional[str] = None,
+    ) -> Optional[List[Any]]:
+        """Fetch an exact superset of top-K rows by create_time using the sort_seq index.
+
+        Returns None if the shard-table is not sort_seq-indexed or not ms-epoch aligned,
+        signalling the caller to fall back to standard ORDER BY create_time queries.
+        Caller must hold ``self._lock``.
+        """
+        if limit <= 0:
+            return []
+        bounds = self.get_shard_sort_seq_bounds(db_conn, source_key, schema, table_name)
+        if bounds is None:
+            return None
+        if bounds == (0, 0):
+            return []
+        min_lo, max_hi = bounds
+        if since_time is not None and since_time > max_hi:
+            return []
+        if until_time is not None and until_time < min_lo:
+            return []
+
+        safe_tname = table_name.replace('"', '""')
+        tbl_ref = f'{schema}."{safe_tname}"' if schema else f'"{safe_tname}"'
+        dir_sql = "DESC" if descending else "ASC"
+
+        def _exec(clauses: List[str], qparams: List[Any], lim: Optional[int]) -> List[Any]:
+            w_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            lim_sql = " LIMIT ?" if lim is not None else ""
+            exec_params = (*qparams, lim) if lim is not None else tuple(qparams)
+            sql = f"SELECT {cols_sql} FROM {tbl_ref} {w_sql} ORDER BY sort_seq {dir_sql}{lim_sql};"
+            try:
+                return db_conn.execute(sql, exec_params).fetchall()
+            except sqlite3.OperationalError as exc:
+                if fallback_cols_sql is None or "WCDB_CT_message_content" not in str(exc):
+                    raise
+                fb_sql = (
+                    f"SELECT {fallback_cols_sql} FROM {tbl_ref} {w_sql} "
+                    f"ORDER BY sort_seq {dir_sql}{lim_sql};"
+                )
+                return db_conn.execute(fb_sql, exec_params).fetchall()
+
+        sql_clauses = list(where_clauses)
+        sql_params = list(params)
+        if since_time is not None and since_time > 0:
+            sql_clauses.append("sort_seq >= ?")
+            sql_params.append(int(since_time) * 1000)
+        if until_time is not None:
+            sql_clauses.append("sort_seq <= ?")
+            sql_params.append((int(until_time) + SORT_SEQ_MAX_DRIFT_SEC) * 1000)
+
+        rows = _exec(sql_clauses, sql_params, limit + 1)
+        if not rows:
+            return []
+
+        for r in rows:
+            if not is_sort_seq_ms_aligned(r[create_time_idx], r[sort_seq_idx]):
+                self.mark_sort_seq_unaligned(source_key, table_name)
+                return None
+
+        if len(rows) <= limit:
+            return rows
+
+        # Peek at the (limit+1)-th row: if its sort_seq is already strictly beyond
+        # the drift/tie boundary of the first `limit` rows, no second SQL query is needed.
+        kept = rows[:limit]
+        nxt_seq = rows[limit][sort_seq_idx]
+        if descending:
+            min_ct = min(r[create_time_idx] for r in kept)
+            if nxt_seq < min_ct * 1000:
+                return kept
+            min_seq = min(r[sort_seq_idx] for r in kept)
+            sweep_clauses = list(sql_clauses)
+            sweep_params = list(sql_params)
+            sweep_clauses.append("sort_seq >= ? AND sort_seq <= ?")
+            sweep_params.extend([min_ct * 1000, min_seq])
+        else:
+            max_ct = max(r[create_time_idx] for r in kept)
+            if nxt_seq > (max_ct + SORT_SEQ_MAX_DRIFT_SEC) * 1000:
+                return kept
+            max_seq = max(r[sort_seq_idx] for r in kept)
+            sweep_clauses = list(sql_clauses)
+            sweep_params = list(sql_params)
+            sweep_clauses.append("sort_seq >= ? AND sort_seq <= ?")
+            sweep_params.extend([max_seq, (max_ct + SORT_SEQ_MAX_DRIFT_SEC) * 1000])
+
+        extra_rows = _exec(sweep_clauses, sweep_params, None)
+        if extra_rows:
+            seen_lids = {r[local_id_idx] for r in rows}
+            for r in extra_rows:
+                if not is_sort_seq_ms_aligned(r[create_time_idx], r[sort_seq_idx]):
+                    self.mark_sort_seq_unaligned(source_key, table_name)
+                    return None
+                if r[local_id_idx] not in seen_lids:
+                    seen_lids.add(r[local_id_idx])
+                    rows.append(r)
+
+        return rows
+
     def _close_internal(self) -> None:
         """Internal close without acquiring lock (caller must hold lock)."""
         for _, oconn in self._overflow_conns.values():
@@ -433,6 +720,11 @@ class ShardManager:
         self._overflow_shards = []
         self._overflow_tables = None
         self._query_only_enabled = False
+        self._sort_seq_indexed = set()
+        self._sort_seq_aligned.clear()
+        self._sort_seq_aligned_state = ()
+        self._table_time_bounds = None
+        self._table_time_bounds_state = ()
 
     def _covers_path(self, target_path: Path | str) -> bool:
         """Return True if *target_path* lies within this manager's message shard directory."""

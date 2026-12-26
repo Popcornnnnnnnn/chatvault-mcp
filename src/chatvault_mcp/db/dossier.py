@@ -575,6 +575,19 @@ class DossierBuilder:
         get_messages = getattr(self.reader, "get_messages", None)
         if not callable(get_messages):
             return []
+        try:
+            page = get_messages(
+                username,
+                limit=max_messages,
+                offset=0,
+                since_time=since_ts,
+                latest=True,
+                include_total=False,
+            )
+            raw_msgs = page.get("messages") if isinstance(page, dict) else []
+            return [m for m in (raw_msgs or []) if isinstance(m, dict)]
+        except TypeError:
+            pass
         probe = get_messages(username, limit=1, offset=0, since_time=since_ts)
         total = _safe_int(probe.get("total") if isinstance(probe, dict) else 0, 0)
         if total <= 0:
@@ -635,13 +648,27 @@ class DossierBuilder:
             name_index = self.privacy_policy.build_name_meta_index(filter_meta_map)
 
         # 1. Direct Messages (chronological tail up to max_messages)
-        probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
-            username, limit=1, offset=0, since_time=since_ts
-        )
-        dm_total_in_window = _safe_int(probe_all.get("total") if isinstance(probe_all, dict) else 0, 0)
-        chrono_msgs = self._fetch_recent_messages(
-            username, max_messages=max_messages, since_ts=since_ts
-        )
+        dm_total_in_window = 0
+        chrono_msgs: List[Dict[str, Any]] = []
+        get_messages = getattr(self.reader, "get_messages", None)
+        if callable(get_messages):
+            try:
+                dm_page = get_messages(
+                    username, limit=max_messages, offset=0, since_time=since_ts, latest=True
+                )
+                if isinstance(dm_page, dict):
+                    dm_total_in_window = _safe_int(dm_page.get("total"), 0)
+                    chrono_msgs = [
+                        m for m in (dm_page.get("messages") or []) if isinstance(m, dict)
+                    ]
+            except TypeError:
+                probe_all = get_messages(username, limit=1, offset=0, since_time=since_ts)
+                dm_total_in_window = _safe_int(
+                    probe_all.get("total") if isinstance(probe_all, dict) else 0, 0
+                )
+                chrono_msgs = self._fetch_recent_messages(
+                    username, max_messages=max_messages, since_ts=since_ts
+                )
         if self.privacy_policy is not None and not self.privacy_policy.is_empty:
             chrono_msgs = [
                 fm

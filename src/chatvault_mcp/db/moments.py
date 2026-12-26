@@ -23,6 +23,7 @@ import re
 import socket
 import sqlite3
 import stat
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -167,6 +168,25 @@ class MomentsReader:
         self.db_path = base / "sns" / "sns.db"
         self.container_dir = Path(container_dir) if container_dir is not None else None
         self._output_scope = MediaScope(self.container_dir, base, account_id)
+        self._lock = threading.RLock()
+        self._cache_fp: Optional[tuple] = None
+        self._cached_posts: Optional[List[Dict[str, Any]]] = None
+        self._user_cache_fp: Optional[tuple] = None
+        self._user_cache: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _db_fingerprint(self) -> Optional[tuple]:
+        if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
+            return None
+        fps = []
+        for p in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-journal")):
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_size)))
+            except OSError:
+                if p == self.db_path:
+                    return None
+                fps.append((p, 0, 0, -1, -1, -1))
+        return tuple(fps)
 
     def _connect(self) -> Optional[sqlite3.Connection]:
         if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
@@ -242,6 +262,13 @@ class MomentsReader:
         }
 
     def _all(self) -> List[Dict[str, Any]]:
+        fp = self._db_fingerprint()
+        if fp is None:
+            return []
+        with self._lock:
+            if self._cached_posts is not None and self._cache_fp == fp:
+                return self._cached_posts
+
         connection = self._connect()
         if connection is None:
             return []
@@ -260,7 +287,42 @@ class MomentsReader:
         finally:
             connection.close()
         posts.sort(key=lambda post: (post["create_time"], post["tid"]), reverse=True)
+        with self._lock:
+            if fp == self._db_fingerprint():
+                self._cache_fp = fp
+                self._cached_posts = posts
         return posts
+
+    def _query_filtered_cold(
+        self, sql_where: str, params: tuple
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Parse only SQL-prefiltered SnsTimeLine rows when the full cache is still cold."""
+        connection = self._connect()
+        if connection is None:
+            return []
+        posts: List[Dict[str, Any]] = []
+        try:
+            cursor = connection.execute(
+                f"SELECT tid, user_name, content FROM SnsTimeLine WHERE {sql_where}",
+                params,
+            )
+            for tid, user_name, content in cursor:
+                try:
+                    parsed = self._parse(int(tid), user_name or "", content or "")
+                except (TypeError, ValueError):
+                    continue
+                if parsed is not None:
+                    posts.append(parsed)
+        except sqlite3.Error:
+            return None
+        finally:
+            connection.close()
+        posts.sort(key=lambda post: (post["create_time"], post["tid"]), reverse=True)
+        return posts
+
+    @staticmethod
+    def _has_xml_special(value: str) -> bool:
+        return any(ch in value for ch in "&<>'\"")
 
     @staticmethod
     def _public_post(post: Dict[str, Any]) -> Dict[str, Any]:
@@ -282,8 +344,32 @@ class MomentsReader:
     ) -> Dict[str, Any]:
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
+        source_posts: Optional[List[Dict[str, Any]]] = None
+        if user and not self._has_xml_special(user):
+            fp = self._db_fingerprint()
+            with self._lock:
+                if fp is not None and self._cached_posts is not None and self._cache_fp == fp:
+                    source_posts = self._cached_posts
+                elif fp is not None and self._user_cache_fp == fp and user in self._user_cache:
+                    source_posts = self._user_cache[user]
+            if source_posts is None and fp is not None:
+                source_posts = self._query_filtered_cold(
+                    "user_name = ? OR instr(content, ?) > 0", (user, user)
+                )
+                if source_posts is not None:
+                    with self._lock:
+                        if fp == self._db_fingerprint():
+                            if self._user_cache_fp != fp:
+                                self._user_cache.clear()
+                                self._user_cache_fp = fp
+                            if len(self._user_cache) >= 32:
+                                self._user_cache.clear()
+                            self._user_cache[user] = source_posts
+        if source_posts is None:
+            source_posts = self._all()
+
         filtered = []
-        for post in self._all():
+        for post in source_posts:
             if user and user not in (post["user_name"], post["nickname"]):
                 continue
             if post["create_time"] < since:

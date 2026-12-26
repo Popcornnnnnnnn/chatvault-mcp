@@ -186,6 +186,36 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
 }
 
 
+class _CompactJsonFastMCP(FastMCP):
+    """FastMCP subclass emitting compact JSON TextContent (zero pretty-print whitespace)."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        context = self.get_context()
+        raw = await self._tool_manager.call_tool(
+            name, arguments, context=context, convert_result=False
+        )
+        tool = self._tool_manager.get_tool(name)
+        if isinstance(raw, dict) and (tool is None or tool.fn_metadata.output_schema is None):
+            compact = json.dumps(
+                raw, ensure_ascii=False, separators=(",", ":"), default=str
+            )
+            return [mcp_types.TextContent(type="text", text=compact)]
+        result = tool.fn_metadata.convert_result(raw) if tool is not None else raw
+        if (
+            isinstance(result, tuple)
+            and len(result) == 2
+            and isinstance(result[1], dict)
+            and isinstance(result[0], list)
+            and len(result[0]) == 1
+            and isinstance(result[0][0], mcp_types.TextContent)
+        ):
+            compact = json.dumps(
+                result[1], ensure_ascii=False, separators=(",", ":"), default=str
+            )
+            return ([mcp_types.TextContent(type="text", text=compact)], result[1])
+        return result
+
+
 def create_mcp_server(
     config: Optional[Config] = None,
     reader: Optional[HistoryReader] = None,
@@ -245,7 +275,7 @@ def create_mcp_server(
     instructions = (
         READ_ONLY_SERVER_INSTRUCTIONS if resolved_read_only else CORE_SERVER_INSTRUCTIONS
     )
-    server = FastMCP("wechat", instructions=instructions)
+    server = _CompactJsonFastMCP("wechat", instructions=instructions)
     sync_handlers: Dict[str, Callable[..., Any]] = {}
 
     def _register_tool(
@@ -1743,9 +1773,18 @@ def create_mcp_server(
             batch_size = min(1000, max(eff_max_msgs, 200))
 
             for _ in range(25):
-                page_res = reader.get_messages(
-                    session, limit=batch_size, offset=scan_offset, **fetch_kwargs
-                )
+                try:
+                    page_res = reader.get_messages(
+                        session,
+                        limit=batch_size,
+                        offset=scan_offset,
+                        include_total=False,
+                        **fetch_kwargs,
+                    )
+                except TypeError:
+                    page_res = reader.get_messages(
+                        session, limit=batch_size, offset=scan_offset, **fetch_kwargs
+                    )
                 raw_batch = list(page_res.get("messages") or [])
                 if not raw_batch:
                     break
@@ -2031,10 +2070,19 @@ def create_mcp_server(
                 if eff_preview > 0 and uname:
                     try:
                         mres = reader.get_messages(
-                            uname, limit=eff_preview, latest=True, compact=compact
+                            uname,
+                            limit=eff_preview,
+                            latest=True,
+                            compact=compact,
+                            include_total=False,
                         )
                     except TypeError:
-                        mres = reader.get_messages(uname, limit=eff_preview)
+                        try:
+                            mres = reader.get_messages(
+                                uname, limit=eff_preview, latest=True, compact=compact
+                            )
+                        except TypeError:
+                            mres = reader.get_messages(uname, limit=eff_preview)
                     recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
                     if not policy.is_empty and recent:
                         recent = policy.filter_messages(
