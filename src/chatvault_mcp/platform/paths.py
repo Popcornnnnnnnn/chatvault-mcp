@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import sys
 from typing import List, Optional
 
@@ -192,18 +193,24 @@ def _linux_documents_dir(home: Path) -> Optional[Path]:
         lines = config.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         return None
-    for line in lines:
+    for line in reversed(lines):
         name, _, value = line.partition("=")
-        value = value.strip()
-        if name.strip() != "XDG_DOCUMENTS_DIR" or not value.startswith('"') or not value.endswith('"'):
+        if name.strip() != "XDG_DOCUMENTS_DIR":
             continue
-        path = value[1:-1]
-        if "\x00" in path:
+        match = re.fullmatch(r'\s*"([^"\x00]*)"\s*(?:#.*)?', value)
+        if not match:
             return None
-        if path.startswith("$HOME/"):
-            return home / path.removeprefix("$HOME/").lstrip("/")
-        if Path(path).is_absolute():
-            return Path(path)
+        path = match.group(1)
+        try:
+            if path.startswith(("$HOME/", "${HOME}/")):
+                documents = home / path.partition("/")[2].lstrip("/")
+                return documents if documents.resolve().is_relative_to(home.resolve()) else None
+            documents = Path(path)
+            if documents.is_absolute() and documents.stat().st_uid == home.stat().st_uid:
+                return documents
+        except (OSError, RuntimeError):
+            return None
+        return None
     return None
 
 
@@ -240,12 +247,20 @@ def get_wechat_search_roots(
         if appdata:
             candidates.append(Path(appdata) / "Tencent" / "xwechat" / "xwechat_files")
 
+    if not plat.startswith("linux"):
+        return [root for root in dict.fromkeys(candidates) if not existing_only or root.exists()]
+
+    # Keep the first spelling, even when several Linux roots point at one directory.
     seen: set[Path] = set()
     unique: List[Path] = []
     for root in candidates:
-        if root in seen:
+        try:
+            if existing_only and not root.exists():
+                continue
+            key = root.resolve(strict=existing_only)
+        except (OSError, RuntimeError):
             continue
-        seen.add(root)
-        if not existing_only or root.exists():
+        if key not in seen:
+            seen.add(key)
             unique.append(root)
     return unique
