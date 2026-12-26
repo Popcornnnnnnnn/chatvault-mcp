@@ -964,6 +964,7 @@ class WatchTriggerEngine:
             _advance(session, min(latest, now_ts) - self.lookback_seconds)
 
         if result.get("deferred"):
-            logger.warning("Trigger state full. Deferring new messages until space is available.")
+            result.setdefault("warning", "Trigger state full. Deferring new messages until space is available.")
+            logger.warning(result["warning"])
         self._save_state(state)
         return result
