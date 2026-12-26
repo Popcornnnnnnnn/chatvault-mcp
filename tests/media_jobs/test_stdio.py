@@ -7,6 +7,7 @@
 import asyncio
 import base64
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,6 +52,7 @@ async def invoke(sdk, method, **args):
     return data
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_two_live_stdio_workers_keep_overlapping_ids_and_acquisitions_separate(tmp_path, binary):
     root = tmp_path / "alpha"
     one, two = entry(root, binary), entry(tmp_path / "bravo", binary, True)

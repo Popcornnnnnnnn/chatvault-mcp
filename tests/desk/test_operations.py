@@ -55,6 +55,9 @@ def test_two_workers_can_only_commit_one_effect_per_ordinal(desk, clock, profile
 _CHILD = """
 import os,sys
 from pathlib import Path
+if os.name == "posix" and sys.platform != "darwin":
+    import chatvault_mcp.companion.client as _cc
+    _cc.executable_path = lambda p: Path(p).resolve(strict=True)
 from chatvault_mcp.companion.manager import ConnectionManager
 from chatvault_mcp.companion.profile import Profile
 from chatvault_mcp.desk.store import Store

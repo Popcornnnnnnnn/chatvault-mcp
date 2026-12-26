@@ -586,8 +586,8 @@ def test_snapshot_binding_fail_closed_and_permission_degrades_independently(prof
 
 
 def test_companion_timeout_is_bounded_and_reaped(profile, tmp_path):
-    if sys.platform != "darwin":
-        pytest.skip("Native pipe only")
+    if os.name != "posix":
+        pytest.skip("POSIX pipe only")
     helper = tmp_path / "stalled-companion"
     helper.write_text("#!/bin/sh\nexec /bin/sleep 15\n")
     helper.chmod(0o700)
