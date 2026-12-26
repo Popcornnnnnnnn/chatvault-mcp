@@ -326,6 +326,20 @@ def _mcp_options(args: List[str]) -> Dict[str, List[str]]:
     return result
 
 
+_PROFILE_OPTIONS = (
+    "--connection-profile", "--companion", "--message-tools", "--media-tools", "--desktop-tools",
+    "--social-tools", "--social-sandbox", "--action-sandbox",
+)
+# Existing options that `chatvault-mcp mcp` rejects or ignores next to a newly requested one.
+_REPLACED_BY = {
+    "--toolsets": _PROFILE_OPTIONS,
+    "--config": (*_PROFILE_OPTIONS, "--demo", "--demo-dir"),
+    "--demo": (*_PROFILE_OPTIONS, "--config", "--db-dir"),
+    "--demo-dir": (*_PROFILE_OPTIONS, "--config", "--db-dir"),
+    "--transport": ("--http-token-file", "--insecure-no-auth"),  # Only stdio entries carry args.
+}
+
+
 def _merge_mcp_args(
     args: List[str], updates: Optional[Dict[str, List[str]]], entry: Dict[str, Any],
 ) -> List[str]:
@@ -347,6 +361,7 @@ def _merge_mcp_args(
             if options.pop(flag, None):
                 losses.append(flag)
             continue
+        losses += [old for old in _REPLACED_BY.get(flag, ()) if options.pop(old, None)]
         if flag == "--toolsets" and flag in options:
             old = options[flag]
             previous = old[-1] if len(old) == 2 else old[0].partition("=")[2]

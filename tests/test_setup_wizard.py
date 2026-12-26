@@ -1105,6 +1105,44 @@ def test_interactive_scope_expansion_needs_confirmation(tmp_path, monkeypatch, a
         assert target.read_bytes() == original
 
 
+@pytest.mark.parametrize(("previous", "requested", "expected", "lost"), [
+    (["--connection-profile", "p", "--companion", "c", "--media-tools", "--read-only"], {"toolsets": "minimal"},
+     ["--read-only", "--toolsets", "minimal"], ["--connection-profile", "--companion", "--media-tools"]),
+    (["--connection-profile", "p"], {"config_file": "SOURCE"}, ["--config", "SOURCE"], ["--connection-profile"]),
+    (["--transport", "sse", "--http-token-file", "t"], {"transport": "stdio"},
+     ["--transport", "stdio"], ["--http-token-file"]),
+    (["--transport", "sse", "--insecure-no-auth"], {"transport": "stdio"},
+     ["--transport", "stdio"], ["--insecure-no-auth"]),
+    (["--demo", "--demo-dir", "d", "--core-only"], {"config_file": "SOURCE"},
+     ["--core-only", "--config", "SOURCE"], ["--demo", "--demo-dir"]),
+])
+def test_incompatible_old_options_need_replace_and_never_mix(tmp_path, previous, requested, expected, lost):
+    source = str(tmp_path / "source")
+    requested = {key: source if value == "SOURCE" else value for key, value in requested.items()}
+    target = _existing_client(tmp_path, ["mcp", *previous])
+    original = target.read_bytes()
+    with pytest.raises(ValueError) as refused:
+        write_client_config("cursor", config_path=target, **requested)
+    assert target.read_bytes() == original
+    assert all(flag in str(refused.value) for flag in lost)
+
+    result = write_client_config("cursor", config_path=target, replace=True, **requested)
+    assert result["removed_restrictions_or_options"] == lost
+    saved = json.loads(target.read_bytes())["mcpServers"]["wechat"]["args"]
+    assert saved == ["mcp", *(source if token == "SOURCE" else token for token in expected)]
+
+
+def test_custom_demo_entry_drops_unused_live_source(tmp_path):
+    target = tmp_path / "client.json"
+    target.write_text(json.dumps({"mcpServers": {"wechat-demo": {
+        "command": "chatvault-mcp", "args": ["mcp", "--config", "live"]}}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="--config"):
+        write_client_config("cursor", config_path=target, demo=True)
+    write_client_config("cursor", config_path=target, demo=True, replace=True)
+    saved = json.loads(target.read_bytes())["mcpServers"]["wechat-demo"]["args"]
+    assert "--demo" in saved and "--config" not in saved
+
+
 def test_unknown_option_is_never_silently_removed(tmp_path):
     target = _existing_client(tmp_path, ["mcp", "--future-mode", "value", "--read-only"])
     original = target.read_bytes()
