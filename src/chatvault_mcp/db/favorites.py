@@ -332,6 +332,20 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
                 "lng": lng,
             }
 
+    result["title"] = titles[0] if titles else ""
+    desc_parts = [d for d in descs if d != result["title"]]
+    if len(titles) > 1:
+        extra_titles = [t for t in titles[1:] if t not in desc_parts]
+        desc_parts = extra_titles + desc_parts
+    result["description"] = " | ".join(desc_parts) if len(desc_parts) > 1 else (desc_parts[0] if desc_parts else "")
+    result["url"] = urls[0] if urls else ""
+    result["inline_tags"] = inline_tags
+    result["items"] = _parse_record_items(root)
+    return result
+
+
+def _parse_record_items(root: ET.Element) -> List[Dict[str, Any]]:
+    """Project individual entries from a parsed or privacy-checked record."""
     sub_items: List[Dict[str, Any]] = []
     for di in root.findall(".//datalist/dataitem"):
         item_title = (di.findtext("datatitle") or di.attrib.get("title") or "").strip()
@@ -360,7 +374,7 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
 
         from chatvault_mcp.privacy import _forward_sources
 
-        raw_people, raw_rooms, raw_names = _forward_sources(di, set())
+        raw_people, raw_rooms, raw_names = _forward_sources(di)
         di_person_ids = list(dict.fromkeys(raw_people))
         di_chat_ids = list(dict.fromkeys(raw_rooms))
         di_names = list(dict.fromkeys(raw_names))
@@ -403,16 +417,7 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
                 entry["_source_chats"] = di_chat_ids
             sub_items.append(entry)
 
-    result["title"] = titles[0] if titles else ""
-    desc_parts = [d for d in descs if d != result["title"]]
-    if len(titles) > 1:
-        extra_titles = [t for t in titles[1:] if t not in desc_parts]
-        desc_parts = extra_titles + desc_parts
-    result["description"] = " | ".join(desc_parts) if len(desc_parts) > 1 else (desc_parts[0] if desc_parts else "")
-    result["url"] = urls[0] if urls else ""
-    result["inline_tags"] = inline_tags
-    result["items"] = sub_items
-    return result
+    return sub_items
 
 
 def normalize_favorites_pagination(

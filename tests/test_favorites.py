@@ -640,6 +640,11 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
     p2 = filter_favorite(policy, fav_reader.get_by_local_id(2), meta)
     assert p2 is not None and not p2.get("redacted") and len(p2["items"]) == 1
     assert p2["items"][0]["url"] == "https://example.org/sub"
+    assert p2["title"] == "聊天记录" and "VisibleSourceUser" in p2["text"]
+    assert not any(k in str(p2) for k in ("_raw_xml", "TopPreview", "Clean Record"))
+    original = filter_favorite(PrivacyPolicy(), fav_reader.get_by_local_id(2), meta)
+    assert original["title"] == "Clean Record" and "TopPreview" in original["description"]
+    assert "_raw_xml" not in str(original)
 
     # R4-#2: group ID never becomes from_user, and hidden sourcename still triggers placeholder
     raw5 = fav_reader.get_by_local_id(5)
@@ -660,9 +665,16 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
     server = create_mcp_server(config=cfg, reader=reader, core_only=True)
     app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
     with authenticated_api_client(app) as client:
-        # P1-7: visible chat_record with top preview hits BOTH direct and index
-        assert len(client.get("/api/favorites", params={"q": "VisibleSourceUser"}).json()["favorites"]) == 1
-        assert len(client.get("/api/index/search", params={"q": "VisibleSourceUser"}).json()["results"]) == 1
+        for route, key in (("/api/favorites", "favorites"), ("/api/index/search", "results")):
+            for term in ("TopPreview", "Clean Record"):
+                assert not client.get(route, params={"q": term}).json()[key]
+            visible = client.get(route, params={"q": "VisibleSourceUser"}).json()[key]
+            assert len(visible) == 1 and visible[0]["title"] == "聊天记录"
+            assert not any(k in str(visible) for k in ("_raw_xml", "TopPreview", "Clean Record"))
+        for tool in ("wechat_core_favorites", "wechat_core_search_all"):
+            result = server.call_tool_sync(tool, {"query": "VisibleSourceUser"})
+            assert "VisibleSourceUser" in str(result) and "error" not in result
+            assert not any(k in str(result) for k in ("_raw_xml", "TopPreview", "Clean Record"))
         # Under a hide list, scoped index stats omit favorites (favorites_omitted=True)
         idx_stats = client.get("/api/index/stats").json()
         assert idx_stats["total"] == 0 and idx_stats["favorites_omitted"] is True
