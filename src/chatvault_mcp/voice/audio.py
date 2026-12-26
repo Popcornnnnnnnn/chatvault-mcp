@@ -512,9 +512,16 @@ def speak_with_say(
         cmd = [say_exe]
         if voice:
             cmd += ["-v", voice]
-        cmd += ["-o", str(aiff), content]
+        cmd += ["-o", str(aiff), "-f", "-"]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            proc = subprocess.run(
+                cmd,
+                input=content,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise AudioPlaybackError(f"say failed: {exc}") from exc
         if proc.returncode != 0 or not aiff.is_file() or aiff.stat().st_size == 0:
@@ -582,13 +589,15 @@ def _write_private_json(path: Path, payload: Dict[str, object]) -> None:
 
 def _process_identity(pid: int) -> Tuple[str, str]:
     """Return (command, lstart) for a pid, or empty strings when unavailable."""
+    env = {**os.environ, "LC_ALL": "C"}
     try:
         proc = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command=", "-o", "lstart="],
+            ["ps", "-ww", "-p", str(pid), "-o", "lstart=", "-o", "command="],
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
+            env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return "", ""
@@ -597,11 +606,15 @@ def _process_identity(pid: int) -> Tuple[str, str]:
     line = proc.stdout.strip()
     if not line:
         return "", ""
-    # macOS `ps` appends lstart (Day Mon DD HH:MM:SS YYYY) after the command.
-    match = re.search(r"\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})$", line)
+    # With LC_ALL=C on macOS, lstart is columns 1-5 (Day Mon DD HH:MM:SS YYYY),
+    # followed by the full command line because -ww prevents truncation.
+    match = re.match(
+        r"^([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$",
+        line,
+    )
     if not match:
         return line, ""
-    return line[: match.start()].strip(), " ".join(match.group(1).split())
+    return match.group(2).strip(), " ".join(match.group(1).split())
 
 
 def _kill_stale_capture(data: Dict[str, object]) -> None:
@@ -620,7 +633,7 @@ def _kill_stale_capture(data: Dict[str, object]) -> None:
     if "ffmpeg" not in low or "avfoundation" not in low:
         return
     device_index = data.get("capture_device_index")
-    if device_index is not None and f":{device_index}" not in command:
+    if device_index is not None and f":{device_index}" not in command.split():
         return
     try:
         os.kill(pid, 15)
@@ -684,6 +697,19 @@ def _restore_state_payload(data: Dict[str, object]) -> bool:
     return ok
 
 
+def _state_owner_is_alive(data: Dict[str, object]) -> bool:
+    pid = data.get("pid")
+    expected_lstart = str(data.get("pid_lstart") or "")
+    if not pid or not expected_lstart:
+        return False
+    try:
+        pid_int = int(pid)
+    except (ValueError, TypeError):
+        return False
+    command, lstart = _process_identity(pid_int)
+    return bool(command and lstart and lstart == expected_lstart)
+
+
 def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
     """Restore routes saved by a previous run that was killed before cleanup."""
     path = Path(state_path) if state_path else DEFAULT_AUDIO_STATE_PATH
@@ -704,6 +730,8 @@ def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
             pass
         return False
     if sys.platform != "darwin":
+        return False
+    if _state_owner_is_alive(data):
         return False
     ok = _restore_state_payload(data)
     if ok:
@@ -758,6 +786,7 @@ class VirtualAudioSession:
         self._defaults_switched = False
         self._applied_default_input: Optional[int] = None
         self._applied_default_output: Optional[int] = None
+        self._active = False
         self._started = False
         self._journal_payload: Optional[Dict[str, object]] = None
         self.warnings: List[str] = []
@@ -783,10 +812,20 @@ class VirtualAudioSession:
         if self._started:
             return
         if self._use_coreaudio and self.state_path is not None:
+            if self.state_path.is_file():
+                try:
+                    pending = json.loads(self.state_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pending = None
+                if isinstance(pending, dict) and _state_owner_is_alive(pending):
+                    raise AudioDeviceError(
+                        "Another call-assistant process still owns the saved audio route; refusing to overwrite it"
+                    )
             try:
                 restore_pending_audio_state(self.state_path)
             except Exception as exc:
                 self.warnings.append(f"pending audio route recovery failed: {exc}")
+        self._active = True
         try:
             if self._use_coreaudio:
                 play_core = macos_audio.find_device(self.playback_device.name)
@@ -805,14 +844,15 @@ class VirtualAudioSession:
                     self._volume_state = macos_audio.get_output_volume_state(play_core.device_id)
                 else:
                     self.warnings.append(f"playback device {self.playback_device.name!r} not found in CoreAudio")
-                persist_state = bool(self._volume_state) or bool(self.switch_defaults)
-                if persist_state:
+                if self.state_path is not None:
                     self._volume_applied = {key: 1.0 for key in self._volume_state}
                     self._applied_default_input = self._playback_id if self.switch_defaults else None
                     self._applied_default_output = self._capture_id if self.switch_defaults else None
+                    _, main_lstart = _process_identity(os.getpid())
                     self._journal_payload = {
                         "schema": _AUDIO_STATE_SCHEMA,
                         "pid": os.getpid(),
+                        "pid_lstart": main_lstart,
                         "playback_device_id": self._playback_id,
                         "playback_volume": {str(k): v for k, v in self._volume_state.items()},
                         "playback_volume_applied": {
@@ -897,6 +937,10 @@ class VirtualAudioSession:
                 self._capture.close()
             finally:
                 self._capture = None
+        if not self._active:
+            self._started = False
+            return
+        had_journal = self._journal_payload is not None
         restored_ok = True
         if self._use_coreaudio:
             if self._defaults_switched:
@@ -916,24 +960,31 @@ class VirtualAudioSession:
                     and current_out not in (None, self._applied_default_output)
                 ):
                     target_out = current_out
+                in_ok = True
+                out_ok = True
                 if target_in is not None:
-                    restored_ok = macos_audio.set_default_device("input", int(target_in)) and restored_ok
+                    in_ok = bool(macos_audio.set_default_device("input", int(target_in)))
                 if target_out is not None:
-                    restored_ok = macos_audio.set_default_device("output", int(target_out)) and restored_ok
-                self._defaults_switched = False
+                    out_ok = bool(macos_audio.set_default_device("output", int(target_out)))
+                if in_ok and out_ok:
+                    self._defaults_switched = False
+                restored_ok = in_ok and out_ok and restored_ok
             if self._playback_id is not None and self._volume_state:
                 target_volume = _volume_state_for_restore(
                     self._playback_id, self._volume_state, self._volume_applied
                 )
-                restored_ok = (
+                volume_ok = bool(
                     macos_audio.restore_output_volume_state(self._playback_id, target_volume)
-                    and restored_ok
                 )
-                self._volume_state = {}
-                self._volume_applied = {}
-            if restored_ok:
+                if volume_ok:
+                    self._volume_state = {}
+                    self._volume_applied = {}
+                restored_ok = volume_ok and restored_ok
+        if restored_ok:
+            if had_journal:
                 self._clear_state()
-        self._journal_payload = None
+            self._journal_payload = None
+            self._active = False
         self._started = False
 
 

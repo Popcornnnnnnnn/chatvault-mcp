@@ -21,6 +21,8 @@ from pathlib import Path
 import stat
 import sys
 
+import pytest
+
 from chatvault_mcp.voice import macos_audio
 from chatvault_mcp.voice.assistant import (
     BrainReply,
@@ -470,6 +472,7 @@ def test_virtual_audio_session_restores_routes_when_capture_start_fails(monkeypa
     assert not (tmp_path / "audio-state.json").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path):
     events = []
     state_path = tmp_path / "audio-state.json"
@@ -509,6 +512,10 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     assert saved["default_input"] == 139 and saved["default_output"] == 117
     assert saved["playback_volume"] == {"0": 0.4375}
     assert saved["playback_volume_applied"] == {"0": 1.0}
+    # Simulate a dead owner pid from the previous process.
+    saved["pid"] = 999999
+    saved["pid_lstart"] = "Sat Dec 26 10:00:00 2026"
+    state_path.write_text(json.dumps(saved), encoding="utf-8")
 
     # Next process recovers the pending state before recording new values.
     events.clear()
@@ -524,6 +531,7 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     assert not state_path.exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, tmp_path):
     events = []
     state_path = tmp_path / "audio-state.json"
@@ -575,6 +583,7 @@ def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, 
     assert not state_path.exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_state_preserves_user_changed_volume_and_defaults(monkeypatch, tmp_path):
     events = []
     state_path = tmp_path / "audio-state.json"
@@ -619,6 +628,7 @@ def test_pending_state_preserves_user_changed_volume_and_defaults(monkeypatch, t
     assert ("default", "output", 56) in events
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
 
@@ -667,6 +677,7 @@ def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_p
     assert killed == []
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="POSIX 0600/0700 private permissions are macOS-only")
 def test_call_temp_workspace_is_private_and_stale_dirs_cleaned(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
 
@@ -724,6 +735,161 @@ def test_backend_log_transcript_opt_in():
     assert any("[assistant] 测试回复" in line for line in logs)
 
 
+
+def test_process_identity_parses_lstart_and_full_command(monkeypatch):
+    from types import SimpleNamespace
+
+    import chatvault_mcp.voice.audio as audio_mod
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "Sat Dec 26 10:15:32 2026     /opt/homebrew/bin/ffmpeg "
+                "-hide_banner -loglevel error -f avfoundation -i :0 -t 2 -f null -\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(audio_mod.subprocess, "run", fake_run)
+    command, lstart = audio_mod._process_identity(4242)
+    assert calls and calls[0][0][:4] == ["ps", "-ww", "-p", "4242"]
+    assert calls[0][1]["env"]["LC_ALL"] == "C"
+    assert lstart == "Sat Dec 26 10:15:32 2026"
+    assert command.startswith("/opt/homebrew/bin/ffmpeg")
+    assert ":0" in command.split()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
+def test_pending_state_refuses_restore_while_owner_alive(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    state_path = tmp_path / "audio-state.json"
+    payload = {
+        "schema": "chatvault.call_audio_route.v1",
+        "pid": 4242,
+        "pid_lstart": "Sat Dec 26 10:00:00 2026",
+        "playback_device_id": 100,
+        "playback_volume": {"0": 0.4375},
+        "playback_volume_applied": {"0": 1.0},
+        "defaults_switched": False,
+    }
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(
+        audio_mod,
+        "_process_identity",
+        lambda pid: ("python call-assistant", "Sat Dec 26 10:00:00 2026") if int(pid) == 4242 else ("", ""),
+    )
+    events = []
+    monkeypatch.setattr(
+        macos_audio,
+        "restore_output_volume_state",
+        lambda dev_id, state: events.append(("restore_vol", dev_id, state)) or True,
+    )
+    assert restore_pending_audio_state(state_path) is False
+    assert events == []
+    assert state_path.exists()
+
+    session = VirtualAudioSession(
+        capture_device=AudioDevice(0, "BlackHole 2ch"),
+        playback_device=AudioDevice(3, "BlackHole 16ch"),
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
+        use_coreaudio=True,
+        state_path=state_path,
+    )
+    try:
+        session.start()
+    except AudioDeviceError as exc:
+        assert "Another call-assistant" in str(exc)
+    else:
+        raise AssertionError("expected AudioDeviceError for live owner")
+    session.close()
+    assert state_path.exists()
+
+
+def test_close_without_start_preserves_pending_journal(tmp_path):
+    state_path = tmp_path / "audio-state.json"
+    state_path.write_text("{}", encoding="utf-8")
+    session = VirtualAudioSession(
+        capture_device=AudioDevice(0, "BlackHole 2ch"),
+        playback_device=AudioDevice(3, "BlackHole 16ch"),
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
+        use_coreaudio=False,
+        state_path=state_path,
+    )
+    session.close()
+    assert state_path.exists()
+
+
+def test_close_retries_failed_restore_and_clears_journal_on_success(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    state_path = tmp_path / "audio-state.json"
+    monkeypatch.setattr(audio_mod, "_process_identity", lambda pid: ("python", "Sat Dec 26 10:00:00 2026"))
+    monkeypatch.setattr(
+        macos_audio,
+        "find_device",
+        lambda name: macos_audio.CoreAudioDevice(100, name),
+    )
+    monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev_id: {0: 0.4375})
+    monkeypatch.setattr(macos_audio, "set_output_volume", lambda dev_id, value: True)
+    restore_results = [False, True]
+
+    def fake_restore(dev_id, state):
+        return restore_results.pop(0)
+
+    monkeypatch.setattr(macos_audio, "restore_output_volume_state", fake_restore)
+
+    capture = _FakeCapture()
+
+    def factory(dev):
+        class Stream:
+            def start(self_inner):
+                return capture
+
+        return Stream()
+
+    session = VirtualAudioSession(
+        capture_device=AudioDevice(0, "BlackHole 2ch"),
+        playback_device=AudioDevice(3, "BlackHole 16ch"),
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
+        capture_factory=factory,
+        use_coreaudio=True,
+        state_path=state_path,
+    )
+    session.start()
+    assert state_path.exists()
+    session.close()
+    assert state_path.exists()
+    session.close()
+    assert not state_path.exists()
+
+
+def test_call_assistant_cli_reports_macos_only_on_non_darwin(monkeypatch):
+    from click.testing import CliRunner
+
+    from chatvault_mcp.cli import main as cli_main
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    result = CliRunner().invoke(cli_main, ["call-assistant"])
+    assert result.exit_code == 1
+    assert "supports macOS virtual audio devices only" in result.output
+
+
+def test_package_cli_help_works_on_windows(monkeypatch):
+    from click.testing import CliRunner
+
+    from chatvault_mcp.cli import main as cli_main
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    result = CliRunner().invoke(cli_main, ["--help"])
+    assert result.exit_code == 0
+    assert "call-assistant" in result.output
+
+
 def test_allow_any_default_is_closed():
     assert ScreeningPolicy().allow_any is False
     assert ScreeningPolicy.from_mapping({"enabled": True, "auto_answer": True}).allow_any is False
@@ -733,8 +899,11 @@ def test_live_coreaudio_helper_readonly_when_on_macos():
     if sys.platform != "darwin":
         return
     devices = macos_audio.list_devices()
+    if not devices:
+        pytest.skip("headless macOS runner has no CoreAudio devices")
     assert any(d.name for d in devices)
-    assert macos_audio.get_default_device("output") is not None
+    if macos_audio.get_default_device("output") is None:
+        pytest.skip("headless macOS runner has no CoreAudio default output")
 
 
 def test_call_assistant_cli_requires_caller_when_allow_any_is_default_off(monkeypatch):
