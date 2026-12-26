@@ -67,6 +67,8 @@ _INVALID_XML = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f]|&#(?:0*(?:[0-8]|1[124-9]|2\d|3[01])|x0*(?:[0-8bce-f]|1[\da-f]));"
     r"|<\?xml\s[^?]*\?>", re.I,
 )
+_NOTICE_NAME_RE = re.compile(r'"([^"\n]{1,80})"|「([^」\n]{1,80})」|“([^”\n]{1,80})”')
+_NOTICE_MEMBERS_RE = re.compile(r"群聊参与人还有[:：](.+)", re.S)
 _BARE_AMP = re.compile(r"&(?!#(?:\d+|x[\da-fA-F]+);|(?:amp|gt|lt|apos|quot);)")
 _FORWARD_ID_TAGS = {
     "realchatname", "sourcechatname", "chatroom", "chatroomid", "tousr",
@@ -89,6 +91,13 @@ class ForwardPreview(str):
 
 class QuotePreview(str):
     """Retain the full reference until the compact reply is authorized."""
+
+    __slots__ = ("source",)
+    source: str
+
+
+class NoticePreview(str):
+    """Keep participant IDs of a system notice until the compact text is authorized."""
 
     __slots__ = ("source",)
     source: str
@@ -132,6 +141,29 @@ def _parse_envelope(raw: str) -> Element:
         if repaired == raw:
             raise
         return safe_xml_fromstring(repaired)
+
+
+def _notice_people(source: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return participants with IDs, and the quoted names WeChat shows in the notice text."""
+    try:
+        root = _parse_envelope(source)
+    except (ParseError, ExpatError, ValueError, RecursionError):
+        return [], _notice_names(_unescape_bounded(source))
+    people = []
+    for parent in root.iter():
+        name = parent.findtext("nickname", "").strip()
+        for child in parent:
+            uid = (child.text or "").strip()
+            if child.tag.endswith("username") and uid and not _is_group_session_id(uid):
+                people.append((uid, name))
+    return people, _notice_names(" ".join(root.itertext()))
+
+
+def _notice_names(text: str) -> list[str]:
+    names = [name for groups in _NOTICE_NAME_RE.findall(text) for name in groups if name]
+    if members := _NOTICE_MEMBERS_RE.search(text):
+        names.extend(members.group(1).split("、"))
+    return [strip_invisible_controls(name).strip() for name in names]
 
 
 def _has_record_items(scope: Element) -> bool:
@@ -727,6 +759,15 @@ class PrivacyPolicy:
             self._is_person_excluded("", name, meta, index, room) for name in names for room in rooms or ("",)
         )
 
+    def _notice_hidden(self, source: str, meta, index, room: str) -> bool:
+        """System notices have no author, so any hidden participant hides the whole notice."""
+        people, names = _notice_people(source)
+        if any(self._is_person_excluded(uid, name, meta, index, room) for uid, name in people):
+            return True
+        if people and all(uid in meta for uid, _ in people):
+            return False
+        return any(self._is_person_excluded("", name, meta, index, room) for name in names)
+
     def filter_record_xml(self, text: str, meta, index) -> Optional[Element]:
         return _clean_record_xml(text, lambda node: self.record_author_hidden(*_forward_sources(node), meta, index))[0]
 
@@ -936,7 +977,11 @@ class PrivacyPolicy:
                         return None
                     if "snippet" in sanitized and isinstance(sanitized.get("snippet"), str):
                         sanitized["snippet"] = "撤回了一条消息"
-                    out = sanitized
+                    return sanitized
+            if out.get("type") in (10000, 10002) or out.get("sub_type") in (62, "62"):
+                source = content.source if isinstance(content, NoticePreview) else content
+                if isinstance(source, str) and self._notice_hidden(source, meta_lookup, name_index, sid):
+                    return None
 
         return out
 
