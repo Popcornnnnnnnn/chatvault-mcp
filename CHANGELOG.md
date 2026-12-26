@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Timeline search finds every match:** It no longer skips matches in other chats after a long run of filtered messages in one chat, and pages no longer stop at a scan cap.
+
+### Changed
+- **Faster search, timeline and statistics on large archives:** On an archive of 2.4 million messages, joint search dropped from 2.7–10.5 to 0.2–1.6 seconds and the first timeline page from 2.5 to 0.9 seconds, with identical results. A timeline search without any match still reads the whole range, which takes about 11 seconds on that archive. Use `since` to narrow it.
+
 ## [0.9.1] - 2026-12-26
 
 This release fixes privacy leaks in the hide list. Upgrade if you use one.
