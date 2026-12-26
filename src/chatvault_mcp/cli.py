@@ -82,13 +82,16 @@ def _privacy_metadata_click_exception(exc: Exception) -> click.ClickException:
 
 
 class _ChatVaultGroup(click.Group):
-    """Root CLI group that converts PrivacyMetadataError into a redacted ClickException."""
+    """Root CLI group that turns known read failures into a ClickException."""
 
     def invoke(self, ctx: click.Context) -> Any:
+        from chatvault_mcp.db.shards import SnapshotUnstable
         from chatvault_mcp.privacy_scope import PrivacyMetadataError
 
         try:
             return super().invoke(ctx)
+        except SnapshotUnstable as exc:
+            raise click.ClickException(str(exc)) from exc
         except PrivacyMetadataError as exc:
             raise _privacy_metadata_click_exception(exc) from exc
 

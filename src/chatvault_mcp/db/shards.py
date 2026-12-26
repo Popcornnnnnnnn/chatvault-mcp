@@ -41,6 +41,10 @@ def md5_table(username: str) -> str:
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
 
+class SnapshotUnstable(sqlite3.OperationalError):
+    """The databases were replaced during every attempt to read them."""
+
+
 def consistent_read(method):
     """Run a multi-step read through its reader's ``read_consistently``."""
 

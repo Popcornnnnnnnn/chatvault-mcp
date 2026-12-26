@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 from pathlib import Path
 import shutil
@@ -24,6 +25,7 @@ import sqlite3
 import sys
 import zlib
 
+from click.testing import CliRunner
 import pytest
 
 try:
@@ -31,6 +33,8 @@ try:
 except ImportError:
     zstandard = None
 
+from chatvault_mcp.api.server import create_api_app
+from chatvault_mcp.cli import main
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
     WCDB_CT_PLAIN,
@@ -40,6 +44,8 @@ from chatvault_mcp.db.decompress import (
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.mcp.server import create_mcp_server
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
 
 @pytest.fixture
@@ -618,6 +624,39 @@ def test_reruns_keep_arguments_and_give_up_when_files_never_settle(multi_shard_e
             reader.get_messages(hit["session"])
         swaps.clear()
         assert reader.get_messages(hit["session"])["messages"]
+
+
+def test_every_interface_asks_to_retry_when_files_never_settle(synthetic_wechat_environment: Path, monkeypatch):
+    """Unstable files must not look like an empty archive or an internal error."""
+    versions = itertools.count()
+    with HistoryReader(synthetic_wechat_environment) as reader:
+        app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+        mcp = create_mcp_server(reader=reader)
+        with authenticated_api_client(app) as client:
+            assert client.get("/api/unread").json()["sessions"]
+            reads = HistoryReader.get_messages
+            monkeypatch.setattr(SenderResolver, "_compute_source_state", lambda self: (next(versions),))
+            for path in ("/api/stats", "/api/chats", "/api/search?q=a"):
+                response = client.get(path)
+                assert (response.status_code, response.headers.get("Retry-After")) == (503, "1"), path
+                assert "Try again" in response.json()["detail"]
+
+            # Only the message preview is unstable here, not the session list.
+            monkeypatch.undo()
+
+            def unstable(self, *args, **kwargs):
+                monkeypatch.setattr(SenderResolver, "_compute_source_state", lambda self: (next(versions),))
+                return reads(self, *args, **kwargs)
+
+            monkeypatch.setattr(HistoryReader, "get_messages", unstable)
+            assert client.get("/api/unread").status_code == 503
+
+        error = mcp.call_tool_sync("wechat_core_stats", {})
+        assert (error["error_type"], error["code"], error["retryable"]) == (
+            "OperationalError", "snapshot_unstable", True,
+        )
+        result = CliRunner().invoke(main, ["crm", "--db-dir", str(synthetic_wechat_environment)])
+        assert result.exit_code == 1 and "Error: Databases kept changing" in result.output
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")

@@ -45,7 +45,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, consistent_read, md5_table
+from chatvault_mcp.db.shards import ShardManager, SnapshotUnstable, consistent_read, md5_table
 from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -380,7 +380,7 @@ class HistoryReader:
                     if self.shards.pin_is_stale():
                         break
                     return result
-            raise sqlite3.OperationalError("Databases kept changing during the read. Try again.")
+            raise SnapshotUnstable("Databases kept changing during the read. Try again.")
         finally:
             self._reading.active = False
 

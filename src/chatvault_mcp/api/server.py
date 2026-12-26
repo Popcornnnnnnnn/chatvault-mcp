@@ -45,6 +45,7 @@ from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.relationships import RelationshipAnalyzer
+from chatvault_mcp.db.shards import SnapshotUnstable
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
 from chatvault_mcp.privacy_scope import (
@@ -363,6 +364,10 @@ def create_api_app(
             content={"detail": "Privacy metadata unavailable; request blocked fail-closed."},
         )
 
+    @app.exception_handler(SnapshotUnstable)
+    async def _handle_unstable_snapshot(_request: Request, exc: SnapshotUnstable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
+
     @app.exception_handler(Exception)
     async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
         logger.warning(
@@ -393,6 +398,8 @@ def create_api_app(
             return scoped_history_stats(policy, reader)
         try:
             return reader.get_stats()
+        except SnapshotUnstable:
+            raise
         except (FileNotFoundError, Exception) as e:
             logger.debug("Stats fallback on empty storage: %s", e)
             return {
@@ -1300,6 +1307,8 @@ def create_api_app(
                         if not policy.is_empty
                         else raw_msgs
                     )
+                except SnapshotUnstable:
+                    raise
                 except Exception:
                     recent = []
             entry["recent_messages"] = recent
