@@ -37,7 +37,7 @@ The one-time demo registration ages out after one hour. Use a new private direct
 
 ## Choose the surface
 
-Use `--connection-profile` and `--companion` on `chatvault-mcp mcp`, or `--profile` and `--companion` on `companion client-config`. The following options are stdio-only. The default connection profile keeps its nine tools. The standard 48-tool server and its 38-tool core are unchanged.
+Use `--connection-profile` and `--companion` on `chatvault-mcp mcp`, or `--profile` and `--companion` on `companion client-config`. The following options are stdio-only. The default connection profile keeps its nine tools. The standard 50-tool server and its 40-tool core are unchanged.
 
 | Choice | Added tools | Effect |
 | --- | --- | --- |
