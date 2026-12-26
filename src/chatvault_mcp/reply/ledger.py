@@ -149,7 +149,11 @@ class OutboundLedger:
             return None
         ledger = cls(path, read_only=True)
         with ledger._open_conn() as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_ledger'").fetchone():
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "outbound_ledger" not in tables:
+                return None
+            # An empty modern ledger can still carry a durable queue pause.
+            if "queue_state" not in tables and not conn.execute("SELECT 1 FROM outbound_ledger LIMIT 1").fetchone():
                 return None
         return ledger
 

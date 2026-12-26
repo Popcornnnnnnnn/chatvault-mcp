@@ -245,7 +245,7 @@ def create_mcp_server(
 
     instructions = main_server_instructions(allowed_tools, read_only=resolved_read_only, demo=demo_mode)
     server = ChatVaultMCP("wechat", instructions=instructions)
-    sync_handlers: Dict[str, Callable[..., Any]] = {}
+    sync_handlers = server.sync_handlers
 
     def _register_tool(
         name: Optional[str] = None, **kwargs: Any
@@ -257,6 +257,7 @@ def create_mcp_server(
                 return fn
             if resolved_read_only and annotation.readOnlyHint is not True:
                 return fn
+            sync_handlers.setdefault(tool_name, fn)
             return server.tool(
                 name=name,
                 annotations=annotation,
@@ -509,6 +510,12 @@ def create_mcp_server(
         mode = normalize_enrich_media(value)
         return "cached" if resolved_read_only and mode == "auto" else mode
 
+    def _refresh_reader() -> None:
+        if demo_mode and resolved_read_only:
+            reader.invalidate_caches()
+        else:
+            reader.refresh()
+
     def _ensure_fresh(refresh: bool = False) -> None:
         """Keep core DBs fresh automatically or via explicit refresh without failing reads."""
         if reader is None:
@@ -519,7 +526,7 @@ def create_mcp_server(
                 if hasattr(reader, "invalidate_caches"):
                     reader.invalidate_caches()
                     return
-            reader.refresh()
+            _refresh_reader()
             return
         if auto_sync_core is not None:
             try:
@@ -604,14 +611,22 @@ def create_mcp_server(
             return parse_snapshot_cursor(cursor)
         return max(0, int(offset))
 
-    def _session_found(session: str, rows: list) -> bool | None:
-        """After privacy checks, distinguish an empty filter/page from a missing local session."""
+    unavailable_session = {
+        "session_found": False,
+        "hint": "Check the exact session ID with wechat_core_resolve_session and retry with a visible session.",
+    }
+
+    def _session_status(session: str, rows: list) -> dict:
+        """Call only after privacy filtering. A contact alone is not a conversation."""
         if rows:
-            return True
+            return {"session_found": True}
         if not isinstance(reader, HistoryReader):
-            return None
-        table = md5_table(session)
-        return reader.shards.table_exists_anywhere(table) or reader.resolve_table_info(table)["session"] == session
+            return {}
+        if reader.shards.table_exists_anywhere(md5_table(session)) or (
+            reader.session_db.is_file() and reader.list_chats(limit=1, allowed_sessions=frozenset({session}))
+        ):
+            return {"session_found": True}
+        return unavailable_session
 
     def _apply_max_chars_budget(
         messages: List[Dict[str, Any]],
@@ -1379,7 +1394,7 @@ def create_mcp_server(
                     excl_out: Dict[str, Any] = {
                         "schema": "wechat.core.v1",
                         "session": session,
-                        "session_found": False,
+                        **unavailable_session,
                         "messages": [],
                         "total": 0,
                         "count": 0,
@@ -1716,7 +1731,7 @@ def create_mcp_server(
             payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
-                "session_found": _session_found(session, messages),
+                **_session_status(session, messages),
                 "messages": messages,
                 "total": visible_total,
                 "count": len(messages),
@@ -1803,7 +1818,7 @@ def create_mcp_server(
                     return {
                         "schema": "wechat.core.v1",
                         "session": session,
-                        "session_found": False,
+                        **unavailable_session,
                         "threads": [],
                         "thread_count": 0,
                         "total_threads": 0,
@@ -1921,7 +1936,7 @@ def create_mcp_server(
             return {
                 "schema": "wechat.core.v1",
                 **reconstructed,
-                "session_found": _session_found(session, visible_messages),
+                **_session_status(session, visible_messages),
                 "freshness": int(time.time()),
             }
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
@@ -1956,7 +1971,7 @@ def create_mcp_server(
                     return {
                         "schema": "wechat.core.v1",
                         "session": session,
-                        "session_found": False,
+                        **unavailable_session,
                         "found": False,
                         "messages": [],
                         "count": 0,
@@ -2049,7 +2064,7 @@ def create_mcp_server(
             return {
                 "schema": "wechat.core.v1",
                 **res,
-                "session_found": _session_found(session, messages),
+                **_session_status(session, messages),
                 "freshness": int(time.time()),
             }
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
@@ -2308,7 +2323,7 @@ def create_mcp_server(
         """List or search parsed WeChat Favorites (links, files, notes, images, locations) with privacy filtering."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
             if not favorites_reader.available():
@@ -2648,7 +2663,7 @@ def create_mcp_server(
                 empty_payload: Dict[str, Any] = {
                     "schema": "wechat.core.v1",
                     "session": session,
-                    "session_found": visible and _session_found(session, []),
+                    **(_session_status(session, []) if visible else unavailable_session),
                     "query": query,
                     "results": [],
                     "matches": 0,
@@ -2664,29 +2679,13 @@ def create_mcp_server(
             since_val = since or None
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
-                if is_session_excluded(policy, session, meta_index):
+                if is_session_excluded(policy, session, meta_index) or (
+                    sender and is_target_excluded(policy, sender, meta_index, is_group=False)
+                ):
                     excl_payload: Dict[str, Any] = {
                         "schema": "wechat.core.v1",
                         "session": session,
-                        "session_found": False,
-                        "query": query,
-                        "results": [],
-                        "matches": 0,
-                        "offset": parsed_offset,
-                        "has_more": False,
-                        "next_cursor": None,
-                        "excluded": True,
-                        "freshness": int(time.time()),
-                    }
-                    if not compact:
-                        excl_payload["messages"] = []
-                    return excl_payload
-
-                if sender and is_target_excluded(policy, sender, meta_index, is_group=False):
-                    excl_payload = {
-                        "schema": "wechat.core.v1",
-                        "session": session,
-                        "session_found": False,
+                        **unavailable_session,
                         "query": query,
                         "results": [],
                         "matches": 0,
@@ -2752,7 +2751,7 @@ def create_mcp_server(
             out_payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
-                "session_found": _session_found(session, res),
+                **_session_status(session, res),
                 "query": query,
                 "results": res,
                 "matches": len(res),
@@ -3297,7 +3296,7 @@ def create_mcp_server(
         """Read paged Moments (朋友圈) posts from the local decrypted snapshot."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return moments_reader.posts(
@@ -3367,7 +3366,7 @@ def create_mcp_server(
         """Search Moments (朋友圈) posts by text, shared title/description, or author name."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return moments_reader.search(query, limit=limit, offset=offset, user=user)
@@ -3716,50 +3715,37 @@ def create_mcp_server(
             if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
                 raise ValueError("Invalid event cursor; use the decimal next_cursor from the previous poll")
             _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if not policy.is_empty:
-                meta_index = _build_session_meta_index(policy)
-                if is_target_excluded(policy, group, meta_index):
-                    return {
-                        "schema": "wechat.core.events.v1",
-                        "group": group,
-                        "events": [],
-                        "head_cursor": "0",
-                        "next_cursor": cursor or "0",
-                        "has_more": False,
-                        "excluded": True,
-                    }
-
-            events: List[Dict[str, Any]] = []
-            head_cursor = "0"
-            next_cursor = cursor or "0"
-            has_more = False
-
-            if journal is not None:
-                events = journal.drain(cursor=cursor, limit=limit, chatroom_id=group)
-                if hasattr(journal, "head"):
-                    head_info = journal.head(chatroom_id=group)
-                    head_cursor = str(head_info.get("head_cursor", "0"))
-                if events:
-                    next_cursor = str(events[-1].get("seq", next_cursor))
-                    try:
-                        has_more = int(head_cursor) > int(next_cursor)
-                    except (ValueError, TypeError):
-                        has_more = False
-
-            return {
+            result = {
                 "schema": "wechat.core.events.v1",
                 "group": group,
-                "events": events,
-                "head_cursor": head_cursor,
-                "next_cursor": next_cursor,
-                "has_more": has_more,
+                "events": [],
+                "head_cursor": "0",
+                "next_cursor": cursor or "0",
+                "has_more": False,
                 "available": journal is not None,
-                **({} if journal is not None else {
-                    "reason": "journal_not_configured",
-                    "hint": "Use snapshot reads or connect to a server with an event journal.",
-                }),
             }
+            if journal is None:
+                result.update(
+                    reason="journal_not_configured",
+                    hint="Use snapshot reads or connect to a server with an event journal.",
+                )
+            policy = _get_privacy_policy()
+            if not policy.is_empty and is_target_excluded(policy, group, _build_session_meta_index(policy)):
+                return {**result, "excluded": True}
+            if journal is None:
+                return result
+
+            events = journal.drain(cursor=cursor, limit=limit, chatroom_id=group)
+            result["events"] = events
+            if hasattr(journal, "head"):
+                result["head_cursor"] = str(journal.head(chatroom_id=group).get("head_cursor", "0"))
+            if events:
+                result["next_cursor"] = str(events[-1].get("seq", result["next_cursor"]))
+                try:
+                    result["has_more"] = int(result["head_cursor"]) > int(result["next_cursor"])
+                except (ValueError, TypeError):
+                    pass
+            return result
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=True)
 
     @_register_tool()
@@ -5084,13 +5070,7 @@ def create_mcp_server(
 
         handler = sync_handlers.get(name)
         if handler is None:
-            tool_obj = server._tool_manager.get_tool(name) if hasattr(server._tool_manager, "get_tool") else None
-            if not tool_obj:
-                tool_obj = server._tool_manager._tools.get(name)
-
-            if not tool_obj:
-                return safe_error(f"Tool not registered: {name}", error_type="ToolNotFound")
-            handler = tool_obj.fn
+            return safe_error(f"Tool not registered: {name}", error_type="ToolNotFound")
 
         try:
             return handler(**arguments)

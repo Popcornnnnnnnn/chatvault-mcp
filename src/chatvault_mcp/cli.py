@@ -940,6 +940,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_READ_ONLY_HELP = (
+    "Disable MCP sends, exports, media derivation and changes to configuration or the delivery ledger. "
+    "Configured history sync, refresh and recall scans continue outside demo mode."
+)
+
+
 @main.command()
 @click.option("--transport", type=click.Choice(["stdio", "sse", "streamable-http"]), default="stdio", help="MCP transport mechanism")
 @click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
@@ -983,7 +989,7 @@ def _emit_insecure_no_auth_warning() -> None:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Omit write and send tools (overrides --toolsets). Local history sync, refresh and recall scans continue; media uses cached results only.",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",
@@ -2280,7 +2286,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Omit MCP write and send tools. Local history sync, refresh and recall scans continue; media uses cached results only.",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",

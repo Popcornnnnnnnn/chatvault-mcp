@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Callable
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
@@ -26,27 +26,37 @@ def parse_snapshot_cursor(cursor: str | int) -> int:
         raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
     if value < 0:
         raise ValueError("Cursor offset must be non-negative")
+    if value > 2**63 - 1:
+        raise ValueError("Cursor offset exceeds the snapshot range")
     return value
 
 
 _HINTS = {
     "cursor": "Reuse next_cursor with the same filters.",
-    "offset": "Rows to skip; omit with cursor.",
-    "latest": "Recent window, not paging.",
-    "order": "asc oldest first; desc newest first.",
-    "enrich_media": "auto derives locally; read-only uses cache.",
+    "offset": "Rows to skip. Omit with cursor.",
+    "latest": "Use false when paging with cursor.",
+    "order": "asc oldest first, desc newest first.",
+    "enrich_media": "auto derives locally. Read-only uses cache.",
     "session": "Exact resolved session ID.",
-    "idempotency_key": "Reuse the original operation key.",
+    "idempotency_key": "One key per operation. Reuse only for the same request.",
 }
 
 
 class ChatVaultMCP(FastMCP):
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.sync_handlers: dict[str, Callable[..., Any]] = {}
+
+    def remove_tool(self, name: str) -> None:
+        super().remove_tool(name)
+        self.sync_handlers.pop(name, None)
+
     async def list_tools(self) -> list[types.Tool]:
         tools = await super().list_tools()
         for tool in tools:
             if not tool.name.startswith("wechat_core_") and tool.name not in ("wechat_messages", "wechat_search"):
                 continue
-            props = tool.inputSchema["properties"]
+            props = tool.inputSchema.get("properties", {})
             for key, hint in _HINTS.items():
                 if key not in props:
                     continue
@@ -55,10 +65,15 @@ class ChatVaultMCP(FastMCP):
                 if key == "session" and key not in tool.inputSchema.get("required", []):
                     continue
                 if key == "cursor" and tool.name == "wechat_core_events":
-                    hint = "Opaque next_cursor; check gap." if "handle" in props else "Journal sequence (decimal)."
-                props[key]["description"] = hint
-            if "refresh" in props and tool.name in ("wechat_core_messages", "wechat_core_sessions", "wechat_core_search"):
-                props["refresh"]["description"] = "Refresh local history first."
+                    hint = "Opaque next_cursor. Check gap." if "handle" in props else "Journal sequence (decimal)."
+                props[key].setdefault("description", hint)
+            if "refresh" in props and tool.name in (
+                "wechat_core_messages", "wechat_core_sessions", "wechat_core_search", "wechat_core_search_all",
+                "wechat_core_context", "wechat_core_threads", "wechat_messages", "wechat_search",
+            ):
+                props["refresh"].setdefault("description", "Refresh local history before reading.")
+            if tool.name == "wechat_core_recalls":
+                props["refresh"]["description"] = "Scan the specified session for recalls outside read-only demo mode."
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:

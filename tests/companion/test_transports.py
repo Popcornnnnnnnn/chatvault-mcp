@@ -104,12 +104,13 @@ async def call(sdk, tool, **kwargs):
     return payload
 
 
-async def check_cursor_error(sdk, name, **kwargs):
-    response = await sdk.call_tool(name, {**kwargs, "cursor": "invalid"})
+async def check_cursor_error(sdk, name, cursor="invalid", **kwargs):
+    response = await sdk.call_tool(name, {**kwargs, "cursor": cursor})
     payload = json.loads(response.content[0].text)
     assert payload["schema"] == "wechat.core.error.v1"
     assert "cursor" in payload["message"].lower()
     assert response.isError and payload["code"] != "SnapshotUnavailable"
+    return payload
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
@@ -158,7 +159,13 @@ async def test_http_profile_initializes_scopes_terminates_and_reconnects(tmp_pat
             assert status["snapshot"] == "available" and status["state"] == "not_configured"
             resolved = await call(sdk, "resolve_session", query="Alice")
             assert resolved["session"] == "wxid_alice" and not resolved["ambiguous"]
-            await check_cursor_error(sdk, "wechat_core_search", session=resolved["session"], query="test")
+            for cursor in ("invalid", "cursor_-1", str(2**63)):
+                error = await check_cursor_error(
+                    sdk, "wechat_core_search", cursor=cursor, session=resolved["session"], query="test"
+                )
+                assert error["code"] == "invalid_cursor"
+            denied = await call(sdk, "messages", session="private", cursor="invalid")
+            assert denied["code"] == "permission_denied"
             assert (await call(sdk, "messages", session="wxid_alice"))["count"] > 0
             assert (await call(sdk, "messages", session="private"))["code"] == "permission_denied"
             assert (await call(sdk, "events", group="wxid_alice"))["code"] == "not_configured"
@@ -187,6 +194,7 @@ async def test_sse_profile_still_uses_real_sdk_settings(tmp_path):
             await sdk.initialize()
             assert len((await sdk.list_tools()).tools) == 50
             assert (await call(sdk, "health"))["demo_mode"]
+            await check_cursor_error(sdk, "wechat_messages", username="synthetic")
     log_text = log.read_text()
     assert "deprecated" in log_text.lower() and "streamable-http" in log_text
     assert token not in log_text

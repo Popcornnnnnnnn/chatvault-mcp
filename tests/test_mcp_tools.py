@@ -27,7 +27,7 @@ import sys
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import ImageContent, TextContent
+from mcp.types import ImageContent, ListToolsResult, TextContent
 
 import pytest
 
@@ -41,6 +41,7 @@ from chatvault_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error
 from chatvault_mcp.mcp.push import EventPush
 from chatvault_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
 from chatvault_mcp.reply.ledger import OutboundLedger
+from chatvault_mcp.watcher.journal import EventJournal
 
 
 def test_mcp_startup_with_send_fallback_config_is_zero_write(
@@ -125,17 +126,18 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     return HistoryReader(db_storage)
 
 
-def test_read_only_refresh_keeps_reader_sync(test_reader: HistoryReader):
+@pytest.mark.parametrize("demo", [False, True])
+def test_read_only_refresh_keeps_reader_sync_except_demo(test_reader: HistoryReader, demo):
     calls = []
     test_reader.syncer = lambda: calls.append(True)
-    server = create_mcp_server(reader=test_reader, read_only=True)
+    server = create_mcp_server(reader=test_reader, read_only=True, demo_mode=demo)
     for name in ("sessions", "favorites", "moments", "moments_search"):
         args = {"refresh": True}
         if name == "moments_search":
             args["query"] = "test"
         result = server.call_tool_sync("wechat_core_" + name, args)
         assert result.get("schema") != ERROR_SCHEMA
-    assert len(calls) == 4
+    assert len(calls) == (0 if demo else 4)
 
 
 @pytest.mark.parametrize("demo", [False, True])
@@ -157,12 +159,22 @@ def test_read_only_ledger_infers_expiry_without_recovery(tmp_path, monkeypatch, 
         db.executemany(
             "INSERT INTO outbound_ledger(idempotency_key,target,body,state,created_at,updated_at,lease_until,attempts) "
             "VALUES (?, 'synthetic', '', 'sending', 1, 2, ?, 3)",
-            [("expired", 3), ("active", 2**40)],
+            [("expired", 2**40), ("active", 2**40)],
         )
     server = create_mcp_server(reader=test_reader, read_only=True, outbound_ledger=ledger if injected else None)
-    queue = server.call_tool_sync("wechat_core_health")["queue"]
+    # An open WAL must stay visible. Ignoring the WAL would misclassify this lease.
+    with contextlib.closing(sqlite3.connect(path)) as writer:
+        writer.execute("UPDATE outbound_ledger SET lease_until=NULL WHERE idempotency_key='expired'")
+        writer.commit()
+        queue = server.call_tool_sync("wechat_core_health")["queue"]
+        record = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "expired"})
+        assert record["attempts"] == 3 and record["status"] == "unknown"
+        assert writer.execute("SELECT COUNT(*) FROM outbound_ledger WHERE state='sending'").fetchone()[0] == 2
     assert (queue["sending"], queue["unknown"], queue["consecutive_failures"]) == (1, 1, 0)
     assert queue["inferred_unknown"] == 1 and queue["inference_persisted"] is False
+    assert queue["inference_reason"] == "lease_expired"
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE outbound_ledger SET lease_until=3 WHERE idempotency_key='expired'")
     for key in ("expired", "active"):
         record = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": key})
         assert record["attempts"] == 3
@@ -178,19 +190,35 @@ def test_read_only_ledger_infers_expiry_without_recovery(tmp_path, monkeypatch, 
     assert ledger.get("expired")["state"] == "unknown"
 
 
-@pytest.mark.parametrize("empty", ["missing", "zero", "sqlite"])
+def test_read_only_ledger_rejects_writes_at_sqlite_level(tmp_path):
+    path = tmp_path / "ledger.sqlite"
+    OutboundLedger(path)
+    inspector = OutboundLedger.open_read_only(path)
+    with inspector._open_conn() as db, pytest.raises(sqlite3.OperationalError, match="readonly"):
+        db.execute("DELETE FROM outbound_ledger")
+    with pytest.raises(PermissionError):
+        inspector.recover_expired()
+
+
+@pytest.mark.parametrize("empty", ["missing", "zero", "sqlite", "legacy", "current"])
 def test_read_only_ledger_does_not_create_or_migrate(tmp_path, monkeypatch, test_reader, empty):
     path = tmp_path / "ledger.sqlite"
     monkeypatch.setenv("CHATVAULT_SEND_LEDGER", str(path))
     if empty == "zero":
         path.touch(mode=0o600)
-    if empty == "sqlite":
+    if empty == "current":
+        OutboundLedger(path).set_paused(True)
+    if empty in ("sqlite", "legacy"):
         with contextlib.closing(sqlite3.connect(path)) as db:
-            db.execute("VACUUM")
+            if empty == "legacy":
+                db.execute("CREATE TABLE outbound_ledger(idempotency_key TEXT PRIMARY KEY, state TEXT)")
+            else:
+                db.execute("VACUUM")
         path.chmod(0o600)
     before = path.read_bytes() if path.exists() else None
     server = create_mcp_server(reader=test_reader, read_only=True)
-    assert server.call_tool_sync("wechat_core_health")["queue"]["unknown"] == 0
+    queue = server.call_tool_sync("wechat_core_health")["queue"]
+    assert queue["unknown"] == 0 and queue["paused"] is (empty == "current")
     assert server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "missing"})["status"] == "not_found"
     assert (path.read_bytes() if path.exists() else None) == before
 
@@ -204,16 +232,43 @@ def test_empty_session_diagnostics_and_privacy(test_reader, monkeypatch, name, a
     tool = "wechat_core_" + name
     server = create_mcp_server(reader=test_reader)
     assert server.call_tool_sync(tool, {"session": known, **args})["session_found"] is True
-    assert server.call_tool_sync(tool, {"session": "absent", **args})["session_found"] is False
+    absent = server.call_tool_sync(tool, {"session": "absent", **args})
+    assert absent["session_found"] is False and "resolve_session" in absent["hint"]
     monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", known)
     hidden = create_mcp_server(reader=test_reader).call_tool_sync(tool, {"session": known, **args})
     assert hidden["excluded"] is True and hidden["session_found"] is False
+    assert hidden["hint"] == absent["hint"]
+
+
+def test_contact_alone_is_not_a_local_session(test_reader):
+    with contextlib.closing(sqlite3.connect(test_reader.contact_db)) as db, db:
+        db.execute("INSERT INTO contact VALUES(2, 'contact_only', '', '', '')")
+    server = create_mcp_server(reader=test_reader)
+    result = server.call_tool_sync("wechat_messages", {"username": "contact_only"})
+    assert not result["session_found"] and not result["messages"]
+
+
+def test_blank_query_does_not_reveal_hidden_session(test_reader, monkeypatch):
+    known = test_reader.list_chats()[0]["username"]
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", known)
+    server = create_mcp_server(reader=test_reader, spotlighting=False)
+
+    def empty(session):
+        return server.call_tool_sync("wechat_core_search", {"query": "", "session": session})
+
+    assert empty(known)["session_found"] is False
+    assert empty(known) == {**empty("absent"), "session": known}
 
 
 def test_events_without_journal_are_not_an_empty_poll(test_reader):
     result = create_mcp_server(reader=test_reader).call_tool_sync("wechat_core_events", {"group": "test", "cursor": "3"})
     assert result["available"] is False and result["reason"] == "journal_not_configured"
     assert result["hint"] and result["events"] == [] and result["next_cursor"] == "3"
+
+    journal = EventJournal(test_reader.db_dir / "events.sqlite")
+    server = create_mcp_server(reader=test_reader, journal=journal)
+    empty = server.call_tool_sync("wechat_core_events", {"group": "test"})
+    assert empty["available"] is True and empty["events"] == [] and "reason" not in empty
 
 
 def test_blank_session_is_not_a_global_search(test_reader):
@@ -229,9 +284,15 @@ async def test_wire_argument_hints_fit_catalog_budget(test_reader):
         assert params["wechat_core_messages"][key]["description"]
     assert params["wechat_core_send_text"]["idempotency_key"]["description"]
     assert "decimal" in params["wechat_core_events"]["cursor"]["description"]
-    serialized = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools]
-    size = len(json.dumps(serialized, ensure_ascii=False, separators=(",", ":")).encode())
-    assert size <= 33851 * 1.10  # compact UTF-8 tools array at the merged baseline
+    payload = ListToolsResult(tools=tools).model_dump_json(by_alias=True, exclude_none=True)
+    assert len(payload.encode()) <= 33760 * 1.10  # compact UTF-8 tools/list result at wave/batch-3
+
+
+def test_removed_tools_cannot_run_via_sync_lookup(test_reader):
+    server = create_mcp_server(reader=test_reader)
+    for name in ("wechat_core_sessions", "wechat_core_search_all"):
+        server.remove_tool(name)
+        assert server.call_tool_sync(name, {"query": "test"})["error_type"] == "ToolNotFound"
 
 
 def test_filtered_instructions_match_advertised_tools(test_reader: HistoryReader):

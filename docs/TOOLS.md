@@ -101,7 +101,12 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 
 Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 27 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
 
-`--read-only` disables sending, exports, media derivation (`enrich_media="auto"` uses cached results), and changes to configuration or the delivery ledger. Configured pre-query sync, `refresh=True` and recall scans still update local history; the Streamable HTTP demo only reads its synthetic snapshot.
+`--read-only` disables sending, exports, media derivation (`enrich_media="auto"` uses cached results), and changes to configuration or the delivery ledger. Configured pre-query sync, `refresh=True` and recall scans still update local history, except in the read-only demo, where tools only read the synthetic snapshot.
+
+- In read-only mode, `health.queue` and `operation_get` report expired `sending` leases as `unknown` with `inference_reason="lease_expired"` and `inference_persisted=false`. The queue also reports `inferred_unknown`. No attempts are recorded.
+- `messages`, `threads`, `context` and session-scoped `search` return `session_found=false` and a recovery `hint` for missing or hidden sessions. Existing `excluded=true` flags remain visible. A known conversation can have an empty page.
+- Without an event journal, `wechat_core_events` preserves the cursor and returns `available=false`, `reason="journal_not_configured"` and a `hint`.
+- MCP marks top-level `wechat.core.error.v1` responses with `isError=true`. Drafts and pending approval remain normal results.
 
 ## Legacy Alias Tools (10 Tools)
 

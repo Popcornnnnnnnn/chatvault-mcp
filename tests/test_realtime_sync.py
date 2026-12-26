@@ -733,7 +733,8 @@ def test_is_stale_ns_and_float_fallback_and_status_file_hardening(tmp_path: Path
     assert "wxid_" not in payload
 
 
-def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("read_only", [False, True])
+def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool):
     key = b"\x88" * 32
     db_dir = tmp_path / "db_storage"
     dec_dir = tmp_path / "decrypted"
@@ -779,7 +780,7 @@ def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.M
     SyncManager(cfg).sync_all()
 
     monkeypatch.setenv("WECHAT_MCP_AUTO_SYNC", "0")
-    server = create_mcp_server(config=cfg, core_only=True)
+    server = create_mcp_server(config=cfg, core_only=True, read_only=read_only)
 
     time.sleep(0.02)
     generate_synthetic_encrypted_db(key, sql_script=msg_sql_v2, output_path=db_dir / "message" / "message_0.db")
