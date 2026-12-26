@@ -32,6 +32,7 @@ from chatvault_mcp.db.favorites import sanitize_public_url
 from chatvault_mcp.db.shards import consistent_read
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
+    DossierFavorite,
     SessionMetaIndex,
     filter_favorite,
     filter_moment_post,
@@ -285,7 +286,8 @@ class DossierBuilder:
                         row = filter_session(self.privacy_policy, chat, meta)
                         if row is not None and ("last_timestamp" in row or self.privacy_policy.is_empty):
                             existing["last_timestamp"] = row.get("last_timestamp") or 0
-                            existing["last_summary"] = row.get("summary") or ""
+                            if "summary" in row or self.privacy_policy.is_empty:
+                                existing["last_summary"] = row.get("summary") or ""
             except Exception as exc:
                 logger.debug("list_chats error during dossier resolve: %s", exc)
 
@@ -770,15 +772,11 @@ class DossierBuilder:
                         extra_display=_coerce_text(f.get("chat_name")),
                     ):
                         continue
-                    favorites_list.append(
-                        {
-                            "local_id": f.get("local_id"),
-                            "type_name": f.get("type_name", ""),
-                            "title": f.get("title", ""),
-                            "url": f.get("url", ""),
-                            "update_time": f.get("update_time", 0),
-                        }
-                    )
+                    projected = DossierFavorite if not self.privacy_policy.is_empty else dict
+                    favorites_list.append(projected(
+                        local_id=f.get("local_id"), type_name=f.get("type_name", ""),
+                        title=f.get("title", ""), url=f.get("url", ""), update_time=f.get("update_time", 0),
+                    ))
                     if len(favorites_list) >= 15:
                         break
             except Exception as exc:
