@@ -469,17 +469,17 @@ class PrivacyPolicy:
             return any(name in groups_norm for name in candidate_names)
         return any(name in contacts_norm for name in candidate_names)
 
-    def sanitize_session(
+    def sanitize_session_with_status(
         self,
         sess: Mapping[str, Any],
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
-    ) -> Dict[str, Any]:
-        """Scrub excluded sender names and message previews from a visible session summary."""
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Scrub excluded sender previews and return (sanitized_session, summary_was_hidden)."""
         out = dict(sess)
         if self.is_empty:
-            return out
+            return out, False
         meta_lookup = session_meta_map or {}
         name_index = (
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
@@ -507,6 +507,19 @@ class PrivacyPolicy:
                 out["summary"] = "[已隐藏]"
             if last_sender:
                 out["last_msg_sender"] = ""
+        return out, bool(hide_preview and summary)
+
+    def sanitize_session(
+        self,
+        sess: Mapping[str, Any],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Scrub excluded sender names and message previews from a visible session summary."""
+        out, _ = self.sanitize_session_with_status(
+            sess, session_meta_map=session_meta_map, _name_index=_name_index
+        )
         return out
 
     def filter_sessions(

@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import itertools
+import json
 import random
 import sqlite3
 from pathlib import Path
@@ -779,18 +781,24 @@ def test_unified_messages_legacy_cursors_and_5000_hidden_rows(
             recall_archive=arch,
             spotlighting=False,
         )
-        # 1) Legacy cursor_N, numeric string, int, and offset parity + mc1_ output
+        # 1) offset works & returns mc1_; legacy cursor_N, numeric string, and int are rejected uniformly
         r_off = _call_tool(server, "wechat_core_messages", session=session, limit=2, offset=5001, include_recalls=False)
-        r_cn = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor="cursor_5001", include_recalls=False)
-        r_num = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor="5001", include_recalls=False)
-        r_int = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor=5001, include_recalls=False)
         assert [m["server_id"] for m in r_off["messages"]] == [15002, 15003]
-        assert r_cn["messages"] == r_off["messages"]
-        assert r_num["messages"] == r_off["messages"]
-        assert r_int["messages"] == r_off["messages"]
         assert str(r_off["next_cursor"]).startswith("mc1_")
 
-        # Direction mismatch rejected
+        for bad_cur in ("cursor_5001", "5001", 5001):
+            err_leg = _call_tool(
+                server,
+                "wechat_core_messages",
+                session=session,
+                limit=2,
+                cursor=bad_cur,
+                include_recalls=False,
+            )
+            assert err_leg["schema"] == "wechat.core.error.v1"
+            assert err_leg["message"] == "Invalid cursor format; omit cursor to restart pagination."
+
+        # Direction mismatch rejected with same unified short error
         err_dir = _call_tool(
             server,
             "wechat_core_messages",
@@ -801,7 +809,7 @@ def test_unified_messages_legacy_cursors_and_5000_hidden_rows(
             include_recalls=False,
         )
         assert err_dir["schema"] == "wechat.core.error.v1"
-        assert "direction" in err_dir["message"].lower()
+        assert err_dir["message"] == "Invalid cursor format; omit cursor to restart pagination."
 
         # 2) 5,000 consecutive hidden rows under privacy: returns empty page + scan_limit_reached + advancing cursor
         monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
@@ -974,5 +982,336 @@ def test_unified_messages_fixed_seed_combinatorial_matrix(
                 assert all(m.get("sender_wxid") != priv for m in got_msgs)
             if ex_noise and init_off == 0:
                 assert noise_sum == base_noise
+    finally:
+        reader.close()
+
+
+def test_b1_hidden_sender_recall_blocked_across_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: real_sender_id=0 ('0') and conflicting DB sender must never restore hidden sender's recall body."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    session = "room_b1@chatroom"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_vis", "Vis", "", ""),
+            (2, "wxid_hid", "Hid", "", ""),
+        ],
+    )
+    _init_session_db(
+        db_dir,
+        [(session, 2, 0, "hi", 1760000010, "wxid_vis")],
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000010,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={
+            session: [
+                (1, 1001, 1, 1, 1, 1760000001, "anchor-msg"),
+                # DB revoke row with real_sender_id=0 (resolves to "0")
+                (2, 1002, 10002, 2, 0, 1760000002, "revoke-stub-zero"),
+                # DB revoke row attributed to visible sender wxid_vis, conflicting with hidden archive wxid_hid
+                (3, 1003, 10002, 3, 1, 1760000003, "revoke-stub-conflict"),
+            ]
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    for sid, ts, body in (
+        (1002, 1760000002, "SECRET_RECALLED_ZERO"),
+        (1003, 1760000003, "SECRET_RECALLED_CONFLICT"),
+    ):
+        arch._persist_recall(
+            {
+                "server_id": sid,
+                "session": session,
+                "sender": "Hid",
+                "sender_wxid": "wxid_hid",
+                "content": body,
+                "recalled_at": ts + 1,
+                "source": "tip",
+                "seq": sid,
+                "created_at": ts,
+                "detected_at": ts + 2,
+            }
+        )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(
+            config=_make_config(db_dir, recall_path=recall_path),
+            reader=reader,
+            recall_archive=arch,
+            spotlighting=False,
+        )
+        msg_res = _call_tool(server, "wechat_core_messages", session=session, include_recalls=True)
+        ctx_res = _call_tool(
+            server, "wechat_core_context", session=session, server_id=1001, before=5, after=5, include_recalls=True
+        )
+        thr_res = _call_tool(server, "wechat_core_threads", session=session, include_recalls=True)
+        tl_res = _call_tool(server, "wechat_core_timeline", include_recalls=True)
+
+        for label, payload in (
+            ("messages", msg_res),
+            ("context", ctx_res),
+            ("threads", thr_res),
+            ("timeline", tl_res),
+        ):
+            blob = json.dumps(payload, ensure_ascii=False)
+            assert "SECRET_RECALLED_ZERO" not in blob, f"{label} leaked real_sender_id=0 recall"
+            assert "SECRET_RECALLED_CONFLICT" not in blob, f"{label} leaked conflicting-sender recall"
+    finally:
+        reader.close()
+
+
+def test_b2_sessions_placeholder_literal_and_past_5000_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: literal '[已隐藏]' summary from hidden sender is unsearchable; matches past 5,000 rows are reachable."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(
+        db_dir,
+        [(1, "wxid_vis", "Vis", "", ""), (2, "wxid_hid", "Hid", "", "")],
+    )
+    sess_rows = [("room_lit@chatroom", 2, 1, "[已隐藏]", 9000, "wxid_hid")]
+    for i in range(1, 5002):
+        sess_rows.append(
+            (f"room_{i}@chatroom", 2, 0, "targetmatch" if i == 1 else "", i, "wxid_vis")
+        )
+    _init_session_db(db_dir, sess_rows)
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        for q in ("隐", "已隐藏"):
+            res_q = _call_tool(server, "wechat_core_sessions", query=q, limit=10)
+            assert res_q["total"] == 0
+            assert res_q["sessions"] == []
+
+        p0 = _call_tool(server, "wechat_core_sessions", query="targetmatch", offset=0, limit=2)
+        assert p0["total"] == 1
+        assert p0["has_more"] is False
+        assert p0["sessions"][0]["username"] == "room_1@chatroom"
+
+        p1 = _call_tool(server, "wechat_core_sessions", query="targetmatch", offset=1, limit=2)
+        assert p1["total"] == 0
+        assert p1["has_more"] is False
+    finally:
+        reader.close()
+
+
+def test_b3_same_second_cross_shard_order_matches_090(tmp_path: Path) -> None:
+    """B3: DB same-second order preserves 0.9.0 (local_id -> server_id -> shard) across shards."""
+    db_dir = tmp_path / "decrypted"
+    session = "room_b3@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_u", "U", "", "")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=100,
+        name2id=[(1, "wxid_u")],
+        tables={session: [(2, 2, 1, 1, 1, 100, "from-shard-0")]},
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_1.db",
+        timestamp_row=100,
+        name2id=[(1, "wxid_u")],
+        tables={session: [(1, 1, 1, 1, 1, 100, "from-shard-1")]},
+    )
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        legacy_first = reader.get_messages(session, limit=1)["messages"][0]["local_id"]
+        p1 = _call_tool(server, "wechat_core_messages", session=session, limit=1, include_recalls=False)
+        p2 = _call_tool(
+            server, "wechat_core_messages", session=session, limit=1, cursor=p1["next_cursor"], include_recalls=False
+        )
+        assert p1["messages"][0]["local_id"] == legacy_first == 1
+        assert p2["messages"][0]["local_id"] == 2
+        assert p2["has_more"] is False
+    finally:
+        reader.close()
+
+
+def test_b4_same_second_targetless_revoke_tips_one_to_one_cross_page(tmp_path: Path) -> None:
+    """B4: Two targetless revoke tips at the same second with one archive recall suppress exactly one tip across all pages."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    session = "room_b4@chatroom"
+    _init_contact_db(
+        db_dir,
+        [(1, "wxid_u", "U", "", ""), (2, "wxid_w", "W", "", "")],
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=15,
+        name2id=[(1, "wxid_u"), (2, "wxid_w")],
+        tables={
+            session: [
+                (1, 1, 1, 1, 1, 10, "msg-1"),
+                (2, 2, 10002, 2, 1, 12, "recalled-row"),
+                (3, 3, 10002, 3, 2, 14, "tip-first"),
+                (4, 4, 10002, 4, 2, 14, "tip-second"),
+            ]
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    arch._persist_recall(
+        {
+            "server_id": 2,
+            "session": session,
+            "sender": "U",
+            "sender_wxid": "wxid_u",
+            "content": "restored-body",
+            "recalled_at": 14,
+            "source": "tip",
+            "seq": 2,
+            "created_at": 12,
+            "detected_at": 15,
+        }
+    )
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(
+            config=_make_config(db_dir, recall_path=recall_path),
+            reader=reader,
+            recall_archive=arch,
+            spotlighting=False,
+        )
+        full_asc = _call_tool(server, "wechat_core_messages", session=session, order="asc", limit=20)
+        full_desc = _call_tool(server, "wechat_core_messages", session=session, order="desc", limit=20)
+        no_rec = _call_tool(server, "wechat_core_messages", session=session, include_recalls=False, limit=20)
+        assert no_rec["count"] == 4
+        assert full_asc["count"] == 3
+        assert [m["local_id"] for m in full_asc["messages"]] == [1, 2, 4]
+        assert [m["local_id"] for m in full_desc["messages"]] == [4, 2, 1]
+
+        # Page by limit=1 in both directions and verify identical retained tip
+        for direction, exp in (("asc", [1, 2, 4]), ("desc", [4, 2, 1])):
+            got: List[int] = []
+            cur = None
+            for _ in range(10):
+                kw: Dict[str, Any] = {"session": session, "order": direction, "limit": 1}
+                if cur is not None:
+                    kw["cursor"] = cur
+                r = _call_tool(server, "wechat_core_messages", **kw)
+                got.extend(m["local_id"] for m in r["messages"])
+                if not r["has_more"]:
+                    break
+                cur = r["next_cursor"]
+            assert got == exp
+    finally:
+        reader.close()
+
+
+def test_b5_encrypted_cursor_opacity_aad_and_oob_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B5+P2: AES-GCM cursor hides internal keys, binds session/filters via AAD, rejects oversize, and computes exact OOB total."""
+    db_dir = tmp_path / "decrypted"
+    a, b = "room_a@chatroom", "room_b@chatroom"
+    _init_contact_db(
+        db_dir,
+        [(1, "wxid_u", "U", "", ""), (2, "wxid_hid", "Hid", "", "")],
+    )
+    b_rows = [(i, i, 1, i, 2, 1000 + i, f"hid-{i}") for i in range(1, 2005)]
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=5000,
+        name2id=[(1, "wxid_u"), (2, "wxid_hid")],
+        tables={
+            a: [(1, 1, 1, 1, 1, 100, "a1"), (2, 2, 1, 2, 1, 101, "a2")],
+            b: b_rows,
+        },
+    )
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        p1 = _call_tool(server, "wechat_core_messages", session=a, limit=1, include_recalls=False)
+        tok = p1["next_cursor"]
+        assert isinstance(tok, str) and tok.startswith("mc1_")
+
+        expected_err = "Invalid cursor format; omit cursor to restart pagination."
+        # Cross-session, cross-filter, padded, oversized, and legacy cursors all produce one short error
+        bad_calls = [
+            {"session": b, "cursor": tok, "include_recalls": False},
+            {"session": a, "cursor": tok, "order": "desc", "include_recalls": False},
+            {"session": a, "cursor": tok, "since": 1, "include_recalls": False},
+            {"session": a, "cursor": tok, "type_": 1, "include_recalls": False},
+            {"session": a, "cursor": tok, "include_recalls": True},
+            {"session": a, "cursor": tok, "exclude_noise": True, "include_recalls": False},
+            {"session": a, "cursor": tok + "=" * 65536, "include_recalls": False},
+            {"session": a, "cursor": "mc1_" + "A" * 600, "include_recalls": False},
+        ]
+        for kw in bad_calls:
+            err = _call_tool(server, "wechat_core_messages", **kw)
+            assert err["schema"] == "wechat.core.error.v1"
+            assert err["message"] == expected_err
+
+        # Hidden-window cursor must be encrypted (not JSON-decodable) and OOB offset across windows -> exact total=0
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+        y = _call_tool(server, "wechat_core_messages", session=b, latest=True, offset=15)
+        assert y["count"] == 0
+        assert y["scan_limit_reached"] is True
+        raw_cur = y["next_cursor"]
+        with pytest.raises(Exception):
+            json.loads(base64.urlsafe_b64decode(raw_cur[4:] + "===").decode("utf-8"))
+
+        z = _call_tool(server, "wechat_core_messages", session=b, latest=True, cursor=raw_cur)
+        assert z["has_more"] is False
+        assert z["total"] == 0
+        assert z.get("total_is_exact", True) is True
+    finally:
+        reader.close()
+
+
+def test_b6_stats_homonym_parity_and_invalid_timestamp_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B6+P3: stats shares sender homonym visibility with messages and distinguishes invalid-timestamp omissions."""
+    db_dir = tmp_path / "decrypted"
+    g = "room_b6@chatroom"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_u", "dup", "", ""),
+            (2, "wxid_v", "dup", "", ""),
+            (3, "wxid_w", "W", "", ""),
+        ],
+    )
+    _init_session_db(
+        db_dir,
+        [(g, 2, 0, "hi", 10, "wxid_w")],
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=200,
+        name2id=[(1, "wxid_u"), (2, "wxid_v"), (3, "wxid_w")],
+        tables={
+            g: [
+                (1, 1, 1, 1, 1, 100, "from-homonym-u"),
+                (2, 2, 1, 2, 2, 101, "from-excluded-v"),
+                (3, 3, 1, 3, 3, 0, "from-visible-w-zero-ts"),
+            ]
+        },
+    )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_v")
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        msgs = _call_tool(server, "wechat_core_messages", session=g, include_recalls=False)
+        st = _call_tool(server, "wechat_core_stats")
+        # Both stats and messages exclude homonym u (nick_name 'dup' matches excluded v) -> only w's 1 row visible
+        assert msgs["count"] == 1
+        assert st["messages"] == 1
+        assert st.get("time_span_omitted") is True
+        assert "valid timestamps" in str(st.get("note") or "")
     finally:
         reader.close()
