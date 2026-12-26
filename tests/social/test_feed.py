@@ -137,3 +137,15 @@ def test_local_snapshot_parses_local_extra_comments_likes_and_poiname(registered
     assert post["likes"] == [BOB]
     assert [c["id"] for c in post["comments"]] == ["501", "502"]
     assert post["comments"][1]["parent"] == "501"
+
+
+def test_local_snapshot_rejects_moment_with_entity_declarations(registered):
+    root = registered.profile.snapshot() / "decrypted"
+    xml = (
+        '<!DOCTYPE x [<!ENTITY a "expanded">]><SnsDataItem><TimelineObject>'
+        f"<id>8001</id><username>{ALICE}</username><createTime>1700000000</createTime>"
+        "<contentDesc>&a;</contentDesc></TimelineObject></SnsDataItem>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute("UPDATE SnsTimeLine SET content=? WHERE tid=8001", (xml,))
+    assert "expanded" not in str(Feed(registered).timeline(LOGIN))

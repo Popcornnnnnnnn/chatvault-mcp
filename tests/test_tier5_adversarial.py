@@ -1034,11 +1034,11 @@ def test_adv_api_rejects_cross_origin_preflight(tmp_path: Path) -> None:
         "/api/chats",
         headers={**origin, "Access-Control-Request-Method": "GET"},
     )
-    assert preflight.status_code == 405
+    assert preflight.status_code == 403
     assert "access-control-allow-origin" not in preflight.headers
 
     response = client.get("/api/stats", headers=origin)
-    assert response.status_code == 200
+    assert response.status_code == 403
     assert "access-control-allow-origin" not in response.headers
 
 

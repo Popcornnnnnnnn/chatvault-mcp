@@ -9,10 +9,12 @@ from __future__ import annotations
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
@@ -275,8 +277,8 @@ def _favorites(data: Data, view: View) -> None:
                     content = content.decode(errors="replace")
                 if isinstance(content, str) and "<" in content:
                     try:
-                        tree = ET.fromstring(content[content.index("<") :])
-                    except (ET.ParseError, ValueError, LookupError):
+                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=512 * 1024)
+                    except (ET.ParseError, expat.ExpatError, ValueError, LookupError):
                         data.gaps.append("incomplete_favorites")
                         continue
                     attachments = [
@@ -368,7 +370,7 @@ def _moments(data: Data, view: View) -> int:
             if user not in view.rooms:
                 continue
             try:
-                root = ET.fromstring(content)
+                root = safe_xml_fromstring(content, max_bytes=512 * 1024)
                 obj = root.find("TimelineObject")
                 if obj is None:
                     raise ValueError
@@ -410,7 +412,7 @@ def _moments(data: Data, view: View) -> int:
                         _attachment(node, i, note=False) for i, node in enumerate(obj.findall(".//mediaList/media"))
                     ],
                 )
-            except (ET.ParseError, TypeError, ValueError, OverflowError, LookupError):
+            except (ET.ParseError, expat.ExpatError, TypeError, ValueError, OverflowError, LookupError):
                 data.gaps.append("incomplete_timeline")
                 continue
             if post.id in data.posts:
@@ -432,7 +434,7 @@ def snapshot(view: View, section: Section) -> Data:
             data = data.model_copy(update={"observed": _moments(data, view)})
         elif section == "favorites":
             _favorites(data, view)
-    except (sqlite3.Error, ValueError, TypeError, LookupError, ET.ParseError, OSError, OverflowError):
+    except (sqlite3.Error, ValueError, TypeError, LookupError, ET.ParseError, expat.ExpatError, OSError, OverflowError):
         data.posts.clear()
         data.favorites.clear()
         data.gaps.append(section + "_unavailable")

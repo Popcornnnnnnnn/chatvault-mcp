@@ -28,8 +28,6 @@ import xml.parsers.expat as expat
 
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
-_ORIG_ET_FROMSTRING = ET.fromstring
-
 logger = logging.getLogger("chatvault_mcp.db.favorites")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
@@ -170,10 +168,7 @@ def _parse_fav_xml(content: Any) -> Dict[str, Any]:
         return result
 
     try:
-        if ET.fromstring is _ORIG_ET_FROMSTRING:
-            root = safe_xml_fromstring(xml_body, max_bytes=512 * 1024)
-        else:
-            root = ET.fromstring(xml_body)
+        root = safe_xml_fromstring(xml_body, max_bytes=512 * 1024)
     except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         result["parse_error"] = True
         return result
