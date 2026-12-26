@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import inspect
 import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote
 
 import mcp.types as mcp_types
@@ -121,10 +123,14 @@ from chatvault_mcp.send import (
 from chatvault_mcp.send_policy import SendSafetyPolicy, TOXIC_FLOW_REVIEW_REASON
 from chatvault_mcp.watcher.recall import RecallArchive, _safe_int
 from chatvault_mcp.watcher.recall_merge import (
+    DEFAULT_MESSAGE_SCAN_CAP,
     RecalledRecord,
+    StreamKey,
     compute_page_window_bounds,
+    decode_message_cursor,
     load_recalls_readonly,
     merge_recalls_inline,
+    paginate_unified_messages,
 )
 
 logger = logging.getLogger("chatvault_mcp.mcp.server")
@@ -1026,6 +1032,10 @@ def create_mcp_server(
             else:
                 meta_index = _build_session_meta_index(policy)
                 q_low = (query or "").strip().lower()
+                # Fetch without SQL-side query so hidden raw summaries are scrubbed BEFORE matching.
+                # Redacted placeholder text (e.g. "[已隐藏]") is also excluded from query matching so
+                # searching placeholder characters cannot reveal hidden summaries via count or has_more.
+                unqueried_filter_kw = {k: v for k, v in filter_kw.items() if k != "query"}
 
                 def _filter_sanitize_session(sess: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     uname = str(sess.get("username") or "")
@@ -1048,7 +1058,8 @@ def create_mcp_server(
                         session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
-                    if q_low and sanitized.get("summary") != sess.get("summary"):
+                    if q_low:
+                        summary_hidden = sanitized.get("summary") != sess.get("summary")
                         meta = meta_index.meta_map.get(uname) or {}
                         visible_haystack = (
                             uname,
@@ -1056,14 +1067,14 @@ def create_mcp_server(
                             sess.get("remark") or meta.get("remark", ""),
                             sess.get("nick_name") or meta.get("nick_name", ""),
                             sess.get("alias") or meta.get("alias", ""),
-                            sanitized.get("summary", ""),
+                            "" if summary_hidden else sanitized.get("summary", ""),
                         )
                         if not any(q_low in str(val).lower() for val in visible_haystack if val):
                             return None
                     return sanitized
 
                 paged = filter_transform_paged_items(
-                    lambda lim, off: reader.list_chats(limit=lim, offset=off, **filter_kw),
+                    lambda lim, off: reader.list_chats(limit=lim, offset=off, **unqueried_filter_kw),
                     _filter_sanitize_session,
                     limit=eff_limit,
                     offset=eff_offset,
@@ -1085,17 +1096,297 @@ def create_mcp_server(
         """Count stored sessions/messages and their time span across all existing shards."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
-            s = reader.get_stats()
-            return {
+            policy = _get_privacy_policy()
+            if policy.is_empty:
+                s = reader.get_stats()
+                return {
+                    "schema": "wechat.core.v1",
+                    "chats": s["chats"],
+                    "messages": s["messages"],
+                    "contacts": s["contacts"],
+                    "from": s["from"],
+                    "to": s["to"],
+                    "shard_count": s.get("shard_count", 0),
+                    "freshness": int(time.time()),
+                }
+
+            meta_index = _build_session_meta_index(policy)
+
+            def _count_visible_contacts() -> int:
+                if isinstance(reader, HistoryReader) and reader.contact_db.exists():
+                    try:
+                        with contextlib.closing(
+                            sqlite3.connect(
+                                f"{reader.contact_db.resolve().as_uri()}?mode=ro",
+                                uri=True,
+                            )
+                        ) as db:
+                            db.row_factory = sqlite3.Row
+                            vis = 0
+                            for r in db.execute(
+                                "SELECT username, nick_name, remark, alias FROM contact;"
+                            ):
+                                uname = str(r["username"] or "")
+                                if not is_session_excluded(
+                                    policy,
+                                    uname,
+                                    meta_index,
+                                    extra_remark=str(r["remark"] or ""),
+                                    extra_nick=str(r["nick_name"] or ""),
+                                    extra_alias=str(r["alias"] or ""),
+                                ):
+                                    vis += 1
+                            return vis
+                    except Exception as exc:
+                        logger.debug("Scoped contact count fallback: %s", exc)
+                if hasattr(reader, "list_contacts"):
+                    paged_c = filter_paged_items(
+                        lambda lim, off: reader.list_contacts(limit=lim, offset=off),
+                        lambda c: not is_session_excluded(
+                            policy,
+                            str(c.get("username") or ""),
+                            meta_index,
+                            extra_remark=str(c.get("remark") or ""),
+                            extra_nick=str(c.get("nick_name") or ""),
+                            extra_alias=str(c.get("alias") or ""),
+                            extra_tags=c.get("tags"),
+                        ),
+                        limit=1,
+                        offset=0,
+                        count_total=True,
+                    )
+                    return paged_c.total
+                return 0
+
+            def _count_visible_sessions() -> int:
+                if isinstance(reader, HistoryReader) and reader.session_db.exists():
+                    try:
+                        with contextlib.closing(
+                            sqlite3.connect(
+                                f"{reader.session_db.resolve().as_uri()}?mode=ro",
+                                uri=True,
+                            )
+                        ) as db:
+                            vis = 0
+                            for (uname_raw,) in db.execute(
+                                "SELECT username FROM SessionTable;"
+                            ):
+                                uname = str(uname_raw or "")
+                                if not is_session_excluded(policy, uname, meta_index):
+                                    vis += 1
+                            return vis
+                    except Exception as exc:
+                        logger.debug("Scoped session count fallback: %s", exc)
+                vis_chats = 0
+                for sess in _list_all_chats():
+                    uname = str(sess.get("username") or "")
+                    if not is_session_excluded(
+                        policy,
+                        uname,
+                        meta_index,
+                        extra_display=str(sess.get("display_name") or ""),
+                        extra_remark=str(sess.get("remark") or ""),
+                        extra_nick=str(sess.get("nick_name") or ""),
+                        extra_alias=str(sess.get("alias") or ""),
+                        extra_tags=sess.get("tags"),
+                        is_group=sess.get("is_group")
+                        if isinstance(sess.get("is_group"), bool)
+                        else None,
+                    ):
+                        vis_chats += 1
+                return vis_chats
+
+            visible_contacts = _count_visible_contacts()
+            visible_chats = _count_visible_sessions()
+
+            if not isinstance(reader, HistoryReader):
+                return {
+                    "schema": "wechat.core.v1",
+                    "chats": visible_chats,
+                    "contacts": visible_contacts,
+                    "shard_count": 0,
+                    "privacy_scoped": True,
+                    "messages_omitted": True,
+                    "time_span_omitted": True,
+                    "note": "Message count and time span omitted under active privacy policy because per-shard visibility could not be verified.",
+                    "freshness": int(time.time()),
+                }
+
+            reader.sender.reload_if_changed()
+            with reader.shards._lock:
+                discovered_shards = reader.shards.discover_shards()
+                shard_count = len(discovered_shards)
+                if not discovered_shards:
+                    return {
+                        "schema": "wechat.core.v1",
+                        "chats": visible_chats,
+                        "messages": 0,
+                        "contacts": visible_contacts,
+                        "shard_count": 0,
+                        "privacy_scoped": True,
+                        "time_span_omitted": True,
+                        "note": "Time span omitted because no visible messages are present.",
+                        "freshness": int(time.time()),
+                    }
+
+                all_tables = reader.shards.list_all_chat_tables()
+                visible_tables: List[str] = []
+                for tname in all_tables:
+                    tinfo = reader.resolve_table_info(tname)
+                    sess_id = str(tinfo.get("session") or tname)
+                    if is_session_excluded(
+                        policy,
+                        sess_id,
+                        meta_index,
+                        extra_display=str(tinfo.get("chat_name") or ""),
+                        is_group=bool(tinfo.get("is_group")) if tinfo.get("session") else None,
+                    ):
+                        continue
+                    visible_tables.append(tname)
+
+                if visible_chats == 0:
+                    visible_chats = len(visible_tables)
+
+                needs_sender_filter = bool(policy.excluded_contacts or policy.excluded_tags)
+                excluded_rids_by_label: Dict[str, List[int]] = {}
+                exact_unavailable = False
+
+                if needs_sender_filter:
+                    n2i_snap = reader.sender.snapshot_name2id()
+                    shard_labels = list(reader.shards.attached_labels()) + [
+                        lbl for lbl, _ in reader.shards.iter_overflow_connections()
+                    ]
+                    for lbl in shard_labels:
+                        mapping = n2i_snap.get(lbl)
+                        if mapping is None:
+                            exact_unavailable = True
+                            break
+                        excl_rids = [
+                            int(rid)
+                            for rid, wxid in mapping.items()
+                            if wxid
+                            and is_session_excluded(
+                                policy, str(wxid), meta_index, is_group=False
+                            )
+                        ]
+                        if len(excl_rids) > 500:
+                            exact_unavailable = True
+                            break
+                        excluded_rids_by_label[lbl] = sorted(excl_rids)
+
+                if exact_unavailable:
+                    return {
+                        "schema": "wechat.core.v1",
+                        "chats": visible_chats,
+                        "contacts": visible_contacts,
+                        "shard_count": shard_count,
+                        "privacy_scoped": True,
+                        "messages_omitted": True,
+                        "time_span_omitted": True,
+                        "note": "Exact visible message count and time span omitted under active privacy policy.",
+                        "freshness": int(time.time()),
+                    }
+
+                total_messages = 0
+                msg_min_ts: Optional[int] = None
+                msg_max_ts: Optional[int] = None
+                try:
+                    conn = reader.shards.get_connection()
+                    overflow_tables = reader.shards.get_overflow_tables()
+                    visible_set = set(visible_tables)
+
+                    def _accumulate_table(
+                        db_conn: sqlite3.Connection,
+                        table_expr: str,
+                        excl_rids: Sequence[int],
+                    ) -> None:
+                        nonlocal total_messages, msg_min_ts, msg_max_ts
+                        if excl_rids:
+                            ph = ", ".join("?" for _ in excl_rids)
+                            sender_cond = f"(real_sender_id IS NULL OR real_sender_id NOT IN ({ph}))"
+                            c_row = db_conn.execute(
+                                f"SELECT COUNT(*) FROM {table_expr} WHERE {sender_cond};",
+                                excl_rids,
+                            ).fetchone()
+                            if c_row and c_row[0]:
+                                total_messages += int(c_row[0])
+                                mn_row = db_conn.execute(
+                                    f"SELECT MIN(create_time) FROM {table_expr} WHERE create_time > 0 AND {sender_cond};",
+                                    excl_rids,
+                                ).fetchone()
+                                mx_row = db_conn.execute(
+                                    f"SELECT MAX(create_time) FROM {table_expr} WHERE create_time > 0 AND {sender_cond};",
+                                    excl_rids,
+                                ).fetchone()
+                                if mn_row and mn_row[0]:
+                                    msg_min_ts = mn_row[0] if msg_min_ts is None else min(msg_min_ts, mn_row[0])
+                                if mx_row and mx_row[0]:
+                                    msg_max_ts = mx_row[0] if msg_max_ts is None else max(msg_max_ts, mx_row[0])
+                        else:
+                            c_row = db_conn.execute(f"SELECT COUNT(*) FROM {table_expr};").fetchone()
+                            if c_row and c_row[0]:
+                                total_messages += int(c_row[0])
+                                mn_row = db_conn.execute(
+                                    f"SELECT MIN(create_time) FROM {table_expr} WHERE create_time > 0;"
+                                ).fetchone()
+                                mx_row = db_conn.execute(
+                                    f"SELECT MAX(create_time) FROM {table_expr} WHERE create_time > 0;"
+                                ).fetchone()
+                                if mn_row and mn_row[0]:
+                                    msg_min_ts = mn_row[0] if msg_min_ts is None else min(msg_min_ts, mn_row[0])
+                                if mx_row and mx_row[0]:
+                                    msg_max_ts = mx_row[0] if msg_max_ts is None else max(msg_max_ts, mx_row[0])
+
+                    if not needs_sender_filter:
+                        attached_tables = set(reader.shards.list_chat_tables())
+                        for tname in visible_tables:
+                            if tname in attached_tables and reader.shards.ensure_table_view(tname):
+                                _accumulate_table(conn, f'"v_{tname}"', ())
+                            for _lbl, oconn in overflow_tables.get(tname, ()):
+                                _accumulate_table(oconn, f'"{tname}"', ())
+                    else:
+                        for schema in reader.shards.attached_schemas():
+                            lbl = reader.shards._shard_labels.get(schema, schema)
+                            excl_rids = excluded_rids_by_label.get(lbl, ())
+                            for tname, owners in reader.shards._table_shards.items():
+                                if tname in visible_set and schema in owners:
+                                    safe_t = tname.replace('"', '""')
+                                    _accumulate_table(conn, f'{schema}."{safe_t}"', excl_rids)
+                        for tname in visible_tables:
+                            safe_t = tname.replace('"', '""')
+                            for lbl, oconn in overflow_tables.get(tname, ()):
+                                excl_rids = excluded_rids_by_label.get(lbl, ())
+                                _accumulate_table(oconn, f'"{safe_t}"', excl_rids)
+                except Exception as exc:
+                    logger.debug("Scoped stats query failed: %s", exc)
+                    return {
+                        "schema": "wechat.core.v1",
+                        "chats": visible_chats,
+                        "contacts": visible_contacts,
+                        "shard_count": shard_count,
+                        "privacy_scoped": True,
+                        "messages_omitted": True,
+                        "time_span_omitted": True,
+                        "note": "Exact visible message count and time span omitted due to shard read error.",
+                        "freshness": int(time.time()),
+                    }
+
+            out_stats: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
-                "chats": s["chats"],
-                "messages": s["messages"],
-                "contacts": s["contacts"],
-                "from": s["from"],
-                "to": s["to"],
-                "shard_count": s.get("shard_count", 0),
+                "chats": visible_chats,
+                "messages": total_messages,
+                "contacts": visible_contacts,
+                "shard_count": shard_count,
+                "privacy_scoped": True,
                 "freshness": int(time.time()),
             }
+            if total_messages > 0 and msg_min_ts is not None and msg_max_ts is not None:
+                out_stats["from"] = msg_min_ts
+                out_stats["to"] = msg_max_ts
+            else:
+                out_stats["time_span_omitted"] = True
+                out_stats["note"] = "Time span omitted because no visible messages are present."
+            return out_stats
         return safe(_impl)
 
     def _sync_wechat_core_sync_history() -> dict:
@@ -1353,8 +1644,10 @@ def create_mcp_server(
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
             norm_enrich = normalize_enrich_media(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
-            parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
+            scan_desc = bool(latest or order == "desc")
+            expected_dir = "desc" if scan_desc else "asc"
+            parsed_cur = decode_message_cursor(cursor, offset, expected_direction=expected_dir)
 
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
@@ -1373,7 +1666,7 @@ def create_mcp_server(
                         "messages": [],
                         "total": 0,
                         "count": 0,
-                        "offset": parsed_offset,
+                        "offset": parsed_cur.display_offset,
                         "limit": eff_limit,
                         "has_more": False,
                         "next_cursor": None,
@@ -1387,369 +1680,238 @@ def create_mcp_server(
                         excl_out["filtered_noise_count"] = 0
                     return excl_out
 
-            base_kwargs: Dict[str, Any] = {"since_time": since or None}
-            if type_ is not None:
-                base_kwargs["type_"] = type_
-            if until is not None:
-                base_kwargs["until_time"] = until
-            if order != "asc":
-                base_kwargs["order"] = order
-            if latest:
-                base_kwargs["latest"] = True
-            if compact:
-                base_kwargs["compact"] = True
-            if sender is not None:
-                base_kwargs["sender"] = sender
+            since_val = since or None
+            recalls: List[RecalledRecord] = []
+            db_recall_rows: Dict[int, List[Dict[str, Any]]] = {}
+            if include_recalls:
+                arch_path = _get_recall_archive_path()
+                if arch_path is not None:
+                    # Load all recalls for this session (not pre-clipped by page) so ownership &
+                    # revoke-tip suppression are 100% invariant across all page boundaries.
+                    recalls = load_recalls_readonly(arch_path, session=session)
+                    if recalls:
+                        recall_sids = [r.server_id for r in recalls if r.server_id > 0]
+                        if hasattr(reader, "find_recall_db_rows"):
+                            db_recall_rows = reader.find_recall_db_rows(session, recall_sids)
+                        else:
+                            # Fallback for lightweight mock readers in tests
+                            try:
+                                probe_res = reader.get_messages(session, limit=1000)
+                            except TypeError:
+                                probe_res = reader.get_messages(session)
+                            for pm in (probe_res.get("messages") or []) if isinstance(probe_res, Mapping) else ():
+                                psid = _safe_int(pm.get("server_id"), 0)
+                                if psid > 0 and psid in recall_sids:
+                                    db_recall_rows.setdefault(psid, []).append(dict(pm))
 
-            def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                page_res = reader.get_messages(
-                    session, limit=lim, offset=off, **base_kwargs
-                )
-                return list(page_res.get("messages") or [])
+            # When recalls exist and compact=True, fetch raw DB content so <newmsgid> XML stays intact
+            # for exact revoke-tip suppression, then compact emitted DB rows inside the unified stream.
+            has_recalls = bool(recalls)
+            fetch_compact = bool(compact and not has_recalls)
+            compact_after_merge = bool(compact and has_recalls)
 
-            def _transform_msg_no_count(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                if not policy.is_empty:
-                    fm = policy.filter_message(
+            if hasattr(reader, "fetch_message_keyset_batch"):
+                def _fetch_db_batch(
+                    after_key: Optional[StreamKey],
+                    batch_limit: int,
+                    init_off: int,
+                ) -> Tuple[List[Tuple[StreamKey, Dict[str, Any]]], bool]:
+                    return reader.fetch_message_keyset_batch(
+                        session,
+                        limit=batch_limit,
+                        since_time=since_val,
+                        until_time=until,
+                        type_=type_,
+                        sender=sender,
+                        desc=scan_desc,
+                        after_key=after_key,
+                        initial_offset=init_off,
+                        compact=fetch_compact,
+                    )
+
+                def _count_unfiltered() -> int:
+                    if hasattr(reader, "count_messages"):
+                        try:
+                            return int(
+                                reader.count_messages(
+                                    session,
+                                    since_time=since_val,
+                                    until_time=until,
+                                    type_=type_,
+                                    sender=sender,
+                                )
+                            )
+                        except Exception:
+                            pass
+                    probe = reader.get_messages(
+                        session,
+                        limit=1,
+                        offset=0,
+                        since_time=since_val,
+                        until_time=until,
+                        type_=type_,
+                        sender=sender,
+                    )
+                    return int(probe.get("total", 0))
+            else:
+                # Fallback adapter for mock/stub readers without fetch_message_keyset_batch
+                mock_state = {"offset": 0, "started": False, "last_total": None}
+                try:
+                    gm_params = inspect.signature(reader.get_messages).parameters
+                    gm_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gm_params.values())
+                except (TypeError, ValueError):
+                    gm_params = {}
+                    gm_var_kw = True
+
+                def _mock_call_kw(lim: int, off: int) -> Dict[str, Any]:
+                    full: Dict[str, Any] = {
+                        "limit": lim,
+                        "offset": off,
+                        "since_time": since_val,
+                        "until_time": until,
+                        "type_": type_,
+                        "sender": sender,
+                        "order": "desc" if scan_desc else "asc",
+                        "compact": fetch_compact,
+                    }
+                    if not gm_var_kw:
+                        full = {k: v for k, v in full.items() if k in gm_params}
+                    return {k: v for k, v in full.items() if v is not None or k in ("limit", "offset")}
+
+                def _fetch_db_batch(
+                    after_key: Optional[StreamKey],
+                    batch_limit: int,
+                    init_off: int,
+                ) -> Tuple[List[Tuple[StreamKey, Dict[str, Any]]], bool]:
+                    if not mock_state["started"]:
+                        mock_state["started"] = True
+                        mock_state["offset"] = init_off if after_key is None else 0
+                    out_pairs: List[Tuple[StreamKey, Dict[str, Any]]] = []
+                    more_db = False
+                    while len(out_pairs) < batch_limit:
+                        off = mock_state["offset"]
+                        res_b = reader.get_messages(session, **_mock_call_kw(batch_limit, off))
+                        raw_b = list(res_b.get("messages") or []) if isinstance(res_b, Mapping) else []
+                        if isinstance(res_b, Mapping) and res_b.get("total") is not None:
+                            mock_state["last_total"] = int(res_b["total"])
+                        if not raw_b:
+                            more_db = False
+                            break
+                        mock_state["offset"] += len(raw_b)
+                        for idx_r, m in enumerate(raw_b):
+                            m_dict = dict(m)
+                            ct = _safe_int(m_dict.get("create_time") or m_dict.get("ts"), 0)
+                            ss = _safe_int(m_dict.get("sort_seq"), 0)
+                            sh = str(m_dict.get("shard") or "main")
+                            lid = _safe_int(m_dict.get("local_id"), off + idx_r + 1)
+                            k: StreamKey = (ct, ss, 0, sh, lid)
+                            if after_key is not None:
+                                if scan_desc and not (k < after_key):
+                                    continue
+                                if not scan_desc and not (k > after_key):
+                                    continue
+                            out_pairs.append((k, m_dict))
+                        if len(raw_b) < batch_limit or "offset" not in gm_params and not gm_var_kw:
+                            more_db = False
+                            break
+                        more_db = True
+                    return out_pairs, more_db
+
+                def _count_unfiltered() -> int:
+                    if mock_state["last_total"] is not None:
+                        return int(mock_state["last_total"])
+                    return 0
+
+            filter_msg_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None
+            if not policy.is_empty:
+                def _filter_msg_privacy(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    return policy.filter_message(
                         m,
                         session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
-                    if fm is None:
-                        return None
-                else:
-                    fm = dict(m)
-                if exclude_noise and is_noise_message(fm):
-                    return None
-                return fm
+                filter_msg_fn = _filter_msg_privacy
 
-            total_is_exact = True
-            filtered_noise_count = 0
-            if policy.is_empty and not exclude_noise:
-                res = reader.get_messages(
-                    session, limit=eff_limit, offset=parsed_offset, **base_kwargs
-                )
-                messages = list(res.get("messages") or [])
-                raw_count = int(res.get("count", len(messages)))
-                visible_total = int(res.get("total", raw_count))
-                if latest:
-                    has_more = visible_total > raw_count
-                    next_cursor = None
-                else:
-                    has_more = (parsed_offset + raw_count) < visible_total or (
-                        visible_total == 0 and raw_count == eff_limit
-                    )
-                    next_cursor = f"cursor_{parsed_offset + eff_limit}" if has_more else None
-            elif exclude_noise:
-                visible_seen = 0
-                trailing_noise_count = 0
-                count_start = parsed_offset
-                count_end = count_start + eff_limit
-
-                def _transform_msg_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                    nonlocal visible_seen, filtered_noise_count, trailing_noise_count
-                    if not policy.is_empty:
-                        fm = policy.filter_message(
-                            m,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if fm is None:
-                            return None
-                    else:
-                        fm = dict(m)
-                    if is_noise_message(fm):
-                        if count_start <= visible_seen < count_end:
-                            filtered_noise_count += 1
-                        elif visible_seen == count_end:
-                            trailing_noise_count += 1
-                        return None
-                    visible_seen += 1
-                    return fm
-
-                if latest:
-                    desc_kwargs = {
-                        k: v for k, v in base_kwargs.items() if k not in ("latest", "order")
-                    }
-                    desc_kwargs["order"] = "desc"
-
-                    def _fetch_desc_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        page_res = reader.get_messages(
-                            session, limit=lim, offset=off, **desc_kwargs
-                        )
-                        return list(page_res.get("messages") or [])
-
-                    paged = filter_transform_paged_items(
-                        _fetch_desc_page,
-                        _transform_msg_counting,
-                        limit=eff_limit,
-                        offset=parsed_offset,
-                    )
-                    messages = list(reversed(paged.items)) if order == "asc" else paged.items
-                    has_more = paged.has_more
-                    if not has_more:
-                        filtered_noise_count += trailing_noise_count
-                    next_cursor = None
-                    visible_total = parsed_offset + len(messages)
-                    total_is_exact = not has_more
-                else:
-                    paged = filter_transform_paged_items(
-                        _fetch_msg_page,
-                        _transform_msg_counting,
-                        limit=eff_limit,
-                        offset=parsed_offset,
-                    )
-                    messages, has_more = paged.items, paged.has_more
-                    if not has_more:
-                        filtered_noise_count += trailing_noise_count
-                    visible_total = parsed_offset + len(messages)
-                    total_is_exact = not has_more
-                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
-            else:
-                if latest:
-                    used_paged_desc = False
-                    if parsed_offset == 0:
-                        fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
-                        res = reader.get_messages(
-                            session, limit=fetch_lim, offset=0, **base_kwargs
-                        )
-                        raw_messages = list(res.get("messages") or [])
-                        raw_total = int(res.get("total", len(raw_messages)))
-                        filtered = [
-                            fm
-                            for fm in (
-                                policy.filter_message(
-                                    m,
-                                    session_meta_map=meta_index.meta_map,
-                                    _name_index=meta_index.name_index,
-                                )
-                                for m in raw_messages
-                            )
-                            if fm is not None
-                        ]
-                        if len(filtered) >= eff_limit or raw_total <= len(raw_messages):
-                            messages = (
-                                filtered[-eff_limit:]
-                                if order == "asc"
-                                else filtered[:eff_limit]
-                            )
-                            has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
-                            next_cursor = None
-                            visible_total = len(filtered)
-                            total_is_exact = raw_total <= len(raw_messages)
-                        else:
-                            used_paged_desc = True
-                    else:
-                        used_paged_desc = True
-
-                    if used_paged_desc:
-                        desc_kwargs = {
-                            k: v for k, v in base_kwargs.items() if k not in ("latest", "order")
-                        }
-                        desc_kwargs["order"] = "desc"
-
-                        def _fetch_priv_desc_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                            page_res = reader.get_messages(
-                                session, limit=lim, offset=off, **desc_kwargs
-                            )
-                            return list(page_res.get("messages") or [])
-
-                        paged = filter_transform_paged_items(
-                            _fetch_priv_desc_page,
-                            _transform_msg_no_count,
-                            limit=eff_limit,
-                            offset=parsed_offset,
-                        )
-                        messages = list(reversed(paged.items)) if order == "asc" else paged.items
-                        has_more = paged.has_more
-                        next_cursor = None
-                        visible_total = parsed_offset + len(messages)
-                        total_is_exact = not has_more
-                else:
-                    paged = filter_transform_paged_items(
-                        _fetch_msg_page,
-                        _transform_msg_no_count,
-                        limit=eff_limit,
-                        offset=parsed_offset,
-                    )
-                    messages, has_more = paged.items, paged.has_more
-                    visible_total = parsed_offset + len(messages)
-                    total_is_exact = not has_more
-                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
-
-            # Record 1-based page positions of DB-backed rows before recall merge so
-            # max_chars cursor advancement accurately accounts for suppressed revoke tips
-            # and in-place restored DB rows without duplicating or skipping rows.
-            db_row_end_pos: Dict[Tuple[Any, Any], int] = {}
-            for _idx, _m in enumerate(messages):
-                if isinstance(_m, Mapping) and _m.get("local_id") is not None:
-                    db_row_end_pos[(_m.get("shard"), _m.get("local_id"))] = _idx + 1
-
-            if include_recalls:
-                arch_path = _get_recall_archive_path()
-                if arch_path is not None:
-                    recalls = load_recalls_readonly(
-                        arch_path,
-                        session=session,
-                        since_time=since or None,
-                        until_time=until,
-                    )
-                    if recalls:
-                        prev_tail_ts: Optional[int] = None
-                        if not latest and parsed_offset > 0:
-                            if policy.is_empty and not exclude_noise:
-                                prev_res = reader.get_messages(
-                                    session,
-                                    limit=1,
-                                    offset=parsed_offset - 1,
-                                    **base_kwargs,
-                                )
-                                prev_msgs = list(prev_res.get("messages") or [])
-                            else:
-                                prev_paged = filter_transform_paged_items(
-                                    _fetch_msg_page,
-                                    _transform_msg_no_count,
-                                    limit=1,
-                                    offset=parsed_offset - 1,
-                                )
-                                prev_msgs = prev_paged.items
-                            if prev_msgs:
-                                pts = int(
-                                    prev_msgs[0].get("create_time")
-                                    or prev_msgs[0].get("ts")
-                                    or 0
-                                )
-                                if pts > 0:
-                                    prev_tail_ts = pts
-                        window_bounds = compute_page_window_bounds(
-                            messages,
-                            order=order,
-                            offset=parsed_offset,
-                            has_more=has_more,
-                            latest=latest,
-                            prev_page_tail_ts=prev_tail_ts,
-                        )
-                        messages = merge_recalls_inline(
-                            messages,
-                            recalls,
-                            session=session,
-                            order=order,
-                            compact=compact,
-                            since_time=since or None,
-                            until_time=until,
-                            window_bounds=window_bounds,
-                            sender=sender,
-                            type_=type_,
-                        )
-                        if not policy.is_empty:
-                            messages = [
-                                fm
-                                for fm in (
-                                    policy.filter_message(
-                                        m,
-                                        session_meta_map=meta_index.meta_map,
-                                        _name_index=meta_index.name_index,
-                                    )
-                                    for m in messages
-                                )
-                                if fm is not None
-                            ]
-                        if len(messages) > visible_total:
-                            visible_total = len(messages)
-
-            enrichment_summary: Optional[Dict[str, Any]] = None
+            enrich_fn: Optional[Callable[[List[Dict[str, Any]]], Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]]] = None
             if norm_enrich != "none":
                 model_p, cmd_str = _resolve_stt_config()
-                messages, enrichment_summary = enrich_messages(
-                    messages,
-                    multimodal_index=multimodal_index,
-                    media_manager=active_media,
-                    mode=norm_enrich,
-                    max_enrich=eff_max_enrich,
-                    default_session=session,
-                    prefer_newest=(latest and order == "asc"),
-                    whisper_model_path=model_p,
-                    transcribe_cmd=cmd_str,
-                )
 
-            def _is_db_backed(msg: Mapping[str, Any]) -> bool:
-                if msg.get("shard") == "recall_archive":
-                    return False
-                if msg.get("local_id") is not None and (msg.get("shard"), msg.get("local_id")) in db_row_end_pos:
-                    return True
-                return not msg.get("restored_from_recall")
+                def _run_enrich(msgs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+                    return enrich_messages(
+                        msgs,
+                        multimodal_index=multimodal_index,
+                        media_manager=active_media,
+                        mode=norm_enrich,
+                        max_enrich=eff_max_enrich,
+                        default_session=session,
+                        prefer_newest=(latest and order == "asc"),
+                        whisper_model_path=model_p,
+                        transcribe_cmd=cmd_str,
+                    )
+                enrich_fn = _run_enrich
 
-            pre_budget_messages = messages
-            messages, truncated, omitted_count = _apply_max_chars_budget(
-                messages, max_chars, keep_tail=(latest and order == "asc")
+            page = paginate_unified_messages(
+                session=session,
+                fetch_db_batch=_fetch_db_batch,
+                recalls=recalls,
+                db_recall_rows=db_recall_rows,
+                order=order,
+                latest=latest,
+                limit=eff_limit,
+                compact=compact,
+                since_time=since_val,
+                until_time=until,
+                sender=sender,
+                type_=type_,
+                parsed_cursor=parsed_cur,
+                filter_message_fn=filter_msg_fn,
+                exclude_noise=exclude_noise,
+                max_chars=max_chars,
+                apply_budget_fn=lambda msgs, mc, keep_tail: _apply_max_chars_budget(
+                    msgs, mc, keep_tail=keep_tail
+                ),
+                enrich_fn=enrich_fn,
+                scan_cap=DEFAULT_MESSAGE_SCAN_CAP,
+                count_unfiltered_fn=_count_unfiltered,
+                compact_after_merge=compact_after_merge,
             )
-            if (
-                truncated
-                and not latest
-                and omitted_count > 0
-                and not any(_is_db_backed(m) for m in messages)
-            ):
-                first_db_idx = next(
-                    (
-                        idx
-                        for idx, m in enumerate(pre_budget_messages)
-                        if _is_db_backed(m)
-                    ),
-                    None,
-                )
-                if first_db_idx is not None:
-                    messages = pre_budget_messages[: first_db_idx + 1]
-                    omitted_count = len(pre_budget_messages) - len(messages)
-                    truncated = omitted_count > 0
 
             payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
-                "messages": messages,
-                "total": visible_total,
-                "count": len(messages),
-                "offset": parsed_offset,
+                "messages": page.messages,
+                "total": page.total,
+                "count": len(page.messages),
+                "offset": parsed_cur.display_offset,
                 "limit": eff_limit,
-                "has_more": has_more,
-                "next_cursor": next_cursor,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor,
                 "freshness": int(time.time()),
             }
             if norm_enrich != "none":
                 payload["media_enrichment"] = (
                     summarize_enrichment(
                         norm_enrich,
-                        messages,
+                        page.messages,
                         max_enrich=(eff_max_enrich if norm_enrich == "auto" else None),
                     )
-                    if truncated
-                    else enrichment_summary
+                    if page.truncated
+                    else page.enrichment_summary
                 )
             if exclude_noise:
                 payload["exclude_noise"] = True
-                payload["filtered_count"] = filtered_noise_count
-                payload["filtered_noise_count"] = filtered_noise_count
-            if not total_is_exact:
+                payload["filtered_count"] = page.filtered_noise_count
+                payload["filtered_noise_count"] = page.filtered_noise_count
+            if not page.total_is_exact:
                 payload["total_is_exact"] = False
-            if truncated:
+            if page.scan_limit_reached:
+                payload["scan_limit_reached"] = True
+                payload["scan_limit_note"] = (
+                    "Scan limit reached before filling page; pass next_cursor to continue scanning."
+                )
+            if page.truncated:
                 payload["truncated"] = True
-                payload["omitted_count"] = omitted_count
-                if omitted_count > 0:
-                    payload["has_more"] = True
-                if not latest and messages and omitted_count:
-                    mapped_positions = [
-                        db_row_end_pos[(m.get("shard"), m.get("local_id"))]
-                        for m in messages
-                        if m.get("shard") != "recall_archive"
-                        and m.get("local_id") is not None
-                        and (m.get("shard"), m.get("local_id")) in db_row_end_pos
-                    ]
-                    consumed_db_rows = (
-                        max(mapped_positions)
-                        if mapped_positions
-                        else sum(1 for m in messages if _is_db_backed(m))
-                    )
-                    if consumed_db_rows > 0:
-                        payload["has_more"] = True
-                        payload["next_cursor"] = f"cursor_{parsed_offset + consumed_db_rows}"
+                payload["omitted_count"] = page.omitted_count
             return payload
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
@@ -2103,27 +2265,103 @@ def create_mcp_server(
                 chats, has_more = paged.items, paged.has_more
 
             enriched: List[Dict[str, Any]] = []
+            any_preview_capped = False
+            unread_preview_scan_cap = 1000
             for sess in chats:
                 item = dict(sess)
                 uname = str(item.get("username") or "")
                 if eff_preview > 0 and uname:
-                    fetch_preview = (
-                        eff_preview
-                        if policy.is_empty
-                        else min(1000, max(eff_preview * 4, 20))
-                    )
-                    try:
-                        mres = reader.get_messages(
-                            uname, limit=fetch_preview, latest=True, compact=compact
-                        )
-                    except TypeError:
-                        mres = reader.get_messages(uname, limit=fetch_preview)
-                    recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
-                    if not policy.is_empty and recent:
-                        recent = policy.filter_messages(
-                            recent, session_meta_map=meta_index.meta_map
-                        )[-eff_preview:]
-                    item["recent_messages"] = recent
+                    if policy.is_empty:
+                        try:
+                            mres = reader.get_messages(
+                                uname, limit=eff_preview, latest=True, compact=compact
+                            )
+                        except TypeError:
+                            mres = reader.get_messages(uname, limit=eff_preview)
+                        recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
+                        item["recent_messages"] = recent
+                    else:
+                        visible_desc: List[Dict[str, Any]] = []
+                        scanned_preview = 0
+                        preview_capped = False
+                        if hasattr(reader, "fetch_message_keyset_batch"):
+                            p_seek: Optional[StreamKey] = None
+                            p_batch_sz = min(200, max(eff_preview * 4, 20))
+                            while len(visible_desc) < eff_preview and scanned_preview < unread_preview_scan_cap:
+                                take_n = min(p_batch_sz, unread_preview_scan_cap - scanned_preview)
+                                pairs, more_rows = reader.fetch_message_keyset_batch(
+                                    uname,
+                                    limit=take_n,
+                                    desc=True,
+                                    after_key=p_seek,
+                                    compact=compact,
+                                )
+                                if not pairs:
+                                    break
+                                scanned_preview += len(pairs)
+                                p_seek = pairs[-1][0]
+                                for _, raw_m in pairs:
+                                    fm = policy.filter_message(
+                                        raw_m,
+                                        session_meta_map=meta_index.meta_map,
+                                        _name_index=meta_index.name_index,
+                                    )
+                                    if fm is not None:
+                                        visible_desc.append(fm)
+                                        if len(visible_desc) >= eff_preview:
+                                            break
+                                if not more_rows:
+                                    break
+                                if len(visible_desc) < eff_preview and scanned_preview >= unread_preview_scan_cap:
+                                    preview_capped = True
+                                    break
+                                p_batch_sz = min(200, p_batch_sz * 2)
+                            recent = list(reversed(visible_desc))
+                        else:
+                            p_off = 0
+                            p_batch_sz = min(200, max(eff_preview * 4, 20))
+                            while len(visible_desc) < eff_preview and scanned_preview < unread_preview_scan_cap:
+                                take_n = min(p_batch_sz, unread_preview_scan_cap - scanned_preview)
+                                try:
+                                    mres = reader.get_messages(
+                                        uname,
+                                        limit=take_n,
+                                        offset=p_off,
+                                        order="desc",
+                                        compact=compact,
+                                    )
+                                    raw_batch = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
+                                except TypeError:
+                                    if p_off > 0:
+                                        break
+                                    mres = reader.get_messages(uname, limit=take_n)
+                                    raw_batch = list(reversed(list(mres.get("messages") or []))) if isinstance(mres, Mapping) else []
+                                if not raw_batch:
+                                    break
+                                scanned_preview += len(raw_batch)
+                                p_off += len(raw_batch)
+                                for raw_m in raw_batch:
+                                    fm = policy.filter_message(
+                                        raw_m,
+                                        session_meta_map=meta_index.meta_map,
+                                        _name_index=meta_index.name_index,
+                                    )
+                                    if fm is not None:
+                                        visible_desc.append(fm)
+                                        if len(visible_desc) >= eff_preview:
+                                            break
+                                if len(raw_batch) < take_n:
+                                    break
+                                if len(visible_desc) < eff_preview and scanned_preview >= unread_preview_scan_cap:
+                                    preview_capped = True
+                                    break
+                                p_batch_sz = min(200, p_batch_sz * 2)
+                            recent = list(reversed(visible_desc))
+                        item["recent_messages"] = recent
+                        if preview_capped:
+                            any_preview_capped = True
+                            item["preview_truncated"] = True
+                            item["preview_scan_limit_reached"] = True
                 enriched.append(item)
 
             enrichment_summary: Optional[Dict[str, Any]] = None
@@ -2158,6 +2396,8 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
+            if any_preview_capped:
+                payload["preview_scan_limit_reached"] = True
             if norm_enrich != "none":
                 payload["media_enrichment"] = enrichment_summary
             return payload

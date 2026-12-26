@@ -16,17 +16,20 @@
 """Pure read-only loader and inline chronological merger for archived recalled messages."""
 from __future__ import annotations
 
+import base64
 import contextlib
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from chatvault_mcp.db.message_format import (
     format_message_for_agent,
     strip_group_sender_prefix,
 )
-from chatvault_mcp.db.reader import MSG_TYPE_NAMES, fmt_time
+from chatvault_mcp.db.reader import MSG_TYPE_NAMES, _apply_compact_formatting, fmt_time
+from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.watcher.recall import TYPE_REVOKE, TYPE_SYSMSG, RecallArchive, _safe_int
 
 _COMPACT_OPTIONAL_KEYS = (
@@ -56,6 +59,7 @@ class RecalledRecord:
     seq: int
     media_path: Optional[str] = None
     chatroom_id: Optional[str] = None
+    archive_id: int = 0
 
     @property
     def original_time(self) -> int:
@@ -201,12 +205,15 @@ def load_recalls_readonly(
         has_seq = "seq" in cols
         has_media = "media_path" in cols
         has_chatroom = "chatroom_id" in cols
+        has_id = "id" in cols
 
         time_expr = "COALESCE(NULLIF(created_at, 0), recalled_at)" if has_created else "recalled_at"
         order_parts = [f"{time_expr} ASC"]
         if has_seq:
             order_parts.append("COALESCE(seq, 0) ASC")
         order_parts.append("COALESCE(server_id, 0) ASC")
+        if has_id:
+            order_parts.append("id ASC")
         select_cols = [
             "server_id",
             "session",
@@ -219,6 +226,7 @@ def load_recalls_readonly(
             "seq" if has_seq else "0",
             "media_path" if has_media else "NULL",
             "chatroom_id" if has_chatroom else "NULL",
+            "id" if has_id else "rowid",
         ]
 
         sql = f"SELECT {', '.join(select_cols)} FROM recalls"
@@ -261,6 +269,7 @@ def load_recalls_readonly(
                 seq=_safe_int(row[8], 0),
                 media_path=media_clean,
                 chatroom_id=chatroom_val,
+                archive_id=_safe_int(row[11], 0),
             )
         )
     return records
@@ -538,3 +547,784 @@ def merge_recalls_inline(
             )
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Unified total-order keyset pagination (DB messages + archived recalls)
+# ---------------------------------------------------------------------------
+
+MESSAGE_CURSOR_PREFIX = "mc1_"
+DEFAULT_MESSAGE_SCAN_CAP = 2000
+
+# Total-order key: (create_time, sort_seq, source_rank, shard, row_id)
+# source_rank: 0 = DB row, 1 = archive-only recall row
+StreamKey = Tuple[int, int, int, str, int]
+
+
+@dataclass(frozen=True)
+class ParsedMessageCursor:
+    """Decoded opaque keyset cursor or legacy offset cursor."""
+
+    start_key: Optional[StreamKey]
+    skip_offset: int
+    display_offset: int
+    is_legacy: bool
+
+
+@dataclass(frozen=True)
+class UnifiedMessagePage:
+    """Result of one bounded unified-stream message page."""
+
+    messages: List[Dict[str, Any]]
+    has_more: bool
+    next_cursor: Optional[str]
+    scan_limit_reached: bool
+    total: int
+    total_is_exact: bool
+    filtered_noise_count: int
+    truncated: bool = False
+    omitted_count: int = 0
+    enrichment_summary: Optional[Dict[str, Any]] = None
+
+
+def encode_message_cursor(
+    key: StreamKey,
+    *,
+    direction: str,
+    offset: int = 0,
+    skip_remaining: int = 0,
+) -> str:
+    """Encode an opaque versioned keyset cursor for wechat_core_messages."""
+    if direction not in ("asc", "desc"):
+        raise ValueError(f"Invalid cursor direction: {direction!r}")
+    payload: Dict[str, Any] = {
+        "v": 1,
+        "d": direction,
+        "k": [int(key[0]), int(key[1]), int(key[2]), str(key[3]), int(key[4])],
+        "o": max(0, int(offset)),
+    }
+    if skip_remaining > 0:
+        payload["sk"] = int(skip_remaining)
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"{MESSAGE_CURSOR_PREFIX}{token}"
+
+
+def decode_message_cursor(
+    cursor: Any,
+    offset: int,
+    *,
+    expected_direction: str,
+) -> ParsedMessageCursor:
+    """Decode new opaque mc1_* cursor or legacy cursor_N / numeric cursor / offset."""
+    if expected_direction not in ("asc", "desc"):
+        raise ValueError(f"Invalid direction: {expected_direction!r}")
+    eff_offset = max(0, int(offset))
+    if cursor is not None and cursor != "" and eff_offset > 0:
+        raise ValueError("Use either a snapshot cursor or offset, not both")
+
+    if cursor is None or cursor == "":
+        return ParsedMessageCursor(
+            start_key=None,
+            skip_offset=eff_offset,
+            display_offset=eff_offset,
+            is_legacy=True,
+        )
+
+    if isinstance(cursor, int) and not isinstance(cursor, bool):
+        if cursor < 0:
+            raise ValueError("Cursor offset must be non-negative")
+        return ParsedMessageCursor(
+            start_key=None,
+            skip_offset=cursor,
+            display_offset=cursor,
+            is_legacy=True,
+        )
+
+    if not isinstance(cursor, str):
+        raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
+
+    c_str = cursor.strip()
+    if c_str.startswith(MESSAGE_CURSOR_PREFIX):
+        body = c_str[len(MESSAGE_CURSOR_PREFIX) :]
+        if not body:
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        pad = "=" * (-len(body) % 4)
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(body + pad).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Invalid cursor format: {cursor}") from exc
+        if not isinstance(payload, dict) or payload.get("v") != 1:
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        direction = payload.get("d")
+        if direction not in ("asc", "desc"):
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        if direction != expected_direction:
+            raise ValueError("Cursor direction does not match query order")
+        raw_k = payload.get("k")
+        if not isinstance(raw_k, list) or len(raw_k) != 5:
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        ct, ss, src, sh, rid = raw_k
+        if (
+            isinstance(ct, bool)
+            or not isinstance(ct, int)
+            or isinstance(ss, bool)
+            or not isinstance(ss, int)
+            or isinstance(src, bool)
+            or not isinstance(src, int)
+            or not isinstance(sh, str)
+            or isinstance(rid, bool)
+            or not isinstance(rid, int)
+        ):
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        raw_o = payload.get("o", 0)
+        if isinstance(raw_o, bool) or not isinstance(raw_o, int) or raw_o < 0:
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        raw_sk = payload.get("sk", 0)
+        if isinstance(raw_sk, bool) or not isinstance(raw_sk, int) or raw_sk < 0:
+            raise ValueError(f"Invalid cursor format: {cursor}")
+        return ParsedMessageCursor(
+            start_key=(ct, ss, src, sh, rid),
+            skip_offset=raw_sk,
+            display_offset=raw_o,
+            is_legacy=False,
+        )
+
+    raw_num = c_str[7:] if c_str.startswith("cursor_") else c_str
+    try:
+        parsed_off = int(raw_num)
+    except ValueError as exc:
+        raise ValueError(f"Invalid cursor format: {cursor}") from exc
+    if parsed_off < 0:
+        raise ValueError("Cursor offset must be non-negative")
+    return ParsedMessageCursor(
+        start_key=None,
+        skip_offset=parsed_off,
+        display_offset=parsed_off,
+        is_legacy=True,
+    )
+
+
+def _archive_record_to_message(
+    rec: RecalledRecord,
+    *,
+    inferred_type: int,
+    formatted_text: str,
+    compact_extras: Mapping[str, Any],
+) -> Dict[str, Any]:
+    orig_ts = rec.original_time
+    is_grp = bool(rec.chatroom_id) or rec.session.lower().endswith(("@chatroom", "@im.chatroom"))
+    msg: Dict[str, Any] = {
+        "local_id": rec.seq,
+        "server_id": rec.server_id,
+        "session": rec.session,
+        "is_group": is_grp,
+        "type": inferred_type,
+        "sub_type": 0,
+        "type_name": MSG_TYPE_NAMES.get(inferred_type, f"类型{inferred_type}"),
+        "create_time": orig_ts,
+        "ts": orig_ts,
+        "timestamp": orig_ts,
+        "time": fmt_time(orig_ts),
+        "sender": rec.sender or rec.sender_wxid,
+        "sender_wxid": rec.sender_wxid or rec.sender,
+        "content": formatted_text,
+        "status": 0,
+        "shard": "recall_archive",
+        "recalled": True,
+        "recalled_at": rec.recalled_at,
+        "recall_source": rec.source,
+        "restored_from_recall": True,
+    }
+    if compact_extras:
+        msg.update(compact_extras)
+    if rec.media_path:
+        msg["media_path"] = rec.media_path
+    return msg
+
+
+def _db_row_matches_query_filters(
+    row_info: Mapping[str, Any],
+    rec: RecalledRecord,
+    *,
+    since_time: Optional[int],
+    until_time: Optional[int],
+    sender: Optional[str],
+    type_: Optional[int],
+    filter_message_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]],
+    session: str,
+) -> bool:
+    """Predict whether a DB-owned recall row will be visibly emitted under query filters."""
+    ct = _safe_int(row_info.get("create_time"), 0)
+    if since_time is not None and ct < since_time:
+        return False
+    if until_time is not None and ct > until_time:
+        return False
+    raw_type = _safe_int(row_info.get("type"), 0)
+    if type_ is not None and raw_type != type_:
+        return False
+    swxid = str(row_info.get("sender_wxid") or "")
+    sname = str(row_info.get("sender") or "")
+    if sender and sender.strip():
+        s_raw = sender.strip()
+        s_low = s_raw.lower()
+        if not (swxid == s_raw or s_low in swxid.lower() or s_low in sname.lower()):
+            return False
+    if filter_message_fn is not None:
+        is_revoke = raw_type in (TYPE_SYSMSG, TYPE_REVOKE)
+        eff_wxid = swxid or (rec.sender_wxid if is_revoke else "")
+        eff_sender = sname or (rec.sender if is_revoke else "") or eff_wxid
+        probe: Dict[str, Any] = {
+            "session": session,
+            "sender_wxid": eff_wxid,
+            "sender": eff_sender,
+            "content": rec.content if is_revoke else "",
+            "type": raw_type,
+        }
+        if filter_message_fn(probe) is None:
+            return False
+    return True
+
+
+def _prepare_session_recalls(
+    recalls: Sequence[RecalledRecord],
+    db_recall_rows: Mapping[int, Sequence[Mapping[str, Any]]],
+    *,
+    session: str,
+    compact: bool,
+    since_time: Optional[int],
+    until_time: Optional[int],
+    sender: Optional[str],
+    type_: Optional[int],
+    filter_message_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]],
+    scan_desc: bool,
+) -> Tuple[
+    Dict[int, RecalledRecord],
+    List[Tuple[StreamKey, Dict[str, Any]]],
+    Set[int],
+    Set[Tuple[str, int]],
+]:
+    """Classify session recalls once (page-invariant) into DB-owned vs archive-only stream items."""
+    scoped = [r for r in recalls if _matches_session(r, session)]
+    recalls_by_id: Dict[int, RecalledRecord] = {
+        r.server_id: r for r in scoped if r.server_id > 0
+    }
+    archive_items: List[Tuple[StreamKey, Dict[str, Any]]] = []
+    represented_target_sids: Set[int] = set()
+    seen_archive_sids: Set[int] = set()
+
+    for idx, rec in enumerate(scoped):
+        existing_rows = db_recall_rows.get(rec.server_id, ()) if rec.server_id > 0 else ()
+        db_owns = False
+        if existing_rows:
+            has_normal_db = any(
+                _safe_int(r.get("type"), 0) not in (TYPE_SYSMSG, TYPE_REVOKE)
+                for r in existing_rows
+            )
+            if has_normal_db:
+                db_owns = True
+            elif type_ is None or type_ in (TYPE_SYSMSG, TYPE_REVOKE):
+                db_owns = True
+
+        if db_owns:
+            if rec.content and rec.content.strip():
+                if any(
+                    _db_row_matches_query_filters(
+                        row_info,
+                        rec,
+                        since_time=since_time,
+                        until_time=until_time,
+                        sender=sender,
+                        type_=type_,
+                        filter_message_fn=filter_message_fn,
+                        session=session,
+                    )
+                    for row_info in existing_rows
+                ):
+                    represented_target_sids.add(rec.server_id)
+            continue
+
+        # Archive-only recall item
+        if rec.server_id > 0:
+            if rec.server_id in seen_archive_sids:
+                continue
+            seen_archive_sids.add(rec.server_id)
+        if not rec.content or not rec.content.strip():
+            continue
+        orig_ts = rec.original_time
+        if since_time is not None and orig_ts < since_time:
+            continue
+        if until_time is not None and orig_ts > until_time:
+            continue
+        if not _matches_sender_filter(rec, sender):
+            continue
+        inferred_type = infer_message_type(rec.content, sender_wxid=rec.sender_wxid or None)
+        if type_ is not None and inferred_type != type_:
+            continue
+        formatted_text, compact_extras = _format_recalled_content(
+            rec.content, inferred_type, rec.sender_wxid, compact=compact
+        )
+        arc_msg = _archive_record_to_message(
+            rec,
+            inferred_type=inferred_type,
+            formatted_text=formatted_text,
+            compact_extras=compact_extras,
+        )
+        if filter_message_fn is not None:
+            arc_msg_filtered = filter_message_fn(arc_msg)
+            if arc_msg_filtered is None:
+                continue
+            arc_msg = arc_msg_filtered
+        row_id = rec.archive_id if rec.archive_id > 0 else (rec.server_id if rec.server_id > 0 else idx + 1)
+        arc_key: StreamKey = (int(orig_ts), int(rec.seq), 1, "recall_archive", int(row_id))
+        archive_items.append((arc_key, arc_msg))
+        if rec.server_id > 0:
+            represented_target_sids.add(rec.server_id)
+
+    archive_items.sort(key=lambda pair: pair[0], reverse=scan_desc)
+
+    tip_time_set: Set[Tuple[str, int]] = set()
+    for tid in represented_target_sids:
+        rec = recalls_by_id.get(tid)
+        if rec is None or not rec.content.strip():
+            continue
+        if rec.source == "tip" and rec.recalled_at > 0:
+            tip_time_set.add((rec.session, rec.recalled_at))
+            if rec.chatroom_id:
+                tip_time_set.add((rec.chatroom_id, rec.recalled_at))
+
+    return recalls_by_id, archive_items, represented_target_sids, tip_time_set
+
+
+def _transform_db_message(
+    raw_msg: Mapping[str, Any],
+    *,
+    session: str,
+    recalls_by_id: Mapping[int, RecalledRecord],
+    represented_target_sids: Set[int],
+    tip_time_set: Set[Tuple[str, int]],
+    allow_tip_suppression: bool,
+    compact_after_merge: bool,
+    filter_message_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]],
+) -> Optional[Dict[str, Any]]:
+    """Apply recall annotation/in-place restore/tip-suppression, optional compacting, and privacy filter."""
+    msg = dict(raw_msg)
+    sid = _safe_int(msg.get("server_id"), 0)
+    msg_type = _safe_int(msg.get("type"), 0)
+    raw_content = str(msg.get("content") or "")
+    already_compacted = False
+
+    if recalls_by_id:
+        tip_info = RecallArchive._parse_revoke_tip(raw_content)
+        if sid > 0 and sid in recalls_by_id:
+            rec = recalls_by_id[sid]
+            is_revoke_row = msg_type in (TYPE_SYSMSG, TYPE_REVOKE) or bool(tip_info["is_revoke"])
+            if is_revoke_row and rec.content and rec.content.strip():
+                eff_sender_wxid = str(msg.get("sender_wxid") or rec.sender_wxid or "")
+                eff_sender = str(msg.get("sender") or rec.sender or eff_sender_wxid or "")
+                inferred_type = infer_message_type(rec.content, sender_wxid=eff_sender_wxid or None)
+                restored_text, compact_extras = _format_recalled_content(
+                    rec.content, inferred_type, eff_sender_wxid, compact=compact_after_merge
+                )
+                msg["recall_notice"] = raw_content
+                msg["content"] = restored_text
+                if compact_extras:
+                    msg.update(compact_extras)
+                msg["type"] = inferred_type
+                msg["type_name"] = MSG_TYPE_NAMES.get(inferred_type, f"类型{inferred_type}")
+                if not msg.get("sender") and eff_sender:
+                    msg["sender"] = eff_sender
+                if not msg.get("sender_wxid") and eff_sender_wxid:
+                    msg["sender_wxid"] = eff_sender_wxid
+                msg["recalled"] = True
+                msg["recalled_at"] = rec.recalled_at
+                msg["recall_source"] = rec.source
+                msg["restored_from_recall"] = True
+                if rec.media_path and not msg.get("media_path"):
+                    msg["media_path"] = rec.media_path
+                already_compacted = True
+            else:
+                msg["recalled"] = True
+                msg["recalled_at"] = rec.recalled_at
+                msg["recall_source"] = rec.source
+        elif (
+            allow_tip_suppression
+            and msg_type in (TYPE_SYSMSG, TYPE_REVOKE)
+            and (msg_type == TYPE_REVOKE or bool(tip_info["is_revoke"]))
+        ):
+            target_id = tip_info.get("newmsgid")
+            if (
+                target_id
+                and target_id in represented_target_sids
+                and target_id in recalls_by_id
+                and recalls_by_id[target_id].content.strip()
+            ):
+                return None
+            if target_id is None:
+                tip_ts = _safe_int(msg.get("create_time") or msg.get("ts"), 0)
+                msg_sess = str(msg.get("session") or session or "")
+                if msg_sess and tip_ts > 0 and (msg_sess, tip_ts) in tip_time_set:
+                    return None
+
+    if compact_after_merge and not already_compacted:
+        sub_type = _safe_int(msg.get("sub_type"), 0)
+        _apply_compact_formatting(
+            msg,
+            raw_content,
+            msg_type,
+            sub_type,
+            str(msg.get("sender_wxid") or ""),
+        )
+
+    if filter_message_fn is not None:
+        return filter_message_fn(msg)
+    return msg
+
+
+def paginate_unified_messages(
+    *,
+    session: str,
+    fetch_db_batch: Callable[[Optional[StreamKey], int, int], Tuple[List[Tuple[StreamKey, Dict[str, Any]]], bool]],
+    recalls: Sequence[RecalledRecord] = (),
+    db_recall_rows: Mapping[int, Sequence[Mapping[str, Any]]] = {},
+    order: str = "asc",
+    latest: bool = False,
+    limit: int = 50,
+    compact: bool = False,
+    since_time: Optional[int] = None,
+    until_time: Optional[int] = None,
+    sender: Optional[str] = None,
+    type_: Optional[int] = None,
+    parsed_cursor: Optional[ParsedMessageCursor] = None,
+    filter_message_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+    exclude_noise: bool = False,
+    max_chars: Optional[int] = None,
+    apply_budget_fn: Optional[Callable[[List[Dict[str, Any]], Optional[int], bool], Tuple[List[Dict[str, Any]], bool, int]]] = None,
+    enrich_fn: Optional[Callable[[List[Dict[str, Any]]], Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]]] = None,
+    scan_cap: int = DEFAULT_MESSAGE_SCAN_CAP,
+    count_unfiltered_fn: Optional[Callable[[], int]] = None,
+    compact_after_merge: bool = False,
+) -> UnifiedMessagePage:
+    """Unified ordered stream paginator for asc, desc, latest, recalls, privacy, noise, and max_chars."""
+    eff_limit = max(1, min(int(limit), 1000))
+    scan_desc = bool(latest or order == "desc")
+    scan_dir = "desc" if scan_desc else "asc"
+    cur_info = parsed_cursor or ParsedMessageCursor(
+        start_key=None, skip_offset=0, display_offset=0, is_legacy=True
+    )
+    start_key = cur_info.start_key
+    skip_remaining = cur_info.skip_offset
+    display_offset = cur_info.display_offset
+
+    recalls_by_id: Dict[int, RecalledRecord] = {}
+    archive_items: List[Tuple[StreamKey, Dict[str, Any]]] = []
+    represented_target_sids: Set[int] = set()
+    tip_time_set: Set[Tuple[str, int]] = set()
+    if recalls:
+        recalls_by_id, archive_items, represented_target_sids, tip_time_set = _prepare_session_recalls(
+            recalls,
+            db_recall_rows,
+            session=session,
+            compact=compact,
+            since_time=since_time,
+            until_time=until_time,
+            sender=sender,
+            type_=type_,
+            filter_message_fn=filter_message_fn,
+            scan_desc=scan_desc,
+        )
+
+    has_recalls = bool(recalls_by_id or archive_items)
+    allow_tip_suppression = type_ is None or type_ not in (TYPE_SYSMSG, TYPE_REVOKE)
+
+    # Filter archive items strictly past start_key
+    if start_key is not None and archive_items:
+        if scan_desc:
+            archive_items = [pair for pair in archive_items if pair[0] < start_key]
+        else:
+            archive_items = [pair for pair in archive_items if pair[0] > start_key]
+
+    # Fast-skip via SQL OFFSET only when completely unfiltered (no privacy, no noise, no recalls)
+    is_unfiltered_db_only = (
+        filter_message_fn is None and not exclude_noise and not has_recalls
+    )
+    initial_db_offset = 0
+    if is_unfiltered_db_only and start_key is None and skip_remaining > 0:
+        initial_db_offset = skip_remaining
+        skip_remaining = 0
+
+    eff_scan_cap = max(int(scan_cap), eff_limit * 4, 200)
+    batch_size = min(1000, max(eff_limit * 2, 64))
+
+    db_buf: List[Tuple[StreamKey, Dict[str, Any]]] = []
+    db_idx = 0
+    db_exhausted = False
+    db_seek_key: Optional[StreamKey] = start_key
+    db_first_fetch = True
+
+    arc_idx = 0
+
+    def _refill_db() -> None:
+        nonlocal db_buf, db_idx, db_exhausted, db_seek_key, db_first_fetch
+        if db_exhausted:
+            return
+        use_off = initial_db_offset if db_first_fetch else 0
+        db_first_fetch = False
+        rows, more = fetch_db_batch(db_seek_key, batch_size, use_off)
+        if not rows:
+            db_buf = []
+            db_idx = 0
+            db_exhausted = True
+            return
+        db_buf = rows
+        db_idx = 0
+        db_seek_key = rows[-1][0]
+        if not more:
+            db_exhausted = True
+
+    def _peek_db() -> Optional[Tuple[StreamKey, Dict[str, Any]]]:
+        if db_idx >= len(db_buf):
+            if db_exhausted:
+                return None
+            _refill_db()
+            if db_idx >= len(db_buf):
+                return None
+        return db_buf[db_idx]
+
+    def _has_any_unprocessed() -> bool:
+        if arc_idx < len(archive_items):
+            return True
+        if db_idx < len(db_buf):
+            return True
+        if not db_exhausted:
+            return _peek_db() is not None
+        return False
+
+    def _next_merged() -> Optional[Tuple[StreamKey, str, Dict[str, Any]]]:
+        nonlocal db_idx, arc_idx
+        db_head = _peek_db()
+        arc_head = archive_items[arc_idx] if arc_idx < len(archive_items) else None
+        if db_head is None and arc_head is None:
+            return None
+        if db_head is None:
+            arc_idx += 1
+            return arc_head[0], "archive", arc_head[1]
+        if arc_head is None:
+            db_idx += 1
+            return db_head[0], "db", db_head[1]
+        take_db = (db_head[0] >= arc_head[0]) if scan_desc else (db_head[0] <= arc_head[0])
+        if take_db:
+            db_idx += 1
+            return db_head[0], "db", db_head[1]
+        arc_idx += 1
+        return arc_head[0], "archive", arc_head[1]
+
+    collected: List[Tuple[StreamKey, Dict[str, Any], int]] = []
+    filtered_noise_count = 0
+    trailing_noise_count = 0
+    scanned_items = 0
+    total_visible_seen = 0
+    last_processed_key: Optional[StreamKey] = start_key
+    has_more = False
+    scan_limit_reached = False
+    peeking_for_more = False
+    found_lookahead_visible = False
+
+    while True:
+        if scanned_items >= eff_scan_cap:
+            if _has_any_unprocessed():
+                has_more = True
+                scan_limit_reached = True
+            break
+
+        nxt = _next_merged()
+        if nxt is None:
+            break
+
+        item_key, item_kind, raw_msg = nxt
+        scanned_items += 1
+        last_processed_key = item_key
+
+        if item_kind == "db":
+            transformed = _transform_db_message(
+                raw_msg,
+                session=session,
+                recalls_by_id=recalls_by_id,
+                represented_target_sids=represented_target_sids,
+                tip_time_set=tip_time_set,
+                allow_tip_suppression=allow_tip_suppression,
+                compact_after_merge=compact_after_merge,
+                filter_message_fn=filter_message_fn,
+            )
+            if transformed is None:
+                continue
+            if exclude_noise and is_noise_message(transformed):
+                if skip_remaining == 0:
+                    if peeking_for_more:
+                        trailing_noise_count += 1
+                    else:
+                        filtered_noise_count += 1
+                continue
+            vis_msg = transformed
+        else:
+            vis_msg = raw_msg
+
+        total_visible_seen += 1
+        if skip_remaining > 0:
+            skip_remaining -= 1
+            continue
+
+        if not peeking_for_more:
+            collected.append((item_key, vis_msg, filtered_noise_count))
+            if len(collected) >= eff_limit:
+                peeking_for_more = True
+        else:
+            has_more = True
+            found_lookahead_visible = True
+            break
+
+    # Finalize noise accounting before max_chars truncation
+    if exclude_noise:
+        if not has_more:
+            filtered_noise_count += trailing_noise_count
+        elif scan_limit_reached and not found_lookahead_visible:
+            # Cursor will advance to last_processed_key (past trailing noise), so account for it here
+            filtered_noise_count += trailing_noise_count
+
+    # Compute exact total when cheap/already in memory (no extra SQL scans)
+    total_is_exact = False
+    visible_total = display_offset + len(collected)
+
+    if is_unfiltered_db_only:
+        if not has_more and initial_db_offset == 0 and start_key is None:
+            visible_total = total_visible_seen
+            total_is_exact = True
+        elif count_unfiltered_fn is not None:
+            visible_total = int(count_unfiltered_fn())
+            total_is_exact = True
+        else:
+            visible_total = display_offset + len(collected)
+            total_is_exact = not has_more
+    else:
+        if start_key is None and not has_more and not scan_limit_reached:
+            visible_total = total_visible_seen
+            total_is_exact = True
+        elif start_key is None and cur_info.skip_offset == 0 and db_exhausted:
+            # All DB rows + archive items are already in memory -> exact count with zero extra I/O!
+            extra_visible = 0
+            rem_db_idx = db_idx
+            rem_arc_idx = arc_idx
+            while rem_db_idx < len(db_buf):
+                _, r_msg = db_buf[rem_db_idx]
+                rem_db_idx += 1
+                tr = _transform_db_message(
+                    r_msg,
+                    session=session,
+                    recalls_by_id=recalls_by_id,
+                    represented_target_sids=represented_target_sids,
+                    tip_time_set=tip_time_set,
+                    allow_tip_suppression=allow_tip_suppression,
+                    compact_after_merge=compact_after_merge,
+                    filter_message_fn=filter_message_fn,
+                )
+                if tr is None:
+                    continue
+                if exclude_noise and is_noise_message(tr):
+                    continue
+                extra_visible += 1
+            extra_visible += max(0, len(archive_items) - rem_arc_idx)
+            visible_total = total_visible_seen + extra_visible
+            total_is_exact = True
+        else:
+            visible_total = (
+                total_visible_seen
+                if start_key is None
+                else display_offset + len(collected)
+            )
+            total_is_exact = (not has_more) and (not scan_limit_reached)
+
+    # Order for display (latest=True + order="asc" reverses DESC scan to chronological ASC)
+    reversed_for_display = bool(latest and order == "asc")
+    if reversed_for_display:
+        display_entries = list(reversed(collected))
+    else:
+        display_entries = list(collected)
+
+    messages_out = [entry[1] for entry in display_entries]
+    keys_out = [entry[0] for entry in display_entries]
+    noise_cums_out = [entry[2] for entry in display_entries]
+
+    enrichment_summary: Optional[Dict[str, Any]] = None
+    if enrich_fn is not None:
+        messages_out, enrichment_summary = enrich_fn(messages_out)
+
+    truncated = False
+    omitted_count = 0
+    if apply_budget_fn is not None and max_chars is not None and max_chars > 0 and messages_out:
+        pre_len = len(messages_out)
+        messages_out, truncated, omitted_count = apply_budget_fn(
+            messages_out, max_chars, reversed_for_display
+        )
+        if omitted_count > 0:
+            if reversed_for_display:
+                # keep_tail=True dropped from the front
+                drop_n = pre_len - len(messages_out)
+                keys_out = keys_out[drop_n:]
+                noise_cums_out = noise_cums_out[drop_n:]
+            else:
+                keys_out = keys_out[: len(messages_out)]
+                noise_cums_out = noise_cums_out[: len(messages_out)]
+
+    # Determine final has_more, scan_limit_reached, noise count, and opaque next_cursor
+    next_cursor: Optional[str] = None
+    if truncated and omitted_count > 0:
+        has_more = True
+        scan_limit_reached = False
+        if keys_out:
+            # Last truly returned message in scan order
+            cursor_key = keys_out[0] if reversed_for_display else keys_out[-1]
+            if exclude_noise:
+                filtered_noise_count = (
+                    noise_cums_out[0] if reversed_for_display else noise_cums_out[-1]
+                )
+            next_cursor = encode_message_cursor(
+                cursor_key,
+                direction=scan_dir,
+                offset=display_offset + len(messages_out),
+            )
+    elif has_more:
+        if scan_limit_reached and not found_lookahead_visible and last_processed_key is not None:
+            # Advance cursor to last_processed_key (even past filtered/hidden rows!) so next call makes progress
+            next_cursor = encode_message_cursor(
+                last_processed_key,
+                direction=scan_dir,
+                offset=display_offset + len(messages_out),
+                skip_remaining=skip_remaining,
+            )
+        elif keys_out:
+            cursor_key = keys_out[0] if reversed_for_display else keys_out[-1]
+            next_cursor = encode_message_cursor(
+                cursor_key,
+                direction=scan_dir,
+                offset=display_offset + len(messages_out),
+            )
+        elif last_processed_key is not None:
+            next_cursor = encode_message_cursor(
+                last_processed_key,
+                direction=scan_dir,
+                offset=display_offset,
+                skip_remaining=skip_remaining,
+            )
+
+    return UnifiedMessagePage(
+        messages=messages_out,
+        has_more=has_more,
+        next_cursor=next_cursor,
+        scan_limit_reached=scan_limit_reached,
+        total=visible_total,
+        total_is_exact=total_is_exact,
+        filtered_noise_count=filtered_noise_count,
+        truncated=truncated,
+        omitted_count=omitted_count,
+        enrichment_summary=enrichment_summary,
+    )

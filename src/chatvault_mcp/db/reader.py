@@ -530,32 +530,44 @@ class HistoryReader:
                         except sqlite3.OperationalError:
                             pass
 
-                    # Count messages and compute actual create_time span across all chat views and overflow shards
+                    # Count messages and compute actual create_time span via index-friendly separate queries
                     for tname in chat_tables:
                         if tname in attached_tables and self.shards.ensure_table_view(tname):
                             try:
-                                row = conn.execute(
-                                    f'SELECT COUNT(*), MIN(CASE WHEN create_time > 0 THEN create_time END), MAX(create_time) FROM "v_{tname}";'
+                                cnt_row = conn.execute(
+                                    f'SELECT COUNT(*) FROM "v_{tname}";'
                                 ).fetchone()
-                                if row:
-                                    total_messages += row[0]
-                                    if row[1]:
-                                        msg_min_ts = row[1] if msg_min_ts is None else min(msg_min_ts, row[1])
-                                    if row[2] and row[2] > 0:
-                                        msg_max_ts = row[2] if msg_max_ts is None else max(msg_max_ts, row[2])
+                                if cnt_row and cnt_row[0]:
+                                    total_messages += cnt_row[0]
+                                    min_row = conn.execute(
+                                        f'SELECT MIN(create_time) FROM "v_{tname}" WHERE create_time > 0;'
+                                    ).fetchone()
+                                    max_row = conn.execute(
+                                        f'SELECT MAX(create_time) FROM "v_{tname}" WHERE create_time > 0;'
+                                    ).fetchone()
+                                    if min_row and min_row[0]:
+                                        msg_min_ts = min_row[0] if msg_min_ts is None else min(msg_min_ts, min_row[0])
+                                    if max_row and max_row[0]:
+                                        msg_max_ts = max_row[0] if msg_max_ts is None else max(msg_max_ts, max_row[0])
                             except sqlite3.OperationalError:
                                 pass
                         for _label, oconn in overflow_tables.get(tname, ()):
                             try:
-                                row = oconn.execute(
-                                    f'SELECT COUNT(*), MIN(CASE WHEN create_time > 0 THEN create_time END), MAX(create_time) FROM "{tname}";'
+                                cnt_row = oconn.execute(
+                                    f'SELECT COUNT(*) FROM "{tname}";'
                                 ).fetchone()
-                                if row:
-                                    total_messages += row[0]
-                                    if row[1]:
-                                        msg_min_ts = row[1] if msg_min_ts is None else min(msg_min_ts, row[1])
-                                    if row[2] and row[2] > 0:
-                                        msg_max_ts = row[2] if msg_max_ts is None else max(msg_max_ts, row[2])
+                                if cnt_row and cnt_row[0]:
+                                    total_messages += cnt_row[0]
+                                    min_row = oconn.execute(
+                                        f'SELECT MIN(create_time) FROM "{tname}" WHERE create_time > 0;'
+                                    ).fetchone()
+                                    max_row = oconn.execute(
+                                        f'SELECT MAX(create_time) FROM "{tname}" WHERE create_time > 0;'
+                                    ).fetchone()
+                                    if min_row and min_row[0]:
+                                        msg_min_ts = min_row[0] if msg_min_ts is None else min(msg_min_ts, min_row[0])
+                                    if max_row and max_row[0]:
+                                        msg_max_ts = max_row[0] if msg_max_ts is None else max(msg_max_ts, max_row[0])
                             except sqlite3.OperationalError:
                                 pass
                 except Exception as e:
@@ -2091,3 +2103,324 @@ class HistoryReader:
 
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
+
+    def fetch_message_keyset_batch(
+        self,
+        username: str,
+        *,
+        limit: int = 100,
+        since_time: Optional[int] = None,
+        until_time: Optional[int] = None,
+        type_: Optional[int] = None,
+        sender: Optional[str] = None,
+        desc: bool = False,
+        after_key: Optional[Tuple[int, int, int, str, int]] = None,
+        initial_offset: int = 0,
+        compact: bool = False,
+    ) -> Tuple[List[Tuple[Tuple[int, int, int, str, int], Dict[str, Any]]], bool]:
+        """Fetch one bounded keyset-ordered batch without COUNT(*) using (create_time, sort_seq, 0, shard, local_id)."""
+        eff_limit = max(1, min(int(limit), 1000))
+        eff_offset = max(0, int(initial_offset)) if after_key is None else 0
+        self.sender.reload_if_changed()
+        tname = md5_table(username)
+        sender_raw = (sender or "").strip()
+        sender_low = sender_raw.lower()
+        direction = "DESC" if desc else "ASC"
+        att_order = (
+            f"ORDER BY COALESCE(create_time, 0) {direction}, "
+            f"COALESCE(sort_seq, 0) {direction}, "
+            f"COALESCE(_shard, 'main') {direction}, "
+            f"COALESCE(local_id, 0) {direction}"
+        )
+        ov_order = (
+            f"ORDER BY COALESCE(create_time, 0) {direction}, "
+            f"COALESCE(sort_seq, 0) {direction}, "
+            f"COALESCE(local_id, 0) {direction}"
+        )
+
+        def _row_key(item: Tuple[Any, str]) -> Tuple[int, int, int, str, int]:
+            row, shard_tag = item
+            return (int(row[5] or 0), int(row[3] or 0), 0, str(shard_tag), int(row[0] or 0))
+
+        def _keyset_predicate(
+            key: Optional[Tuple[int, int, int, str, int]],
+            *,
+            forced_shard: Optional[str],
+        ) -> Tuple[Optional[str], List[Any]]:
+            if key is None:
+                return None, []
+            c_ct, c_ss, c_src, c_sh, c_id = key
+            if not desc:
+                if c_src == 0:
+                    if forced_shard is None:
+                        return (
+                            "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), COALESCE(_shard, 'main'), COALESCE(local_id, 0)) > (?, ?, ?, ?)",
+                            [c_ct, c_ss, c_sh, c_id],
+                        )
+                    return (
+                        "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), ?, COALESCE(local_id, 0)) > (?, ?, ?, ?)",
+                        [forced_shard, c_ct, c_ss, c_sh, c_id],
+                    )
+                return ("(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) > (?, ?)", [c_ct, c_ss])
+            if c_src == 0:
+                if forced_shard is None:
+                    return (
+                        "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), COALESCE(_shard, 'main'), COALESCE(local_id, 0)) < (?, ?, ?, ?)",
+                        [c_ct, c_ss, c_sh, c_id],
+                    )
+                return (
+                    "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), ?, COALESCE(local_id, 0)) < (?, ?, ?, ?)",
+                    [forced_shard, c_ct, c_ss, c_sh, c_id],
+                )
+            return ("(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) <= (?, ?)", [c_ct, c_ss])
+
+        with self.shards._lock:
+            in_attached = self.shards.table_exists(tname)
+            overflow_entries = self.shards.get_overflow_tables().get(tname, ())
+            if not in_attached and not overflow_entries:
+                return [], False
+
+            try:
+                conn = self.shards.get_connection()
+            except Exception:
+                return [], False
+
+            base_clauses: List[str] = []
+            base_params: List[Any] = []
+            if since_time is not None:
+                base_clauses.append("create_time >= ?")
+                base_params.append(int(since_time))
+            if until_time is not None:
+                base_clauses.append("create_time <= ?")
+                base_params.append(int(until_time))
+            if type_ is not None:
+                base_clauses.append("(local_type & 0xFFFFFFFF) = ?")
+                base_params.append(int(type_))
+
+            pushdown_ok = False
+            att_pred: Optional[Tuple[str, List[Any]]] = None
+            ovf_preds: Dict[str, Tuple[str, List[Any]]] = {}
+            skip_shards: set[str] = set()
+            if sender_low:
+                pushdown_ok, att_pred, ovf_preds, skip_shards = self._resolve_sender_sql_filters(
+                    in_attached, overflow_entries, sender_raw, sender_low
+                )
+
+            def _fetch_raw_window(
+                seek_key: Optional[Tuple[int, int, int, str, int]],
+                fetch_n: int,
+                *,
+                sql_offset: int = 0,
+                use_sender_pushdown: bool = True,
+            ) -> List[Tuple[Any, str]]:
+                if not overflow_entries:
+                    if not in_attached or (use_sender_pushdown and "__attached__" in skip_shards):
+                        return []
+                    clauses = list(base_clauses)
+                    params = list(base_params)
+                    if use_sender_pushdown and att_pred is not None:
+                        clauses.append(att_pred[0])
+                        params.extend(att_pred[1])
+                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=None)
+                    if ks_sql:
+                        clauses.append(ks_sql)
+                        params.extend(ks_params)
+                    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                    rows = conn.execute(
+                        f"""
+                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+                               create_time, status, source, message_content, compress_content,
+                               WCDB_CT_message_content, _shard
+                        FROM "v_{tname}"
+                        {where_sql}
+                        {att_order}
+                        LIMIT ? OFFSET ?;
+                        """,
+                        (*params, fetch_n, sql_offset),
+                    ).fetchall()
+                    return [(r, r[11] or "main") for r in rows]
+
+                pool: List[Tuple[Any, str]] = []
+                cap = sql_offset + fetch_n
+                if in_attached and not (use_sender_pushdown and "__attached__" in skip_shards):
+                    clauses = list(base_clauses)
+                    params = list(base_params)
+                    if use_sender_pushdown and att_pred is not None:
+                        clauses.append(att_pred[0])
+                        params.extend(att_pred[1])
+                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=None)
+                    if ks_sql:
+                        clauses.append(ks_sql)
+                        params.extend(ks_params)
+                    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                    rows = conn.execute(
+                        f"""
+                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+                               create_time, status, source, message_content, compress_content,
+                               WCDB_CT_message_content, _shard
+                        FROM "v_{tname}"
+                        {where_sql}
+                        {att_order}
+                        LIMIT ?;
+                        """,
+                        (*params, cap),
+                    ).fetchall()
+                    pool.extend((r, r[11] or "main") for r in rows)
+
+                for shard_tag, oconn in overflow_entries:
+                    if use_sender_pushdown and shard_tag in skip_shards:
+                        continue
+                    clauses = list(base_clauses)
+                    params = list(base_params)
+                    if use_sender_pushdown and shard_tag in ovf_preds:
+                        clauses.append(ovf_preds[shard_tag][0])
+                        params.extend(ovf_preds[shard_tag][1])
+                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=shard_tag)
+                    if ks_sql:
+                        clauses.append(ks_sql)
+                        params.extend(ks_params)
+                    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                    rows = oconn.execute(
+                        f"""
+                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+                               create_time, status, source, message_content, compress_content,
+                               WCDB_CT_message_content, NULL AS _shard
+                        FROM "{tname}"
+                        {where_sql}
+                        {ov_order}
+                        LIMIT ?;
+                        """,
+                        (*params, cap),
+                    ).fetchall()
+                    pool.extend((r, shard_tag) for r in rows)
+
+                pool.sort(key=_row_key, reverse=desc)
+                return pool[sql_offset : sql_offset + fetch_n]
+
+            try:
+                if sender_low and not pushdown_ok:
+                    resolve_sender = self.sender.resolve
+                    matched: List[Tuple[Any, str]] = []
+                    need = eff_offset + eff_limit + 1
+                    chunk_size = max(eff_limit * 4, 256)
+                    seek = after_key
+                    while len(matched) < need:
+                        raw_chunk = _fetch_raw_window(seek, chunk_size, use_sender_pushdown=False)
+                        if not raw_chunk:
+                            break
+                        for item in raw_chunk:
+                            r, shard_tag = item
+                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
+                            if _sender_matches(sender_raw, sender_low, swxid, sname):
+                                matched.append(item)
+                                if len(matched) >= need:
+                                    break
+                        seek = _row_key(raw_chunk[-1])
+                        if len(raw_chunk) < chunk_size:
+                            break
+                    sliced = matched[eff_offset : eff_offset + eff_limit + 1]
+                else:
+                    sliced = _fetch_raw_window(
+                        after_key,
+                        eff_limit + 1,
+                        sql_offset=eff_offset,
+                        use_sender_pushdown=True,
+                    )
+            except Exception as e:
+                logger.debug("Error in fetch_message_keyset_batch: %s", e)
+                return [], False
+
+            has_more = len(sliced) > eff_limit
+            page_tagged = sliced[:eff_limit]
+            messages, _ = self._rows_to_messages(page_tagged, compact=compact)
+            paired = [(_row_key(item), msg) for item, msg in zip(page_tagged, messages)]
+            return paired, has_more
+
+    def find_recall_db_rows(
+        self,
+        username: str,
+        server_ids: Iterable[int],
+    ) -> Dict[int, List[Dict[str, Any]]]:
+        """Look up existing DB rows for recall server_ids across attached and overflow shards."""
+        unique_ids = sorted({int(sid) for sid in server_ids if isinstance(sid, int) and sid > 0})
+        if not unique_ids:
+            return {}
+        self.sender.reload_if_changed()
+        tname = md5_table(username)
+        found: Dict[int, List[Dict[str, Any]]] = {}
+
+        with self.shards._lock:
+            in_attached = self.shards.table_exists(tname)
+            overflow_entries = self.shards.get_overflow_tables().get(tname, ())
+            if not in_attached and not overflow_entries:
+                return {}
+            try:
+                conn = self.shards.get_connection()
+            except Exception:
+                return {}
+
+            resolve_sender = self.sender.resolve
+            chunk_size = 500
+            for idx in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[idx : idx + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                if in_attached:
+                    try:
+                        rows = conn.execute(
+                            f"""
+                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time, _shard
+                            FROM "v_{tname}"
+                            WHERE server_id IN ({placeholders});
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for r in rows:
+                            sid = int(r[1] or 0)
+                            shard_tag = str(r[6] or "main")
+                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
+                            raw_type = r[2] or 0
+                            base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+                            found.setdefault(sid, []).append(
+                                {
+                                    "local_id": int(r[0] or 0),
+                                    "server_id": sid,
+                                    "type": base_type,
+                                    "sort_seq": int(r[3] or 0),
+                                    "create_time": int(r[5] or 0),
+                                    "shard": shard_tag,
+                                    "sender_wxid": swxid,
+                                    "sender": sname,
+                                }
+                            )
+                    except sqlite3.OperationalError:
+                        pass
+                for shard_tag, oconn in overflow_entries:
+                    try:
+                        rows = oconn.execute(
+                            f"""
+                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time
+                            FROM "{tname}"
+                            WHERE server_id IN ({placeholders});
+                            """,
+                            chunk,
+                        ).fetchall()
+                        for r in rows:
+                            sid = int(r[1] or 0)
+                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
+                            raw_type = r[2] or 0
+                            base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+                            found.setdefault(sid, []).append(
+                                {
+                                    "local_id": int(r[0] or 0),
+                                    "server_id": sid,
+                                    "type": base_type,
+                                    "sort_seq": int(r[3] or 0),
+                                    "create_time": int(r[5] or 0),
+                                    "shard": shard_tag,
+                                    "sender_wxid": swxid,
+                                    "sender": sname,
+                                }
+                            )
+                    except sqlite3.OperationalError:
+                        pass
+        return found
