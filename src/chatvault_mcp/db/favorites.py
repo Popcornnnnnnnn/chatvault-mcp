@@ -25,6 +25,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
+from chatvault_mcp.db.decompress import clean_content
+
 logger = logging.getLogger("chatvault_mcp.db.favorites")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
@@ -129,7 +131,7 @@ def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
         return default
 
 
-def _parse_fav_xml(content: Any) -> Dict[str, Any]:
+def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
     """Parse WeChat <favitem> XML defensively without exposing CDN/encryption keys."""
     result: Dict[str, Any] = {
         "title": "",
@@ -148,7 +150,7 @@ def _parse_fav_xml(content: Any) -> Dict[str, Any]:
         "items": [],
         "parse_error": False,
     }
-    raw = _coerce_text(content).strip()
+    raw = (_coerce_text(content) if legacy else clean_content(content)).strip()
     if not raw:
         return result
 
@@ -359,7 +361,7 @@ class FavoritesReader:
             logger.debug("Tag lookup failed on favorite.db: %s", exc)
         return tag_map
 
-    def _row_to_item(self, row: sqlite3.Row, tag_map: Dict[int, List[str]]) -> Dict[str, Any]:
+    def _row_to_item(self, row: sqlite3.Row, tag_map: Dict[int, List[str]], *, legacy: bool = False) -> Dict[str, Any]:
         cols = set(row.keys())
         local_id = (_safe_int(row["local_id"], 0) or 0) if "local_id" in cols else 0
         server_id = (_safe_int(row["server_id"], 0) or 0) if "server_id" in cols else 0
@@ -368,7 +370,7 @@ class FavoritesReader:
         update_time = (_safe_int(row["update_time"], 0) or 0) if "update_time" in cols else 0
         content = row["content"] if "content" in cols else ""
 
-        parsed = _parse_fav_xml(content)
+        parsed = _parse_fav_xml(content, legacy=legacy)
         raw_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
         from_user = raw_from or parsed["from_user"] or ""
         raw_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
@@ -435,6 +437,7 @@ class FavoritesReader:
         tag: Optional[str] = None,
         since: Optional[int] = None,
         until: Optional[int] = None,
+        *, for_export: bool = False,
     ) -> Tuple[bool, List[Dict[str, Any]]]:
         if not self.available():
             return False, []
@@ -487,6 +490,11 @@ class FavoritesReader:
                 ).fetchall()
                 tag_map = self._load_tag_map(conn, tables)
                 items = [self._row_to_item(row, tag_map) for row in rows]
+                if for_export and "content" in existing_cols:
+                    # ID-less favorites used the entire pre-normalization item as the watermark.
+                    for row, item in zip(rows, items):
+                        if not item["local_id"] and _coerce_text(row["content"]).endswith("\0"):
+                            item["_legacy_favorite"] = self._row_to_item(row, tag_map, legacy=True)
         except sqlite3.Error as exc:
             logger.debug("Error reading favorite.db: %s", exc)
             return False, []
@@ -574,8 +582,8 @@ class FavoritesReader:
             "freshness": int(time.time()),
         }
 
-    def iter_all(self, batch_size: int = 200) -> Iterator[Dict[str, Any]]:
+    def iter_all(self, batch_size: int = 200, *, for_export: bool = False) -> Iterator[Dict[str, Any]]:
         """Yield all favorite items in single pass for indexing."""
-        _available, items = self._load_filtered_items()
+        _available, items = self._load_filtered_items(for_export=for_export)
         for item in items:
             yield item

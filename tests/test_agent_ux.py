@@ -1419,7 +1419,7 @@ def test_terminated_xml_keeps_reply_and_raw_content(tmp_path):
     with _setup_multi_shard_db(tmp_path) as reader:
         original = reader._rows_to_messages([(row, "main")])[0][0]
         compact = reader._rows_to_messages([(row, "main")], compact=True)[0][0]
-    assert original["content"] == raw
+    assert original["content"] == raw.rstrip("\0")
     assert original["reply_to_server_id"] == compact["reply_to_server_id"] == "123"
     assert compact["content_kind"] == "quote_reply"
     assert format_message_for_agent(raw + "<extra/>", 49)["kind"] == "appmsg"
@@ -1442,6 +1442,7 @@ def test_video_sender_only_fills_blank_mapping(tmp_path):
         assert video["duration_sec"] == 6
         assert message(1, "wxid_bob0002")["sender"] == "Alice PM"
         assert not message(3, "invalid sender")["sender_wxid"]
+        assert message(3, "example@openim")["sender_wxid"] == "example@openim"
 
 
 @pytest.mark.parametrize(("subtype", "payload", "kind", "summary"), [
@@ -1477,3 +1478,150 @@ def test_compact_app_variants(subtype, payload, kind, summary):
 ])
 def test_system_event_kind(body, kind):
     assert format_message_for_agent(body, 10000)["kind"] == kind
+
+
+def test_wcdb_terminators_across_decoders():
+    import zlib
+    import zstandard
+    from chatvault_mcp.db.decompress import decompress_content
+    from chatvault_mcp.db.reader import _fast_decompress
+
+    raw = b"a\0b\0\0"
+    for decode in (decompress_content, _fast_decompress):
+        for value in (raw.decode(), raw, zlib.compress(raw), zstandard.ZstdCompressor().compress(raw)):
+            assert decode(value) == "a\0b"
+        assert decode(None, None, zlib.compress(raw)) == "a\0b"
+
+
+def test_wcdb_direct_parsers():
+    from chatvault_mcp.db.dossier import _extract_media_title
+    from chatvault_mcp.db.emoticons import parse_rich_message
+    from chatvault_mcp.db.favorites import _parse_fav_xml
+    from chatvault_mcp.db.media import MediaManager
+    from chatvault_mcp.db.moments import MomentsReader
+    from chatvault_mcp.reports.exporters import _parse_rich_content
+    from chatvault_mcp.voice.calls import parse_call_record
+
+    xml = "<msg><appmsg><title>Item</title><type>5</type><url>https://example.org/</url></appmsg></msg>\0"
+    assert _extract_media_title(xml, 49) == "Item"
+    assert not parse_rich_message(49, xml)["parse_error"]
+    assert _parse_rich_content({"content": xml})["url"] == "https://example.org/"
+    assert _parse_fav_xml(b"<favitem><title>Item</title></favitem>\0")["title"] == "Item"
+    assert MomentsReader._parse(1, "actor", b"<root><TimelineObject/></root>\0") is not None
+    assert MediaManager.parse_media_reference({"type": 3, "content": b'<msg><img length="8"/></msg>\0'})["expected_size"] == 8
+    assert parse_call_record("<voipmsg><VoIPBubbleMsg><msg>未接听</msg></VoIPBubbleMsg></voipmsg>\0")
+
+
+@pytest.mark.parametrize(("body", "kind"), [
+    ('你撤回了一条消息 <_wc_custom_link_>重新编辑</_wc_custom_link_>\0', "revoke"),
+    ('「Example」撤回了一則訊息', "revoke"),
+    ('You recalled a message.', "revoke"),
+    ('"Example" tickled you', "pat"),
+    ('<sysmsg type="pat"><pat><template>private</template></pat></sysmsg>\0', "pat"),
+    ('You mentioned a recalled message.', "system"),
+])
+def test_wcdb_system_events(body, kind):
+    result = format_message_for_agent(body, 10000)
+    assert result["kind"] == kind
+    assert "private" not in result["text"] and "\0" not in result["text"]
+
+
+def test_wcdb_sticker_noise():
+    from chatvault_mcp.db.threads import classify_noise_reason
+
+    xml = "<msg><appmsg><type>8</type></appmsg></msg>\0"
+    assert classify_noise_reason({"type": 49, "content": xml}) == "sticker"
+    assert classify_noise_reason({"type": 49, "content_kind": "sticker"}) == "sticker"
+
+
+def test_wcdb_video_privacy_surfaces(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.media_jobs.source import View
+    from chatvault_mcp.privacy import PrivacyPolicy
+
+    room = "room1@chatroom"
+    actor = "wxid_bob0002"
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", actor)
+    policy = PrivacyPolicy(excluded_contacts=(actor,))
+    with _setup_multi_shard_db(tmp_path) as reader:
+        with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
+            db.execute("INSERT INTO Name2Id VALUES ('', 0)")
+            for n, rid, user in [(901, 3, actor), (902, 999, actor), (903, 1, "wxid_alice01")]:
+                xml = f'<msg><videomsg fromusername="{user}" marker="probevideo{n}"/></msg>\0'
+                db.execute(f'INSERT INTO "{md5_table(room)}" VALUES(?,?,43,?,?,?,2,"",?,NULL,0,0)',
+                           (n, n, n, rid, n + 2000, xml))
+        reader.refresh()
+        assert reader.count_messages(room, sender=actor, type_=43) == 2
+        assert reader.count_messages(room, type_=43, include_sender=lambda u, _: u != actor) == 1
+        assert len(reader.get_messages(room, sender=actor, type_=43)["messages"]) == 2
+        assert len(reader.search_messages("probevideo", sender=actor)) == 2
+        assert all(not m["content"].endswith("\0") for m in reader.search_messages("probevideo"))
+        index = MultimodalIndex(reader.db_dir)
+        index.index_chats(reader)
+        index.index_chats(reader)
+        hits = index.search("probevideo901")["results"]
+        assert len(hits) == 1 and hits[0]["metadata"]["sender_wxid"] == actor
+        assert policy.is_index_hit_excluded(hits[0])
+        videos = reader.iter_media_messages(session=room)
+        assert {m["sender_wxid"] for m in videos if m["server_id"] in (901, 902)} == {actor}
+        assert policy.is_index_hit_excluded({"source_kind": "chat", "metadata": {"type": 43, "sender_wxid": ""}})
+        route = SimpleNamespace(stream="chat", instance=SimpleNamespace(grants=[]))
+        (reader.db_dir / "binding.json").write_text("{}")
+        view = View(reader, policy, None, {room: route})
+        page, _ = view.page(room, None)
+        assert view.count(room) == len(page)
+        server = create_mcp_server(reader=reader)
+        outputs = {"export": page}
+        for tool, args in [
+            ("messages", {"session": room}), ("search", {"session": room, "query": "probevideo"}),
+            ("search_all", {"query": "probevideo"}), ("timeline", {"limit": 20}),
+            ("context", {"session": room, "server_id": 903, "before": 5}),
+            ("unread", {"preview_messages": 5}),
+        ]:
+            outputs[tool] = server.call_tool_sync("wechat_core_" + tool, args if tool == "timeline" else {**args, "compact": False})
+        token = "A" * 43
+        client = TestClient(create_api_app(reader=reader, api_token=token))
+        for path in [f"/api/chats/{room}/messages", "/api/search?q=probevideo", "/api/index/search?q=probevideo903"]:
+            response = client.get(path, headers={"Authorization": f"Bearer {token}"})
+            assert response.status_code == 200
+            outputs[path] = response.json()["results"] if "/index/" in path else response.json()
+        for n in (901, 902):
+            response = client.get(f"/api/index/search?q=probevideo{n}", headers={"Authorization": f"Bearer {token}"})
+            assert response.status_code == 200 and not response.json()["results"]
+        for name, payload in outputs.items():
+            data = json.dumps(payload)
+            assert "probevideo903" in data and "probevideo901" not in data and "probevideo902" not in data, (name, data[:300])
+
+
+def test_wcdb_legacy_obsidian_watermark(tmp_path):
+    from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
+
+    msg = {"type": 1, "create_time": 1700000000, "sender": "Example", "content": "hello\0"}
+    first = export_obsidian_incremental("Example", [msg], tmp_path)
+    assert first["new_message_count"] == 1
+    again = export_obsidian_incremental("Example", [{**msg, "content": "hello"}], tmp_path)
+    assert again["new_message_count"] == 0
+
+
+def test_wcdb_legacy_favorite_watermark(tmp_path):
+    from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
+
+    reader = FavoritesReader(tmp_path / "example.db")
+    with contextlib.closing(sqlite3.connect(reader.db_path)) as db, db:
+        db.execute("CREATE TABLE fav_db_item(local_id INT, content TEXT)")
+        db.execute("INSERT INTO fav_db_item VALUES(0, ?)", ("Example\0",))
+    vault = tmp_path / "vault"
+    clean = next(reader.iter_all())
+    assert clean["description"] == "Example" and "_legacy_favorite" not in clean
+    legacy = dict(clean, description="Example\0", text="Example\0")
+    first = export_obsidian_incremental("Example", [], vault, all_favorites=True, favorites=[legacy])
+    assert first["favorites"]["synced"] == 1
+    again = export_obsidian_incremental("Example", [], vault, all_favorites=True,
+                                       favorites=list(reader.iter_all(for_export=True)))
+    assert again["favorites"]["synced"] == 0

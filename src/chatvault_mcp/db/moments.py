@@ -30,6 +30,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from chatvault_mcp.db.decompress import clean_content
 from . import sns_crypto
 from .media_output import ExportConflict, MediaScope, publish_media
 from ..private_files import reject_path_symlinks
@@ -179,7 +180,7 @@ class MomentsReader:
     @staticmethod
     def _parse(tid: int, user_name: Any, content: Any) -> Optional[Dict[str, Any]]:
         user_str = _coerce_text(user_name)
-        content_str = _coerce_text(content)
+        content_str = clean_content(content)
         try:
             root = ET.fromstring(content_str)
         except (ET.ParseError, TypeError, ValueError, RecursionError):

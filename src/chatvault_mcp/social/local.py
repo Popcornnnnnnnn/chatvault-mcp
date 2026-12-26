@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
@@ -270,9 +271,7 @@ def _favorites(data: Data, view: View) -> None:
                 raise sqlite3.DatabaseError("Ambiguous favorite identity")
             attachments = []
             if item["type"] == 18:
-                content = row["content"]
-                if isinstance(content, bytes):
-                    content = content.decode(errors="replace")
+                content = clean_content(row["content"])
                 if isinstance(content, str) and "<" in content:
                     try:
                         tree = ET.fromstring(content[content.index("<") :])
@@ -334,7 +333,7 @@ def _moments(data: Data, view: View) -> int:
             if user not in view.rooms:
                 continue
             try:
-                root = ET.fromstring(content)
+                root = ET.fromstring(clean_content(content))
                 obj = root.find("TimelineObject")
                 if obj is None:
                     raise ValueError

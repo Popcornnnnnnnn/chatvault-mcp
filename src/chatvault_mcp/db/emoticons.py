@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 
@@ -325,7 +326,7 @@ def _extract_recorditem(
     if raw_inner and "<" in raw_inner:
         inner_idx = raw_inner.find("<")
         try:
-            inner_root = safe_xml_fromstring(raw_inner[inner_idx:])
+            inner_root = safe_xml_fromstring(clean_content(raw_inner[inner_idx:]))
         except (ET.ParseError, expat.ExpatError, ValueError):
             return [], True
         if inner_root.tag == "recordinfo":
@@ -565,7 +566,7 @@ def _sanitize_quoted_content(content: str) -> str:
     _, candidate = _strip_sender_prefix(raw)
     if candidate.startswith("<"):
         try:
-            q_root = safe_xml_fromstring(candidate)
+            q_root = safe_xml_fromstring(clean_content(candidate))
         except (ET.ParseError, expat.ExpatError, ValueError):
             pass
         else:
@@ -1034,7 +1035,7 @@ def parse_rich_message(
 ) -> Dict[str, Any]:
     """Classify and safely extract structured metadata from WeChat XML/SysMsg messages."""
     mtype = int(msg_type or 0)
-    raw = content if isinstance(content, str) else str(content or "")
+    raw = clean_content(content)
 
     # Plain text messages (type=1) must never be parsed as XML or misclassified as sysmsg.
     if mtype == 1:
