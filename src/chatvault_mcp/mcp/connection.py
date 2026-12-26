@@ -21,7 +21,7 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CONNECTION_SERVER_INSTRUCTIONS, tool_annotation_for
-from chatvault_mcp.mcp.protocol import ChatVaultMCP, parse_snapshot_cursor
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.mcp.spotlighting import (
@@ -238,11 +238,6 @@ class Snapshot:
                     args["group"] = session
                 elif name in ("messages", "context", "search", "message_count"):
                     args["session"] = session
-                    if name in ("messages", "search") and args.get("cursor"):
-                        try:
-                            parse_snapshot_cursor(args["cursor"])
-                        except ValueError as exc:
-                            return safe_error(exc, error_type="InvalidCursor", code="invalid_cursor")
                     if name in ("messages", "context"):
                         args.setdefault("include_recalls", False)
                     if name == "context" and args.get("server_id") is not None:
@@ -273,6 +268,8 @@ class Snapshot:
                 current = (root / "decrypted").stat()
                 if self._identity != (current.st_dev, current.st_ino):
                     raise ConnectionProblem("snapshot_changed")
+                if result.get("code") == "invalid_cursor":
+                    return {**result, "error_type": "InvalidCursor"}
                 if result.get("error_type"):
                     return safe_error("Snapshot read failed", error_type="SnapshotUnavailable")
                 for message in result.get("messages", result.get("results", [])):

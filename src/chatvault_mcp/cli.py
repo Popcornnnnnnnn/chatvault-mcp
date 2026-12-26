@@ -963,8 +963,8 @@ def _emit_insecure_no_auth_warning() -> None:
 
 
 _MCP_READ_ONLY_HELP = (
-    "Disable MCP sends, exports, media derivation and changes to configuration or the delivery ledger. "
-    "Configured history sync, refresh and recall scans continue outside demo mode."
+    "MCP tools may update only the local decrypted snapshot, sync state and recall archive "
+    "(the read-only demo writes nothing). Sends, exports, media derivation, ledger and config changes are disabled."
 )
 
 
@@ -4249,7 +4249,7 @@ class _SetupCommand(click.Command):
 @click.option(
     "--read-only/--no-read-only",
     default=None,
-    help="Disable non-read-only tools; keep existing setting if omitted",
+    help=_MCP_READ_ONLY_HELP + " Keep the current setting if omitted.",
 )
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option(

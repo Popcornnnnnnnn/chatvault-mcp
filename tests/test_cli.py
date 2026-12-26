@@ -244,6 +244,15 @@ def test_cli_mcp_demo_envvar_and_blank_config_file(
         mock_server.run.assert_called_once_with(transport="stdio")
 
 
+@pytest.mark.parametrize("command", ["mcp", "serve", "setup"])
+def test_read_only_help_names_local_history_writes(cli_runner, command):
+    result = cli_runner.invoke(main, [command, "--help"])
+    assert result.exit_code == 0
+    help_text = " ".join(result.output.split())
+    for phrase in ("decrypted snapshot", "sync state", "recall archive", "read-only demo"):
+        assert phrase in help_text
+
+
 def test_cli_mcp_and_serve_toolsets_read_only_forwarding_and_validation(
     cli_runner: CliRunner,
 ) -> None:

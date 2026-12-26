@@ -42,6 +42,7 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from chatvault_mcp.cursors import InvalidCursor, parse_snapshot_cursor
 from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.decompress import truncate_utf8_bytes
@@ -86,7 +87,7 @@ from chatvault_mcp.mcp.progress import (
     report_progress,
     run_sync_with_progress,
 )
-from chatvault_mcp.mcp.protocol import ChatVaultMCP, parse_snapshot_cursor
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.spotlighting import (
     ToxicFlowGuard,
@@ -115,7 +116,7 @@ from chatvault_mcp.privacy_scope import (
     is_target_excluded,
     resolve_meta_matches_by_name,
 )
-from chatvault_mcp.reply.ledger import OutboundLedger
+from chatvault_mcp.reply.ledger import LedgerUnavailable, OutboundLedger
 from chatvault_mcp.reply.receipts import account_scope, operation_view
 from chatvault_mcp.reply.reconcile import check_history
 from chatvault_mcp.send import (
@@ -663,14 +664,14 @@ def create_mcp_server(
 
     def _parse_offset_cursor(cursor: Optional[str], offset: int) -> int:
         if cursor and offset > 0:
-            raise ValueError("Use either a snapshot cursor or offset, not both")
+            raise InvalidCursor("Use either a snapshot cursor or offset, not both")
         if cursor is not None and cursor != "":
             return parse_snapshot_cursor(cursor)
         return max(0, int(offset))
 
     unavailable_session = {
         "session_found": False,
-        "hint": "Check the exact session ID with wechat_core_resolve_session and retry with a visible session.",
+        "hint": "Review the filters and use wechat_core_resolve_session to select a conversation.",
     }
 
     def _session_status(session: str, rows: list) -> dict:
@@ -954,6 +955,29 @@ def create_mcp_server(
     # 39 Core Tools
     # -----------------------------------------------------------------------
 
+    def _queue_info() -> dict:
+        try:
+            ledger = _get_outbound_ledger(create=False)
+            counts = ledger.counts() if ledger is not None else {}
+            state = ledger.queue_state() if ledger is not None else {}
+        except LedgerUnavailable as exc:
+            return {"available": False, "reason": "ledger_unavailable", "hint": str(exc)}
+
+        info = {
+            "paused": state.get("paused", False),
+            "paused_reason": redact_sensitive(state["paused_reason"]) if state.get("paused_reason") else None,
+            "consecutive_failures": state.get("consecutive_failures", 0),
+            **{key: counts.get(key, 0) for key in (
+                "pending", "sending", "submitted", "unknown", "unbound", "staged", "sent", "failed",
+                "awaiting_approval", "rejected",
+            )},
+        }
+        if counts.get("inferred_unknown"):
+            info.update(
+                inferred_unknown=counts["inferred_unknown"], inference_reason="lease_expired", inference_persisted=False,
+            )
+        return info
+
     @_register_tool()
     def wechat_core_health() -> dict:
         """Version, service health, configured read/event/send scope and queue state."""
@@ -989,52 +1013,7 @@ def create_mcp_server(
             except WeChatConfigError:
                 pass
 
-            ledger = _get_outbound_ledger(create=False)
-            if ledger is not None:
-                counts = ledger.counts()
-                qstate = ledger.queue_state()
-                queue_info: Dict[str, Any] = {
-                    "paused": qstate["paused"],
-                    "paused_reason": (
-                        redact_sensitive(qstate["paused_reason"])
-                        if qstate["paused_reason"]
-                        else None
-                    ),
-                    "consecutive_failures": qstate["consecutive_failures"],
-                    "pending": counts["pending"],
-                    "sending": counts["sending"],
-                    "submitted": counts["submitted"],
-                    "unknown": counts["unknown"],
-                    "unbound": counts["unbound"],
-                    "staged": counts.get("staged", 0),
-                    "sent": counts["sent"],
-                    "failed": counts["failed"],
-                    "awaiting_approval": counts["awaiting_approval"],
-                    "rejected": counts["rejected"],
-                }
-                if counts.get("inferred_unknown"):
-                    queue_info.update(
-                        inferred_unknown=counts["inferred_unknown"],
-                        inference_reason="lease_expired",
-                        inference_persisted=False,
-                    )
-            else:
-                queue_info = {
-                    "paused": False,
-                    "paused_reason": None,
-                    "consecutive_failures": 0,
-                    "pending": 0,
-                    "sending": 0,
-                    "submitted": 0,
-                    "unknown": 0,
-                    "unbound": 0,
-                    "sent": 0,
-                    "failed": 0,
-                    "rejected": 0,
-                    "staged": 0,
-                    "awaiting_approval": 0,
-                }
-
+            queue_info = _queue_info()
             policy = _get_privacy_policy()
             visible_blocked_targets = list(send_cfg.blocked_targets)
             if not policy.is_empty and visible_blocked_targets:
@@ -4150,7 +4129,7 @@ def create_mcp_server(
         """Poll a configured event journal. Persist the decimal next_cursor after processing; duplicates are possible."""
         def _impl() -> dict:
             if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
-                raise ValueError("Invalid event cursor; use the decimal next_cursor from the previous poll")
+                raise InvalidCursor("Invalid event cursor; use the decimal next_cursor from the previous poll")
             _ensure_fresh(refresh)
             result = {
                 "schema": "wechat.core.events.v1",
@@ -4985,6 +4964,8 @@ def create_mcp_server(
             result["reconciliation"] = {}
         if not ledger or not rec or (rec.get("account_scope") and rec["account_scope"] != account_scope(actor)):
             return result
+        if not rec.get("target"):
+            raise LedgerUnavailable("This ledger lacks a target for the operation. Check the ledger version.")
         blocked = _enforce_session(_get_privacy_policy(), rec["target"])
         if blocked:
             return blocked
@@ -5000,20 +4981,23 @@ def create_mcp_server(
             observation = "already_confirmed"
 
         evidence = operation_view(rec)
-        error = redact_sensitive(rec["last_error"]) if rec["last_error"] else None
+        error = redact_sensitive(rec["last_error"]) if rec.get("last_error") else None
         # Preserve local diagnostics. Never publish helper output, rejection notes or body echoes.
-        if error and (rec["attempt_id"] or rec["state"] == "rejected" or redact_sensitive(rec["body"]) in error):
+        if error and (
+            rec.get("attempt_id") or rec["state"] == "rejected"
+            or not rec.get("body") or redact_sensitive(rec["body"]) in error
+        ):
             error = evidence["receipt"].get("reason") or rec["state"]
         view = {
             **evidence,
             "idempotency_key": key, "status": rec["state"], "target": rec["target"],
             "last_error": error,
-            "created_at": rec["created_at"], "updated_at": rec["updated_at"],
+            "created_at": rec.get("created_at"), "updated_at": rec.get("updated_at"),
         }
         result.update(view)
         if rec.get("inference_reason"):
             result.update(inference_reason=rec["inference_reason"], inference_persisted=False)
-        result["attempt_history"] = ledger.attempt_history(rec["operation_id"])
+        result["attempt_history"] = ledger.attempt_history(rec.get("operation_id"))
         if reconcile:
             result["reconciliation"] = {
                 "idempotency_key": key, "status": rec["state"], "record": view,

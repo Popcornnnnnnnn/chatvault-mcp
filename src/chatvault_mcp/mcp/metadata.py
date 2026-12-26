@@ -55,7 +55,7 @@ def main_server_instructions(tools: frozenset[str], *, read_only: bool, demo: bo
     if read_only:
         lines.append("Read-only mode: no sends, exports or ledger changes. Media enrichment uses cached results only.")
         if not demo:
-            lines.append("Local history sync, refresh and recall scans remain enabled when configured.")
+            lines.append("Local sync and recall scans may update only the decrypted snapshot, sync state and recall archive.")
     if "wechat_core_resolve_session" in tools:
         lines.append("Resolve ambiguous names with `wechat_core_resolve_session` first, then use the returned `session`.")
     if "wechat_core_unread" in tools:
@@ -67,7 +67,7 @@ def main_server_instructions(tools: frozenset[str], *, read_only: bool, demo: bo
         )
     if "wechat_core_messages" in tools:
         lines.append(
-            "Use `latest=True` for a recent window, or `latest=False` and pass `next_cursor` as `cursor` for paging. "
+            "Use `latest=True` for a recent window. Pass `next_cursor` as `cursor` with the same filters and direction. "
             "Prefer `compact=True` and `max_chars` for concise reads."
         )
     lines.append("Respect hide-lists (`excluded=True`); use `redact=True` where available before sharing externally.")
@@ -92,7 +92,7 @@ CONNECTION_SERVER_INSTRUCTIONS = (
     "Scoped read-only ChatVault MCP surface bound to one explicitly granted local connection profile.\n"
     "1. Check `wechat_core_health` and `wechat_core_instances` for active grants, snapshot state, and diagnostics.\n"
     "2. Resolve names with `wechat_core_resolve_session` and obtain exact conversation routes with `wechat_core_resolve_instance` before reading or tailing events; a fresh login or grant change invalidates handles.\n"
-    "3. Use `latest=True` only for a recent `wechat_core_messages` window. For paging messages or search, pass `next_cursor` as `cursor` without `latest`. Persist `next_cursor` from `wechat_core_events` (recover explicitly on a gap).\n"
+    "3. Use `latest=True` to start with the newest messages. Reuse `next_cursor` with the same filters and direction. Persist `next_cursor` from `wechat_core_events` (recover explicitly on a gap).\n"
     "4. `wechat_core_media_status` only verifies local availability under a separate media grant; remote downloads and outbound sends are unavailable on this surface."
 )
 

@@ -24,6 +24,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from chatvault_mcp.cursors import InvalidCursor
 from chatvault_mcp.db.message_format import (
     format_message_for_agent,
     strip_group_sender_prefix,
@@ -624,7 +625,7 @@ def decode_message_cursor(
         raise ValueError(f"Invalid direction: {expected_direction!r}")
     eff_offset = max(0, int(offset))
     if cursor is not None and cursor != "" and eff_offset > 0:
-        raise ValueError("Use either a snapshot cursor or offset, not both")
+        raise InvalidCursor("Use either a snapshot cursor or offset, not both")
 
     if cursor is None or cursor == "":
         return ParsedMessageCursor(
@@ -636,7 +637,7 @@ def decode_message_cursor(
 
     if isinstance(cursor, int) and not isinstance(cursor, bool):
         if cursor < 0:
-            raise ValueError("Cursor offset must be non-negative")
+            raise InvalidCursor("Cursor offset must be non-negative")
         return ParsedMessageCursor(
             start_key=None,
             skip_offset=cursor,
@@ -645,28 +646,28 @@ def decode_message_cursor(
         )
 
     if not isinstance(cursor, str):
-        raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
+        raise InvalidCursor(f"Invalid cursor type: {type(cursor).__name__}")
 
     c_str = cursor.strip()
     if c_str.startswith(MESSAGE_CURSOR_PREFIX):
         body = c_str[len(MESSAGE_CURSOR_PREFIX) :]
         if not body:
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         pad = "=" * (-len(body) % 4)
         try:
             payload = json.loads(base64.urlsafe_b64decode(body + pad).decode("utf-8"))
         except Exception as exc:
-            raise ValueError(_BAD_CURSOR) from exc
+            raise InvalidCursor(_BAD_CURSOR) from exc
         if not isinstance(payload, dict) or payload.get("v") != 1:
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         direction = payload.get("d")
         if direction not in ("asc", "desc"):
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         if direction != expected_direction:
-            raise ValueError("Cursor direction does not match query order")
+            raise InvalidCursor("Cursor direction does not match query order")
         raw_k = payload.get("k")
         if not isinstance(raw_k, list) or len(raw_k) != 5:
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         ct, ss, src, sh, rid = raw_k
         if (
             isinstance(ct, bool)
@@ -679,13 +680,13 @@ def decode_message_cursor(
             or isinstance(rid, bool)
             or not isinstance(rid, int)
         ):
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         raw_o = payload.get("o", 0)
         if isinstance(raw_o, bool) or not isinstance(raw_o, int) or raw_o < 0:
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         raw_sk = payload.get("sk", 0)
         if isinstance(raw_sk, bool) or not isinstance(raw_sk, int) or raw_sk < 0:
-            raise ValueError(_BAD_CURSOR)
+            raise InvalidCursor(_BAD_CURSOR)
         return ParsedMessageCursor(
             start_key=(ct, ss, src, sh, rid),
             skip_offset=raw_sk,
@@ -697,9 +698,9 @@ def decode_message_cursor(
     try:
         parsed_off = int(raw_num)
     except ValueError as exc:
-        raise ValueError(_BAD_CURSOR) from exc
+        raise InvalidCursor(_BAD_CURSOR) from exc
     if parsed_off < 0:
-        raise ValueError("Cursor offset must be non-negative")
+        raise InvalidCursor("Cursor offset must be non-negative")
     return ParsedMessageCursor(
         start_key=None,
         skip_offset=parsed_off,

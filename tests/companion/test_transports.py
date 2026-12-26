@@ -109,7 +109,7 @@ async def check_cursor_error(sdk, name, cursor="invalid", **kwargs):
     payload = json.loads(response.content[0].text)
     assert payload["schema"] == "wechat.core.error.v1"
     assert "cursor" in payload["message"].lower()
-    assert response.isError and payload["code"] != "SnapshotUnavailable"
+    assert response.isError and payload["code"] == "invalid_cursor"
     return payload
 
 
@@ -133,6 +133,26 @@ async def test_cli_profile_config_is_executable_and_secret_free(tmp_path, profil
         profile.update(enabled=False)
         assert (await call(sdk, "health"))["state"] == "disabled"
         assert (await call(sdk, "messages", session="wxid_alice"))["code"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_cli_read_only_profile_accepts_its_own_cursor(tmp_path, profile):
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "chatvault_mcp.cli", "mcp", "--connection-profile", str(profile.root), "--read-only"],
+        env=isolated_env(tmp_path),
+    )
+    async with stdio_client(params) as streams, ClientSession(*streams) as sdk:
+        await sdk.initialize()
+        tools = (await sdk.list_tools()).tools
+        assert tools and all(tool.annotations.readOnlyHint for tool in tools)
+        resolved = await call(sdk, "resolve_session", query="Alice")
+        first = await call(sdk, "messages", session=resolved["session"], limit=1)
+        assert first["next_cursor"]
+        second = await call(sdk, "messages", session=resolved["session"], limit=1, cursor=first["next_cursor"])
+        assert second["count"] == 1 and first["messages"] != second["messages"]
+        await check_cursor_error(sdk, "wechat_core_messages", session=resolved["session"])
+        assert (await call(sdk, "messages", session="private", cursor="bad"))["code"] == "permission_denied"
 
 
 @pytest.mark.asyncio
