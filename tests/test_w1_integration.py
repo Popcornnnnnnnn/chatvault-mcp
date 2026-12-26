@@ -448,6 +448,7 @@ def test_cli_keys_discover_external_import_and_passphrase_hex(
     assert json.loads(keys_gb.read_text(encoding="utf-8"))["message/message_0.db"]["enc_key"] == k_msg.hex()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Shadow bootstrap requires macOS app bundle semantics")
 def test_cli_keys_shadow_bootstrap_mocked_subprocess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

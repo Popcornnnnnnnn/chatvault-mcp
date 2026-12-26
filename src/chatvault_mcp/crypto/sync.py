@@ -229,12 +229,16 @@ class DatabaseEntry:
     wal_mtime_ns: int = 0
 
 
+DEFAULT_WATCH_INTERVAL = 5.0 if os.name == "nt" else 15.0
+
+
 @dataclass
 class SyncResult:
     rel_path: str
     status: SyncStatus
     duration_ms: float = 0.0
     error: Optional[str] = None
+    source_busy: bool = False
 
 
 @dataclass
@@ -998,6 +1002,11 @@ def sync_database_file(
                     SyncStatus.FAILED,
                     (time.monotonic() - t0) * 1000,
                     err_msg,
+                    source_busy=(
+                        os.name == "nt"
+                        and isinstance(last_error, PermissionError)
+                        and last_error.filename in (str(entry.abs_path), str(entry.abs_path) + "-wal")
+                    ),
                 )
         except Exception as lock_exc:
             return SyncResult(
@@ -1331,7 +1340,7 @@ class SyncManager:
                     ordered_results[idx] = SyncResult(
                         entry.rel_path,
                         SyncStatus.FAILED,
-                        error="Skipped during key-mismatch cooldown (re-run 'chatvault-mcp keys' to retry immediately)",
+                        error="Skipped during sync failure cooldown",
                     )
                     continue
             to_sync.append((idx, entry, dst_path, keys[entry.rel_path]))
@@ -1373,12 +1382,10 @@ class SyncManager:
             elif res.status == SyncStatus.FAILED:
                 summary.failed += 1
                 if failure_cooldown_seconds > 0 and res.error and not res.error.startswith(
-                    "Skipped during key-mismatch cooldown"
+                    "Skipped during sync failure cooldown"
                 ):
-                    self._failed_backoff[res.rel_path] = (
-                        keys_fp,
-                        synced_at + failure_cooldown_seconds,
-                    )
+                    cooldown = min(3.0, failure_cooldown_seconds) if res.source_busy else failure_cooldown_seconds
+                    self._failed_backoff[res.rel_path] = (keys_fp, synced_at + cooldown)
             else:
                 summary.skipped += 1
 
@@ -1489,7 +1496,7 @@ def run_sync_watch(
     core_only: bool = False,
     initial_force: bool = False,
     debounce_ms: int = 300,
-    fallback_interval: float = 15.0,
+    fallback_interval: float = DEFAULT_WATCH_INTERVAL,
     full_sync_interval: float = 300.0,
     status_file: Optional[Path] = None,
     stop_event: Optional[threading.Event] = None,

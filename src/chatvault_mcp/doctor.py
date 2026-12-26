@@ -1223,6 +1223,11 @@ def _is_env_only_config_error(msg: str) -> bool:
     )
 
 
+def _windows_media_path_too_long(account: Path) -> bool:
+    sample = account / "msg" / "attach" / ("0" * 32) / "2026-01" / "Img" / ("0" * 32 + "_h.dat")
+    return len(str(sample).encode("utf-16-le")) // 2 >= 260
+
+
 def run_doctor(
     config_file: Optional[str] = None,
     db_dir: Optional[str] = None,
@@ -1415,6 +1420,19 @@ def run_doctor(
         _check_privacy_policy(cfg),
         _check_agent_skill(home),
     ]
+
+    if sys.platform == "win32":
+        from chatvault_mcp.demo import default_demo_dir
+
+        roots = [default_demo_dir() / "Documents" / "xwechat_files" / "wxid_test_self_de30"]
+        if wechat_base_dir:
+            roots.append(Path(wechat_base_dir))
+        if any(_windows_media_path_too_long(root) for root in roots):
+            checks.append(_make_check(
+                "windows_paths", "Windows media paths", "info",
+                "Attachment paths may exceed the legacy Windows limit of 260 characters.",
+                hint="Use a shorter local data directory or pass a short --dir to demo.",
+            ))
 
     counts = {"ok": 0, "warn": 0, "fail": 0, "info": 0}
     for chk in checks:

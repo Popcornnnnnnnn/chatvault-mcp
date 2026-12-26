@@ -131,7 +131,7 @@ def _write_passphrase_encrypted_db(
 def synthetic_passphrase_storage(tmp_path: Path):
     """Build nested db_storage shards encrypted via a single 32-byte passphrase."""
     passphrase = bytes(range(0x10, 0x30))
-    account_dir = (
+    account_dir = tmp_path / "xwechat_files" / "wxid_mock_alice" if sys.platform == "win32" else (
         tmp_path
         / "Library"
         / "Containers"
@@ -190,7 +190,7 @@ def synthetic_passphrase_storage(tmp_path: Path):
         bytes.fromhex("55" * 16),
         "CREATE TABLE t(x INT);",
     )
-    (db_dir / "symlinked.db").symlink_to(outside_db)
+
     outside_dir = tmp_path / "outside_dir"
     outside_dir.mkdir()
     _write_passphrase_encrypted_db(
@@ -199,7 +199,12 @@ def synthetic_passphrase_storage(tmp_path: Path):
         bytes.fromhex("66" * 16),
         "CREATE TABLE t(x INT);",
     )
-    (db_dir / "linked_dir").symlink_to(outside_dir)
+    try:
+        (db_dir / "symlinked.db").symlink_to(outside_db)
+        (db_dir / "linked_dir").symlink_to(outside_dir)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
 
     return account_dir, db_dir, passphrase, expected_keys, salts
 
