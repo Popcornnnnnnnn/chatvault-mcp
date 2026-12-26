@@ -819,18 +819,17 @@ def test_max_chars_truncation_cursor_excludes_restored_recall_rows(tmp_path: Pat
         )
         assert p1.get("truncated") is True
         assert [m["server_id"] for m in p1["messages"]] == [9001, 9150]
-        assert p1["next_cursor"] == "cursor_1"
+        assert isinstance(p1["next_cursor"], str) and p1["next_cursor"].startswith("mc1_")
 
         p2 = _call_mcp_tool(
             server,
             "wechat_core_messages",
             {"session": "wxid_alice", "limit": 10, "order": "asc", "cursor": p1["next_cursor"]},
         )
-        assert 9002 in [m["server_id"] for m in p2["messages"]]
-        assert 9003 in [m["server_id"] for m in p2["messages"]]
+        assert [m["server_id"] for m in p2["messages"]] == [9002, 9003]
 
-        # Edge case: restored recall precedes the first DB row [R50, 9001, 9002, 9003] and tight budget fits only R50.
-        # Guard must keep through the first DB row (9001) so cursor advances to cursor_1 without skipping 9001/9002/9003.
+        # Edge case: restored recall precedes the first DB row [9050, 9001, 9002, 9003] and tight budget fits only 9050.
+        # Unified keyset cursor stops at 9050 and next page continues cleanly at [9001, 9150, 9002, 9003].
         arch = RecallArchive(db_dir, archive_path=db_dir / "recall-archive.sqlite")
         arch._persist_recall(
             {
@@ -851,16 +850,16 @@ def test_max_chars_truncation_cursor_excludes_restored_recall_rows(tmp_path: Pat
             "wechat_core_messages",
             {"session": "wxid_alice", "limit": 10, "order": "asc", "max_chars": 300},
         )
-        assert [m["server_id"] for m in tight["messages"]] == [9050, 9001]
+        assert [m["server_id"] for m in tight["messages"]] == [9050]
         assert tight["truncated"] is True
-        assert tight["next_cursor"] == "cursor_1"
+        assert tight["has_more"] is True
+        assert isinstance(tight["next_cursor"], str) and tight["next_cursor"].startswith("mc1_")
 
         next_page = _call_mcp_tool(
             server,
             "wechat_core_messages",
             {"session": "wxid_alice", "limit": 10, "order": "asc", "cursor": tight["next_cursor"]},
         )
-        assert 9002 in [m["server_id"] for m in next_page["messages"]]
-        assert 9003 in [m["server_id"] for m in next_page["messages"]]
+        assert [m["server_id"] for m in next_page["messages"]] == [9001, 9150, 9002, 9003]
     finally:
         reader.shards.close()

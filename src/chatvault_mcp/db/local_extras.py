@@ -14,18 +14,38 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Read-only readers for decrypted group solitaires (solitaire.db) and friend requests (general.db)."""
+
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import logging
+import heapq
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional
+from xml.parsers.expat import ExpatError
 
-logger = logging.getLogger("chatvault_mcp.db.local_extras")
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.media import _protobuf_bytes
+from chatvault_mcp.db.shards import SnapshotUnstable, md5_table
+from chatvault_mcp.privacy import (
+    PrivacyPolicy,
+    _plain_text,
+    _unescape_bounded,
+    redact_sensitive,
+    redact_text,
+    strip_invisible_controls,
+)
+from chatvault_mcp.privacy_scope import (
+    PrivacyMetadataError,
+    SessionMetaIndex,
+    _load_contact_metadata,
+    is_session_excluded,
+)
+
+_MAX_BYTES = 65536
 
 _SOLITAIRE_TABLE_RE = re.compile(r"^Solitaire_([0-9a-fA-F]{32})$")
 
@@ -61,151 +81,182 @@ def _fmt_time(ts: int) -> str:
         return ""
 
 
-def _read_varint(buf: bytes, pos: int, end: int) -> Optional[Tuple[int, int]]:
-    val = 0
-    shift = 0
-    while pos < end and shift < 70:
-        b = buf[pos]
-        pos += 1
-        val |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return val, pos
-        shift += 7
-    return None
-
-
 def _extract_fmessage_detail_text(buf: Any) -> str:
-    """Extract greeting text from FMessageTable.fmessage_detail_buf_ (field 1 -> sub-field 2)."""
-    if not isinstance(buf, (bytes, bytearray, memoryview)):
+    """Read only field 1.2 and reject malformed or ambiguous protobufs."""
+    if not isinstance(buf, bytes) or len(buf) > _MAX_BYTES:
         return ""
-    data = bytes(buf)
-    if not data or len(data) > 65536:
+    try:
+        return _protobuf_bytes(_protobuf_bytes(buf, 1), 2).decode().strip()
+    except (IndexError, ValueError):
         return ""
 
-    pos = 0
-    end = len(data)
-    while pos < end:
-        tag_res = _read_varint(data, pos, end)
-        if tag_res is None:
-            return ""
-        tag, pos = tag_res
-        fno = tag >> 3
-        wt = tag & 7
-        if wt == 0:
-            v = _read_varint(data, pos, end)
-            if v is None:
-                return ""
-            _, pos = v
-        elif wt == 1:
-            pos += 8
-        elif wt == 2:
-            ln_res = _read_varint(data, pos, end)
-            if ln_res is None:
-                return ""
-            ln, pos = ln_res
-            if ln < 0 or pos + ln > end:
-                return ""
-            chunk = data[pos : pos + ln]
-            pos += ln
-            if fno == 1 and ln > 0:
-                sp = 0
-                se = len(chunk)
-                while sp < se:
-                    st = _read_varint(chunk, sp, se)
-                    if st is None:
-                        break
-                    s_tag, sp = st
-                    sf = s_tag >> 3
-                    sw = s_tag & 7
-                    if sw == 0:
-                        sv = _read_varint(chunk, sp, se)
-                        if sv is None:
-                            break
-                        _, sp = sv
-                    elif sw == 1:
-                        sp += 8
-                    elif sw == 2:
-                        sl = _read_varint(chunk, sp, se)
-                        if sl is None:
-                            break
-                        s_ln, sp = sl
-                        if s_ln < 0 or sp + s_ln > se:
-                            break
-                        s_chunk = chunk[sp : sp + s_ln]
-                        sp += s_ln
-                        if sf == 2 and s_ln > 0:
-                            text = s_chunk.decode("utf-8", errors="replace").strip()
-                            if text:
-                                return text
-                    elif sw == 5:
-                        sp += 4
-                    else:
-                        break
-        elif wt == 5:
-            pos += 4
-        else:
-            return ""
-    return ""
+
+def _text(value: Any, redact: bool = False) -> str:
+    text = strip_invisible_controls(_coerce_text(value)).strip()
+    return redact_sensitive(redact_text(text)[0]) if redact else text
 
 
-def _load_contact_maps(decrypted_dir: Path) -> Tuple[Dict[str, str], Dict[str, Tuple[str, str]]]:
-    """Return (username -> display_name, md5(username) -> (username, display_name))."""
-    names: Dict[str, str] = {}
-    md5_map: Dict[str, Tuple[str, str]] = {}
+def _connect(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
+    try:
+        db.execute("PRAGMA query_only = ON")
+        db.execute("PRAGMA trusted_schema = OFF")
+        return db
+    except sqlite3.Error:
+        db.close()
+        raise
 
-    contact_db = decrypted_dir / "contact" / "contact.db"
-    if not contact_db.is_symlink() and contact_db.is_file():
+
+def _file_state(path: Path) -> Optional[tuple[int, ...]]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextlib.contextmanager
+def _snapshot(path: Path, *, privacy: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
+    """Only a missing optional snapshot is empty. Never forward SQLite diagnostics to MCP."""
+    wal = path.with_name(path.name + "-wal")
+    try:
+        if path.parent.is_symlink() or path.parent.parent.is_symlink():
+            raise OSError
+        before = _file_state(path)
+        if before is None:
+            if privacy:
+                raise PrivacyMetadataError("Contact directory required for privacy filtering is missing.")
+            yield None
+            return
+        before_wal = _file_state(wal)
+        with contextlib.closing(_connect(path)) as db:
+            db.execute("BEGIN")
+            yield db
+        if before != _file_state(path) or before_wal != _file_state(wal):
+            raise SnapshotUnstable
+    except SnapshotUnstable:
+        raise SnapshotUnstable("Databases changed during the read. Try again.") from None
+    except (sqlite3.Error, OSError, OverflowError) as exc:
+        if privacy:
+            raise PrivacyMetadataError("Cannot read the contact directory for privacy filtering.") from None
+        if isinstance(exc, (sqlite3.OperationalError, OSError)):
+            raise sqlite3.OperationalError("Cannot read the local archive. Check access and retry.") from None
+        raise sqlite3.DatabaseError("The local archive is damaged or has an unsupported schema.") from None
+
+
+def _contacts(root: Path, policy: PrivacyPolicy) -> SessionMetaIndex:
+    """Use the local contact snapshot only. Never substitute a hash for a group name."""
+    path = root / "contact/contact.db"
+    with _snapshot(path, privacy=not policy.is_empty) as db:
+        if db is None:
+            return SessionMetaIndex.empty()
+        cols = {r[1] for r in db.execute("PRAGMA table_info(contact)")}
+        if not cols and policy.is_empty:
+            return SessionMetaIndex.empty()
+        name_fields = ("nick_name", "remark", "alias")
+        names = [c for c in name_fields if c in cols]
+        if not policy.is_empty and ("username" not in cols or len(names) != len(name_fields)):
+            raise PrivacyMetadataError("Contact directory is incomplete for privacy filtering.")
+        if policy.excluded_tags and "tags" not in cols:
+            raise PrivacyMetadataError("Contact tags required for privacy filtering are unavailable.")
+        if "username" not in cols or not names:
+            raise sqlite3.DatabaseError
+        meta = {}
+        fields = ["username", *names]
+        # An incomplete directory cannot safely resolve name- or tag-based exclusions.
+        if db.execute(f"SELECT 1 FROM contact WHERE NOT ({_bounded(fields)}) LIMIT 1").fetchone():
+            if not policy.is_empty:
+                raise PrivacyMetadataError("Contact directory exceeds the field size limit for privacy filtering.")
+            raise sqlite3.DatabaseError
+        tags, aliases = ({}, {}) if policy.is_empty else _load_contact_metadata(path)
+        for uid, *values in db.execute(f"SELECT {', '.join(fields)} FROM contact"):
+            uid = _text(uid)
+            if not policy.is_empty and (not uid or uid in meta):
+                raise PrivacyMetadataError("Contact directory has missing or ambiguous identities.")
+            if not uid:
+                continue
+            info = dict(zip(names, map(_text, values)))
+            display = info.get("remark") or info.get("nick_name") or info.get("alias")
+            meta[uid] = dict(
+                info,
+                username=uid,
+                display_name=display or uid,
+                is_group=uid.endswith(("@chatroom", "@im.chatroom")),
+                tags=tags.get(uid),
+                group_aliases=aliases.get(uid),
+            )
+        if not meta and not policy.is_empty:
+            raise PrivacyMetadataError("Contact directory required for privacy filtering is empty.")
+        for uid in aliases.keys() - meta.keys():
+            meta[uid] = dict(username=uid, group_aliases=aliases[uid], is_contact=False)
+    return SessionMetaIndex(meta, name_index={} if policy.is_empty else None, all_name_index={})
+
+
+def _page(key: str, limit: int, offset: int, redact: bool) -> dict:
+    return {
+        "schema": "wechat.core.v1",
+        key: [],
+        "total": 0,
+        "limit": max(1, min(int(limit), 200)),
+        "offset": max(0, int(offset)),
+        "has_more": False,
+        "freshness": int(time.time()),
+        "redacted": redact,
+    }
+
+
+def _bounded(columns: list[str]) -> str:
+    # Only caller-owned, allowlisted column names reach this projection.
+    return " AND ".join(f"coalesce(length(CAST({c} AS BLOB)),0) <= {_MAX_BYTES}" for c in columns)
+
+
+def _solitaire_body(
+    xml: str, content: str, header: str, footer: str, room: str, policy: PrivacyPolicy, meta: SessionMetaIndex
+) -> str:
+    people = []
+    texts = [header, footer]
+    if not xml.startswith("<") and _unescape_bounded(xml).lstrip().startswith("<"):
+        xml = _unescape_bounded(xml).lstrip()
+    if xml.startswith("<"):
         try:
-            with contextlib.closing(
-                sqlite3.connect(f"{contact_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
-            ) as db:
-                db.execute("PRAGMA query_only = ON;")
-                for uname, nick, remark, alias in db.execute(
-                    "SELECT username, nick_name, remark, alias FROM contact;"
-                ):
-                    if not uname:
-                        continue
-                    disp = (remark or nick or alias or uname).strip()
-                    names[uname] = disp
-                    md5_map[hashlib.md5(uname.encode("utf-8")).hexdigest().lower()] = (uname, disp)
-        except sqlite3.Error as exc:
-            logger.debug("Failed loading contact map for local_extras: %s", exc)
-
-    session_db = decrypted_dir / "session" / "session.db"
-    if not session_db.is_symlink() and session_db.is_file():
-        try:
-            with contextlib.closing(
-                sqlite3.connect(f"{session_db.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
-            ) as db:
-                db.execute("PRAGMA query_only = ON;")
-                for (uname,) in db.execute("SELECT username FROM SessionTable;"):
-                    if not uname:
-                        continue
-                    disp = names.get(uname, uname)
-                    h = hashlib.md5(uname.encode("utf-8")).hexdigest().lower()
-                    md5_map.setdefault(h, (uname, disp))
-        except sqlite3.Error as exc:
-            logger.debug("Failed loading session map for local_extras: %s", exc)
-
-    return names, md5_map
+            root = safe_xml_fromstring(xml, max_bytes=_MAX_BYTES)
+        except (ValueError, ExpatError, RecursionError):
+            return ""
+        if root.tag != "solitaire" or len(root.findall("content")) != 1 or len(root.findall("au")) > 1:
+            return ""
+        # Weixin stores the organizer in au and each signup in content/i/{u,c}.
+        people.append((_text(root.findtext("au")), ""))
+        entries = root.findall("content/i")
+        if not entries or len(entries) > 1000:
+            return ""
+        for entry in entries:
+            if len(entry.findall("u")) != 1 or len(entry.findall("c")) > 1 or len(entry.find("u")):
+                return ""
+            people.append((_text(entry.findtext("u")), ""))
+            texts.append(_text(entry.findtext("c")))
+        if not policy.is_empty and any(not uid for uid, _ in people):
+            return ""
+        body = content or "\n".join(texts[2:])
+    else:
+        body = xml or content
+    if not policy.is_empty and policy.participants_hidden(
+        people,
+        (_plain_text(_unescape_bounded(t)) for t in (*texts, content, body) if t),
+        meta.meta_map,
+        meta.name_index,
+        room,
+    ):
+        return ""
+    return body
 
 
 class SolitaireReader:
-    """Read-only reader for decrypted WeChat group solitaires (solitaire/solitaire.db)."""
+    """Read-only reader for decrypted WeChat group solitaires."""
 
     def __init__(self, decrypted_dir: Optional[Path | str]) -> None:
-        self.decrypted_dir = Path(decrypted_dir) if decrypted_dir else Path("decrypted")
-        self.db_path = self.decrypted_dir / "solitaire" / "solitaire.db"
-
-    def _connect(self) -> Optional[sqlite3.Connection]:
-        if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
-            return None
-        try:
-            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
-            conn.execute("PRAGMA query_only = ON;")
-            return conn
-        except sqlite3.Error:
-            return None
+        self.decrypted_dir = Path(decrypted_dir) if decrypted_dir else None
 
     def list_solitaires(
         self,
@@ -216,148 +267,128 @@ class SolitaireReader:
         until: Optional[int] = None,
         limit: int = 50,
         offset: int = 0,
+        policy: PrivacyPolicy = PrivacyPolicy(),
+        redact: bool = False,
     ) -> Dict[str, Any]:
-        eff_limit = max(1, min(int(limit), 200))
-        eff_offset = max(0, int(offset))
-        empty = {
-            "schema": "wechat.core.v1",
-            "solitaires": [],
-            "total": 0,
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "has_more": False,
-            "freshness": int(time.time()),
+        page = _page("solitaires", limit, offset, redact)
+        if self.decrypted_dir is None:
+            return page
+        start = page["offset"]
+        stop = start + page["limit"]
+        with _snapshot(self.decrypted_dir / "solitaire/solitaire.db") as db:
+            if db is None:
+                return page
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not any(_SOLITAIRE_TABLE_RE.fullmatch(table) for table in tables):
+                return page
+            meta = _contacts(self.decrypted_dir, policy)
+            records = self._records(
+                db, tables, meta, policy, redact, _text(chat).casefold(), _text(query).casefold(), since, until
+            )
+
+            def counted():
+                for item in records:
+                    page["total"] += 1
+                    yield item
+
+            newest = heapq.nlargest(stop, counted(), key=lambda item: (item["active_time"], item["chatroom"]))
+            page["solitaires"] = newest[start:]
+            page["has_more"] = page["total"] > stop
+        return page
+
+    def _records(self, db, tables, meta, policy, redact, chat, query, since, until) -> Iterator[dict]:
+        groups = {
+            md5_table(uid)[4:]: uid
+            for uid, info in meta.meta_map.items()
+            if info.get("is_group") and info["display_name"] != uid
         }
-        conn = self._connect()
-        if conn is None:
-            return empty
-
-        _, md5_map = _load_contact_maps(self.decrypted_dir)
-        chat_filter = (chat or "").strip().lower()
-        q_filter = (query or "").strip().lower()
-
-        records: List[Dict[str, Any]] = []
-        try:
-            all_tables = {
-                r[0]
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
-            }
-            for tname in sorted(all_tables):
-                m = _SOLITAIRE_TABLE_RE.fullmatch(tname)
-                if not m:
-                    continue
-                chat_hash = m.group(1).lower()
-                chatroom, chat_name = md5_map.get(chat_hash, (f"chat_{chat_hash}", f"chat_{chat_hash}"))
-
-                valid_table = f"SolitaireValid_{chat_hash}"
-                fold_table = f"SolitaireFold_{chat_hash}"
-                valid_entries: List[Dict[str, Any]] = []
-                if valid_table in all_tables:
-                    try:
-                        for title, valid_flag, local_id, create_time in conn.execute(
-                            f'SELECT title, valid, local_id, create_time FROM "{valid_table}" ORDER BY create_time DESC LIMIT 50;'
-                        ):
-                            valid_entries.append(
-                                {
-                                    "title": _coerce_text(title).strip(),
-                                    "valid": bool(valid_flag),
-                                    "local_id": int(local_id or 0),
-                                    "create_time": int(create_time or 0),
-                                    "time": _fmt_time(int(create_time or 0)),
-                                }
-                            )
-                    except sqlite3.Error:
-                        pass
-
-                fold_count = 0
-                if fold_table in all_tables:
-                    try:
-                        row_cnt = conn.execute(f'SELECT COUNT(*) FROM "{fold_table}";').fetchone()
-                        fold_count = int(row_cnt[0] or 0) if row_cnt else 0
-                    except sqlite3.Error:
-                        pass
-
+        for table in sorted(tables):
+            match = _SOLITAIRE_TABLE_RE.fullmatch(table)
+            if not match:
+                continue
+            digest = match[1].lower()
+            room = groups.get(digest)
+            if not room or is_session_excluded(policy, room, meta, is_group=True):
+                continue
+            name = _text(meta.meta_map[room]["display_name"], redact)
+            room_id = "[REDACTED_GROUP]" if redact else room
+            if chat and chat not in room_id.casefold() and chat not in name.casefold():
+                continue
+            cols = {r[1] for r in db.execute(f'PRAGMA table_info("{table}")')}
+            if "active_time" not in cols or not cols.intersection(("content", "solitaire_string")):
+                raise sqlite3.DatabaseError
+            fields = [c for c in ("header", "footer", "content", "solitaire_string", "active_time", "sid") if c in cols]
+            # These two tables have group-wide metadata, with no reliable link to a visible entry.
+            extra = {} if not policy.is_empty else self._group_details(db, tables, digest, redact)
+            sql = f'SELECT {", ".join(fields)} FROM "{table}" WHERE {_bounded(fields)} ORDER BY active_time DESC'
+            for row in db.execute(sql):
+                values = dict(zip(fields, row))
                 try:
-                    cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tname}");').fetchall()]
-                    has_sid = "sid" in cols
-                    select_cols = "header, footer, content, solitaire_string, active_time" + (", sid" if has_sid else "")
-                    rows = conn.execute(f'SELECT {select_cols} FROM "{tname}";').fetchall()
-                except sqlite3.Error:
+                    ts = int(values["active_time"])
+                except (TypeError, ValueError, OverflowError):
                     continue
+                if ts < since or (until is not None and ts > until):
+                    continue
+                header, footer, content, xml = (
+                    _text(values.get(c)) for c in ("header", "footer", "content", "solitaire_string")
+                )
+                body = _solitaire_body(xml, content, header, footer, room, policy, meta)
+                if not body:
+                    continue
+                header, footer, body = (_text(t, redact) for t in (header, footer, body))
+                if query and query not in " ".join([room_id, name, header, footer, body]).casefold():
+                    continue
+                lines = [line.strip() for line in body.splitlines() if line.strip()]
+                if len(lines) > 1000:
+                    continue
+                item = dict(
+                    chatroom=room_id,
+                    chat_name=name,
+                    header=header,
+                    footer=footer,
+                    content=body,
+                    items=lines,
+                    item_count=len(lines),
+                    active_time=ts,
+                    time=_fmt_time(ts),
+                    **extra,
+                )
+                if not redact and policy.is_empty:
+                    item["table_hash"] = digest
+                    if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid := _text(values.get("sid"))):
+                        item["sid"] = sid
+                yield item
 
-                for r in rows:
-                    header = _coerce_text(r[0]).strip()
-                    footer = _coerce_text(r[1]).strip()
-                    content = _coerce_text(r[2]).strip()
-                    sol_str = _coerce_text(r[3]).strip()
-                    active_time = int(r[4] or 0)
-                    sid = _coerce_text(r[5]).strip() if (has_sid and len(r) > 5) else ""
-
-                    if since and active_time < int(since):
-                        continue
-                    if until is not None and active_time > int(until):
-                        continue
-                    if chat_filter and chat_filter not in chatroom.lower() and chat_filter not in chat_name.lower():
-                        continue
-
-                    body_text = sol_str or content
-                    lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
-                    haystack = " ".join([chatroom, chat_name, header, footer, body_text]).lower()
-                    if q_filter and q_filter not in haystack:
-                        continue
-
-                    rec: Dict[str, Any] = {
-                        "chatroom": chatroom,
-                        "chat_name": chat_name,
-                        "table_hash": chat_hash,
-                        "header": header,
-                        "footer": footer,
-                        "content": body_text,
-                        "items": lines,
-                        "item_count": len(lines),
-                        "active_time": active_time,
-                        "time": _fmt_time(active_time),
-                        "valid_entries": valid_entries,
-                        "fold_count": fold_count,
-                    }
-                    if sid:
-                        rec["sid"] = sid
-                    records.append(rec)
-        except sqlite3.Error:
-            return empty
-        finally:
-            conn.close()
-
-        records.sort(key=lambda item: (item["active_time"], item["chatroom"]), reverse=True)
-        page = records[eff_offset : eff_offset + eff_limit]
-        return {
-            "schema": "wechat.core.v1",
-            "solitaires": page,
-            "total": len(records),
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "has_more": eff_offset + eff_limit < len(records),
-            "freshness": int(time.time()),
-        }
+    @staticmethod
+    def _group_details(db, tables, digest, redact):
+        valid, fold = f"SolitaireValid_{digest}", f"SolitaireFold_{digest}"
+        entries = []
+        count = 0
+        if valid in tables:
+            for title, flag, local_id, ts in db.execute(
+                f'SELECT title, valid, local_id, create_time FROM "{valid}" '
+                "WHERE length(CAST(title AS BLOB)) <= 1024 ORDER BY create_time DESC LIMIT 50"
+            ):
+                if all(isinstance(v, int) for v in (flag, local_id, ts)):
+                    entries.append(
+                        dict(
+                            title=_text(title, redact),
+                            valid=bool(flag),
+                            local_id=local_id,
+                            create_time=ts,
+                            time=_fmt_time(ts),
+                        )
+                    )
+        if fold in tables:
+            count = db.execute(f'SELECT count(*) FROM "{fold}"').fetchone()[0]
+        return dict(valid_entries=entries, fold_count=count)
 
 
 class FriendRequestReader:
-    """Read-only reader for decrypted WeChat friend requests (general/general.db FMessageTable)."""
+    """Read-only reader for friend requests in FMessageTable."""
 
     def __init__(self, decrypted_dir: Optional[Path | str]) -> None:
-        self.decrypted_dir = Path(decrypted_dir) if decrypted_dir else Path("decrypted")
-        self.db_path = self.decrypted_dir / "general" / "general.db"
-
-    def _connect(self) -> Optional[sqlite3.Connection]:
-        if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
-            return None
-        try:
-            conn = sqlite3.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10.0)
-            conn.execute("PRAGMA query_only = ON;")
-            conn.text_factory = bytes
-            return conn
-        except sqlite3.Error:
-            return None
+        self.decrypted_dir = Path(decrypted_dir) if decrypted_dir else None
 
     def list_requests(
         self,
@@ -368,109 +399,115 @@ class FriendRequestReader:
         until: Optional[int] = None,
         limit: int = 50,
         offset: int = 0,
+        policy: PrivacyPolicy = PrivacyPolicy(),
+        redact: bool = False,
     ) -> Dict[str, Any]:
-        eff_limit = max(1, min(int(limit), 200))
-        eff_offset = max(0, int(offset))
-        dir_norm = (direction or "all").strip().lower()
-        if dir_norm not in ("all", "incoming", "outgoing"):
-            raise ValueError(f"Unsupported direction: {direction!r}; expected 'all', 'incoming', or 'outgoing'")
-
-        empty = {
-            "schema": "wechat.core.v1",
-            "requests": [],
-            "total": 0,
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "has_more": False,
-            "freshness": int(time.time()),
-        }
-        conn = self._connect()
-        if conn is None:
-            return empty
-
-        contact_names, _ = _load_contact_maps(self.decrypted_dir)
-        q_filter = (query or "").strip().lower()
-
-        try:
-            tables = {
-                _coerce_text(r[0])
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
-            }
-            if "FMessageTable" not in tables:
-                return empty
-
-            clauses: List[str] = []
-            params: List[Any] = []
-            if dir_norm == "incoming":
-                clauses.append("COALESCE(is_sender_, 0) = 0")
-            elif dir_norm == "outgoing":
-                clauses.append("COALESCE(is_sender_, 0) = 1")
-            if since:
-                clauses.append("timestamp_ >= ?")
-                params.append(int(since))
-            if until is not None:
-                clauses.append("timestamp_ <= ?")
-                params.append(int(until))
-
-            where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            rows = conn.execute(
-                f"""
-                SELECT user_name_, type_, timestamp_, content_, is_sender_, scene_, remark_, fmessage_detail_buf_
-                FROM FMessageTable
-                {where_sql}
-                ORDER BY timestamp_ DESC
-                """,
-                params,
-            ).fetchall()
-        except sqlite3.Error:
-            return empty
-        finally:
-            conn.close()
-
-        items: List[Dict[str, Any]] = []
-        for r in rows:
-            username = _coerce_text(r[0]).strip()
-            msg_type = int(r[1] or 0)
-            ts = int(r[2] or 0)
-            content = _coerce_text(r[3]).strip()
-            is_sender = bool(r[4])
-            scene = int(r[5] or 0)
-            remark = _coerce_text(r[6]).strip()
-            if not content:
-                content = _extract_fmessage_detail_text(r[7])
-
-            display_name = remark or contact_names.get(username, username)
-            item_dir = "outgoing" if is_sender else "incoming"
-            scene_name = _FMESSAGE_SCENE_LABELS.get(scene, f"scene_{scene}")
-
-            if q_filter:
-                haystack = " ".join([username, display_name, remark, content, scene_name]).lower()
-                if q_filter not in haystack:
-                    continue
-
-            items.append(
-                {
-                    "username": username,
-                    "display_name": display_name,
-                    "direction": item_dir,
-                    "is_sender": is_sender,
-                    "content": content,
-                    "remark": remark,
-                    "scene": scene,
-                    "scene_name": scene_name,
-                    "type": msg_type,
-                    "timestamp": ts,
-                    "time": _fmt_time(ts),
-                }
+        direction = direction.strip().lower()
+        if direction not in ("all", "incoming", "outgoing"):
+            raise ValueError("Expected direction all, incoming or outgoing")
+        page = _page("requests", limit, offset, redact)
+        if self.decrypted_dir is None:
+            return page
+        with _snapshot(self.decrypted_dir / "general/general.db") as db:
+            if db is None:
+                return page
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='FMessageTable'").fetchone():
+                return page
+            cols = {r[1] for r in db.execute("PRAGMA table_info(FMessageTable)")}
+            if not {"user_name_", "timestamp_", "is_sender_"} <= cols:
+                raise sqlite3.DatabaseError
+            meta = _contacts(self.decrypted_dir, policy)
+            fields = [
+                c
+                for c in (
+                    "user_name_",
+                    "type_",
+                    "timestamp_",
+                    "content_",
+                    "is_sender_",
+                    "scene_",
+                    "remark_",
+                    "nick_name_",
+                    "nickname_",
+                    "fmessage_detail_buf_",
+                )
+                if c in cols
+            ]
+            db.text_factory = bytes
+            # Outgoing rows can copy the encrypted identity into user_name_. Compare
+            # inside SQLite so no auth column is returned to Python, even on error.
+            predicates = [_bounded(fields)]
+            for secret in ("ticket_", "encrypt_user_name_"):
+                if secret in cols:
+                    checks = " AND ".join(
+                        f"coalesce(instr(CAST({c} AS BLOB), CAST({secret} AS BLOB)), 0) = 0" for c in fields
+                    )
+                    predicates.append(f"(coalesce(length({secret}), 0) = 0 OR ({checks}))")
+            sql = (
+                f"SELECT {', '.join(fields)} FROM FMessageTable WHERE {' AND '.join(predicates)} "
+                "ORDER BY timestamp_ DESC, rowid DESC"
             )
+            query = _text(query).casefold()
+            for row in db.execute(sql):
+                item = self._request(dict(zip(fields, row)), meta, policy, redact)
+                if not item or (direction != "all" and item["direction"] != direction):
+                    continue
+                if item["timestamp"] < since or (until is not None and item["timestamp"] > until):
+                    continue
+                if query and not any(
+                    query in item[k].casefold() for k in ("username", "display_name", "remark", "content", "scene_name")
+                ):
+                    continue
+                if page["offset"] <= page["total"] < page["offset"] + page["limit"]:
+                    page["requests"].append(item)
+                page["total"] += 1
+            page["has_more"] = page["total"] > page["offset"] + page["limit"]
+        return page
 
-        page = items[eff_offset : eff_offset + eff_limit]
-        return {
-            "schema": "wechat.core.v1",
-            "requests": page,
-            "total": len(items),
-            "offset": eff_offset,
-            "limit": eff_limit,
-            "has_more": eff_offset + eff_limit < len(items),
-            "freshness": int(time.time()),
-        }
+    @staticmethod
+    def _request(row, meta, policy, redact):
+        try:
+            ts = int(row["timestamp_"])
+            sender = int(row["is_sender_"])
+            scene = int(row.get("scene_") or 0)
+            kind = int(row.get("type_") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        uid = _text(row["user_name_"])
+        remark = _text(row.get("remark_"))
+        nick = _text(row.get("nick_name_"))
+        nickname = _text(row.get("nickname_"))
+        if (
+            not uid
+            or uid.endswith("@stranger")
+            or sender not in (0, 1)
+            or is_session_excluded(
+                policy, uid, meta, extra_remark=remark, extra_nick=nick, extra_display=nickname, is_group=False
+            )
+        ):
+            return None
+        content = _text(row.get("content_")) or _extract_fmessage_detail_text(row.get("fmessage_detail_buf_"))
+        display = remark or nick or nickname or meta.meta_map.get(uid, {}).get("display_name") or uid
+        # Some snapshots contain verification envelopes instead of greeting text.
+        if any(
+            re.search(r"(?i)<(?:\?xml|msg\b)|(?:ticket_?|encrypt_user_name_?)\s*[\"']?\s*[:=]", text)
+            for text in map(_unescape_bounded, (content, display, remark, uid))
+        ):
+            return None
+        if redact:
+            if display == uid:
+                display = "[REDACTED_WXID]"
+            uid = "[REDACTED_WXID]"
+        return dict(
+            username=uid,
+            display_name=_text(display, redact),
+            direction="outgoing" if sender else "incoming",
+            is_sender=bool(sender),
+            content=_text(content, redact),
+            remark=_text(remark, redact),
+            scene=scene,
+            scene_name=_FMESSAGE_SCENE_LABELS.get(scene, f"scene_{scene}"),
+            type=kind,
+            timestamp=ts,
+            time=_fmt_time(ts),
+        )

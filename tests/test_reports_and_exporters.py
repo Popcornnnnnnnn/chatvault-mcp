@@ -232,7 +232,8 @@ def test_safe_url_and_xss_escaping_across_all_html_generators(tmp_path: Path):
                     "session": "group1@chatroom",
                     "text": xss_payload,
                     "msg_id": "101",
-                }
+                },
+                {"text": "visible", "citations": [{"quote": "QuoteTail"}]},
             ],
             "sessions": [
                 {
@@ -256,6 +257,7 @@ def test_safe_url_and_xss_escaping_across_all_html_generators(tmp_path: Path):
             ],
         }
     )
+    assert re.search(r'data-search="[^"]*quotetail', digest_html)  # quotes are searchable
 
     fav_html = render_favorites_html(
         [

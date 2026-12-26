@@ -46,6 +46,7 @@ from chatvault_mcp.private_files import (
 
 MAX_FILES = 2000
 MAX_TOTAL_UNCOMPRESSED = 256 * 1024 * 1024  # 256 MiB
+MAX_ZIP_FILE_BYTES = 512 * 1024 * 1024  # 512 MiB raw container size cap
 MAX_COMPRESSION_RATIO = 100
 
 _TS_PATTERN = r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?"
@@ -121,6 +122,10 @@ def _open_zip_nofollow(zip_path: Path) -> BinaryIO:
         raise ZipImportError(f"Refusing symlink ZIP path: {zip_path.name}")
     if not stat.S_ISREG(st.st_mode):
         raise ZipImportError(f"Refusing non-regular ZIP path: {zip_path.name}")
+    if st.st_size > MAX_ZIP_FILE_BYTES:
+        raise ZipImportError(
+            f"ZIP archive exceeds maximum allowed size ({st.st_size} > {MAX_ZIP_FILE_BYTES} bytes)"
+        )
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -138,6 +143,10 @@ def _open_zip_nofollow(zip_path: Path) -> BinaryIO:
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ZipImportError(f"Refusing non-regular ZIP path: {zip_path.name}")
+        if info.st_size > MAX_ZIP_FILE_BYTES:
+            raise ZipImportError(
+                f"ZIP archive exceeds maximum allowed size ({info.st_size} > {MAX_ZIP_FILE_BYTES} bytes)"
+            )
         return fh
     except Exception:
         fh.close()

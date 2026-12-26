@@ -34,6 +34,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
+from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
 from chatvault_mcp.private_files import (
     _make_private_directory,
     _reject_path_symlinks,
@@ -246,14 +247,14 @@ def _message_watermark(msg: Mapping[str, Any]) -> Tuple[int, int, int]:
 
 
 def _message_canonical_id(msg: Mapping[str, Any]) -> str:
-    """Stable per-message identity for same-second deduplication."""
+    """Stable per-message identity for same-second deduplication (hashes full content)."""
     sid = _safe_int(msg.get("server_id"), 0)
     if sid != 0:
         return f"s:{sid}"
     lid = _safe_int(msg.get("local_id"), 0)
     if lid != 0:
         return f"l:{lid}"
-    msg = binding_message(dict(msg))
+    msg = binding_message(dict(msg), truncate_legacy=False)
     ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
     payload = json.dumps(
         {
@@ -785,6 +786,8 @@ def _render_incremental_messages(
     multimodal_index: Optional[Any],
     redact: bool,
     last_existing_date: Optional[str] = None,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Render newly arrived messages into Markdown lines and handle media/clippings side effects."""
     pending_images: list[int] = []
@@ -831,7 +834,13 @@ def _render_incremental_messages(
                     parse_input["content"],
                     sender_wxid=str(msg.get("sender_wxid") or "").strip() or None,
                 )
-            parsed = _parse_rich_content(parse_input)
+            parsed = _parse_rich_content(
+                parse_input,
+                redact=redact,
+                privacy_policy=privacy_policy,
+                session_meta_map=session_meta_map,
+            )
+            parse_input.clear()
             body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
             if redact:
                 body_text = redact_text(body_text)[0]
@@ -928,6 +937,7 @@ def _render_incremental_messages(
                     lines.append("  > [!note] Voice Transcript")
                     for tline in safe_tr.replace("\r\n", "\n").splitlines():
                         lines.append(f"  > {tline}")
+            msg.pop("content", None)
 
     return "\n".join(lines), {
         "pending_images": pending_images,
@@ -1023,14 +1033,41 @@ def _sync_favorites_into_vault(
     state: Dict[str, Any],
     tags_list: Sequence[str],
     clippings: bool,
-    privacy_policy: Optional[PrivacyPolicy],
-    session_meta_map: Mapping[str, Mapping[str, Any]],
+    privacy_policy: Optional[PrivacyPolicy | PolicyProvider],
+    session_meta_map: Mapping[str, Mapping[str, Any]] | SessionMetaIndex,
     redact: bool,
     wm_path: Optional[Path] = None,
+    session_meta_index: Optional[SessionMetaIndex] = None,
 ) -> Dict[str, Any]:
     """Incrementally export PrivacyPolicy-filtered Favorites into Favorites/ (or Clippings/ for URLs)."""
-    policy = privacy_policy or PrivacyPolicy()
-    name_index = policy.build_name_meta_index(session_meta_map) if not policy.is_empty else {}
+    def _current_policy() -> PrivacyPolicy:
+        if isinstance(privacy_policy, PolicyProvider):
+            return privacy_policy.get()
+        if callable(privacy_policy):
+            return privacy_policy()
+        return privacy_policy or PrivacyPolicy()
+
+    cached_meta_index: Optional[SessionMetaIndex] = (
+        session_meta_index
+        if session_meta_index is not None
+        else (session_meta_map if isinstance(session_meta_map, SessionMetaIndex) else None)
+    )
+    raw_meta_map: Mapping[str, Mapping[str, Any]] = (
+        cached_meta_index.meta_map if cached_meta_index is not None else session_meta_map
+    )
+
+    def _get_meta_index(active_policy: PrivacyPolicy) -> SessionMetaIndex:
+        nonlocal cached_meta_index
+        if active_policy.is_empty:
+            return SessionMetaIndex.empty()
+        if cached_meta_index is None:
+            meta_copy = dict(raw_meta_map)
+            cached_meta_index = SessionMetaIndex(
+                meta_copy,
+                name_index=active_policy.build_name_meta_index(meta_copy),
+            )
+        return cached_meta_index
+
     fav_state = state.setdefault(
         "favorites",
         {"last_update_time": 0, "last_local_id": 0, "synced_ids": []},
@@ -1055,8 +1092,13 @@ def _sync_favorites_into_vault(
         ),
     )
 
-    for fav in ordered:
-        if _is_favorite_excluded(fav, policy, session_meta_map, name_index):
+    for raw_fav in ordered:
+        policy = _current_policy()
+        meta_index = _get_meta_index(policy)
+        fav = filter_favorite(policy, raw_fav, meta_index)
+        if fav is None:
+            continue
+        if _is_favorite_excluded(fav, policy, meta_index.meta_map, meta_index.name_index):
             continue
 
         lid = _safe_int(fav.get("local_id") or fav.get("fav_id"), 0)
@@ -1239,8 +1281,8 @@ def sync_obsidian_vault(
     favorites: Optional[Sequence[Mapping[str, Any]]] = None,
     media_manager: Optional[Any] = None,
     multimodal_index: Optional[Any] = None,
-    privacy_policy: Optional[PrivacyPolicy] = None,
-    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    privacy_policy: Optional[PrivacyPolicy | PolicyProvider] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]] | SessionMetaIndex] = None,
     redact: bool = False,
 ) -> Dict[str, Any]:
     """Incrementally sync sessions, media, clippings, and favorites into an Obsidian vault.
@@ -1260,9 +1302,29 @@ def sync_obsidian_vault(
     _reject_path_symlinks(wm_path, check_leaf=True)
     state = load_obsidian_watermark(wm_path)
 
-    policy = privacy_policy or PrivacyPolicy()
-    meta_map = dict(session_meta_map or {})
-    name_index = policy.build_name_meta_index(meta_map) if not policy.is_empty else {}
+    def _current_policy() -> PrivacyPolicy:
+        if isinstance(privacy_policy, PolicyProvider):
+            return privacy_policy.get()
+        if callable(privacy_policy):
+            return privacy_policy()
+        return privacy_policy or PrivacyPolicy()
+
+    cached_meta_index: Optional[SessionMetaIndex] = (
+        session_meta_map if isinstance(session_meta_map, SessionMetaIndex) else None
+    )
+    meta_map = dict(cached_meta_index.meta_map if cached_meta_index is not None else (session_meta_map or {}))
+
+    def _get_meta_index(active_policy: PrivacyPolicy) -> SessionMetaIndex:
+        nonlocal cached_meta_index
+        if active_policy.is_empty:
+            return SessionMetaIndex.empty()
+        if cached_meta_index is None:
+            cached_meta_index = SessionMetaIndex(
+                meta_map,
+                name_index=active_policy.build_name_meta_index(meta_map),
+            )
+        return cached_meta_index
+
     tags_list = _normalize_tags(tags, default=["wechat"])
 
     attachments_dir = out_dir_resolved / "attachments"
@@ -1292,6 +1354,8 @@ def sync_obsidian_vault(
         sid = str(raw_sid or "").strip()
         if not sid:
             continue
+        policy = _current_policy()
+        meta_index = _get_meta_index(policy)
         s_meta = meta_map.get(sid) or {}
         resolved_name = str(
             (session_names or {}).get(sid)
@@ -1327,8 +1391,8 @@ def sync_obsidian_vault(
             if not policy.is_empty:
                 filtered = policy.filter_message(
                     m_copy,
-                    session_meta_map=meta_map,
-                    _name_index=name_index,
+                    session_meta_map=meta_index.meta_map,
+                    _name_index=meta_index.name_index,
                 )
                 if filtered is None:
                     continue
@@ -1338,20 +1402,12 @@ def sync_obsidian_vault(
         sorted_msgs = _sort_messages_for_sync(visible_msgs)
         stored_entry = sessions_state.get(sid)
         raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
-        seen_last_second_ids: Optional[set[str]] = (
-            {str(x) for x in raw_stored_ids if str(x)}
+        stored_ids: Optional[List[str]] = (
+            [str(x) for x in raw_stored_ids if str(x)]
             if isinstance(raw_stored_ids, list)
             else None
         )
-        # Old ID-less watermarks hashed the terminal WCDB NUL as part of the body.
-        if seen_last_second_ids and any(key.startswith("h:") for key in seen_last_second_ids):
-            for msg in sorted_msgs:
-                ts, server_id, local_id = _message_watermark(msg)
-                if server_id or local_id or ts != stored_entry.get("last_create_time"):
-                    continue
-                legacy = dict(msg, content=_extract_msg_text(msg) + "\0")
-                if _message_canonical_id(legacy) in seen_last_second_ids:
-                    seen_last_second_ids.add(_message_canonical_id(msg))
+        seen_last_second_ids = set(stored_ids) if stored_ids is not None else None
         new_msgs = [
             m
             for m in sorted_msgs
@@ -1464,6 +1520,8 @@ def sync_obsidian_vault(
             multimodal_index=multimodal_index,
             redact=redact,
             last_existing_date=last_existing_date,
+            privacy_policy=policy,
+            session_meta_map=meta_index.meta_map,
         )
 
         prev_synced = _safe_int(stored_entry.get("synced_count"), 0) if stored_entry else 0
@@ -1505,8 +1563,8 @@ def sync_obsidian_vault(
             else (0, 0, 0)
         )
         if stored_entry is not None:
-            if isinstance(raw_stored_ids, list):
-                next_last_second_ids: List[str] = [str(x) for x in raw_stored_ids if str(x)]
+            if stored_ids is not None:
+                next_last_second_ids: List[str] = list(stored_ids)
             else:
                 next_last_second_ids = []
                 prev_sid = _safe_int(stored_entry.get("last_server_id"), 0)
@@ -1598,6 +1656,10 @@ def sync_obsidian_vault(
         "clipping_files": [],
     }
     if all_favorites and favorites:
+        fav_policy = privacy_policy if (isinstance(privacy_policy, PolicyProvider) or callable(privacy_policy)) else _current_policy()
+        fav_meta_index = cached_meta_index
+        if fav_meta_index is None and not _current_policy().is_empty:
+            fav_meta_index = _get_meta_index(_current_policy())
         fav_summary = _sync_favorites_into_vault(
             favorites,
             out_dir_resolved=out_dir_resolved,
@@ -1605,10 +1667,11 @@ def sync_obsidian_vault(
             state=state,
             tags_list=tags_list,
             clippings=clippings,
-            privacy_policy=policy,
+            privacy_policy=fav_policy,
             session_meta_map=meta_map,
             redact=redact,
             wm_path=wm_path,
+            session_meta_index=fav_meta_index,
         )
         if fav_summary["changed"]:
             state_dirty = True

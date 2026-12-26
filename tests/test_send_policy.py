@@ -34,7 +34,7 @@ from chatvault_mcp.cli import main
 from chatvault_mcp.config import Config, load_config
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.doctor import run_doctor
-from chatvault_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
+from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.reply import (
     DeliveryState,
     IncomingMessage,
@@ -490,8 +490,8 @@ def test_circuit_breaker_trips_and_mcp_queue_control_resets(
     assert health0["queue"]["awaiting_approval"] == 0
     assert not ledger_path.exists()
     tools = asyncio.run(server.list_tools())
-    assert len(tools) == 52
-    assert len(TOOL_REQUIRED) == 52
+    assert len(tools) == 50
+    assert len(server.TOOL_REQUIRED) == 50
 
     # 1st failure -> consecutive_failures=1, not paused
     monkeypatch.setattr(

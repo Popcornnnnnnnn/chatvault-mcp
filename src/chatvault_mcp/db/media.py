@@ -42,10 +42,15 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 from chatvault_mcp.crypto.image_keys import derive_v2_image_keys
 from chatvault_mcp.db import wxgf
-from chatvault_mcp.db.doc_parser import extract_document_text
+from chatvault_mcp.db.doc_parser import (
+    MAX_MESSAGE_XML_BYTES,
+    extract_document_text,
+    safe_xml_fromstring,
+)
 from chatvault_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
@@ -501,8 +506,8 @@ class MediaManager:
         root: Optional[ET.Element] = None
         if idx >= 0:
             try:
-                root = ET.fromstring(content[idx:])
-            except (ET.ParseError, RecursionError, ValueError):
+                root = safe_xml_fromstring(content[idx:], max_bytes=MAX_MESSAGE_XML_BYTES)
+            except (ET.ParseError, expat.ExpatError, RecursionError, ValueError):
                 root = None
 
         if base_type == 3:
@@ -1116,11 +1121,22 @@ class MediaManager:
         exact = [item for item in resources if item["_svr_id"] == server_id]
         return exact or resources
 
+    visible: Optional[Callable[[dict], bool]] = None
+
+    def scoped(self, visible: Callable[[dict], bool], sessions: Callable[[], list[str]]) -> "MediaManager":
+        """Scope every source read to the request without mutating the shared manager."""
+        from copy import copy
+
+        manager = copy(self)
+        manager.visible = visible
+        manager.sessions = sessions
+        return manager
+
     def _resolve_message_and_resources(
         self, session: str, source_server_id: str, *, status_only: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
         msg = self.reader.get_message_by_server_id(session, source_server_id)
-        if msg is None:
+        if msg is None or (self.visible and not self.visible(msg)):
             return None, {"is_media": False, "media_type": "unknown", "md5_candidates": [], "expected_size": 0}, []
 
         ref = self.parse_media_reference(msg)
@@ -1377,7 +1393,9 @@ class MediaManager:
     ) -> list[dict]:
         limit = max(1, min(_safe_int(limit, 50), 200))
         candidates = self.reader.iter_media_messages(
-            session=session, since=since, until=until, limit=limit
+            session=session, since=since, until=until, limit=limit,
+            **({"visible": self.visible, "allowed_sessions": None if session else self.sessions()}
+               if self.visible else {}),
         )
         items: list[dict] = []
         scan = _AttachmentScan(_LIST_HASH_BYTES)
