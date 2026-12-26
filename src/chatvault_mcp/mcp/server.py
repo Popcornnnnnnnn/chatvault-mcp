@@ -1836,8 +1836,8 @@ def create_mcp_server(
             elif not policy.is_empty:
                 res["before_count"] = 0
                 res["after_count"] = 0
-                if server_id is not None:
-                    res["found"] = False
+                res["anchor_server_id"] = server_id
+                res["found"] = server_id is None and bool(messages)
             return {
                 "schema": "wechat.core.v1",
                 **res,

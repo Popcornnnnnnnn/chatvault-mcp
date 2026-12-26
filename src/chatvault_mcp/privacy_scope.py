@@ -1584,7 +1584,7 @@ def filter_index_hit(
                 continue
             # This also rechecks a lexical or vector match after any redaction.
             clean = policy.filter_message(
-                {"content": text, "title": None}, mapping, _name_index=names, query=query, session=hit.get("session") or ""
+                {"content": text, "title": None, "type": (hit.get("metadata") or {}).get("type")}, mapping, _name_index=names, query=query, session=hit.get("session") or ""
             )
             if clean is None:
                 return None
@@ -2079,7 +2079,10 @@ def filter_transform_paged_items(
     scan_offset = 0
     exhausted = False
 
-    for _ in range(eff_max_batches):
+    for batch in range(_MAX_METADATA_BATCHES):
+        # An empty page would leave the caller's offset cursor in place forever.
+        if batch >= eff_max_batches and page:
+            break
         raw = fetch_page(batch_size, scan_offset)
         if not raw:
             exhausted = True

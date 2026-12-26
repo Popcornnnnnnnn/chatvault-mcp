@@ -513,7 +513,7 @@ def format_message_for_agent(
             preview = QuotePreview(fmt["text"])
             preview.source = body
             fmt["text"] = preview
-        elif sub_type == 62:
+        elif fmt["kind"] == "pat":
             preview = NoticePreview(fmt["text"])
             preview.source = body
             fmt["text"] = preview

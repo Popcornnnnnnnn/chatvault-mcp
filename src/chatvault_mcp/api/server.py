@@ -905,8 +905,8 @@ def create_api_app(
             elif not policy.is_empty:
                 out["before_count"] = 0
                 out["after_count"] = 0
-                if server_id is not None:
-                    out["found"] = False
+                out["anchor_server_id"] = server_id
+                out["found"] = server_id is None and bool(messages)
             return out
         return res
 

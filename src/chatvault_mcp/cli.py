@@ -3755,6 +3755,7 @@ def find_cmd(
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import (
         excluded_search_sessions,
+        filter_transform_paged_items,
         PrivacyMetadataError,
         SessionMetaIndex,
         is_session_excluded,
@@ -3807,7 +3808,6 @@ def find_cmd(
 
         idx = MultimodalIndex(data_dir)
         fav_reader = FavoritesReader(data_dir, reader=reader)
-        fetch_lim = min(500, max(limit * 4, limit)) if not policy.is_empty else limit
 
         if not policy.is_empty and sender and is_target_excluded(
             policy, sender, meta_index, is_group=False
@@ -3816,7 +3816,7 @@ def find_cmd(
         elif index_only:
             chat_hits = []
         else:
-            search_kw: dict[str, Any] = {"limit": fetch_lim, "session": target_session}
+            search_kw: dict[str, Any] = {"session": target_session}
             if since_ts is not None:
                 search_kw["since_time"] = since_ts
             if until_ts is not None:
@@ -3829,16 +3829,16 @@ def find_cmd(
                 excluded_sessions = excluded_search_sessions(policy, meta_index)
                 if excluded_sessions:
                     search_kw["excluded_sessions"] = excluded_sessions
-            raw_chats = reader.search_messages(query, **search_kw)
-            if not policy.is_empty:
-                chat_hits = policy.filter_messages(
-                    raw_chats,
-                    session_meta_map=meta_index.meta_map,
-                    query=query,
-                    name_index=meta_index.name_index,
-                )[:limit]
+            if policy.is_empty:
+                chat_hits = reader.search_messages(query, limit=limit, **search_kw)
             else:
-                chat_hits = raw_chats[:limit]
+                chat_hits = filter_transform_paged_items(
+                    lambda lim, off: reader.search_messages(query, limit=lim, offset=off, **search_kw),
+                    lambda msg: policy.filter_message(
+                        msg, meta_index.meta_map, _name_index=meta_index.name_index, query=query
+                    ),
+                    limit=limit, offset=0,
+                ).items
 
         eff_mode = "hybrid" if (semantic and mode == "lexical") else mode
         idx_mode_info: dict[str, Any] = {"mode": eff_mode}
@@ -3886,7 +3886,7 @@ def find_cmd(
             from chatvault_mcp.db.favorites import strip_internal_favorite_fields
 
             idx_res = (
-                idx.search(query, kind=kind, session=target_session, limit=fetch_lim)
+                idx.search(query, kind=kind, session=target_session, limit=limit)
                 if eff_mode == "lexical"
                 else idx.search_hybrid(
                     query,
@@ -3894,11 +3894,11 @@ def find_cmd(
                     mode=eff_mode,
                     kind=kind,
                     session=target_session,
-                    limit=fetch_lim,
+                    limit=limit,
                 )
             )
             raw_favs = (
-                fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
+                fav_reader.search_favorites(query, limit=limit).get("favorites", [])
                 if (not kind or kind == "favorite") and fav_reader.available()
                 else []
             )
@@ -4098,8 +4098,8 @@ def context_cmd(
         elif not policy.is_empty:
             res["before_count"] = 0
             res["after_count"] = 0
-            if server_id is not None:
-                res["found"] = False
+            res["anchor_server_id"] = server_id
+            res["found"] = server_id is None and bool(msgs)
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()

@@ -17,9 +17,20 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+import json
+import sqlite3
+
+from click.testing import CliRunner
 import pytest
 
+from chatvault_mcp.cli import main
+from chatvault_mcp.config import load_config
 from chatvault_mcp.db.message_format import format_message_for_agent
+from chatvault_mcp.db.multimodal_index import MultimodalIndex
+from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.privacy import PrivacyPolicy
 
 ROOM = "synthetic_room@chatroom"
@@ -59,8 +70,17 @@ def _joined(uid: str, name: str) -> tuple[int, int, str]:
         ((10000, 0, '"Card Name" 拍了拍 "Alice"'), False),
         ((10000, 0, '"Alice"邀请"Same Name"加入了群聊'), False),
         ((10000, 0, "你通过扫描二维码加入群聊，群聊参与人还有：Alice、Same Name、Bob"), False),
+        ((10000, 0, "You joined a group chat with members: Alice, Same Name"), False),
         ((10000, 0, "你加入了群聊，群聊参与人还有：Alice、Bob"), True),
-        ((10000, 0, '"Alice"修改群名为“Weekend”'), True),
+        ((10000, 0, '"Alice"修改群名为“Same Name”'), True),
+        ((10000, 0, '"Alice"邀请"<_wc_custom_link_ href="x">Same Name</_wc_custom_link_>"加入了群聊'), False),
+        ((10000, 0, 'Same Name支付了Alice发起的<_wc_custom_link_ href="x">群收款</_wc_custom_link_>'), False),
+        ((10000, 0, 'Bob参与了Same Name发起的<_wc_custom_link_ href="x">礼物抽奖</_wc_custom_link_>'), False),
+        (_joined("", "Same Name"), False),
+        (_joined("wxid_unknown", "Same Name"), False),
+        (_pat("wxid_unknown", "wxid_alice", "Same Name 拍了拍 Alice"), False),
+        (_pat("wxid_twin", "wxid_unknown", '"Same Name" 拍了拍 "Bob"'), True),
+        ((49, 0, _pat("wxid_hidden", "wxid_alice", "")[2]), False),
         ((10000, 0, "收到红包，请在手机上查看"), True),
     ],
 )
@@ -72,3 +92,44 @@ def test_group_notice_follows_its_participants(notice, visible: bool, compact: b
 
     assert (PrivacyPolicy(excluded_contacts=("wxid_hidden",)).filter_message(row, META) is not None) is visible
     assert PrivacyPolicy().filter_message(row, META) == row
+
+
+def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CHATVAULT_MCP_AUTO_SYNC", "0")
+    for name in ("contact", "session", "message"):
+        (tmp_path / name).mkdir()
+    with closing(sqlite3.connect(tmp_path / "contact/contact.db")) as db, db:
+        db.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT)")
+        db.executemany("INSERT INTO contact VALUES(?, ?, '', '', ?)", [
+            (1, ROOM, "Room"), (2, "wxid_hidden", "Hidden Person"), (3, "wxid_alice", "Alice")])
+    with closing(sqlite3.connect(tmp_path / "session/session.db")) as db, db:
+        db.execute("CREATE TABLE SessionTable(username TEXT, summary TEXT, last_timestamp INT, unread_count INT)")
+        db.execute("INSERT INTO SessionTable VALUES(?, '', 9, 0)", (ROOM,))
+    with closing(sqlite3.connect(tmp_path / "message/message_0.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT)")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0)")
+        table = md5_table(ROOM)
+        db.execute(
+            f"CREATE TABLE {table}(local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT,"
+            " real_sender_id INT, create_time INT, message_content TEXT, compress_content TEXT, WCDB_CT_message_content INT)"
+        )
+        db.execute(f"INSERT INTO {table} VALUES(1, 11, 1, 1, 1, 1, 'joined the club', NULL, 0)")
+        db.executemany(f"INSERT INTO {table} VALUES(?, ?, 10000, ?, 0, ?, '\"Hidden Person\" joined', NULL, 0)", [
+            (i, 10 + i, i, i) for i in range(2, 9)])
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({
+        "db_dir": str(tmp_path / "raw"), "decrypted_dir": str(tmp_path), "keys_file": str(tmp_path / "keys.json"),
+        "wxid": "wxid_self", "excluded_contacts": ["wxid_hidden"],
+    }), encoding="utf-8")
+    with HistoryReader(tmp_path) as reader:
+        MultimodalIndex(tmp_path).index_chats(reader)
+        server = create_mcp_server(config=load_config(config), reader=reader, core_only=True)
+        found = server.call_tool_sync("wechat_core_search_all", {"query": "joined", "include_index": True})
+        near = server.call_tool_sync(
+            "wechat_core_context", {"session": ROOM, "around_time": 8, "before": 0, "after": 0})
+    assert [hit["text"] for hit in found["index_results"]] == ["joined the club"]
+    assert (near["found"], near["count"], near["anchor_server_id"]) == (False, 0, None)
+    result = CliRunner().invoke(main, ["find", "joined", "--limit", "1", "--json", "-c", str(config)])
+    assert [hit["content"] for hit in json.loads(result.output)["chats"]] == ["joined the club"]
