@@ -24,8 +24,7 @@ Verifies:
    its corresponding exit(s) when no hide list is configured.
 3. Hidden-mode privacy enforcement & search-oracle equivalence across all exits,
    including exports, triggers/webhooks, logs, and error envelopes.
-4. Known in-progress leaks and newly discovered leaks tracked via strict xfail
-   without modifying product code.
+4. Leaks found in 0.9.0 stay closed.
 """
 
 from __future__ import annotations
@@ -1088,11 +1087,11 @@ def test_logs_and_error_envelopes_do_not_leak_hidden_data(
 
 
 # ===========================================================================
-# SECTION D: Known In-Progress Leaks (Requirement 5 — strict xfail)
+# SECTION D: Leaks found in 0.9.0
 # ===========================================================================
 
 
-def test_known_leak_1_dossier_moments_interactions(hidden_mcp, hidden_api_client):
+def test_closed_leak_1_dossier_moments_interactions(hidden_mcp, hidden_api_client):
     _, client = hidden_api_client
     mcp_dos = hidden_mcp.call_tool_sync("wechat_core_dossier", {"contact": VISIBLE_USER, "format": "json"})
     api_dos = client.get(f"/api/dossier/{VISIBLE_USER}").json()
@@ -1105,7 +1104,7 @@ def test_known_leak_1_dossier_moments_interactions(hidden_mcp, hidden_api_client
             assert CANARY_TOKENS[key] not in text, f"{label} dossier leaked {key}"
 
 
-def test_known_leak_2_moments_finder_author(hidden_mcp):
+def test_closed_leak_2_moments_finder_author(hidden_mcp):
     for tool in ("wechat_core_moments", "wechat_moments"):
         res = hidden_mcp.call_tool_sync(tool, {"limit": 50})
         _assert_no_leaks(res, label=tool)
@@ -1116,7 +1115,7 @@ def test_known_leak_2_moments_finder_author(hidden_mcp):
         _assert_search_oracle_equal(res, empty_m, label=tool)
 
 
-def test_known_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_client):
+def test_closed_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_client):
     _, client = hidden_api_client
     mcp_favs = hidden_mcp.call_tool_sync("wechat_core_favorites", {"limit": 50})
     api_favs = client.get("/api/favorites", params={"limit": 50}).json()
@@ -1126,13 +1125,13 @@ def test_known_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_clie
     assert CANARY_TOKENS["fav_n2i_conflict"] not in brief.messages[0].content.text
 
 
-def test_known_leak_4_sessions_placeholder_search(hidden_mcp):
+def test_closed_leak_4_sessions_placeholder_search(hidden_mcp):
     res = hidden_mcp.call_tool_sync("wechat_core_sessions", {"query": "已隐藏", "limit": 50})
     returned_sessions = [s["username"] for s in res.get("sessions", [])]
     assert PLACEHOLDER_GROUP not in returned_sessions
 
 
-def test_known_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp):
+def test_closed_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp):
     base_stats = baseline_mcp.call_tool_sync("wechat_core_stats", {})
     hid_stats = hidden_mcp.call_tool_sync("wechat_core_stats", {})
     legacy_stats = hidden_mcp.call_tool_sync("wechat_stats", {})
@@ -1145,7 +1144,7 @@ def test_known_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp)
     assert legacy_stats["messages"] < base_stats["messages"]
 
 
-def test_known_leak_5_http_stats(baseline_api_client, hidden_api_client):
+def test_closed_leak_5_http_stats(baseline_api_client, hidden_api_client):
     _, base_client = baseline_api_client
     _, hid_client = hidden_api_client
     api_base = base_client.get("/api/stats").json()
@@ -1158,7 +1157,7 @@ def test_known_leak_5_http_stats(baseline_api_client, hidden_api_client):
     assert api_hid["privacy_scoped"] is True
 
 
-def test_known_leak_6_moments_cache_image_attribution(corpus: PrivacyCorpus, hidden_mcp):
+def test_closed_leak_6_moments_cache_image_attribution(corpus: PrivacyCorpus, hidden_mcp):
     # Also place a visible Moments image whose Sns/Img cache filename is a URL hash (not media.md5)
     url_hash = hashlib.md5(b"https://example.invalid/media_vis_1.jpg").hexdigest()
     url_dir = corpus.container_dir / "cache" / "2026-12" / "Sns" / "Img" / url_hash[:2]

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The hide list now covers every read path:** 0.9.0 could still show content from hidden people in merged forwards, CLI favorites, Moments likes and comments, recalled messages, search hits, events, media listings and statistics. MCP, REST, CLI, exports, triggers and indexes now apply the same rules. A merged forward that includes a hidden person is replaced by a placeholder. Counts that could reveal hidden activity are omitted. A regression suite fails when a new output is added without a privacy check.
+- **Hide list changes apply without a restart.** If the configuration cannot be read or is invalid, reads are refused until it is fixed.
+- `--read-only` no longer writes to the delivery ledger or configuration, exports files or derives media. It may update the local decrypted copy, sync state and recall archive.
+
 ### Fixed
+- **Message paging, order and totals:** Pages no longer skip or repeat messages when recalls, hidden people, noise filtering or `max_chars` are involved. Session search covers all sessions instead of the first 5,000. Statistics and unread counts match the visible messages.
+- **Searches no longer fail while a sync replaces a database.**
+- **Triggers deliver reliably:** Messages that arrive up to 300 seconds late are no longer missed, failed actions retry up to eight times over about ten minutes, and progress survives restarts. A crash can repeat one action, so deduplicate webhooks by `event_id`. Old messages are not sent again after upgrading.
+- **Moments and favorites:** More posts, cached images, comments, notes and nested chat records parse correctly. Private tokens are removed from shared links. Favorites totals and pages are exact.
+- MCP tool errors are reported as errors, missing sessions return a recovery hint, and invalid cursors return `invalid_cursor`.
 - **Sync no longer misses or mixes writes while WeChat is running:** Each snapshot now comes from one consistent database state, including during WAL resets, checkpoints and rolled-back transactions. Changes are detected by comparing with the last snapshot, so clock changes no longer hide them. Interrupted syncs recover, a full disk leaves the previous copy intact, and a busy database keeps the previous copy and reports `source_busy`. The first sync after upgrading rebuilds each database once.
 - Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the same message variant.
 - **Full-size WXGF images:** With a local `ffmpeg` that supports HEVC, WXGF still images decode at their original size, as JPEG or as PNG when transparent. Without it, the local thumbnail is used. Animated WXGF is not supported. OCR retries old empty results once a better local image or decoder is available.
@@ -20,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux data discovery** finds localized Documents folders, home-folder and Flatpak data directories.
 
 ### Changed
+- `wechat_core_messages` cursors are now opaque and stop working when the server restarts or the filters change. Omit the cursor to start again. `offset` still works.
 - READMEs, docs and bundled skills match the current CLI, MCP, REST and configuration behavior, with a test that guards against drift. Windows and Linux still require you to bring your own key and have not been verified with a real client.
 - CI uses one macOS runner per run instead of two and Node.js 24 actions.
 
