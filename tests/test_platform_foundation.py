@@ -346,6 +346,27 @@ def test_trigger_engine_serializes_concurrent_threads_without_double_fire(
     assert persisted["cursors"]["wxid_alice"] == [now + 10, 101]
 
 
+def test_linux_wechat_search_roots(tmp_path: Path) -> None:
+    config = tmp_path / ".config" / "user-dirs.dirs"
+    config.parent.mkdir()
+    config.write_text('XDG_DOCUMENTS_DIR="$HOME/我的 文档"\n', encoding="utf-8")
+    roots = [
+        tmp_path / "Documents" / "xwechat_files",
+        tmp_path / ".local" / "share" / "weixin" / "data",
+        tmp_path / "我的 文档" / "xwechat_files",
+        tmp_path / "xwechat_files",
+        tmp_path / ".var" / "app" / "com.tencent.WeChat" / "xwechat_files",
+    ]
+    for root in roots:
+        (root / "sample" / "db_storage").mkdir(parents=True)
+
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots
+    config.write_text(f'XDG_DOCUMENTS_DIR="{tmp_path}/Documents"\n', encoding="utf-8")
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots[:2] + roots[3:]
+    config.write_bytes(b"\xff")
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots[:2] + roots[3:]
+
+
 def test_platform_paths_notifier_fs_kdf_and_service_manager(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

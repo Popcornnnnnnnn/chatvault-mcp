@@ -183,6 +183,30 @@ def _probe_windows_wechat_registry_save_path(home: Path) -> Optional[Path]:
     return None
 
 
+def _linux_documents_dir(home: Path) -> Optional[Path]:
+    """Read the literal XDG documents path without sourcing shell configuration."""
+    config = home / ".config" / "user-dirs.dirs"
+    try:
+        if not config.is_file():
+            return None
+        lines = config.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        name, _, value = line.partition("=")
+        value = value.strip()
+        if name.strip() != "XDG_DOCUMENTS_DIR" or not value.startswith('"') or not value.endswith('"'):
+            continue
+        path = value[1:-1]
+        if "\x00" in path:
+            return None
+        if path.startswith("$HOME/"):
+            return home / path.removeprefix("$HOME/").lstrip("/")
+        if Path(path).is_absolute():
+            return Path(path)
+    return None
+
+
 def get_wechat_search_roots(
     *,
     home: Optional[Path] = None,
@@ -202,6 +226,11 @@ def get_wechat_search_roots(
     elif plat.startswith("linux"):
         candidates.append(base_home / "Documents" / "xwechat_files")
         candidates.append(base_home / ".local" / "share" / "weixin" / "data")
+        documents = _linux_documents_dir(base_home)
+        if documents is not None:
+            candidates.append(documents / "xwechat_files")
+        candidates.append(base_home / "xwechat_files")
+        candidates.append(base_home / ".var" / "app" / "com.tencent.WeChat" / "xwechat_files")
     else:
         reg_root = _probe_windows_wechat_registry_save_path(base_home)
         if reg_root is not None:
