@@ -1046,8 +1046,11 @@ class MomentsReader:
 
     @staticmethod
     def _strip_url_query(url: str) -> str:
-        parts = urllib.parse.urlsplit(url)
-        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        try:
+            parts = urllib.parse.urlsplit(url)
+            return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        except ValueError:
+            return url.split("?", 1)[0].split("#", 1)[0]
 
     @staticmethod
     def _fetch(url: str, token: Optional[str] = None, timeout: float = 30) -> bytes:

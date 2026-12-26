@@ -76,6 +76,14 @@ _T = TypeVar("_T")
 _READ_ATTEMPTS = 4
 
 
+def _session_fields(db: sqlite3.Connection) -> str:
+    fields = "username, type, unread_count, summary, last_timestamp, last_msg_sender"
+    columns = {row[1] for row in db.execute("PRAGMA table_info(SessionTable)")}
+    if {"last_msg_type", "last_msg_sub_type"} <= columns:
+        return fields + ", (last_msg_type = 49 AND last_msg_sub_type = 19) AS is_forward"
+    return fields + ", 0 AS is_forward"
+
+
 class _SourceText(str):
     """Carry non-serialized binding data through shallow copies of a visible message."""
 
@@ -649,13 +657,18 @@ class HistoryReader:
     def _session_row_dict(self, r: sqlite3.Row, *, summary: Optional[str] = None) -> Dict[str, Any]:
         uname = r["username"]
         ts = r["last_timestamp"]
+        summary = r["summary"] if summary is None else summary
+        if r["is_forward"] and isinstance(summary, str):
+            from chatvault_mcp.privacy import ForwardSummary
+
+            summary = ForwardSummary(summary)
         return {
             "username": uname,
             "display_name": self.sender.resolve_display_name(uname),
             "is_group": uname.endswith("@chatroom") if uname else False,
             "type": r["type"],
             "unread_count": r["unread_count"],
-            "summary": r["summary"] if summary is None else summary,
+            "summary": summary,
             "last_timestamp": ts,
             "last_time": fmt_time(ts),
             "last_msg_sender": r["last_msg_sender"],
@@ -699,7 +712,7 @@ class HistoryReader:
                         )
                         if q_low:
                             cur = db.execute(
-                                f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                                f"SELECT {_session_fields(db)} "
                                 f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
                                 params,
                             )
@@ -726,7 +739,7 @@ class HistoryReader:
                             return results
 
                         cur = db.execute(
-                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"SELECT {_session_fields(db)} "
                             f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC "
                             f"LIMIT ? OFFSET ?;",
                             (*params, limit, offset),
@@ -736,64 +749,64 @@ class HistoryReader:
                     logger.debug("Error listing sessions from session.db: %s", e)
 
             # Fallback to chat tables if session.db is not present
-            chat_tables = self.shards.list_all_chat_tables()
-            if chat_tables and not unread_only:
-                conn = self.shards.get_connection()
-                attached_tables = set(self.shards.list_chat_tables())
-                overflow_tables = self.shards.get_overflow_tables()
-                for tname in chat_tables:
-                    tinfo = self.resolve_table_info(tname)
-                    resolved_uname = tinfo["session"] or tname
-                    if allowed_sessions is not None and resolved_uname not in allowed_sessions:
-                        continue
-                    resolved_disp = tinfo["chat_name"] if tinfo["session"] else tname
-                    resolved_group = bool(tinfo["is_group"])
-                    if is_group is not None and resolved_group != is_group:
-                        continue
-                    if q_low and q_low not in resolved_uname.lower() and q_low not in resolved_disp.lower():
-                        continue
-                    count = 0
-                    last_ts = 0
-                    if tname in attached_tables and self.shards.ensure_table_view(tname):
-                        try:
-                            r = conn.execute(
-                                f'SELECT COUNT(*) as n, MAX(create_time) as last_time FROM "v_{tname}";'
-                            ).fetchone()
-                            if r:
-                                count += r["n"] or 0
-                                last_ts = max(last_ts, r["last_time"] or 0)
-                        except Exception:
-                            pass
-                    for _label, oconn in overflow_tables.get(tname, ()):
-                        try:
-                            r = oconn.execute(
-                                f'SELECT COUNT(*) as n, MAX(create_time) as last_time FROM "{tname}";'
-                            ).fetchone()
-                            if r:
-                                count += r["n"] or 0
-                                last_ts = max(last_ts, r["last_time"] or 0)
-                        except Exception:
-                            pass
-                    if since_time is not None and last_ts < int(since_time):
-                        continue
-                    results.append(
-                        {
-                            "username": resolved_uname,
-                            "display_name": resolved_disp,
-                            "is_group": resolved_group,
-                            "type": 1,
-                            "unread_count": 0,
-                            "summary": "",
-                            "last_timestamp": last_ts,
-                            "last_time": fmt_time(last_ts),
-                            "last_msg_sender": "",
-                            "count": count,
-                        }
-                    )
-                results.sort(key=lambda x: (-x["last_timestamp"], x["username"]))
-                results = results[offset : offset + limit]
+            results = self._list_chats_from_tables(
+                query=q_low,
+                is_group=is_group,
+                unread_only=unread_only,
+                since_time=since_time,
+                allowed_sessions=allowed_sessions,
+            )
+            return results[offset : offset + limit]
 
-            return results
+    def _list_chats_from_tables(
+        self,
+        *,
+        query: str = "",
+        is_group: Optional[bool] = None,
+        unread_only: bool = False,
+        since_time: Optional[int] = None,
+        allowed_sessions: frozenset[str] | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Enumerate all chat tables in sorted session order when session.db is absent."""
+        chat_tables = self.shards.list_all_chat_tables()
+        if not chat_tables or unread_only:
+            return []
+        results: List[Dict[str, Any]] = []
+        conn = self.shards.get_connection()
+        attached_tables = set(self.shards.list_chat_tables())
+        overflow_tables = self.shards.get_overflow_tables()
+        for tname in chat_tables:
+            tinfo = self.resolve_table_info(tname)
+            resolved_uname = tinfo["session"] or tname
+            if allowed_sessions is not None and resolved_uname not in allowed_sessions:
+                continue
+            resolved_disp = tinfo["chat_name"] if tinfo["session"] else tname
+            resolved_group = bool(tinfo["is_group"])
+            if is_group is not None and resolved_group != is_group:
+                continue
+            if query and query not in resolved_uname.lower() and query not in resolved_disp.lower():
+                continue
+            count, last_ts = 0, 0
+            table_sources = [(oconn, f'"{tname}"') for _, oconn in overflow_tables.get(tname, ())]
+            if tname in attached_tables and self.shards.ensure_table_view(tname):
+                table_sources.insert(0, (conn, f'"v_{tname}"'))
+            for sconn, expr in table_sources:
+                try:
+                    r = sconn.execute(f"SELECT COUNT(*) as n, MAX(create_time) as last_time FROM {expr};").fetchone()
+                    if r:
+                        count += r["n"] or 0
+                        last_ts = max(last_ts, r["last_time"] or 0)
+                except Exception:
+                    pass
+            if since_time is not None and last_ts < int(since_time):
+                continue
+            results.append({
+                "username": resolved_uname, "display_name": resolved_disp, "is_group": resolved_group,
+                "type": 1, "unread_count": 0, "summary": "", "last_timestamp": last_ts,
+                "last_time": fmt_time(last_ts), "last_msg_sender": "", "count": count,
+            })
+        results.sort(key=lambda x: (-x["last_timestamp"], x["username"]))
+        return results
 
     def iter_chats_snapshot(
         self,
@@ -817,7 +830,7 @@ class HistoryReader:
                     db.execute("BEGIN DEFERRED;")
                     try:
                         cur = db.execute(
-                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"SELECT {_session_fields(db)} "
                             f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
                             params,
                         )
@@ -831,11 +844,11 @@ class HistoryReader:
                 logger.debug("Error streaming sessions from session.db: %s", e)
 
         with self.shards.pinned():
-            fallback_rows = self.list_chats(
-                limit=1000, offset=0, is_group=is_group, unread_only=unread_only, since_time=since_time
+            all_rows = self._list_chats_from_tables(
+                is_group=is_group, unread_only=unread_only, since_time=since_time
             )
-        if fallback_rows:
-            yield fallback_rows
+        for i in range(0, len(all_rows), eff_batch):
+            yield all_rows[i : i + eff_batch]
 
     # Alias for legacy core protocol
     sessions = list_chats

@@ -26,7 +26,7 @@ from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
 from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.favorites import _strip_sensitive_url
-from chatvault_mcp.privacy import ForwardPreview
+from chatvault_mcp.privacy import ForwardPreview, NoticePreview, QuotePreview, _is_forward, is_forward_message
 
 _MAX_XML_CHARS = 65536
 _UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -505,8 +505,16 @@ def format_message_for_agent(
 
     if base_type == 49:
         fmt = _format_appmsg(body, root, sub_type, max_chars=max_chars, depth=_depth)
-        if root is None or sub_type == 19 or fmt["kind"] == "merged_forward" or "recorditem" in body.lower():
+        if sub_type == 19 or (_is_forward(root) if root is not None else is_forward_message(body)):
             preview = ForwardPreview(fmt["text"])
+            preview.source = body
+            fmt["text"] = preview
+        elif fmt["kind"] == "quote_reply":
+            preview = QuotePreview(fmt["text"])
+            preview.source = body
+            fmt["text"] = preview
+        elif fmt["kind"] == "pat":
+            preview = NoticePreview(fmt["text"])
             preview.source = body
             fmt["text"] = preview
         return fmt
@@ -629,8 +637,10 @@ def format_message_for_agent(
             kind = "pat"
         if event == "pat":
             cleaned = "[拍一拍]"
+        preview = NoticePreview(_truncate_text(cleaned, max_chars))
+        preview.source = body
         return {
-            "text": _truncate_text(cleaned, max_chars),
+            "text": preview,
             "kind": kind,
             "is_compact_summary": "<" in body,
         }

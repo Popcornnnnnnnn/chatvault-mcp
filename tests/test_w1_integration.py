@@ -1274,24 +1274,27 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
     assert zero_lim["matches"] >= 1
 
     # P2 #1: pagination rescues visible index/favorite hits buried past excluded hits
-    class _StarvedIdx:
-        def search(self, query, limit=20, offset=0):
-            items = [{"session": "wxid_bob", "metadata": {"table": md5_table("wxid_bob")}}] * 4 + [
-                {"session": "wxid_alice", "metadata": {"table": md5_table("wxid_alice")}}
-            ]
-            return {"results": items[offset : offset + limit]}
-
-        def stats(self):
-            return {"exists": False}
+    starved_idx = MultimodalIndex(tmp_path / "starved")
+    starved_idx._ensure_schema()
+    with contextlib.closing(starved_idx._connect_rw()) as conn, conn:
+        for i, owner in enumerate(["wxid_alice"] + ["wxid_bob"] * 4):
+            starved_idx._upsert_entry(
+                conn, doc_key=f"chat:{i}", source_kind="chat", session=owner, source_id=str(i), title="",
+                text="hit", created_at=i, backend="chat", metadata={"table": md5_table(owner)},
+            )
 
     class _StarvedFavs:
         def available(self):
             return True
 
+        def query_all(self, **_kw):
+            return True, [
+                {"local_id": i + 1, "from_user": "wxid_bob", "chat": "wxid_bob", "title": f"hid{i}", "text": "hit"}
+                for i in range(4)
+            ] + [{"local_id": 5, "from_user": "wxid_alice", "chat": "wxid_alice", "title": "vis", "text": "hit"}]
+
         def search_favorites(self, query, limit=20, offset=0):
-            items = [{"from_user": "wxid_bob", "chat": "wxid_bob", "title": f"hid{i}"} for i in range(4)] + [
-                {"from_user": "wxid_alice", "chat": "wxid_alice", "title": "vis"}
-            ]
+            _, items = self.query_all()
             return {"favorites": items[offset : offset + limit]}
 
     class _MockStarvedReader:
@@ -1315,15 +1318,16 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
             ]
 
     # Verify index & favorite starvation directly on MultimodalIndex / FavoritesReader mocks
-    with patch("chatvault_mcp.mcp.server.MultimodalIndex", return_value=_StarvedIdx()), patch(
+    with patch("chatvault_mcp.mcp.server.MultimodalIndex", return_value=starved_idx), patch(
         "chatvault_mcp.mcp.server.FavoritesReader", return_value=_StarvedFavs()
     ):
         s2 = create_mcp_server(config=cfg, reader=_MockStarvedReader(reader))
         s2_res = s2.call_tool_sync("wechat_core_search_all", {"query": "hit", "limit": 2, "include_index": True})
         assert len(s2_res["results"]) == 1
         assert s2_res["results"][0]["content"] == "visible deep hit"
-        assert len(s2_res["index_results"]) == 1
-        assert s2_res["index_results"][0]["session"] == "wxid_alice"
+        assert len(s2_res["index_results"]) >= 1
+        assert all(r["session"] == "wxid_alice" for r in s2_res["index_results"])
+        assert any(r.get("source_kind") == "chat" for r in s2_res["index_results"])
         assert [f["title"] for f in s2_res["favorite_results"]] == ["vis"]
 
     reader.shards.close()

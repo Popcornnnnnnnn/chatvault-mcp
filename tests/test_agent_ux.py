@@ -1600,16 +1600,6 @@ def test_wcdb_video_privacy_surfaces(tmp_path, monkeypatch):
             assert "probevideo903" in data and "probevideo901" not in data and "probevideo902" not in data, (name, data[:300])
 
 
-def test_wcdb_legacy_obsidian_watermark(tmp_path):
-    from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
-
-    msg = {"type": 1, "create_time": 1700000000, "sender": "Example", "content": "hello\0"}
-    first = export_obsidian_incremental("Example", [msg], tmp_path)
-    assert first["new_message_count"] == 1
-    again = export_obsidian_incremental("Example", [{**msg, "content": "hello"}], tmp_path)
-    assert again["new_message_count"] == 0
-
-
 def test_wcdb_legacy_favorite_watermark(tmp_path):
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental

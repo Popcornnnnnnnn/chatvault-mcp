@@ -30,8 +30,9 @@ from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import sanitize_public_url
 from chatvault_mcp.db.shards import consistent_read
-from chatvault_mcp.privacy import ForwardPreview, PrivacyPolicy
+from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
+    DossierFavorite,
     SessionMetaIndex,
     filter_favorite,
     filter_moment_post,
@@ -285,7 +286,8 @@ class DossierBuilder:
                         row = filter_session(self.privacy_policy, chat, meta)
                         if row is not None and ("last_timestamp" in row or self.privacy_policy.is_empty):
                             existing["last_timestamp"] = row.get("last_timestamp") or 0
-                            existing["last_summary"] = row.get("summary") or ""
+                            if "summary" in row or self.privacy_policy.is_empty:
+                                existing["last_summary"] = row.get("summary") or ""
             except Exception as exc:
                 logger.debug("list_chats error during dossier resolve: %s", exc)
 
@@ -551,15 +553,6 @@ class DossierBuilder:
         first_seen = _safe_int(chrono_msgs[0].get("create_time"), 0) if chrono_msgs else None
         last_seen = _safe_int(chrono_msgs[-1].get("create_time"), 0) if chrono_msgs else None
 
-        def dm_content(message: dict) -> str:
-            text = _coerce_text(message.get("content"))
-            if not self.privacy_policy.is_empty and len(text) > 300 and message.get("type") == 49:
-                # Preserve the already checked XML for the final MCP/HTTP policy pass.
-                preview = ForwardPreview(text[:300])
-                preview.source = text
-                return preview
-            return text[:300]
-
         dm_preview = [
             {
                 "create_time": _safe_int(m.get("create_time"), 0),
@@ -568,7 +561,7 @@ class DossierBuilder:
                 "sender_name": _coerce_text(m.get("sender")) or display_name,
                 "type": _safe_int(m.get("type"), 0),
                 "type_name": _coerce_text(m.get("type_name")),
-                "content": dm_content(m),
+                "content": _coerce_text(m.get("content"))[:300],
             }
             for m in reversed(chrono_msgs[-30:])
             if isinstance(m, dict)
@@ -779,15 +772,11 @@ class DossierBuilder:
                         extra_display=_coerce_text(f.get("chat_name")),
                     ):
                         continue
-                    favorites_list.append(
-                        {
-                            "local_id": f.get("local_id"),
-                            "type_name": f.get("type_name", ""),
-                            "title": f.get("title", ""),
-                            "url": f.get("url", ""),
-                            "update_time": f.get("update_time", 0),
-                        }
-                    )
+                    projected = DossierFavorite if not self.privacy_policy.is_empty else dict
+                    favorites_list.append(projected(
+                        local_id=f.get("local_id"), type_name=f.get("type_name", ""),
+                        title=f.get("title", ""), url=f.get("url", ""), update_time=f.get("update_time", 0),
+                    ))
                     if len(favorites_list) >= 15:
                         break
             except Exception as exc:

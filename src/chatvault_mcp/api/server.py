@@ -65,9 +65,10 @@ from chatvault_mcp.privacy_scope import (
     resolve_visible_session,
     recent_visible_messages,
     filter_transform_paged_items,
-    filter_index_batch,
+    query_visible_favorites,
     scoped_history_stats,
     scoped_index_stats,
+    search_scoped_index,
     is_session_excluded,
     is_target_excluded,
 )
@@ -904,8 +905,8 @@ def create_api_app(
             elif not policy.is_empty:
                 out["before_count"] = 0
                 out["after_count"] = 0
-                if server_id is not None:
-                    out["found"] = False
+                out["anchor_server_id"] = server_id
+                out["found"] = server_id is None and bool(messages)
             return out
         return res
 
@@ -1096,14 +1097,14 @@ def create_api_app(
             return res
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        available, all_items = favorites_reader.query_all(
-            query=(q or ""), type_filter=fav_type, tag=tag
+        available, visible = query_visible_favorites(
+            policy,
+            favorites_reader,
+            meta_index,
+            query=(q or ""),
+            type_filter=fav_type,
+            tag=tag,
         )
-        visible = [
-            cleaned
-            for fav in all_items
-            if (cleaned := filter_favorite(policy, fav, meta_index, query=q)) is not None
-        ]
         total_visible = len(visible)
         page = visible[eff_offset : eff_offset + eff_limit]
         out: Dict[str, Any] = {
@@ -1124,7 +1125,12 @@ def create_api_app(
     def index_stats_endpoint() -> Dict[str, Any]:
         """Return status and counts of the private FTS5 multimodal index."""
         policy = policy_provider.get()
-        return scoped_index_stats(policy, multimodal_index, SessionMetaIndex.build(reader, policy=policy), reader)
+        return scoped_index_stats(
+            policy,
+            multimodal_index,
+            SessionMetaIndex.build(reader, policy=policy),
+            reader,
+        )
 
     @app.get("/api/index/search")
     def index_search_endpoint(
@@ -1154,65 +1160,20 @@ def create_api_app(
             )
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        if session and is_target_excluded(policy, session, meta_index):
-            return {
-                "schema": "wechat.core.v1",
-                "available": multimodal_index.exists(),
-                "mode": mode,
-                "query": q,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "excluded": True,
-            }
-
-        envelope_box: Dict[str, Any] = {}
-
-        def _fetch_idx(lim: int, off: int) -> List[Dict[str, Any]]:
-            if mode == "lexical":
-                raw = multimodal_index.search(
-                    q, kind=kind, session=session, limit=lim, offset=off
-                )
-            else:
-                raw = multimodal_index.search_hybrid(
-                    q,
-                    client=embed_client,
-                    mode=mode,
-                    kind=kind,
-                    session=session,
-                    limit=lim,
-                    offset=off,
-                )
-            if isinstance(raw, Mapping):
-                if not envelope_box:
-                    envelope_box.update(raw)
-                return filter_index_batch(
-                    policy, reader, list(raw.get("results") or []), meta_index, q, favorites_reader=favorites_reader
-                )
-            return []
-
-        paged = filter_transform_paged_items(
-            _fetch_idx,
-            lambda hit: hit,
+        return search_scoped_index(
+            policy,
+            multimodal_index,
+            favorites_reader,
+            meta_index,
+            q,
+            reader=reader,
+            mode=mode,
+            kind=kind,
+            session=session,
             limit=limit,
             offset=offset,
-            max_batch=200,
-            count_total=True,
+            embed_client=embed_client,
         )
-        out = dict(envelope_box) if envelope_box else {
-            "schema": "wechat.core.v1",
-            "available": multimodal_index.exists(),
-            "mode": mode,
-            "query": q,
-        }
-        out["results"] = paged.items
-        out["total"] = paged.total
-        out["offset"] = offset
-        out["limit"] = limit
-        out["has_more"] = paged.has_more
-        return out
 
     @app.get("/api/open-loops")
     def open_loops_endpoint(

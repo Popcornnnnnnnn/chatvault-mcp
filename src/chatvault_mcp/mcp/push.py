@@ -101,7 +101,7 @@ class EventPush:
                 "recovery": "query_persisted_cursor_without_automatic_reset",
             }
 
-        if self.privacy_active and self.privacy_active() and (head.get("excluded") or head.get("head_cursor") == "0"):
+        if self.privacy_active and self.privacy_active() and head.get("head_cursor") == "0":
             return {"schema": SCHEMA, "state": "unavailable", "head_cursor": "0"}
         head = dict(head)
         head.pop("subscription_scope", None)
@@ -142,8 +142,6 @@ class EventPush:
             ):
                 return ("interrupted", type(head).__name__, "")
             return ("unavailable", type(head).__name__, "")
-        if head.get("excluded"):
-            return ("excluded", "", "")
         return ("available", head.get("change_token", "default"), head.get("subscription_scope", ""))
 
     async def subscribe(
@@ -161,7 +159,7 @@ class EventPush:
             return
 
         token = await self._token(group)
-        if token[0] == "excluded" or (self.scoped and not token[2]):
+        if self.scoped and not token[2]:
             raise ValueError("Resource outside configured event scope")
         if self._closed or (active is not None and not active()):
             raise ValueError("No active event session")
@@ -219,9 +217,6 @@ class EventPush:
                         else await self._token(subscription["group"])
                     )
                     if state["subscriptions"].get(uri) is not subscription:
-                        continue
-                    if token[0] == "excluded":
-                        state["subscriptions"].pop(uri, None)
                         continue
                     if self.scoped and token[0] == "interrupted":
                         # No notification during an outage. Signal a re-read on safe recovery

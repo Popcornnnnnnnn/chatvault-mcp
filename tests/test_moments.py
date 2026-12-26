@@ -1229,6 +1229,86 @@ def test_moments_round3_hidden_finder_unified_and_dat_video_recheck(tmp_path, mo
     assert cache_res["count"] == 1
     assert cache_res["exported"][0]["kind"] == "image"
     assert Path(cache_res["exported"][0]["path"]).read_bytes() == vis_jpg
+
+    # P1-8, P1-9, P1-10: 24-byte JPEG trailer hidden match, LivePhoto thumb overlap,
+    # malformed URL on unrelated post, and mixed share selecting hidden Finder media_id.
+    trail_jpg = vis_jpg + b"\x5c\x8a\xa9\xc0" + bytes(4) + hashlib.md5(vis_jpg).digest()
+    mixed_post_xml = (
+        "<SnsDataItem><TimelineObject><id>804</id><username>wxid_alice</username><createTime>1700000400</createTime>"
+        "<ContentObject><type>7</type>"
+        "<finderFeed><username>wxid_secret</username><mediaList><media><id>hid_pick</id><mediaType>2</mediaType>"
+        "<url>https://example.invalid/hid_pick.jpg</url></media></mediaList></finderFeed>"
+        "<mediaList><media><id>vis_keep</id><type>2</type><url>https://example.invalid/vis_keep.jpg</url></media></mediaList>"
+        "</ContentObject></TimelineObject></SnsDataItem>"
+    )
+    bad_and_lp_xml = (
+        "<SnsDataItem><TimelineObject><id>805</id><username>wxid_secret</username><createTime>1700000500</createTime>"
+        "<ContentObject><type>1</type><mediaList>"
+        f'<media><id>m_hid_trail</id><type>2</type><url md5="{vis_md5}">https://[bad/</url>'
+        "<LivePhoto><liveMedia><thumb>https://example.invalid/alice_photo.jpg</thumb></liveMedia></LivePhoto>"
+        "</media></mediaList></ContentObject></TimelineObject></SnsDataItem>"
+    )
+    with sqlite3.connect(dec / "sns" / "sns.db") as sdb:
+        sdb.execute("INSERT INTO SnsTimeLine VALUES (804, 'wxid_alice', ?, '')", (mixed_post_xml,))
+        sdb.execute("INSERT INTO SnsTimeLine VALUES (805, 'wxid_secret', ?, '')", (bad_and_lp_xml,))
+        sdb.commit()
+    # P1-9: mixed post selecting hidden Finder media_id is excluded before _fetch
+    fetch_calls.clear()
+    mix_exp = server.call_tool_sync("wechat_core_moments_image_export", {"tid": 804, "media_id": "hid_pick"})
+    assert mix_exp.get("excluded") is True and fetch_calls == []
+    # P1-8 & P1-10: LivePhoto thumb overlap + 24-byte trailer hidden MD5 rejected without crashing on bad URL
+    (url_dir / url_hash[2:]).write_bytes(_v2(trail_jpg))
+    res_p18 = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_p18.get("schema") != "wechat.core.error.v1" and res_p18["count"] == 0
+
+    # R4-#7: opaque-named V2 DAT decrypting to visible image exports via decoded body MD5,
+    # while opaque-named V2 DAT decrypting to unattributable image is rejected.
+    with sqlite3.connect(dec / "sns" / "sns.db") as sdb:
+        sdb.execute("DELETE FROM SnsTimeLine WHERE tid = 805")
+        sdb.commit()
+    (url_dir / url_hash[2:]).unlink()
+    opaque_dir = container / "cache" / "2026-12" / "Sns" / "Img" / "ef"
+    opaque_dir.mkdir(parents=True, exist_ok=True)
+    unknown_jpg = vis_jpg.replace(b"\x7f\xff\xd9", b"\x7e\xff\xd9")
+    (opaque_dir / ("a" * 30)).write_bytes(_v2(vis_jpg))
+    (opaque_dir / ("b" * 30)).write_bytes(_v2(unknown_jpg))
+    res_r4 = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_r4["count"] == 1 and res_r4["skipped_unattributable"] == 1
+    assert Path(res_r4["exported"][0]["path"]).read_bytes() == vis_jpg
+
+    # R5 #5: streaming MD5 hashes multi-chunk (>64 KiB) plaintext cache files without Path.read_bytes
+    # and respects MAX_MOMENTS_BYTES size cap.
+    big_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x08\x01\x01\x00\x00?\x00" + (b"\x55" * 70000) + b"\xff\xd9"
+    big_md5 = hashlib.md5(big_jpg).hexdigest()
+    big_with_trailer = big_jpg + b"\x5c\x8a\xa9\xc0" + bytes(4) + hashlib.md5(big_jpg).digest()
+    with sqlite3.connect(dec / "sns" / "sns.db") as sdb:
+        sdb.execute(
+            "INSERT INTO SnsTimeLine VALUES (806, 'wxid_alice', ?, '')",
+            (
+                "<SnsDataItem><TimelineObject><id>806</id><username>wxid_alice</username><createTime>1700000600</createTime>"
+                f"<ContentObject><type>1</type><mediaList><media><id>m_big</id><type>2</type><url md5=\"{big_md5}\">https://example.invalid/big.jpg</url></media></mediaList></ContentObject>"
+                "</TimelineObject></SnsDataItem>",
+            ),
+        )
+        sdb.commit()
+    (opaque_dir / ("a" * 30)).unlink()
+    (opaque_dir / ("b" * 30)).unlink()
+    big_path = opaque_dir / ("c" * 30)
+    big_path.write_bytes(big_with_trailer)
+    orig_read_bytes = Path.read_bytes
+
+    def _forbid_read_bytes(self):
+        if self == big_path:
+            raise AssertionError("read_bytes must not be used for cache MD5 attribution")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    res_stream = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_stream["count"] == 1 and res_stream["exported"][0]["bytes"] == len(big_with_trailer)
+    import chatvault_mcp.mcp.server as mcp_srv_mod
+    monkeypatch.setattr(mcp_srv_mod, "MAX_MOMENTS_BYTES", 1024)
+    res_capped = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_capped["count"] == 0 and res_capped["skipped_unattributable"] == 1
     reader.shards.close()
 
 

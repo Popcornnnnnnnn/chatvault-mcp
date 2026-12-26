@@ -1408,6 +1408,207 @@ def _entry(name: str, body: str = "ok") -> str:
     return f"<dataitem><sourcename>{name}</sourcename><datadesc>{body}</datadesc></dataitem>"
 
 
+@pytest.mark.parametrize("subtype,template", [
+    (4, "<recorditem><![CDATA[(null)]]></recorditem>"),
+    (5, "<recorditem/>"), (6, "<recorditem></recorditem>"),
+    (33, "<recorditem><![CDATA[]]></recorditem>"), (36, "<recorditem>(null)</recorditem>"),
+    (51, "<recorditem> </recorditem>"), (63, "<recorditem />"),
+    (87, "<text>&lt;dataitem&gt;notice&lt;/dataitem&gt;</text>"),
+])
+def test_template_does_not_make_an_app_message_a_forward(subtype, template):
+    from chatvault_mcp.db.message_format import format_message_for_agent
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    raw = f"<msg><appmsg><title>public</title><type>{subtype}</type>{template}</appmsg></msg>"
+    for text in (raw, format_message_for_agent(raw, 49, subtype)["text"]):
+        row = {"type": 49, "sub_type": subtype, "sender_wxid": "visible", "content": text}
+        assert policy.filter_message(row) == row
+        assert policy.filter_message(dict(row, sender_wxid="blocked")) is None
+
+
+@pytest.mark.parametrize("kind", [3, 34, 47])
+def test_template_media_without_quote_body(kind):
+    row = {"type": kind, "content": "<msg><refermsg><svrid>111</svrid><type>0</type></refermsg></msg>",
+           "reply_to_server_id": "111"}
+    assert PrivacyPolicy(excluded_contacts=("blocked",)).filter_message(row) == row
+
+
+@pytest.mark.parametrize("body", ["", "<content>unattributed</content>"])
+def test_template_nested_anonymous_quote_preserves_parent(body):
+    from html import escape, unescape
+    from chatvault_mcp.db.message_format import format_message_for_agent
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    inner = f"<msg><appmsg><type>57</type><title>visible</title><refermsg>{body}</refermsg></appmsg></msg>"
+    if not body:
+        inner += ":)"
+    xml = (f"<msg><appmsg><title>reply</title><type>57</type><recorditem/><refermsg><type>49</type>"
+           f"<displayname>Reader</displayname><svrid>111</svrid><content>{escape(inner)}</content>"
+           "</refermsg></appmsg></msg>")
+    raw = {"content": xml, "reply_to_server_id": "111"}
+    fmt = format_message_for_agent(xml, 49, 57)
+    for row in (raw, {**raw, "content": fmt["text"], "quoted": fmt["quoted"]}):
+        clean = policy.filter_message(row)
+        assert clean["reply_to_server_id"] == "111"
+        assert "reply" in clean["content"] and "visible" in unescape(clean["content"])
+        assert "unattributed" not in str(clean)
+        if not body:
+            assert clean == row
+
+
+@pytest.mark.parametrize("speaker", ["Reader", "blocked"])
+def test_template_quote_of_forward_keeps_outer_reply(speaker):
+    from html import escape
+    from chatvault_mcp.db.message_format import format_message_for_agent
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    inner = _forward(_entry(speaker, "forward body"), "old summary")
+    xml = ("<msg><appmsg><type>57</type><title>reply</title><refermsg><type>49</type>"
+           f"<svrid>111</svrid><displayname>Other</displayname><content>{escape(inner)}</content>"
+           "</refermsg></appmsg></msg>")
+    fmt = format_message_for_agent(xml, 49, 57)
+    raw = {"content": xml, "reply_to_server_id": "111", "sub_type": 57}
+    for row in (raw, dict(raw, quoted=fmt["quoted"]), dict(raw, content=fmt["text"], quoted=fmt["quoted"])):
+        clean = policy.filter_message(row)
+        assert "reply" in clean["content"] and "old summary" not in str(clean) and "Shared" not in str(clean)
+        assert policy.filter_message(row, query="old summary") is None
+        if speaker == "Reader":
+            assert clean["reply_to_server_id"] == "111" and "forward body" in clean["content"]
+            if "quoted" in row:
+                assert "forward body" in clean["quoted"]["content"]
+        else:
+            assert "forward body" not in str(clean) and "quoted" not in clean and "reply_to_server_id" not in clean
+
+
+@pytest.mark.parametrize("bad", ["text & chars", "x&#1;y", "x\x01y", "<?xml version='1.0'?>body"])
+def test_template_recoverable_forward_xml_still_checks_authors(bad):
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    for speaker in ("Reader", "blocked"):
+        raw = _forward(_entry(speaker, "body " + bad), layers=0)
+        clean = policy.filter_message({"content": raw, "sub_type": 19})
+        assert ("body" in clean["content"]) == (speaker == "Reader")
+
+
+def test_template_link_fields_and_file_title_survive():
+    from chatvault_mcp.db.message_format import format_message_for_agent
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    items = ("<dataitem><sourcename>Reader</sourcename><weburlitem><title>link title</title>"
+             "<desc>link text</desc></weburlitem></dataitem><dataitem><sourcename>Reader</sourcename>"
+             "<datatitle>report.pdf</datatitle></dataitem>")
+    raw = _forward(items, "old summary")
+    clean = policy.filter_message({"content": raw})["content"]
+    assert "link title" in clean and "link text" in clean and "report.pdf" in clean
+    assert "old summary" not in clean and "Shared" not in clean
+    assert "report.pdf" in policy.filter_message({"content": format_message_for_agent(raw, 49)["text"]})["content"]
+
+
+@pytest.mark.parametrize("kind,summary", [
+    (10000, '"AnonymousNotice" 撤回了一条消息'),
+    (10002, '<sysmsg type="revokemsg"><revokemsg><replacemsg>AnonymousNotice 撤回了一条消息'
+            '</replacemsg></revokemsg></sysmsg>'),
+])
+def test_template_unknown_group_activity_and_forward_sessions(tmp_path, corpus, kind, summary):
+    import sqlite3
+
+    c = build_privacy_corpus(tmp_path / "sessions")
+    with closing(sqlite3.connect(c.decrypted_dir / "session/session.db")) as db, db:
+        db.execute("UPDATE SessionTable SET last_msg_type=?,last_msg_sender='',summary=? WHERE username=?",
+                   (kind, summary, VISIBLE_GROUP))
+        db.execute("UPDATE SessionTable SET last_msg_type=49,last_msg_sub_type=19,summary=? WHERE username=?",
+                   ("private forward title", VISIBLE_USER))
+
+    with HistoryReader(c.decrypted_dir) as reader, authenticated_api_client(
+        create_api_app(config=c.hidden_config, reader=reader, api_token=TEST_API_TOKEN)
+    ) as client:
+        server = create_mcp_server(config=c.hidden_config, reader=reader, spotlighting=False)
+
+        def call(tool, **kw):
+            result = server.call_tool_sync("wechat_core_" + tool, kw)
+            assert "error" not in result
+            return result
+
+        for rows in (call("sessions")["sessions"], client.get("/api/chats").json(),
+                     call("unread")["unread_sessions"], client.get("/api/unread").json()["sessions"]):
+            room = next(row for row in rows if row["username"] == VISIBLE_GROUP)
+            assert room["unread_count"] == 3 and room["last_timestamp"] and "summary" not in room
+            assert next(row for row in rows if row["username"] == VISIBLE_USER)["summary"] == "[聊天记录]"
+            assert "AnonymousNotice" not in str(rows) and "private forward title" not in str(rows)
+        for query in ("AnonymousNotice", "private forward title"):
+            assert not call("sessions", query=query)["sessions"]
+            assert not client.get("/api/chats", params={"q": query}).json()
+        cli = CliRunner().invoke(cli_main, ["dossier", VISIBLE_GROUP, "--config", str(c.hidden_config_path), "--json"])
+        assert not cli.exit_code, cli.exception
+        for dossier in (call("dossier", contact=VISIBLE_GROUP, format="json"),
+                        client.get("/api/dossier/" + VISIBLE_GROUP).json(), json.loads(cli.output)):
+            assert dossier["found"] and dossier["candidates"]
+            for row in [dossier["contact"], *dossier["candidates"]]:
+                assert "AnonymousNotice" not in str(row) and "last_summary" not in row
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    dm = {"username": VISIBLE_USER, "last_msg_sender": "", "summary": summary, "last_msg_type": kind}
+    assert policy.sanitize_session(dm) == dm
+
+
+def test_template_dossier_visible_record_favorite(tmp_path, corpus):
+    import sqlite3
+
+    c = build_privacy_corpus(tmp_path / "dossier")
+    xml = "<favitem><title>Old</title><datalist>" + _entry("Reader", "visible") + "</datalist></favitem>"
+    with closing(sqlite3.connect(c.decrypted_dir / "favorite/favorite.db")) as db, db:
+        db.execute("UPDATE fav_db_item SET content=?,update_time=? WHERE local_id=3", (xml, c.base_ts))
+    with HistoryReader(c.decrypted_dir) as reader:
+        server = create_mcp_server(config=c.hidden_config, reader=reader, spotlighting=False)
+        dossier = server.call_tool_sync("wechat_core_dossier", {"contact": VISIBLE_USER, "format": "json"})
+        assert next(f for f in dossier["favorites"] if f["local_id"] == 3)["title"] == "聊天记录"
+
+
+@pytest.mark.parametrize("group_field", ["fromusr", "tousr"])
+@pytest.mark.parametrize("speaker", ["visible", "blocked"])
+def test_template_realchatname_is_person(group_field, speaker):
+    from chatvault_mcp.privacy_scope import filter_favorite
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = {name: {"username": name, "is_group": False} for name in ("visible", "blocked")}
+    item = (f"<dataitem><dataitemsource><{group_field}>{VISIBLE_GROUP}</{group_field}>"
+            f"<realchatname>{speaker}</realchatname></dataitemsource><datadesc>checked</datadesc></dataitem>")
+    xml = f"<favitem><datalist>{item}</datalist></favitem>"
+    favorite = filter_favorite(policy, {"type": 17, "_raw_xml": xml}, meta)
+    message = policy.filter_message({"content": _forward(item)}, meta)
+    assert ("checked" in favorite["text"]) == (speaker == "visible")
+    assert ("checked" in message["content"]) == (speaker == "visible")
+    if speaker == "visible":
+        assert favorite["items"][0]["from_user"] == speaker
+        assert favorite["items"][0]["chat"] == VISIBLE_GROUP
+
+
+@pytest.mark.parametrize("record", ["<recorditem/>", "<recorditem>&lt;recordinfo/&gt;</recorditem>"])
+def test_template_quoted_forward_without_items_redacts_only_its_body(record):
+    from html import escape
+    from chatvault_mcp.db.message_format import format_message_for_agent
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    inner = f"<msg><appmsg><type>19</type><title>private</title><des>private</des>{record}</appmsg></msg>"
+    xml = ("<msg><appmsg><type>57</type><title>reply</title><refermsg><type>49</type>"
+           f"<svrid>111</svrid><displayname>Other</displayname><content>{escape(inner)}</content>"
+           "</refermsg></appmsg></msg>")
+    fmt = format_message_for_agent(xml, 49, 57)
+    for row in ({"content": xml}, {"content": fmt["text"], "quoted": fmt["quoted"]}):
+        clean = policy.filter_message(dict(row, reply_to_server_id="111"))
+        assert "private" not in str(clean) and "reply" in clean["content"]
+        assert clean["reply_to_server_id"] == "111" and "Other" in str(clean)
+        assert policy.filter_message(row, query="private") is None
+
+
+def test_template_note_blocks_follow_publisher():
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    block = "<dataitem datatype='8'><datatitle>note file</datatitle></dataitem>"
+    xml = _forward(block).replace("<type>19</type>", "<type>24</type>")
+    assert "note file" in policy.filter_message({"sender_wxid": "visible", "content": xml})["content"]
+    assert policy.filter_message({"sender_wxid": "blocked", "content": xml}) is None
+    assert "已隐藏" in policy.filter_message({"content": _forward(block)})["content"]
+
+
 @pytest.mark.parametrize("name_key", ["remark_member", "alias_member", "nick_member", "grpmem_alias", "nick_tag"])
 def test_forward_name_only_in_nested_record(corpus, reader, name_key):
     from html import escape
@@ -1436,17 +1637,19 @@ def test_forward_ambiguous_names_summary_and_broken_item():
     meta["blocked"]["remark"] = "Dr: Same"
     public = _entry("Reader", "A &amp; B")
     for layers in (0, 1, 2):
-        raw = _forward(public, "Reader: ok", layers=layers)
+        raw = _forward(public, "Dr: Same: private", layers=layers)
         row = {"content": raw, "title": "Shared"}
-        assert policy.filter_message(row, meta) == row
+        assert PrivacyPolicy().filter_message(row, meta) == row
+        clean = policy.filter_message(row, meta)
+        assert clean["title"] == "聊天记录" and "A &amp; B" in clean["content"]
+        assert "private" not in str(clean) and "Shared" not in str(clean)
     for raw in (
         _forward(_entry("Same", "private")),
-        _forward(public, "Dr: Same: private"),
-        _forward(public).replace("Shared", "Same和Reader的聊天记录"),
+        _forward("", "Reader: ok"),
+        _forward(public, layers=0).replace("<datalist>", '<datalist count="2">'),
         _forward(public, "Same: private").split("<recorditem>")[0],
         _forward(_entry("Reader", "&lt;refermsg&gt;&lt;fromusr&gt;blocked&lt;/fromusr&gt;"
                                    "&lt;content&gt;private&lt;/content&gt;&lt;/refermsg&gt;")),
-        _forward(public, "Reader: ok\nSame： private"),
         _forward(public + _entry("Reader", "private").replace("</datadesc>", "")),
         _forward(public + "<dataitem><datadesc>private</datadesc></dataitem>"),
         _forward('<dataitem><sourceusername>blocked</sourceusername><datadesc>private</datadesc></dataitem>'),
@@ -1473,17 +1676,21 @@ def test_reliable_ids_disambiguate_people_and_room_nicknames(corpus, reader):
                  "<datadesc>Same: body</datadesc></dataitem>"),
         _forward(_entry("Reader", "Same: body")),
     ):
-        assert policy.filter_message({"content": xml}, meta)["content"] == xml
+        assert "已隐藏" not in policy.filter_message({"content": xml}, meta)["content"]
 
     policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
     meta = SessionMetaIndex.build(reader, policy=policy).meta_map
     alias = _forward(_entry(CANARY_TOKENS["grpmem_alias"]))
-    assert policy.filter_message({"content": alias}, meta, session=PLACEHOLDER_GROUP)["content"] == alias
+    assert "已隐藏" in policy.filter_message({"content": alias}, meta, session=PLACEHOLDER_GROUP)["content"]
+    scoped = _forward(_entry(CANARY_TOKENS["grpmem_alias"]).replace(
+        "<dataitem>", f"<dataitem><realchatname>{PLACEHOLDER_GROUP}</realchatname>"
+    ))
+    assert "已隐藏" not in policy.filter_message({"content": scoped}, meta, session=VISIBLE_GROUP)["content"]
     assert "已隐藏" in policy.filter_message({"content": alias}, meta, session=VISIBLE_GROUP)["content"]
 
 
 def test_forward_source_and_preview_identity():
-    from chatvault_mcp.privacy import _forward_needs_redaction
+    from chatvault_mcp.privacy_scope import filter_favorite
 
     policy = PrivacyPolicy(excluded_contacts=("blocked",))
     meta = {uid: {"username": uid, "nick_name": "Same"} for uid in ("visible", "blocked")}
@@ -1497,19 +1704,109 @@ def test_forward_source_and_preview_identity():
         (name + group.replace("realchatname", "sourceusername"), "", True),
         (name + visible, "", False),
         (name + visible, preview, False),
-        (name + visible, "Same: unrelated", True),
+        (name + visible, "Same: unrelated", False),
+        (name + visible + "<sourceusername>unknown</sourceusername>", "", True),
         (name + visible.replace("visible", "blocked"), preview, True),
     ):
         item = f"<dataitem>{identity}<datadesc>public marker</datadesc></dataitem>"
         xml = f'<favitem type="17"><desc>{summary}</desc><datalist>{item}</datalist></favitem>'
-        assert _forward_needs_redaction(
-            xml, lambda n: n == "Same", excluded_id=lambda uid: uid == "blocked", is_favorite=True,
-        ) is hide
+        favorite = filter_favorite(policy, {"type": 17, "_raw_xml": xml}, meta)
+        assert bool(favorite.get("redacted")) is hide
+        assert "_raw_xml" not in favorite
         for layers in (0, 1, 2):
             raw = _forward(item, summary, layers=layers)
-            assert (policy.filter_message({"content": raw}, meta)["content"] != raw) is hide
+            assert ("已隐藏" in policy.filter_message({"content": raw}, meta)["content"]) is hide
     unknown = _forward("<dataitem>" + visible.replace("visible", "unknown") + name + "</dataitem>")
     assert "已隐藏" in policy.filter_message({"content": unknown}, meta)["content"]
+
+
+def test_forward_headers_are_never_used_as_evidence_or_returned():
+    from html import escape
+    from chatvault_mcp.db.message_format import format_message_for_agent
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite, filter_index_hit
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    nested = _forward(_entry("Reader", "safe body"), "private: inner")
+    raw = _forward(_entry("Reader", escape(nested)), "private: outer").replace(
+        "Shared", "Chat History for Reader and private"
+    )
+    for content in (raw, format_message_for_agent(raw, 49)["text"]):
+        row = {"content": content, "sub_type": 19, "title": "private", "snippet": "private"}
+        assert PrivacyPolicy().filter_message(row) == row
+        clean = policy.filter_message(row)
+        assert "safe body" in clean["content"] and clean["title"] == "聊天记录"
+        assert "private" not in str(clean) and "Shared" not in str(clean)
+        assert policy.filter_message(clean) == clean
+        assert policy.filter_message(row, query="private") is None
+    favorite = filter_favorite(policy, {"type": 17, "_raw_xml": raw}, {})
+    assert "safe body" in favorite["text"] and "private" not in str(favorite)
+    assert "_raw_xml" not in favorite
+    hit = {"source_kind": "chat", "text": raw, "title": "private", "snippet": "private",
+           "metadata": {"sender_wxid": VISIBLE_USER}}
+    meta = SessionMetaIndex.empty()
+    assert filter_index_hit(policy, hit, meta, "private") is None
+    clean = filter_index_hit(policy, hit, meta, "safe body")
+    assert clean["title"] == "聊天记录" and "safe body" in clean["text"] and "private" not in str(clean)
+    assert filter_index_hit(policy, dict(hit, text=clean["text"]), meta, "safe body") == clean
+
+
+@pytest.mark.parametrize("author", [VISIBLE_USER, HIDDEN_MEMBER, "", None])
+def test_room_quote_author_and_media(corpus, reader, author):
+    from chatvault_mcp.db.message_format import format_message_for_agent
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, media_source_visible
+
+    policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
+    meta = SessionMetaIndex.build(reader, policy=policy)
+    origin = f"<fromusr>{VISIBLE_GROUP}</fromusr>" if author is not None else ""
+    if author:
+        origin += f"<chatusr>{author}</chatusr>"
+    xml = (f"<msg><appmsg><type>57</type><title>reply</title><refermsg>{origin}"
+           "<content>quoted body</content></refermsg></appmsg></msg>")
+    raw = {"content": xml, "sender_wxid": VISIBLE_USER}
+    fmt = format_message_for_agent(xml, 49)
+    visible = author == VISIBLE_USER
+    for row in (raw, {**raw, "content": fmt["text"], "quoted": fmt.get("quoted")}):
+        assert PrivacyPolicy().filter_message(row) == row
+        clean = policy.filter_message(row, meta.meta_map)
+        assert ("quoted body" in str(clean)) == visible
+        assert "reply" in clean["content"]
+    assert media_source_visible(policy, reader, VISIBLE_GROUP, "1", meta, item=raw) == visible
+
+
+def test_group_without_person_sender_omits_preview():
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_session
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = SessionMetaIndex.empty()
+    row = {"username": VISIBLE_GROUP, "is_group": True, "summary": "blocked: plain text",
+           "last_timestamp": 42, "last_time": "recent", "unread_count": 3, "last_msg_sender": VISIBLE_USER}
+    assert filter_session(policy, row, meta) == row
+    for sender in (VISIBLE_GROUP, "", "0"):
+        probe = {**row, "last_msg_sender": sender}
+        assert filter_session(PrivacyPolicy(), probe, meta) == probe
+        clean = filter_session(policy, probe, meta)
+        assert not {"summary", "last_timestamp", "last_time", "unread_count"} & clean.keys()
+
+
+def test_hidden_room_name_does_not_hide_unregistered_person():
+    meta = {HIDDEN_GROUP: {"username": HIDDEN_GROUP, "is_group": True, "display_name": "Reader"}}
+    for excluded in (HIDDEN_GROUP, "Reader"):
+        policy = PrivacyPolicy(excluded_groups=(excluded,))
+        msg = {"sender": "Reader", "sender_wxid": "unknown", "content": "ok"}
+        assert policy.filter_message(msg, meta) == msg
+        assert "safe body" in policy.filter_message({"content": _forward(_entry("Reader", "safe body"))}, meta)["content"]
+
+
+def test_index_uses_current_media_in_known_direct_chat():
+    from types import SimpleNamespace
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_index_batch
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = SessionMetaIndex({VISIBLE_USER: {"username": VISIBLE_USER, "is_group": False}})
+    row = {"session": VISIBLE_USER, "server_id": 11, "sender_wxid": "0", "type": 3, "create_time": 42}
+    reader = SimpleNamespace(iter_media_messages=lambda **kw: [row])
+    hit = {"session": VISIBLE_USER, "source_id": "11", "source_kind": "image_ocr", "created_at": 42}
+    assert filter_index_batch(policy, reader, [hit, dict(hit, created_at=41)], meta) == [hit, None]
 
 
 def test_forward_ten_thousand_entries():
@@ -1520,7 +1817,7 @@ def test_forward_ten_thousand_entries():
     visible = _forward(items + _entry("Reader"))
     private = _forward(items + _entry("blocked", "private"))
     start = time.perf_counter()
-    assert policy.filter_message({"content": visible})["content"] == visible
+    assert policy.filter_message({"content": visible})["content"].count("<dataitem>") == 10_000
     assert "已隐藏" in policy.filter_message({"content": private})["content"]
     assert time.perf_counter() - start < 10
 
@@ -1569,16 +1866,31 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
     shard = c.decrypted_dir / "message/message_0.db"
     index = MultimodalIndex(c.decrypted_dir)
     with closing(sqlite3.connect(shard)) as db, db:
-        visible_forward = _forward(_entry("Reader", "visible forward " * 20))
-        _insert_msg(db, md5_table(VISIBLE_USER), local_id=50, server_id=10050, local_type=49,
+        visible_forward = (
+            "<msg><appmsg><title>聊天记录</title><type>19</type><recorditem><recordinfo><datalist>"
+            + _entry("Reader", "visible forward " * 20)
+            + "</datalist></recordinfo></recorditem></appmsg></msg>"
+        )
+        long_quote = (
+            f"<msg><appmsg><type>57</type><title>public</title><refermsg><fromusr>{VISIBLE_GROUP}</fromusr>"
+            f"<chatusr>{VISIBLE_USER}</chatusr><content>{'public ' * 80}</content></refermsg></appmsg></msg>"
+        )
+        _insert_msg(db, md5_table(VISIBLE_USER), local_id=51, server_id=10051, local_type=49,
+                    sender_id=2, create_time=c.base_ts + 140, content=long_quote)
+        _insert_msg(db, md5_table(VISIBLE_USER), local_id=50, server_id=10050, local_type=(19 << 32) | 49,
                     sender_id=2, create_time=c.base_ts + 141, content=visible_forward)
+        header = CANARY_TOKENS["merged_inner"]
+        shared = _forward(_entry("Reader", "CheckedBody"), f"Reader: {header}").replace("Shared", f"Chat History for {header}")
+        _insert_msg(db, table, local_id=31, server_id=31031, local_type=(19 << 32) | 49,
+                    sender_id=2, create_time=c.base_ts + 290, content=shared)
         # More hidden originals than the old 4 * limit overfetch budget.
         for i in range(10):
             _insert_msg(db, table, local_id=20 + i, server_id=31000 + i, local_type=34,
                         sender_id=0 if i == 9 else (5 if i else 2), create_time=c.base_ts + (100 if i == 9 else 301 + i),
                         content='<msg><voicemsg voicelength="400"/></msg>')
         file_xml = db.execute(f'SELECT message_content FROM "{table}" WHERE local_id=6').fetchone()[0]
-        quote_xml = (f"<msg><appmsg><type>57</type><title>public</title><refermsg><fromusr>{HIDDEN_MEMBER}</fromusr>"
+        quote_xml = (f"<msg><appmsg><type>57</type><title>public</title><refermsg><fromusr>{VISIBLE_GROUP}</fromusr>"
+                 f"<chatusr>{HIDDEN_MEMBER}</chatusr>"
                  f"<content>{file_xml}</content></refermsg></appmsg></msg>")
         _insert_msg(db, table, local_id=30, server_id=31030, local_type=49, sender_id=2,
                     create_time=c.base_ts + 315, content=quote_xml)
@@ -1594,7 +1906,7 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
                       (c.hidden_grp_file_svrid, "file"), (c.hidden_grp_img_svrid, "image_ocr")]:
         assert index.upsert_media_entry(doc_key=str(sid), source_kind=kind, session=VISIBLE_GROUP,
                                         source_id=str(sid), title="", text="mediaProbe", backend="test",
-                                        created_at=c.base_ts)
+                                        created_at=c.base_ts + 301 if sid == 31000 else c.base_ts)
 
     def snapshot(hidden):
         config = c.hidden_config if hidden else c.baseline_config
@@ -1614,6 +1926,11 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
                         assert not {"last_time", "last_timestamp", "unread_count", "summary"} & row.keys()
                     row = {k: v for k, v in row.items() if k not in
                            {"last_time", "last_timestamp", "unread_count", "summary", "last_msg_sender"}}
+                for msg in row.get("recent_messages", []):
+                    if msg["server_id"] == 10050:
+                        # Compact previews regenerate from checked bodies only with an active policy.
+                        expected = ("visible forward " * 20)[:140] if hidden else "聊天记录"
+                        assert msg.pop("content") == "[聊天记录] " + expected
                 result[row["username"]] = row
             return result
 
@@ -1648,6 +1965,7 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
                 out[label + "_dossier"] = groups([dossier])
                 out[label + "_dm"] = dossier["direct_messages"]
                 assert dossier["direct_messages"][0]["content"] == visible_forward[:300]
+                assert dossier["direct_messages"][1]["content"] == long_quote[:300]
                 out[label + "_relationships"] = groups(relationships["contacts"])
                 if hidden:
                     for row in [dossier, *relationships["contacts"]]:
@@ -1679,6 +1997,11 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
                                  after=50, compact=False)),
             ]:
                 out[label] = [(m["server_id"], m["content"]) for m in rows["messages"]]
+            if hidden:
+                for page in (call("messages", session=VISIBLE_GROUP, compact=True),
+                             get(f"chats/{VISIBLE_GROUP}/messages", compact=True)):
+                    item = next(m for m in page["messages"] if m["server_id"] == 31031)
+                    assert "CheckedBody" in item["content"] and header not in str(item)
             export = tmp_path / f"{hidden}.jsonl"
             cli("export", "jsonl", "--session", VISIBLE_GROUP, "-o", str(export))
             out["export"] = [(m["server_id"], m["content"]) for m in map(json.loads, export.read_text().splitlines())]
@@ -1722,6 +2045,9 @@ def test_hidden_exits_match_physical_removal(tmp_path, corpus):
         for session in (VISIBLE_GROUP, PLACEHOLDER_GROUP):
             db.execute(f'DELETE FROM "{md5_table(session)}" WHERE real_sender_id IN (3,4,5)')
         db.execute(f'UPDATE "{table}" SET message_content=? WHERE local_id=9', ("[聊天记录] [内容已隐藏]",))
+        public = (visible_forward.replace("<recorditem>", "<des /><recorditem>")
+                  .replace("visible forward " * 20, "CheckedBody"))
+        db.execute(f'UPDATE "{table}" SET message_content=? WHERE local_id=31', (public,))
         for local_id in (5, 30):
             raw = db.execute(f'SELECT message_content FROM "{table}" WHERE local_id=?', (local_id,)).fetchone()[0]
             clean = raw.split("<refermsg>")[0] + "<refermsg/>" + raw.split("</refermsg>")[-1]
