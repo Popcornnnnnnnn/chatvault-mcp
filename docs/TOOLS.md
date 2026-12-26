@@ -215,7 +215,7 @@ seconds to catch out-of-order arrivals. This window never extends the initial
 backfill. Future timestamps are delivered normally but cannot advance the
 window past the current clock. Invalid timestamps are skipped and counted in
 `skipped_invalid`. If the clock moves backwards, future cooldowns expire and
-retry deadlines more than 320 seconds ahead are rescheduled.
+each retry waits at most its current backoff interval from the new time.
 
 Under storage pressure the engine closes the oldest complete seconds first, so very
 late arrivals can be skipped. The engine reserves space for retries before
@@ -247,10 +247,21 @@ A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
 operation and other processes wait up to 15 seconds for the lock. There is no
 wall-clock deadline for an entire batch.
 
+The checkpoint stores compact, per-chat cutoffs for idle conversations. Returning
+chats resume at their own cutoff, even if other chats have advanced. When a local
+message acquires a server ID, pending actions follow the merged identity.
+Successful actions stay complete.
+
 When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
 old cursor second as completed because old and new rows within it cannot be
-distinguished. Later seconds are scanned normally. Corrupt or unknown state
-is renamed with a `.corrupt-<timestamp>` suffix. Removing state while a watcher
-is running also resets its cutoff to the current second. The engine logs a warning,
+distinguished. Later seconds are scanned normally. Large legacy key sets and
+cutoffs are compressed. If they leave too little space in the 512 KiB checkpoint,
+migration also writes a one-time private `.legacy-<digest>` index alongside it.
+Keep that index with the checkpoint. It does not grow during normal checks.
+Missing or damaged indexes defer delivery with a warning to prevent replays.
+
+Corrupt or unknown state is renamed with a `.corrupt-<timestamp>` suffix.
+Removing state while a watcher is running also resets its cutoff to the
+current second. The engine logs a warning,
 returns it in `warning` and restarts at the current second without backfill.
 A dry run leaves the original file in place and sends nothing.

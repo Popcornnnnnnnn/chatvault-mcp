@@ -386,7 +386,7 @@ def test_rollback_expires_cooldown_and_rebounds_retry(tmp_path, clock, monkeypat
 
     monkeypatch.setattr(engine, "_dispatch_action", dispatch)
     assert engine.evaluate_once()["fired"] == 1
-    clock.now -= 3600
+    clock.now -= 200
     reader.add(3, START + 1)
     restarted = WatchTriggerEngine(reader, [rule], state_path=path)
     check_delivery(ids(restarted.evaluate_once()), [3])
@@ -526,6 +526,154 @@ def test_quarantine_immediately_checkpoints_current_time(tmp_path, clock):
     engine = WatchTriggerEngine(Reader(), [RULE], state_path=path, backfill_seconds=600)
     engine._load_state(clock.now)
     assert json.loads(path.read_text())["start"] == clock.now
+
+
+@pytest.mark.parametrize("size", [12_000, 20_000])
+def test_large_cursor_migration_keeps_unscanned_backlogs(tmp_path, clock, size):
+    path = tmp_path / "state"
+    cursors = {f"chat{i:05}": [START - i - 10, 1] for i in range(size)}
+    path.write_text(json.dumps({"cursors": cursors}))
+    for i in (size - 1, 0, size // 2):
+        name = f"chat{i:05}"
+        reader = Reader(name)
+        ts = cursors[name][0]
+        reader.add(1, ts, name)
+        reader.add(2, ts + 1, name)
+        for expected in ([2], []):
+            res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
+            assert not res.get("deferred") and not res.get("warning")
+            check_delivery(ids(res), expected)
+            assert path.stat().st_size <= 512 * 1024
+
+
+def test_large_timestamped_and_untimed_seen_sets(tmp_path, clock):
+    path = tmp_path / "state"
+    seen = [f"one|a|s:{i}" if i % 2 else f"one|a|{i}|{START}" for i in range(1, 40_001)]
+    path.write_text(json.dumps({"cursors": {"a": [START - 2, 1]}, "seen_keys": seen}))
+    reader = Reader()
+    for sid in (1, 2, 39999, 40000, 40001):
+        reader.add(sid)
+    for new in (40001, 40002):
+        res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
+        check_delivery(ids(res), [new])
+        assert path.stat().st_size <= 512 * 1024
+        reader.add(new + 1)
+
+
+def test_incompressible_legacy_index_is_immutable_and_required(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(triggers, "_MAX_STATE_FILE_BYTES", 2048)
+    path = tmp_path / "state"
+    rng = random.Random(73)
+    seen = [f"one|a|s:{rng.getrandbits(63)}" for _ in range(600)] + ["one|a|s:1"]
+    path.write_text(json.dumps({"cursors": {"a": [START - 10, 1]}, "seen_keys": seen}))
+    reader = Reader()
+    reader.add(1)
+    for sid in (2, 3):
+        reader.add(sid)
+        assert ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()) == [sid]
+    assert path.stat().st_size <= 2048
+    (index,) = tmp_path.glob("state.legacy-*")
+    index.unlink()
+    reader.add(4)
+    res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
+    assert res["deferred"] and res["warning"] and not ids(res)
+
+
+def test_unrepresentable_state_defers_before_delivery(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(triggers, "_MAX_STATE_FILE_BYTES", 32)
+    reader = Reader()
+    reader.add(1)
+    result = WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "state", backfill_seconds=1).evaluate_once()
+    assert result["deferred"] and result["warning"] and not ids(result)
+
+
+def test_idle_eviction_retains_exact_floor_on_return(tmp_path, clock, monkeypatch):
+    path = tmp_path / "state"
+    monkeypatch.setattr(triggers, "_RESIDENT_SESSIONS", 4)
+    reader = Reader()
+    reader.add(1, START - 500)
+    for i in range(24):
+        batch = reader if not i else Reader(str(i))
+        result = WatchTriggerEngine(batch, [RULE], state_path=path, backfill_seconds=600).evaluate_once()
+        assert not result.get("deferred")
+        assert ids(result) == ([1] if not i else [])
+    assert "a" not in json.loads(path.read_text())["sessions"]
+    reader.add(2, START - 499)
+    assert ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()) == [2]
+
+
+def test_pending_aliases_keep_only_unfinished_actions(tmp_path, clock, monkeypatch):
+    reader = Reader()
+    path = tmp_path / "state"
+    for sid in (0, 42):
+        reader.add(sid)
+        reader.rows["a"][-1].update(local_id=sid + 1)
+    rules = [RULE, TriggerRule(name="two", keywords=("hit",), cooldown_seconds=0)]
+    engine = WatchTriggerEngine(reader, rules, state_path=path, backfill_seconds=5)
+
+    def dispatch(rule, event):
+        if rule.name == "two" or not event["server_id"]:
+            raise OSError
+        return "ok"
+
+    monkeypatch.setattr(engine, "_dispatch_action", dispatch)
+    assert engine.evaluate_once()["fired"] == 1
+    reader.rows["a"][0]["server_id"] = 42
+    clock.now += 5
+    result = WatchTriggerEngine(reader, rules, state_path=path).evaluate_once()
+    assert [e["rule"] for e in result["events"]] == ["two"]
+    assert result["abandoned"] == 0
+    assert not json.loads(path.read_text())["sessions"]["a"]["pending"]
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("checkpoint", range(1, 6))
+def test_alias_collision_at_every_checkpoint(tmp_path, clock, monkeypatch, checkpoint, after):
+    reader = Reader()
+    path = tmp_path / "state"
+    rules = [RULE, TriggerRule(name="two", keywords=("hit",), cooldown_seconds=0)]
+    for sid, shard in ((0, "m0"), (42, "m1")):
+        reader.add(sid)
+        reader.rows["a"][-1].update(local_id=1, shard=shard)
+
+    deliveries = []
+
+    def send(self, rule, event):
+        if event["server_id"] == 42 and rule.name == "two" and clock.now == START:
+            raise OSError
+        deliveries.append((rule.name, event["server_id"]))
+        return "ok"
+
+    def engine():
+        return WatchTriggerEngine(reader, rules, state_path=path, backfill_seconds=5)
+
+    monkeypatch.setattr(WatchTriggerEngine, "_dispatch_action", send)
+    engine().evaluate_once()
+    deliveries.clear()
+    reader.rows["a"][0]["server_id"] = 42
+    reader.add(99, START + 1)
+    interrupted = engine()
+    save = interrupted._save_state
+    calls = 0
+
+    def crash(state):
+        nonlocal calls
+        calls += 1
+        if after or calls != checkpoint:
+            save(state)
+        if calls == checkpoint:
+            raise SystemExit
+
+    monkeypatch.setattr(interrupted, "_save_state", crash)
+    with pytest.raises(SystemExit):
+        interrupted.evaluate_once()
+        clock.now += 5
+        interrupted.evaluate_once()
+    clock.now = START + 10
+    assert not engine().evaluate_once().get("warning")
+    assert not ids(engine().evaluate_once())
+    assert not list(tmp_path.glob("*.corrupt-*"))
+    check_delivery(deliveries, [("two", 42), ("one", 99), ("two", 99)], replay_budget=0 if after else 1)
 
 
 def test_randomized_against_unbounded_ledger(tmp_path, clock):
