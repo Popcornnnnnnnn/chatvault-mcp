@@ -273,18 +273,23 @@ def test_wechat_core_messages_cursor_pagination_advances_offset(tmp_path: Path):
     assert p1["count"] == 2
     assert p1["offset"] == 0
     assert p1["has_more"] is True
-    assert p1["next_cursor"] == "cursor_2"
+    assert isinstance(p1["next_cursor"], str) and p1["next_cursor"].startswith("mc1_")
     assert [m["content"] for m in p1["messages"]] == ["Message 1", "Message 2"]
 
-    # Page 2: with cursor="cursor_2"
+    # Page 2: with opaque keyset cursor
     p2 = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "cursor": p1["next_cursor"]})
     assert p2["count"] == 2
     assert p2["offset"] == 2
     assert p2["has_more"] is True
-    assert p2["next_cursor"] == "cursor_4"
+    assert isinstance(p2["next_cursor"], str) and p2["next_cursor"].startswith("mc1_")
     assert [m["content"] for m in p2["messages"]] == ["Message 3", "Message 4"]
 
-    # Page 3: with cursor="cursor_4"
+    # Legacy cursor_N input still works and returns the new mc1_ cursor
+    p2_legacy = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "cursor": "cursor_2"})
+    assert [m["content"] for m in p2_legacy["messages"]] == ["Message 3", "Message 4"]
+    assert isinstance(p2_legacy["next_cursor"], str) and p2_legacy["next_cursor"].startswith("mc1_")
+
+    # Page 3: with opaque keyset cursor
     p3 = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "cursor": p2["next_cursor"]})
     assert p3["count"] == 1
     assert p3["offset"] == 4

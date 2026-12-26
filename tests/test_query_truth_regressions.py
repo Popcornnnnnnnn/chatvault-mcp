@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
+import random
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -520,5 +522,457 @@ def test_unread_preview_refills_visible_messages_when_tail_is_hidden(
         assert len(res["unread_sessions"]) == 1
         rec = res["unread_sessions"][0]["recent_messages"]
         assert [m["server_id"] for m in rec] == [3001, 3002]
+    finally:
+        reader.close()
+
+
+def test_r1_sessions_placeholder_query_cannot_probe_hidden_summaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: searching placeholder characters ('已隐藏'/'隐藏') must not leak which groups have hidden summaries."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_hidden", "HiddenUser", "", ""),
+            (2, "wxid_visible", "VisibleUser", "", ""),
+            (3, "room_redacted@chatroom", "Alpha Team", "", ""),
+            (4, "room_literal@chatroom", "Beta Team", "", ""),
+        ],
+    )
+    _init_session_db(
+        db_dir,
+        [
+            ("room_redacted@chatroom", 2, 1, "HiddenUser: secret_keyword_xyz", 1760000200, "wxid_hidden"),
+            ("room_literal@chatroom", 2, 0, "VisibleUser: 讨论已隐藏功能的方案", 1760000100, "wxid_visible"),
+        ],
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000000,
+        name2id=[(1, "wxid_hidden"), (2, "wxid_visible")],
+        tables={
+            "room_redacted@chatroom": [(1, 101, 1, 1, 1, 1760000200, "secret_keyword_xyz")],
+            "room_literal@chatroom": [(1, 102, 1, 1, 2, 1760000100, "讨论已隐藏功能的方案")],
+        },
+    )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hidden")
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        # Searching placeholder text matches ONLY the genuinely visible summary, NOT the redacted one
+        r_ph = _call_tool(server, "wechat_core_sessions", query="已隐藏", limit=1)
+        assert [s["username"] for s in r_ph["sessions"]] == ["room_literal@chatroom"]
+        assert r_ph["has_more"] is False
+
+        # Searching secret text from hidden summary returns empty and has_more=False
+        r_sec = _call_tool(server, "wechat_core_sessions", query="secret_keyword_xyz", limit=10)
+        assert r_sec["sessions"] == []
+        assert r_sec["has_more"] is False
+    finally:
+        reader.close()
+
+
+def test_r5_stats_privacy_scoped_and_omits_when_uncomputable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5: under privacy policy, stats counts only visible scope and omits uncomputable fields."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_vis", "Visible", "", ""),
+            (2, "wxid_hid", "Hidden", "", ""),
+            (3, "room_vis@chatroom", "Visible Room", "", ""),
+            (4, "room_hid@chatroom", "Hidden Room", "", ""),
+        ],
+    )
+    _init_session_db(
+        db_dir,
+        [
+            ("wxid_vis", 1, 0, "ok", 1760000200, "wxid_vis"),
+            ("wxid_hid", 1, 0, "sec", 1760000900, "wxid_hid"),
+            ("room_vis@chatroom", 2, 0, "ok", 1760000500, "wxid_vis"),
+            ("room_hid@chatroom", 2, 0, "sec", 1760000999, "wxid_hid"),
+        ],
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1750000000,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={
+            "wxid_vis": [(1, 101, 1, 1, 1, 1760000200, "v1")],
+            "wxid_hid": [(1, 102, 1, 1, 2, 1760000900, "h1")],
+            "room_vis@chatroom": [
+                (1, 201, 1, 1, 1, 1760000300, "rv1"),
+                (2, 202, 1, 2, 2, 1760000800, "rh1_hidden_sender"),
+            ],
+            "room_hid@chatroom": [(1, 301, 1, 1, 1, 1760000050, "in_hidden_group")],
+        },
+    )
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        # 1) Unfiltered stats unchanged
+        raw = _call_tool(server, "wechat_core_stats")
+        assert raw["chats"] == 4
+        assert raw["messages"] == 5
+        assert raw["contacts"] == 4
+        assert raw["from"] == 1760000050
+        assert raw["to"] == 1760000900
+        assert "privacy_scoped" not in raw
+
+        # 2) Privacy active: excludes wxid_hid and room_hid@chatroom -> ONLY 2 visible chats, 2 visible msgs, [200..300]
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_GROUPS", "room_hid@chatroom")
+        scoped = _call_tool(server, "wechat_core_stats")
+        assert scoped["privacy_scoped"] is True
+        assert scoped["chats"] == 2
+        assert scoped["contacts"] == 2
+        assert scoped["messages"] == 2
+        assert scoped["from"] == 1760000200
+        assert scoped["to"] == 1760000300
+
+        # 3) All messages hidden -> omit from/to (do NOT leak shard TimeStamp!)
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_vis,wxid_hid")
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_GROUPS", "room_vis@chatroom,room_hid@chatroom")
+        empty_sc = _call_tool(server, "wechat_core_stats")
+        assert empty_sc["privacy_scoped"] is True
+        assert empty_sc["messages"] == 0
+        assert "from" not in empty_sc
+        assert "to" not in empty_sc
+        assert empty_sc["time_span_omitted"] is True
+    finally:
+        reader.close()
+
+    # 4) Non-HistoryReader mock under privacy policy omits uncomputable message count & time span
+    class _StubReader:
+        def get_stats(self) -> Dict[str, Any]:
+            return {"chats": 99, "messages": 9999, "contacts": 50, "from": 1700000000, "to": 1790000000, "shard_count": 1}
+
+        def list_chats(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+            rows = [{"username": "wxid_vis", "display_name": "Vis"}, {"username": "wxid_hid", "display_name": "Hid"}]
+            return rows[offset : offset + limit]
+
+        def list_contacts(self, query: str = "", limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+            rows = [{"username": "wxid_vis", "nick_name": "Vis"}, {"username": "wxid_hid", "nick_name": "Hid"}]
+            return rows[offset : offset + limit]
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    monkeypatch.delenv("CHATVAULT_EXCLUDED_GROUPS", raising=False)
+    stub_srv = create_mcp_server(reader=_StubReader(), spotlighting=False)  # type: ignore[arg-type]
+    stub_st = _call_tool(stub_srv, "wechat_core_stats")
+    assert stub_st["privacy_scoped"] is True
+    assert stub_st["chats"] == 1
+    assert stub_st["contacts"] == 1
+    assert stub_st["messages_omitted"] is True
+    assert stub_st["time_span_omitted"] is True
+    assert "messages" not in stub_st
+    assert "from" not in stub_st
+    assert "to" not in stub_st
+
+
+def test_r6_unread_preview_batched_refill_and_scan_limit_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6: unread preview refills in batches past hidden tail and flags preview_scan_limit_reached at cap."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_vis", "Vis", "", ""),
+            (2, "wxid_hid", "Hid", "", ""),
+            (3, "room_refill@chatroom", "Refill Group", "", ""),
+            (4, "room_capped@chatroom", "Capped Group", "", ""),
+        ],
+    )
+    _init_session_db(
+        db_dir,
+        [
+            ("room_refill@chatroom", 2, 5, "Hid: hidden", 1760005000, "wxid_hid"),
+            ("room_capped@chatroom", 2, 9, "Hid: hidden", 1760004000, "wxid_hid"),
+        ],
+    )
+    # room_refill: 2 visible + 250 hidden tail (within 1000-row cap -> fully refilled!)
+    refill_rows = [
+        (1, 4001, 1, 1, 1, 1760000001, "vis-older-1"),
+        (2, 4002, 1, 2, 1, 1760000002, "vis-older-2"),
+    ] + [(2 + i, 4002 + i, 1, 2 + i, 2, 1760000100 + i, f"hid-{i}") for i in range(1, 251)]
+    # room_capped: 2 visible + 1,100 hidden tail (exceeds 1000-row cap -> explicitly flagged!)
+    capped_rows = [
+        (1, 5001, 1, 1, 1, 1760000001, "deep-vis-1"),
+        (2, 5002, 1, 2, 1, 1760000002, "deep-vis-2"),
+    ] + [(2 + i, 5002 + i, 1, 2 + i, 2, 1760000100 + i, f"hid-{i}") for i in range(1, 1101)]
+
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000000,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={"room_refill@chatroom": refill_rows, "room_capped@chatroom": capped_rows},
+    )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        res = _call_tool(server, "wechat_core_unread", limit=10, preview_messages=2, compact=False)
+        by_u = {s["username"]: s for s in res["unread_sessions"]}
+        assert [m["server_id"] for m in by_u["room_refill@chatroom"]["recent_messages"]] == [4001, 4002]
+        assert not by_u["room_refill@chatroom"].get("preview_scan_limit_reached")
+
+        assert by_u["room_capped@chatroom"]["recent_messages"] == []
+        assert by_u["room_capped@chatroom"]["preview_truncated"] is True
+        assert by_u["room_capped@chatroom"]["preview_scan_limit_reached"] is True
+        assert res["preview_scan_limit_reached"] is True
+    finally:
+        reader.close()
+
+
+def test_unified_messages_legacy_cursors_and_5000_hidden_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unified cursor accepts legacy cursor_N/numeric/offset, rejects mismatched direction, and drains 5,000 hidden rows."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    session = "room_5k@chatroom"
+    _init_contact_db(
+        db_dir,
+        [(1, "wxid_vis", "Vis", "", ""), (2, "wxid_hid", "Hid", "", ""), (3, session, "5K", "", "")],
+    )
+    _init_session_db(db_dir, [(session, 2, 0, "msg", 1760009000, "wxid_vis")])
+    rows: List[Tuple[int, int, int, int, int, int, str]] = []
+    # 5,000 consecutive hidden rows at the very start, followed by 5 visible rows
+    for i in range(1, 5001):
+        rows.append((i, 10000 + i, 1, i, 2, 1760000000 + i, f"hidden-{i}"))
+    for j in range(1, 6):
+        lid = 5000 + j
+        rows.append((lid, 10000 + lid, 1, lid, 1, 1760006000 + j, f"visible-{j}"))
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000000,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={session: rows},
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    arch._persist_recall(
+        {
+            "server_id": 99001,
+            "session": session,
+            "sender": "Vis",
+            "sender_wxid": "wxid_vis",
+            "content": "visible-recall-in-gap",
+            "recalled_at": 1760002505,
+            "source": "diff",
+            "seq": 1,
+            "created_at": 1760002500,
+            "detected_at": 1760002506,
+        }
+    )
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(
+            config=_make_config(db_dir, recall_path=recall_path),
+            reader=reader,
+            recall_archive=arch,
+            spotlighting=False,
+        )
+        # 1) Legacy cursor_N, numeric string, int, and offset parity + mc1_ output
+        r_off = _call_tool(server, "wechat_core_messages", session=session, limit=2, offset=5001, include_recalls=False)
+        r_cn = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor="cursor_5001", include_recalls=False)
+        r_num = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor="5001", include_recalls=False)
+        r_int = _call_tool(server, "wechat_core_messages", session=session, limit=2, cursor=5001, include_recalls=False)
+        assert [m["server_id"] for m in r_off["messages"]] == [15002, 15003]
+        assert r_cn["messages"] == r_off["messages"]
+        assert r_num["messages"] == r_off["messages"]
+        assert r_int["messages"] == r_off["messages"]
+        assert str(r_off["next_cursor"]).startswith("mc1_")
+
+        # Direction mismatch rejected
+        err_dir = _call_tool(
+            server,
+            "wechat_core_messages",
+            session=session,
+            limit=2,
+            order="desc",
+            cursor=r_off["next_cursor"],
+            include_recalls=False,
+        )
+        assert err_dir["schema"] == "wechat.core.error.v1"
+        assert "direction" in err_dir["message"].lower()
+
+        # 2) 5,000 consecutive hidden rows under privacy: returns empty page + scan_limit_reached + advancing cursor
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+        p1 = _call_tool(server, "wechat_core_messages", session=session, limit=3, order="asc", include_recalls=True)
+        assert p1["messages"] == []
+        assert p1["has_more"] is True
+        assert p1["scan_limit_reached"] is True
+        assert str(p1["next_cursor"]).startswith("mc1_")
+
+        seen_sids: List[int] = []
+        seen_cursors = {p1["next_cursor"]}
+        cur = p1["next_cursor"]
+        for _ in range(15):
+            pn = _call_tool(server, "wechat_core_messages", session=session, limit=3, order="asc", cursor=cur, include_recalls=True)
+            seen_sids.extend(m["server_id"] for m in pn["messages"])
+            if not pn["has_more"]:
+                assert pn["next_cursor"] is None
+                break
+            assert pn["next_cursor"] not in seen_cursors
+            seen_cursors.add(pn["next_cursor"])
+            cur = pn["next_cursor"]
+        else:
+            pytest.fail("Did not terminate in finite pages over 5,000 hidden messages")
+
+        assert seen_sids == [99001, 15001, 15002, 15003, 15004, 15005]
+    finally:
+        reader.close()
+
+
+def test_unified_messages_fixed_seed_combinatorial_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fast fixed-seed combinatorial pagination proof across shards, ties, recalls, privacy, noise, and max_chars."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    session = "room_matrix@chatroom"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "wxid_alice", "Alice", "", ""),
+            (2, "wxid_bob", "Bob", "", ""),
+            (3, "wxid_hid", "Hidden", "", ""),
+            (4, session, "Matrix Room", "", ""),
+        ],
+    )
+    _init_session_db(db_dir, [(session, 2, 0, "hi", 1760000200, "wxid_alice")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000000,
+        name2id=[(1, "wxid_alice"), (2, "wxid_bob"), (3, "wxid_hid")],
+        tables={
+            session: [
+                # Same second T=100, inverted sort_seq vs local_id
+                (1, 1001, 1, 300, 1, 1760000100, "s0-ss300-" + "A" * 80),
+                (2, 1002, 1, 100, 2, 1760000100, "s0-ss100-" + "B" * 80),
+                (3, 1003, 1, 200, 3, 1760000100, "s0-hid-" + "H" * 80),
+                (4, 1004, 47, 400, 1, 1760000100, "<msg><emoji/></msg>"),
+                (5, 1005, 1, 10, 1, 1760000110, "surviving-recalled-" + "S" * 80),
+                (6, 1006, 10002, 10, 2, 1760000120, "<sysmsg type='revokemsg'><revokemsg><newmsgid>1006</newmsgid><replacemsg>recalled</replacemsg></revokemsg></sysmsg>"),
+                (7, 1007, 10002, 10, 1, 1760000130, "<sysmsg type='revokemsg'><revokemsg><newmsgid>9001</newmsgid><replacemsg>recalled</replacemsg></revokemsg></sysmsg>"),
+            ]
+        },
+    )
+    _init_msg_shard(
+        db_dir / "message" / "message_1.db",
+        timestamp_row=1760000000,
+        name2id=[(1, "wxid_bob"), (2, "wxid_alice"), (3, "wxid_hid")],
+        tables={
+            session: [
+                # Cross-shard same (T=100, sort_seq=200, local_id=1) tie
+                (1, 2001, 1, 200, 2, 1760000100, "s1-ss200-" + "C" * 80),
+                (2, 2002, 10002, 10, 1, 1760000135, "<sysmsg type='revokemsg'><revokemsg><newmsgid>1005</newmsgid><replacemsg>recalled</replacemsg></revokemsg></sysmsg>"),
+                (3, 2003, 1, 10, 1, 1760000150, "收到"),
+                (4, 2004, 1, 20, 3, 1760000160, "s1-hid-" + "Z" * 80),
+                (5, 2005, 1, 10, 2, 1760000180, "s1-tail-" + "K" * 160),
+            ]
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    for rec in (
+        {"server_id": 9001, "session": session, "sender": "Alice", "sender_wxid": "wxid_alice", "content": "deleted-tip-T100-" + "R" * 80, "recalled_at": 1760000130, "source": "tip", "seq": 200, "created_at": 1760000100, "detected_at": 1760000131},
+        {"server_id": 9002, "session": session, "sender": "Bob", "sender_wxid": "wxid_bob", "content": "deleted-diff-T100-" + "Q" * 80, "recalled_at": 1760000132, "source": "diff", "seq": 200, "created_at": 1760000100, "detected_at": 1760000133},
+        {"server_id": 1005, "session": session, "sender": "Alice", "sender_wxid": "wxid_alice", "content": "surviving-recalled-" + "S" * 80, "recalled_at": 1760000135, "source": "tip", "seq": 5, "created_at": 1760000110, "detected_at": 1760000136},
+        {"server_id": 1006, "session": session, "sender": "Bob", "sender_wxid": "wxid_bob", "content": "inplace-restored-" + "P" * 80, "recalled_at": 1760000121, "source": "tip", "seq": 6, "created_at": 1760000120, "detected_at": 1760000122},
+    ):
+        arch._persist_recall(rec)
+
+    rng = random.Random(42)
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(
+            config=_make_config(db_dir, recall_path=recall_path),
+            reader=reader,
+            recall_archive=arch,
+            spotlighting=False,
+        )
+
+        def _id(m: Dict[str, Any]) -> Tuple[str, int, int]:
+            return (str(m.get("shard") or ""), int(m.get("local_id") or 0), int(m.get("server_id") or 0))
+
+        # 64 fixed-seed combinations spanning every axis
+        for order, latest, inc_rec, ex_noise, priv in itertools.product(
+            ["asc", "desc"], [False, True], [False, True], [False, True], [None, "wxid_hid"]
+        ):
+            if priv:
+                monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", priv)
+            else:
+                monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+
+            compact = rng.choice([False, True])
+            lim = rng.choice([1, 2, 3, 5])
+            mc = rng.choice([None, 450, 900])
+            init_off = rng.choice([0, 0, 2])
+
+            base = _call_tool(
+                server,
+                "wechat_core_messages",
+                session=session,
+                order=order,
+                latest=latest,
+                limit=500,
+                include_recalls=inc_rec,
+                compact=compact,
+                exclude_noise=ex_noise,
+            )
+            assert base["has_more"] is False
+            base_msgs = list(reversed(base["messages"])) if (latest and order == "asc") else list(base["messages"])
+            exp_ids = [_id(m) for m in base_msgs][init_off:]
+            base_noise = int(base.get("filtered_noise_count", 0))
+
+            got_msgs: List[Dict[str, Any]] = []
+            noise_sum = 0
+            cur: Any = None
+            off = init_off
+            seen_cursors = set()
+            for _ in range(40):
+                kw: Dict[str, Any] = {
+                    "session": session,
+                    "order": order,
+                    "latest": latest,
+                    "limit": lim,
+                    "include_recalls": inc_rec,
+                    "compact": compact,
+                    "exclude_noise": ex_noise,
+                }
+                if mc is not None:
+                    kw["max_chars"] = mc
+                if cur is not None:
+                    kw["cursor"] = cur
+                elif off > 0:
+                    kw["offset"] = off
+                r = _call_tool(server, "wechat_core_messages", **kw)
+                batch = list(reversed(r["messages"])) if (latest and order == "asc") else list(r["messages"])
+                got_msgs.extend(batch)
+                if ex_noise:
+                    noise_sum += int(r.get("filtered_noise_count", 0))
+                if not r["has_more"]:
+                    assert r["next_cursor"] is None
+                    break
+                nxt = r["next_cursor"]
+                assert isinstance(nxt, str) and nxt.startswith("mc1_") and nxt not in seen_cursors
+                seen_cursors.add(nxt)
+                cur = nxt
+                off = 0
+            else:
+                pytest.fail("Pagination did not terminate")
+
+            assert [_id(m) for m in got_msgs] == exp_ids
+            if priv:
+                assert all(m.get("sender_wxid") != priv for m in got_msgs)
+            if ex_noise and init_off == 0:
+                assert noise_sum == base_noise
     finally:
         reader.close()
