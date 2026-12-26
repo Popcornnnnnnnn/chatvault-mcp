@@ -32,6 +32,7 @@ import urllib.request
 from chatvault_mcp.db.message_format import format_message_for_agent
 from chatvault_mcp.db.embeddings import _NoRedirectHandler
 from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import SessionMetaIndex
 from chatvault_mcp.private_files import (
     _reject_path_symlinks,
     cross_process_file_lock,
@@ -265,6 +266,28 @@ class MessageWebhookDispatcher:
             "shard": "",
         }
 
+    def _read_latest_message_position(
+        self, username: str
+    ) -> Tuple[bool, Optional[Tuple[int, int, int, int, str]]]:
+        try:
+            response = self.reader.get_messages(
+                username, limit=1, latest=True, compact=False
+            )
+            messages = (
+                list(response.get("messages") or [])
+                if isinstance(response, Mapping)
+                else []
+            )
+        except Exception as exc:
+            logger.debug(
+                "Unable to compare webhook cursor for one session (%s)",
+                type(exc).__name__,
+            )
+            return False, None
+        if not messages:
+            return True, None
+        return True, _message_position(messages[-1])
+
     def _seed_state(self, chats: List[Dict[str, Any]]) -> Dict[str, Any]:
         now_ts = int(self._clock())
         state = {
@@ -335,11 +358,15 @@ class MessageWebhookDispatcher:
     def _filter_message(
         self,
         message: Dict[str, Any],
-        meta_map: Mapping[str, Mapping[str, Any]],
+        meta_index: SessionMetaIndex,
     ) -> Optional[Dict[str, Any]]:
         if self.privacy_policy.is_empty:
             return message
-        return self.privacy_policy.filter_message(message, session_meta_map=meta_map)
+        return self.privacy_policy.filter_message(
+            message,
+            session_meta_map=meta_index.meta_map,
+            _name_index=meta_index.name_index,
+        )
 
     def _build_payload(
         self,
@@ -520,7 +547,12 @@ class MessageWebhookDispatcher:
         finally:
             os.close(fd)
 
-    def _deliver_new(self, state: Dict[str, Any], chats: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _deliver_new(
+        self,
+        state: Dict[str, Any],
+        chats: List[Dict[str, Any]],
+        meta_index: SessionMetaIndex,
+    ) -> Dict[str, Any]:
         cursors: Dict[str, Any] = state.setdefault("cursors", {})
         if not isinstance(cursors, dict):
             cursors = {}
@@ -537,11 +569,6 @@ class MessageWebhookDispatcher:
         now = float(self._clock())
         started_at = max(0, _as_int(state.get("started_at"), int(now)))
         now_ts = int(now)
-        meta_map = {
-            str(chat.get("username") or ""): chat
-            for chat in chats
-            if str(chat.get("username") or "").strip()
-        }
 
         candidate_messages: List[Dict[str, Any]] = []
         for chat in chats:
@@ -564,7 +591,14 @@ class MessageWebhookDispatcher:
                 if last_ts < cursor_ct:
                     continue
                 if last_ts == cursor_ct and last_ts < now_ts - 2:
-                    continue
+                    known, latest_position = self._read_latest_message_position(
+                        username
+                    )
+                    if known and (
+                        latest_position is None
+                        or latest_position <= _cursor_to_position(cursor)
+                    ):
+                        continue
             try:
                 candidate_messages.extend(self._fetch_new_messages(username, chat, cursor))
             except Exception as exc:
@@ -604,7 +638,7 @@ class MessageWebhookDispatcher:
             sender_wxid = str(message.get("sender_wxid") or "")
             if not self.include_self and self.wxid and sender_wxid == self.wxid:
                 should_skip = True
-            filtered = self._filter_message(message, meta_map)
+            filtered = self._filter_message(message, meta_index)
             if filtered is None:
                 should_skip = True
             if should_skip:
@@ -696,9 +730,16 @@ class MessageWebhookDispatcher:
             with cross_process_file_lock(self.state_path):
                 state = self._load_state()
                 chats = self._load_chats()
+                meta_index = SessionMetaIndex.empty()
+                if not self.privacy_policy.is_empty:
+                    meta_index = SessionMetaIndex.build(
+                        self.reader,
+                        include_chats=True,
+                        policy=self.privacy_policy,
+                    )
                 if not state.get("initialized"):
                     return self._seed_state(chats)
-                return self._deliver_new(state, chats)
+                return self._deliver_new(state, chats, meta_index)
 
 
 __all__ = [

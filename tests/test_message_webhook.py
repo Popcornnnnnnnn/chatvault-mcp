@@ -16,17 +16,25 @@
 """Tests for durable JSON message webhooks, including mini-program messages."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 from pathlib import Path
+import sqlite3
 import stat
 from typing import Any, Dict, List, Mapping, Optional
 import urllib.request
+from unittest.mock import patch
+
+import pytest
 
 from chatvault_mcp.config import load_config
+from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.message_format import format_message_for_agent
+from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import PrivacyMetadataError
 from chatvault_mcp.watcher.message_webhook import MessageWebhookDispatcher
 
 
@@ -113,6 +121,150 @@ def _message(
         "status": 2,
         "shard": "main",
     }
+
+
+def _create_message_table(db: sqlite3.Connection, table_name: str) -> None:
+    db.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS "{table_name}"(
+            local_id INTEGER PRIMARY KEY,
+            server_id INTEGER,
+            local_type INTEGER,
+            sort_seq INTEGER,
+            real_sender_id INTEGER,
+            create_time INTEGER,
+            status INTEGER,
+            source TEXT,
+            message_content TEXT,
+            compress_content BLOB,
+            WCDB_CT_message_content INTEGER DEFAULT 0,
+            WCDB_CT_source INTEGER DEFAULT 0
+        );
+        """
+    )
+
+
+def _make_real_reader(tmp_path: Path) -> HistoryReader:
+    db_dir = tmp_path / "decrypted"
+    for subdir in ("contact", "session", "message"):
+        (db_dir / subdir).mkdir(parents=True, exist_ok=True)
+
+    with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as db:
+        db.execute(
+            """
+            CREATE TABLE contact(
+                id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE,
+                alias TEXT,
+                remark TEXT,
+                nick_name TEXT,
+                tags TEXT
+            );
+            """
+        )
+        db.executemany(
+            "INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?);",
+            [
+                (1, "wxid_visible", "", "Visible", "Visible", "normal"),
+                (2, "wxid_remark_hidden", "", "Secret Remark", "Nickname", "normal"),
+                (3, "wxid_tag_hidden", "", "tagged-contact-label", "tagged-contact-label", "private"),
+                (4, "wxid_test_group_member_tag", "", "group-member-label", "group-member-label", "private"),
+                (5, "team_work@chatroom", "", "", "Team Room", ""),
+            ],
+        )
+        db.commit()
+
+    with contextlib.closing(sqlite3.connect(db_dir / "session" / "session.db")) as db:
+        db.execute(
+            """
+            CREATE TABLE SessionTable(
+                username TEXT PRIMARY KEY,
+                type INTEGER,
+                unread_count INTEGER,
+                summary TEXT,
+                last_timestamp INTEGER,
+                last_msg_sender TEXT
+            );
+            """
+        )
+        db.executemany(
+            "INSERT INTO SessionTable VALUES(?, ?, ?, ?, ?, ?);",
+            [
+                ("wxid_visible", 1, 0, "visible", 100, "wxid_visible"),
+                ("wxid_remark_hidden", 1, 0, "remark", 100, "wxid_remark_hidden"),
+                ("wxid_tag_hidden", 1, 0, "tag", 100, "wxid_tag_hidden"),
+                ("team_work@chatroom", 2, 0, "group", 100, "wxid_test_group_member_tag"),
+            ],
+        )
+        db.commit()
+
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as db:
+        db.execute(
+            "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);"
+        )
+        db.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, ?);",
+            [
+                (1, "wxid_visible", 0),
+                (2, "wxid_remark_hidden", 0),
+                (3, "wxid_tag_hidden", 0),
+                (4, "wxid_test_group_member_tag", 0),
+                (5, "team_work@chatroom", 1),
+            ],
+        )
+        for username, sender_id in (
+            ("wxid_visible", 1),
+            ("wxid_remark_hidden", 2),
+            ("wxid_tag_hidden", 3),
+            ("team_work@chatroom", 4),
+        ):
+            table_name = md5_table(username)
+            _create_message_table(db, table_name)
+            db.execute(
+                f"""
+                INSERT INTO "{table_name}"(
+                    local_id, server_id, local_type, sort_seq, real_sender_id,
+                    create_time, status, source, message_content
+                ) VALUES(1, 100, 1, 100, ?, 100, 2, '', 'seed');
+                """,
+                (sender_id,),
+            )
+        db.commit()
+
+    return HistoryReader(db_dir)
+
+
+def _insert_real_message(
+    reader: HistoryReader,
+    username: str,
+    *,
+    sender_id: int,
+    local_id: int,
+    server_id: int,
+    create_time: int,
+    content: str,
+    last_timestamp: Optional[int] = None,
+) -> None:
+    table_name = md5_table(username)
+    with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db:
+        db.execute(
+            f"""
+            INSERT INTO "{table_name}"(
+                local_id, server_id, local_type, sort_seq, real_sender_id,
+                create_time, status, source, message_content
+            ) VALUES(?, ?, 1, ?, ?, ?, 2, '', ?);
+            """,
+            (local_id, server_id, create_time, sender_id, create_time, content),
+        )
+        db.commit()
+    if last_timestamp is not None:
+        with contextlib.closing(sqlite3.connect(reader.session_db)) as db:
+            db.execute(
+                "UPDATE SessionTable SET last_timestamp = ? WHERE username = ?;",
+                (last_timestamp, username),
+            )
+            db.commit()
+    reader.refresh()
 
 
 def _dispatcher(
@@ -393,6 +545,175 @@ def test_message_webhook_retries_with_exponential_backoff_then_dead_letters(
     assert _payload(requests[-1])["message"]["content"] == "next message is not blocked"
 
 
+def test_message_webhook_real_reader_filters_hidden_nickname_and_tag(
+    tmp_path: Path,
+) -> None:
+    reader = _make_real_reader(tmp_path)
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        privacy_policy=PrivacyPolicy(
+            excluded_contacts=("Nickname",),
+            excluded_tags=("private",),
+        ),
+    )
+    try:
+        dispatcher.poll_once()
+        _insert_real_message(
+            reader,
+            "wxid_visible",
+            sender_id=1,
+            local_id=2,
+            server_id=200,
+            create_time=200,
+            content="visible contact",
+            last_timestamp=200,
+        )
+        _insert_real_message(
+            reader,
+            "wxid_remark_hidden",
+            sender_id=2,
+            local_id=2,
+            server_id=201,
+            create_time=201,
+            content="hidden nickname",
+            last_timestamp=201,
+        )
+        _insert_real_message(
+            reader,
+            "wxid_tag_hidden",
+            sender_id=3,
+            local_id=2,
+            server_id=202,
+            create_time=202,
+            content="hidden tag",
+            last_timestamp=202,
+        )
+
+        result = dispatcher.poll_once()
+
+        assert result["delivered"] == 1
+        assert result["skipped"] == 2
+        assert len(requests) == 1
+        assert _payload(requests[0])["message"]["content"] == "visible contact"
+    finally:
+        reader.close()
+
+
+def test_message_webhook_real_reader_filters_group_sender_by_tag(
+    tmp_path: Path,
+) -> None:
+    reader = _make_real_reader(tmp_path)
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        privacy_policy=PrivacyPolicy(excluded_tags=("private",)),
+    )
+    try:
+        dispatcher.poll_once()
+        _insert_real_message(
+            reader,
+            "team_work@chatroom",
+            sender_id=1,
+            local_id=2,
+            server_id=300,
+            create_time=300,
+            content="visible group sender",
+            last_timestamp=300,
+        )
+        _insert_real_message(
+            reader,
+            "team_work@chatroom",
+            sender_id=4,
+            local_id=3,
+            server_id=301,
+            create_time=301,
+            content="hidden group sender",
+            last_timestamp=301,
+        )
+
+        result = dispatcher.poll_once()
+
+        assert result["delivered"] == 1
+        assert result["skipped"] == 1
+        assert len(requests) == 1
+        assert _payload(requests[0])["message"]["content"] == "visible group sender"
+    finally:
+        reader.close()
+
+
+def test_message_webhook_fails_closed_when_privacy_metadata_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    reader = _make_real_reader(tmp_path)
+    requests: List[urllib.request.Request] = []
+    dispatcher = _dispatcher(
+        tmp_path,
+        reader,
+        requests,
+        privacy_policy=PrivacyPolicy(excluded_tags=("private",)),
+    )
+    try:
+        dispatcher.poll_once()
+        _insert_real_message(
+            reader,
+            "wxid_visible",
+            sender_id=1,
+            local_id=2,
+            server_id=400,
+            create_time=400,
+            content="must not leak",
+            last_timestamp=400,
+        )
+        state_path = tmp_path / "webhook-state.json"
+        state_before = state_path.read_text(encoding="utf-8")
+
+        with patch.object(
+            reader.sender, "snapshot_contacts", side_effect=RuntimeError("boom")
+        ):
+            with pytest.raises(PrivacyMetadataError):
+                dispatcher.poll_once()
+
+        assert requests == []
+        assert state_path.read_text(encoding="utf-8") == state_before
+    finally:
+        reader.close()
+
+
+def test_message_webhook_compares_full_cursor_for_same_timestamp(
+    tmp_path: Path,
+) -> None:
+    reader = _make_real_reader(tmp_path)
+    requests: List[urllib.request.Request] = []
+    clock = _Clock(1000.0)
+    dispatcher = _dispatcher(tmp_path, reader, requests, clock=clock)
+    try:
+        dispatcher.poll_once()
+        _insert_real_message(
+            reader,
+            "wxid_visible",
+            sender_id=1,
+            local_id=2,
+            server_id=501,
+            create_time=100,
+            content="same timestamp newer local id",
+            last_timestamp=100,
+        )
+        clock.value = 1010.0
+
+        result = dispatcher.poll_once()
+
+        assert result["delivered"] == 1
+        assert len(requests) == 1
+        assert _payload(requests[0])["message"]["local_id"] == 2
+    finally:
+        reader.close()
+
+
 def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
     db_dir = tmp_path / "wxid_test" / "db_storage"
     db_dir.mkdir(parents=True)
@@ -460,6 +781,57 @@ def test_webhook_configuration_nested_and_redacted(tmp_path: Path) -> None:
     assert defaults.webhook_retry_backoff_seconds == 2.0
     assert defaults.webhook_retry_backoff_max_seconds == 60.0
     assert defaults.webhook_dead_letter_path is None
+
+
+def test_webhook_configuration_ignores_unrelated_root_keys(tmp_path: Path) -> None:
+    db_dir = tmp_path / "wxid_test" / "db_storage"
+    db_dir.mkdir(parents=True)
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "wxid": "wxid_test",
+                "db_dir": str(db_dir),
+                "keys_file": str(tmp_path / "keys.json"),
+                "decrypted_dir": str(tmp_path / "decrypted"),
+                "url": "https://hooks.example.test/unrelated",
+                "token": "unrelated-token",
+                "secret": "unrelated-secret",
+                "timeout_seconds": 1.0,
+                "max_attempts": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = load_config(config_file=cfg_path)
+
+    assert cfg.webhook_url is None
+    assert cfg.webhook_token is None
+    assert cfg.webhook_secret is None
+    assert cfg.webhook_timeout_seconds == 10.0
+    assert cfg.webhook_max_attempts == 5
+    assert MessageWebhookDispatcher.from_config(object(), cfg) is None
+
+    prefixed_path = tmp_path / "prefixed.json"
+    prefixed_path.write_text(
+        json.dumps(
+            {
+                "wxid": "wxid_test",
+                "db_dir": str(db_dir),
+                "keys_file": str(tmp_path / "keys.json"),
+                "decrypted_dir": str(tmp_path / "decrypted"),
+                "webhook_url": "https://hooks.example.test/root",
+                "webhook_token": "root-token",
+                "webhook_secret": "root-secret",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prefixed = load_config(config_file=prefixed_path)
+    assert prefixed.webhook_url == "https://hooks.example.test/root"
+    assert prefixed.webhook_token == "root-token"
+    assert prefixed.webhook_secret == "root-secret"
 
 
 def test_mini_program_formatter_supports_type_44_and_weappinfo() -> None:

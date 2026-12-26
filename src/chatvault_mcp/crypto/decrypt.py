@@ -284,8 +284,10 @@ def decrypt_database(
                 and declared_page_size == page_size
             )
             if header_is_sqlite:
+                change_counter = struct.unpack_from(">I", dec_p1, 24)[0]
+                version_valid_for = struct.unpack_from(">I", dec_p1, 92)[0]
                 logical_pages = struct.unpack_from(">I", dec_p1, 28)[0]
-                if logical_pages > 0:
+                if logical_pages > 0 and change_counter == version_valid_for:
                     if logical_pages > expected_pages:
                         raise ValueError(
                             f"Database header declares {logical_pages} pages, but file contains only {expected_pages}"

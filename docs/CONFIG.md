@@ -81,18 +81,16 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "send_toxic_flow_guard_enabled": true,
   "send_toxic_flow_ttl_seconds": 900.0,
   "send_toxic_flow_min_overlap_chars": 24,
-  "webhook": {
-    "url": null,
-    "token": null,
-    "secret": null,
-    "timeout_seconds": 10.0,
-    "include_self": true,
-    "include_raw_content": false,
-    "max_attempts": 5,
-    "retry_backoff_seconds": 2.0,
-    "retry_backoff_max_seconds": 60.0,
-    "dead_letter_path": null
-  },
+  "webhook_url": null,
+  "webhook_token": null,
+  "webhook_secret": null,
+  "webhook_timeout_seconds": 10.0,
+  "webhook_include_self": true,
+  "webhook_include_raw_content": false,
+  "webhook_max_attempts": 5,
+  "webhook_retry_backoff_seconds": 2.0,
+  "webhook_retry_backoff_max_seconds": 60.0,
+  "webhook_dead_letter_path": null,
   "excluded_contacts": [],
   "excluded_groups": [],
   "excluded_tags": [],
@@ -361,14 +359,14 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 
 ### New-message JSON webhook
 
-Set `webhook.url` (or `CHATVAULT_WEBHOOK_URL`) while running `chatvault-mcp sync --watch`. On first start the dispatcher records a per-session high-water cursor without backfilling history. Each newly synced decrypted message is then POSTed as one JSON object with:
+Set `webhook.url` (or `CHATVAULT_WEBHOOK_URL`) while running `chatvault-mcp sync --watch`. At the JSON root use only `webhook_*` keys; unrelated top-level keys such as `url`, `token`, or `secret` are ignored. The nested keys correspond to `webhook_url`, `webhook_token`, `webhook_secret`, `webhook_timeout_seconds`, `webhook_include_self`, `webhook_include_raw_content`, `webhook_max_attempts`, `webhook_retry_backoff_seconds`, `webhook_retry_backoff_max_seconds`, and `webhook_dead_letter_path`. On first start the dispatcher records a per-session high-water cursor without backfilling history. Each newly synced decrypted message is then POSTed as one JSON object with:
 
 - `schema: "wechat.core.message-webhook.v1"`, `event: "message.created"`, and a stable `event_id` for consumer-side deduplication;
 - decrypted `message.content` plus `content_kind` (text, file, link, mini-program, channels, etc.);
 - structured `message.mini_program` metadata for mini-program app messages (types 33/36/44 or `weappinfo`), including title, description, app name, appid, username, and sanitized page path;
 - optional `message.raw_content` when `include_raw_content` is enabled.
 
-Privacy exclusions (`excluded_contacts`, `excluded_groups`, `excluded_tags`) are applied before delivery. Deliveries use no redirects. A non-2xx response or transport error keeps the cursor in place and schedules the same `event_id` for retry using exponential backoff: `retry_backoff_seconds * 2^(attempt-1)`, capped by `retry_backoff_max_seconds`. `max_attempts` defaults to `5` and counts the initial attempt. After the final failed attempt, the complete payload and failure metadata are appended to the owner-only (`0600`) dead-letter JSONL file (default `<runtime_dir>/message-webhook-dead-letter.jsonl`) and the cursor advances so later messages are not blocked. Dead-letter records use `schema: "wechat.core.message-webhook-dead-letter.v1"`. The durable private (`0600`) cursor/retry state lives at `<runtime_dir>/message-webhook-state.json`. Optional `token` is sent as `Authorization: Bearer ...`; optional `secret` produces `X-WeChat-Webhook-Signature: sha256=<hex>` over `<X-WeChat-Webhook-Timestamp>.<raw-body>`.
+Privacy exclusions (`excluded_contacts`, `excluded_groups`, `excluded_tags`) are applied through the full `SessionMetaIndex` before delivery. If required privacy metadata cannot be loaded, delivery stops without advancing cursors. Deliveries use no redirects. A non-2xx response or transport error keeps the cursor in place and schedules the same `event_id` for retry using exponential backoff: `retry_backoff_seconds * 2^(attempt-1)`, capped by `retry_backoff_max_seconds`. `max_attempts` defaults to `5` and counts the initial attempt. After the final failed attempt, the complete payload and failure metadata are appended to the owner-only (`0600`) dead-letter JSONL file (default `<runtime_dir>/message-webhook-dead-letter.jsonl`) and the cursor advances so later messages are not blocked. Dead-letter records use `schema: "wechat.core.message-webhook-dead-letter.v1"`. The durable private (`0600`) cursor/retry state lives at `<runtime_dir>/message-webhook-state.json`. Optional `token` is sent as `Authorization: Bearer ...`; optional `secret` produces `X-WeChat-Webhook-Signature: sha256=<hex>` over `<X-WeChat-Webhook-Timestamp>.<raw-body>`.
 
 ## Troubleshooting & FAQ
 
