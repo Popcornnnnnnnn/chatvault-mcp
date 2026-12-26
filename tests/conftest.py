@@ -50,6 +50,9 @@ from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from tests.fixtures.companion import (
+    _enable_posix_companion_executable_path as _enable_posix_companion_executable_path,
+)
 from tests.fixtures.crypto_generator import (
     KEY_SZ,
     PAGE_SZ,
@@ -217,6 +220,20 @@ def synthetic_wechat_environment() -> Generator[Path, None, None]:
         fix.build_default_dataset(with_reserve=False)
         try:
             yield root
+        finally:
+            if sys.platform == "win32":
+                gc.collect()
+
+
+@pytest.fixture
+def realistic_synthetic_wechat() -> Generator[Tuple[Path, Dict[str, Any]], None, None]:
+    """Yields (root, metadata) for a realistic multi-shard WeChat 4.x fixture with schema drift and packed_info_data."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        fix = SyntheticWeChatFixture(root)
+        meta = fix.build_realistic_dataset(with_reserve=False)
+        try:
+            yield root, meta
         finally:
             if sys.platform == "win32":
                 gc.collect()
@@ -519,7 +536,11 @@ def synthetic_message_db(tmp_path: Path, synthetic_key: bytes) -> Path:
         )
     """)
     conn.execute(
-        f"INSERT INTO Msg_{alice_hash} (server_id, local_type, create_time, message_content) VALUES (101, 1, 1700000000, 'Hi there!')"
+        f"INSERT INTO Msg_{alice_hash} "
+        "(server_id, local_type, sort_seq, real_sender_id, create_time, status, "
+        "upload_status, download_status, server_seq, origin_source, source, message_content, packed_info_data) "
+        "VALUES (101, 1, 1700000000001, 1, 1700000000, 2, 0, 0, 1, 2, '<msgsource/>', 'Hi there!', ?)",
+        (b"\x0a\x04meta",),
     )
     conn.commit()
     conn.close()

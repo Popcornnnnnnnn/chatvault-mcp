@@ -32,6 +32,8 @@ from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
     WCDB_CT_ZSTD,
     ZSTD_MAGIC,
+    _decode_content,
+    clean_content,
     decompress_content,
     zstandard,
 )
@@ -65,12 +67,20 @@ def _fast_decompress(
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,
 ) -> str:
+    return clean_content(_fast_decode(content, wc_ct, compress_col))
+
+
+def _fast_decode(
+    content: Any,
+    wc_ct: Optional[int] = None,
+    compress_col: Optional[bytes] = None,
+) -> str:
     """Fast-path WCDB decompression reusing per-thread ZstdDecompressor."""
     if compress_col is None or compress_col == b"":
         if type(content) is str:
             if len(content) * 4 <= MAX_CONTENT_BYTES:
                 return content
-            return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
+            return _decode_content(content, wc_ct, compress_col)
         if content is None or content == b"":
             return ""
         if type(content) is bytes and (wc_ct == WCDB_CT_ZSTD or content.startswith(ZSTD_MAGIC)):
@@ -83,8 +93,60 @@ def _fast_decompress(
                     return decomp[:MAX_CONTENT_BYTES].decode("utf-8", errors="replace") + "... [TRUNCATED]"
                 return decomp.decode("utf-8", errors="replace")
             except Exception:
-                return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
-    return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
+                return _decode_content(content, wc_ct, compress_col)
+    return _decode_content(content, wc_ct, compress_col)
+
+
+class _SourceText(str):
+    """Carry non-serialized binding data through shallow copies of a visible message."""
+
+    padding: int
+    original_sender: tuple[str, str]
+    displayed_sender: tuple[str, str]
+
+
+def resolve_source(
+    resolver: SenderResolver, shard: str, sender_id: int, raw_type: int, decoded: str, *, compact: bool = False
+) -> tuple[str, str, str]:
+    text = clean_content(decoded)
+    original = resolver.resolve(shard, sender_id)
+    displayed = resolver.recover_message_sender(original, sender_id, raw_type, text)
+    if not compact and (decoded != text or original != displayed):
+        text = _SourceText(text)
+        text.padding = len(decoded) - len(text)
+        text.original_sender = original
+        text.displayed_sender = displayed
+    return displayed[0], displayed[1], text
+
+
+def sanitized_source_text(original: str, cleaned: str) -> str:
+    """Keep identity through MCP sanitization without retaining any removed text."""
+    if not isinstance(original, _SourceText):
+        return cleaned
+    if original == cleaned:
+        return original
+    result = _SourceText(cleaned)
+    result.original_sender = original.original_sender
+    result.displayed_sender = original.displayed_sender
+    result.padding = original.padding
+    return result
+
+
+def binding_message(message: dict) -> dict:
+    """Reconstruct v0.9.0 hash inputs only after visibility checks, never for display."""
+    text = message.get("content")
+    if not isinstance(text, _SourceText):
+        return message
+    bound = dict(message, content=str(text) + "\0" * text.padding)
+    if message.get("sender_wxid") == text.displayed_sender[0]:
+        bound["sender_wxid"] = text.original_sender[0]
+        if message.get("sender") == text.displayed_sender[1]:
+            bound["sender"] = text.original_sender[1]
+    if text.padding and message.get("type") == 49:
+        # The old XML parser could not extract a reply ID from terminated XML.
+        bound.pop("reply_to_server_id", None)
+    return bound
+
 
 MSG_TYPE_NAMES: Dict[int, str] = {
     1: "文本",
@@ -855,8 +917,7 @@ class HistoryReader:
         *,
         compact: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
-        resolve_sender = self.sender.resolve
+        decomp_fn = _fast_decode if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
         messages: List[Dict[str, Any]] = []
         max_server_id = 0
         for r, shard_tag in tagged_rows:
@@ -864,12 +925,15 @@ class HistoryReader:
             if sid > max_server_id:
                 max_server_id = sid
 
-            sender_wxid, sender_name = resolve_sender(shard_tag, r[4] or 0)
-            text = decomp_fn(r[8], r[10], r[9])
+            decoded = decomp_fn(r[8], r[10], r[9])
 
             raw_type = r[2] or 0
             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
             sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
+
+            sender_wxid, sender_name, text = resolve_source(
+                self.sender, shard_tag, r[4] or 0, raw_type, decoded, compact=compact
+            )
 
             msg_dict: Dict[str, Any] = {
                 "local_id": r[0],
@@ -971,7 +1035,7 @@ class HistoryReader:
         sender: str | None = None,
         include_sender: Callable[[str, str], bool] | None = None,
     ) -> int:
-        """Count a session in one scan per source. Never load message bodies."""
+        """Group counts by sender, reading video bodies only for sender-aware counts."""
         raw = (sender or "").strip()
         low = raw.lower()
         filtered = bool(raw) or include_sender is not None
@@ -1002,7 +1066,25 @@ class HistoryReader:
                 # Name2Id numbers are local to a shard. Never aggregate them
                 # across databases before applying sender visibility.
                 columns = "real_sender_id, _shard" if label is None else "real_sender_id"
-                query = f"SELECT COUNT(*), {columns} FROM {source} {where} GROUP BY {columns}"
+                predicate = where
+                if type_ in (None, 43):
+                    prefix = where + " AND " if where else "WHERE "
+                    video_sql = (
+                        f"SELECT message_content, compress_content, WCDB_CT_message_content, {columns} "
+                        f"FROM {source} {prefix}(local_type & 0xFFFFFFFF) = 43"
+                    )
+                    for row in db.execute(video_sql, values):
+                        actor, display = self.sender.resolve_message(
+                            label or row[4], row[3] or 0, 43, _fast_decompress(row[0], row[2], row[1])
+                        )
+                        if _sender_matches(raw, low, actor, display) and (
+                            include_sender is None or include_sender(actor, display)
+                        ):
+                            total += 1
+                    if type_ == 43:
+                        continue
+                    predicate = prefix + "COALESCE(local_type & 0xFFFFFFFF, 0) != 43"
+                query = f"SELECT COUNT(*), {columns} FROM {source} {predicate} GROUP BY {columns}"
                 with contextlib.closing(db.execute(query, values)) as counts:
                     for group in counts:
                         actor, display = self.sender.resolve(label or group[2], group[1] or 0)
@@ -1078,8 +1160,6 @@ class HistoryReader:
                 where_clauses.append("(local_type & 0xFFFFFFFF) = ?")
                 params.append(type_)
 
-            where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-
             pushdown_ok = False
             att_pred: Optional[Tuple[str, List[Any]]] = None
             ovf_preds: Dict[str, Tuple[str, List[Any]]] = {}
@@ -1089,56 +1169,50 @@ class HistoryReader:
                     in_attached, overflow_entries, sender_raw, sender_low
                 )
 
-            if sender_low and not pushdown_ok:
-                resolve_sender = self.sender.resolve
+            # Include videos regardless of Name2Id, then filter recovered identities before pagination.
+            if sender_low and (not pushdown_ok or type_ in (None, 43)):
+                total_count = 0
                 matched_rows: List[Tuple[Any, str]] = []
+                sources = [(db, tname, tag, ovf_preds.get(tag)) for tag, db in overflow_entries]
                 if in_attached:
+                    sources.append((conn, f"v_{tname}", None, att_pred))
+                for db, source, forced, pred in sources:
+                    retained = 0
+                    clauses, values = list(where_clauses), list(params)
+                    if pushdown_ok:
+                        condition, ids = pred or ("0", [])
+                        clauses.append(f"({condition} OR (local_type & 0xFFFFFFFF) = 43)")
+                        values.extend(ids)
+                    predicate = "WHERE " + " AND ".join(clauses) if clauses else ""
+                    shard = "NULL" if forced else "_shard"
                     try:
-                        cur = conn.execute(
+                        cur = db.execute(
                             f"""
                             SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
                                    create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, _shard
-                            FROM "v_{tname}"
-                            {where_sql}
-                            {order_sql};
+                                   WCDB_CT_message_content, {shard} AS _shard
+                            FROM "{source}" {predicate} {order_sql};
                             """,
-                            params,
+                            values,
                         )
                         for r in cur:
-                            shard_tag = r[11] or "main"
-                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
-                            if _sender_matches(sender_raw, sender_low, swxid, sname):
-                                matched_rows.append((r, shard_tag))
-                    except Exception as e:
-                        logger.debug("Error filtering attached shard messages by sender: %s", e)
-
-                for shard_tag, oconn in overflow_entries:
-                    try:
-                        cur = oconn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                                   create_time, status, source, message_content, compress_content,
-                                   WCDB_CT_message_content, NULL AS _shard
-                            FROM "{tname}"
-                            {where_sql}
-                            {order_sql};
-                            """,
-                            params,
-                        )
-                        for r in cur:
-                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
-                            if _sender_matches(sender_raw, sender_low, swxid, sname):
-                                matched_rows.append((r, shard_tag))
-                    except Exception as e:
-                        logger.debug("Error filtering overflow shard %s by sender: %s", shard_tag, e)
+                            shard_tag = forced or r[11] or "main"
+                            raw_type = r[2] or 0
+                            content = _fast_decompress(r[8], r[10], r[9]) if (raw_type & 0xFFFFFFFF) == 43 else ""
+                            actor, display = self.sender.resolve_message(shard_tag, r[4] or 0, raw_type, content)
+                            if _sender_matches(sender_raw, sender_low, actor, display):
+                                total_count += 1
+                                if retained < offset + limit:
+                                    retained += 1
+                                    matched_rows.append((r, shard_tag))
+                    except sqlite3.Error as e:
+                        logger.debug("Error filtering messages by sender: %s", e)
 
                 if overflow_entries:
                     matched_rows.sort(
                         key=_message_key,
                         reverse=desc_scan,
                     )
-                total_count = len(matched_rows)
                 tagged_rows = matched_rows[offset : offset + limit]
             elif not overflow_entries:
                 if "__attached__" in skip_shards:
@@ -1508,7 +1582,7 @@ class HistoryReader:
 
             query_lower = query.lower()
             ensure_view = self.shards.ensure_table_view
-            resolve_sender = self.sender.resolve
+            resolve_sender = self.sender.resolve_message
             use_fast_decomp = decompress_content is _ORIG_DECOMPRESS_CONTENT
             decomp_fn = _fast_decompress if use_fast_decomp else decompress_content
             global_order = session is None and max_scan_per_chat is None and order_by_recency
@@ -1580,17 +1654,6 @@ class HistoryReader:
 
                     merged = heapq.merge(*streams, key=key, reverse=True)
                     for r, shard_tag in itertools.islice(merged, max_scan_per_chat):
-                        sender_wxid: Optional[str] = None
-                        sender_name: Optional[str] = None
-                        if sender_low:
-                            sender_wxid, sender_name = resolve_sender(
-                                shard_tag, r[8] or 0
-                            )
-                            if not _sender_matches(
-                                sender_raw, sender_low, sender_wxid, sender_name
-                            ):
-                                continue
-
                         mc = r[4]
                         cc = r[5]
                         if (
@@ -1599,7 +1662,7 @@ class HistoryReader:
                             and type(mc) is str
                             and len(mc) * 4 <= MAX_CONTENT_BYTES
                         ):
-                            content = mc
+                            content = clean_content(mc)
                         else:
                             content = decomp_fn(mc, r[6], cc)
                         normalized = content.lower()
@@ -1611,10 +1674,9 @@ class HistoryReader:
                         if query_lower not in normalized:
                             continue
 
-                        if sender_wxid is None or sender_name is None:
-                            sender_wxid, sender_name = resolve_sender(
-                                shard_tag, r[8] or 0
-                            )
+                        sender_wxid, sender_name = resolve_sender(shard_tag, r[8] or 0, r[2] or 0, content)
+                        if not _sender_matches(sender_raw, sender_low, sender_wxid, sender_name):
+                            continue
 
                         raw_type = r[2] or 0
                         base_type = (
@@ -1897,6 +1959,28 @@ class HistoryReader:
         message = result["messages"][0]
         return {"session": session, **{k: v for k, v in message.items() if k not in ("is_anchor", "ts", "status")}}
 
+    def media_packed_info(self, session: str, msg: Dict[str, Any]) -> bytes | None:
+        """Read optional metadata only for the selected media row, never for chat listings."""
+        if not {"local_id", "server_id", "create_time", "type", "shard"} <= msg.keys():
+            return None
+        table = md5_table(session)
+        with self.shards._lock:
+            try:
+                for label, conn in self.shards.iter_shard_connections():
+                    if label != msg.get("shard"):
+                        continue
+                    # Qualify main to bypass temporary union views on mixed schema archives.
+                    rows = conn.execute(
+                        f'SELECT packed_info_data FROM main."{table}" '
+                        'WHERE local_id=? AND server_id=? AND create_time=? AND (local_type & 4294967295)=? '
+                        "AND typeof(packed_info_data)='blob' AND length(packed_info_data)<=65536 LIMIT 2",
+                        (msg["local_id"], msg["server_id"], msg["create_time"], msg["type"]),
+                    ).fetchall()
+                    return rows[0][0] if len(rows) == 1 else None
+            except (sqlite3.Error, FileNotFoundError):
+                pass  # Older message tables have no packed_info_data.
+        return None
+
     def iter_media_messages(
         self,
         session: str = "",
@@ -1942,7 +2026,7 @@ class HistoryReader:
                         rows = conn.execute(
                             f"""
                             SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, _shard
+                                   message_content, compress_content, WCDB_CT_message_content, _shard, real_sender_id
                             FROM "v_{tname}"
                             WHERE {where_sql}
                             ORDER BY create_time DESC
@@ -1959,7 +2043,7 @@ class HistoryReader:
                         rows = oconn.execute(
                             f"""
                             SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, NULL
+                                   message_content, compress_content, WCDB_CT_message_content, NULL, real_sender_id
                             FROM "{tname}"
                             WHERE {where_sql}
                             ORDER BY create_time DESC
@@ -1976,9 +2060,12 @@ class HistoryReader:
                     raw_type = r[2] or 0
                     base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
                     sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
+                    actor, display = self.sender.resolve_message(shard_tag, r[8] or 0, raw_type, text)
                     collected.append(
                         {
                             "session": sess,
+                            "sender_wxid": actor,
+                            "sender": display,
                             "local_id": r[0],
                             "server_id": r[1],
                             "type": base_type,

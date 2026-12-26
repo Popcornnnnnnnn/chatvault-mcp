@@ -295,6 +295,54 @@ def test_discover_accounts_sorted_by_activity(tmp_path: Path, monkeypatch):
     assert discovered_db == u2_db.resolve()
 
 
+@pytest.mark.parametrize(("target", "method", "error"), [
+    ("root", "is_dir", PermissionError),
+    ("entry", "is_dir", PermissionError),
+    ("storage", "resolve", RuntimeError),
+])
+def test_linux_discovery_skips_one_failure(tmp_path: Path, monkeypatch, target, method, error):
+    root = tmp_path / "root"
+    bad, good = root / "bad", root / "good"
+    for entry in (bad, good):
+        (entry / "db_storage").mkdir(parents=True)
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    failed = {"root": blocked, "entry": bad, "storage": bad / "db_storage"}[target]
+    original = getattr(Path, method)
+    iterdir = Path.iterdir
+
+    def fail_one(path, *args, **kwargs):
+        if path == failed:
+            raise error
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [blocked, root])
+    monkeypatch.setattr(Path, "iterdir", lambda p: iter([bad, good]) if p == root else iterdir(p))
+    monkeypatch.setattr(Path, method, fail_one)
+    expected = [bad, good] if target == "root" else [good]
+    assert set(discover_wechat_accounts()) == {path.resolve() for path in expected}
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_discovery_storage_aliases(tmp_path: Path, monkeypatch, platform):
+    first, second = tmp_path / "first", tmp_path / "second"
+    storage = first / "sample/db_storage"
+    storage.mkdir(parents=True)
+    (second / "other").mkdir(parents=True)
+    try:
+        (second / "alias").symlink_to(storage.parent, target_is_directory=True)
+        (second / "other/db_storage").symlink_to(storage, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [first, second])
+    accounts = discover_accounts()
+    assert len(accounts) == (1 if platform == "linux" else 3)
+    assert accounts[0].account_dir == storage.parent.resolve()
+    assert accounts[0].is_active
+
+
 def test_discover_accounts_ignores_system_dirs(tmp_path: Path, monkeypatch):
     """System directories such as all_users, Backup, temp, crash are ignored."""
     search_root = tmp_path / "xwechat_files"

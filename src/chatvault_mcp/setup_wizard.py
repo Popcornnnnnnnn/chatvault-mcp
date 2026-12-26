@@ -16,9 +16,10 @@
 """Client config snippet generator and safe merger (`chatvault-mcp setup`)."""
 from __future__ import annotations
 
+from itertools import count
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -33,8 +34,8 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
-from chatvault_mcp.mcp.metadata import parse_toolsets
-from chatvault_mcp.private_files import _reject_path_symlinks, open_private_input, private_output
+from chatvault_mcp.mcp.metadata import parse_toolsets, resolve_allowed_tools
+from chatvault_mcp.private_files import _reject_path_symlinks, cross_process_file_lock, open_private_input, private_output
 from chatvault_mcp.privacy import redact_sensitive
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -143,6 +144,7 @@ def build_client_snippet(
     client: str,
     *,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -214,7 +216,10 @@ def build_client_snippet(
         if demo:
             args.append("--demo")
             if demo_dir:
-                args.extend(["--demo-dir", str(demo_dir)])
+                args.extend(["--demo-dir", str(Path(demo_dir).expanduser().absolute())])
+        elif config_file:
+            # A GUI client usually starts the server from a different working directory.
+            args.extend(["--config", str(Path(config_file).expanduser().absolute())])
 
         entry = {"command": exe, "args": args}
 
@@ -246,17 +251,163 @@ def build_client_snippet(
     }
 
 
+_CLI_NAME = re.compile(r"(?:popcornnn-)?(?:chatvault|wechat)-mcp", re.IGNORECASE)
+_PACKAGE = re.compile(
+    r"popcornnn-(?:chatvault|wechat)-mcp(?:\[[\w,.-]+\])?(?:(?:@|==|~=|>=|<=|>|<)\d[\w.+-]*)?",
+    re.IGNORECASE,
+)
+
+
+def _chatvault_args(entry: Dict[str, Any]) -> Optional[List[str]]:
+    """Strip only a recognized launcher prefix, never search arbitrary arguments for a basename."""
+    command = entry.get("command")
+    args = entry.get("args", [])
+    if not isinstance(command, str) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return None
+    path = PureWindowsPath(command)
+    if "://" in command or (command != path.name and not (path.root or command.startswith(("./", ".\\")))):
+        return None
+    exe = path.name.lower().removesuffix(".exe")
+    if _CLI_NAME.fullmatch(exe):
+        return args
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", exe):
+        if len(args) >= 2 and args[0] == "-m" and re.fullmatch(r"(?:chatvault|wechat)_mcp(?:\.cli)?", args[1]):
+            return args[2:]
+        return None
+
+    if exe == "uvx":
+        source = "--from"
+    elif exe == "uv" and args[:2] == ["tool", "run"]:
+        source, args = "--from", args[2:]
+    elif exe in ("uv", "pipx") and args[:1] == ["run"]:
+        source, args = ("--with" if exe == "uv" else "--spec"), args[1:]
+    else:
+        return None
+
+    if args and (args[0] == source or args[0].startswith(source + "=")):
+        if args[0] == source:
+            if len(args) < 2:
+                return None
+            package, args = args[1], args[2:]
+        else:
+            package, args = args[0].partition("=")[2], args[1:]
+        if not _PACKAGE.fullmatch(package):
+            return None
+        if source == "--from" and (not args or args[0] == "mcp"):
+            return args
+    if args and (_CLI_NAME.fullmatch(args[0]) or _PACKAGE.fullmatch(args[0])):
+        return args[1:]
+    return None
+
+
+def _is_chatvault_server(entry: Dict[str, Any]) -> bool:
+    return _chatvault_args(entry) is not None
+
+
+def _mcp_options(args: List[str]) -> Dict[str, List[str]]:
+    """Keep raw option tokens in order. Don't invoke Click, read env vars or probe user paths."""
+    from chatvault_mcp.cli import mcp
+
+    options = {flag: opt for opt in mcp.params for flag in (*opt.opts, *opt.secondary_opts)}
+    if args[:1] != ["mcp"]:
+        raise ValueError("Expected the mcp subcommand")
+    result: Dict[str, List[str]] = {}
+    index = 1
+    while index < len(args):
+        flag, equals, _ = args[index].partition("=")
+        opt = options.get(flag)
+        if opt is None or opt.opts[0] in result or (opt.is_flag and equals):
+            raise ValueError("Unknown or ambiguous MCP option")
+        end = index + 1 + (0 if opt.is_flag or equals else opt.nargs)
+        if end > len(args):
+            raise ValueError("Missing MCP option value")
+        result[opt.opts[0]] = args[index:end]
+        index = end
+    return result
+
+
+_PROFILE_OPTIONS = (
+    "--connection-profile", "--companion", "--message-tools", "--media-tools", "--desktop-tools",
+    "--social-tools", "--social-sandbox", "--action-sandbox",
+)
+# Existing options that `chatvault-mcp mcp` rejects or ignores next to a newly requested one.
+_REPLACED_BY = {
+    "--toolsets": _PROFILE_OPTIONS,
+    "--config": (*_PROFILE_OPTIONS, "--demo", "--demo-dir"),
+    "--demo": (*_PROFILE_OPTIONS, "--config", "--db-dir"),
+    "--demo-dir": (*_PROFILE_OPTIONS, "--config", "--db-dir"),
+    "--transport": ("--http-token-file", "--insecure-no-auth"),  # Only stdio entries carry args.
+}
+
+
+def _merge_mcp_args(
+    args: List[str], updates: Optional[Dict[str, List[str]]], entry: Dict[str, Any],
+) -> List[str]:
+    """Apply only requested changes and identify scope losses requiring approval."""
+    if not args:
+        return []
+    try:
+        options = _mcp_options(args)
+    except ValueError:
+        # No safe way to distinguish unknown flags from their values. Never echo values.
+        flags = [a.partition("=")[0] for a in args if re.fullmatch(r"--?[\w-]+(?:=.*)?", a)]
+        return ["unrecognized or ambiguous arguments", *flags]
+    if updates is None:  # HTTP entries cannot carry stdio options.
+        return [flag for flag in options if flag != "--transport"]
+
+    losses = []
+    for flag, tokens in updates.items():
+        if not tokens:
+            if options.pop(flag, None):
+                losses.append(flag)
+            continue
+        losses += [old for old in _REPLACED_BY.get(flag, ()) if options.pop(old, None)]
+        if flag == "--toolsets" and flag in options:
+            old = options[flag]
+            previous = old[-1] if len(old) == 2 else old[0].partition("=")[2]
+            try:
+                if not resolve_allowed_tools(tokens[-1]) <= resolve_allowed_tools(previous):
+                    losses.append(f"--toolsets ({','.join(parse_toolsets(previous))} -> {tokens[-1]})")
+            except ValueError:
+                losses.append("--toolsets (unknown previous scope)")
+        options[flag] = tokens
+    entry["args"] = ["mcp", *(token for group in options.values() for token in group)]
+    return losses
+
+
+class ClientConfigConflict(ValueError):
+    """Carry the reviewed entry across confirmation without printing env or argument values."""
+
+    def __init__(
+        self, target: Path, name: str, previous: Any, entry: Dict[str, Any], fields: List[str], losses: List[str],
+    ) -> None:
+        self.reviewed = (target, name, previous, entry)
+        old = previous.get("command") if isinstance(previous, dict) else None
+        old_command = old if isinstance(old, str) and old.isprintable() else "(none)"
+        self.losses = losses
+        reason = f"would lose restrictions or options: {', '.join(losses)}" if losses else "belongs to another configuration"
+        self.diff = (
+            f"Server `{name}` in {target} {reason}.\n"
+            f"  command: {old_command} -> {entry.get('command') or '(none)'}\n"
+            f"  Fields to replace or remove: {', '.join(fields)}"
+        )
+        super().__init__(f"{self.diff}\nUse `--replace` to overwrite this entry or `--print` to merge manually.")
+
+
 def write_client_config(
     client: str,
     *,
     config_path: Optional[Path] = None,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
+    replace: bool = False,
+    approved: Optional[ClientConfigConflict] = None,
     demo: bool = False,
-    core_only: bool = False,
+    core_only: Optional[bool] = None,
     toolsets: Optional[str | Sequence[str]] = None,
-    read_only: bool = False,
+    read_only: Optional[bool] = None,
     demo_dir: Optional[str] = None,
-    transport: str = "stdio",
+    transport: Optional[str] = None,
     http_url: Optional[str] = None,
     home: Optional[Path] = None,
     platform: Optional[str] = None,
@@ -272,35 +423,56 @@ def write_client_config(
     info = build_client_snippet(
         client,
         command=command,
+        config_file=config_file,
         demo=demo,
-        core_only=core_only,
+        core_only=bool(core_only),
         toolsets=toolsets,
-        read_only=read_only,
+        read_only=bool(read_only),
         demo_dir=demo_dir,
-        transport=transport,
+        transport=transport or "stdio",
         http_url=http_url,
         home=home,
         platform=platform,
         env=env,
     )
+    updates = None
+    if info["transport"] == "stdio":
+        updates = _mcp_options(info["entry"]["args"])
+        if transport is None:
+            updates.pop("--transport")
+        for flag, value in (("--read-only", read_only), ("--core-only", core_only)):
+            if value is False:
+                updates[flag] = []
     target = (
-        Path(config_path).expanduser().resolve()
+        Path(config_path).expanduser().absolute()
         if config_path is not None
         else default_client_config_path(client, home=home, platform=platform, env=env)
     )
     assert target is not None
+    target = _reject_path_symlinks(target, check_leaf=True)
+    with cross_process_file_lock(target):
+        return _merge_client_config(target, info, updates, replace=replace, approved=approved)
 
+
+def _merge_client_config(
+    target: Path, info: Dict[str, Any], updates: Optional[Dict[str, List[str]]], *,
+    replace: bool, approved: Optional[ClientConfigConflict],
+) -> Dict[str, Any]:
+    client = info["client"]
     data: Dict[str, Any] = {}
     backup_path: Optional[Path] = None
-    raw_text: Optional[str] = None
+    original: Optional[bytes] = None
     if target.exists():
         if not target.is_file():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
-        raw_text = target.read_text(encoding="utf-8")
+        original = target.read_bytes()
         try:
-            loaded = json.loads(raw_text)
+            loaded = json.loads(original.decode("utf-8"))
         except ValueError as exc:
-            raise ValueError(f"Refusing to overwrite corrupt JSON config: {target}") from exc
+            raise ValueError(
+                f"Refusing to overwrite corrupt JSON config: {target}. "
+                "JSONC comments are not supported. Use `--print` to merge manually."
+            ) from exc
         if not isinstance(loaded, dict):
             raise ValueError(f"Refusing to overwrite non-object JSON config: {target}")
         data = loaded
@@ -330,15 +502,43 @@ def write_client_config(
         elif not isinstance(servers, dict):
             raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
 
-    if raw_text is not None:
-        backup_path = target.with_name(target.name + ".bak")
-        with private_output(backup_path, "w") as bak:
-            bak.write(raw_text)
+    name = info["server_name"]
+    previous = servers.get(name)
+    old = previous if isinstance(previous, dict) else {}
+    entry = info["entry"]
+    args = _chatvault_args(old)
+    losses = []
+    if args is not None:
+        # Keep client-specific settings, but not obsolete launcher fields on transport changes.
+        losses = _merge_mcp_args(args, updates, entry)
+        entry = {**old, **entry}
+        if info["transport"] != "stdio":
+            for key in ("command", "args", "transport"):
+                if key not in info["entry"]:
+                    entry.pop(key, None)
+    changed = sorted(k for k in old.keys() | entry.keys() if k not in old or k not in entry or old[k] != entry[k])
+    if changed:
+        confirmed = approved is not None and approved.reviewed == (target, name, previous, entry)
+        if name in servers and (args is None or losses) and not replace and not confirmed:
+            raise ClientConfigConflict(target, name, previous, entry, changed, losses)
+        if original is not None:
+            # A previous setup (e.g. demo before live) may already own the first backup.
+            for index in count():
+                suffix = f".bak.{index}" if index else ".bak"
+                backup_path = target.with_name(target.name + suffix)
+                if os.path.lexists(backup_path):
+                    continue
+                try:
+                    with private_output(backup_path, replace=False) as bak:
+                        bak.write(original)
+                except FileExistsError:
+                    continue
+                break
 
-    servers[info["server_name"]] = info["entry"]
-    with private_output(target, "w") as out:
-        json.dump(data, out, indent=2)
-        out.write("\n")
+        servers[name] = entry
+        with private_output(target, "w", replace=original is not None) as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write("\n")
 
     return {
         "client": client,
@@ -346,6 +546,8 @@ def write_client_config(
         "transport": info["transport"],
         "config_path": str(target),
         "backup_path": str(backup_path) if backup_path else None,
+        "changed_fields": changed,
+        "removed_restrictions_or_options": losses,
         "entry": info["entry"],
     }
 
@@ -741,19 +943,26 @@ def write_outbound_config(
     }
 
 
+def storage_hints(doctor_report: Dict[str, Any]) -> List[str]:
+    """Keep missing installation, sign-in and denied access distinct in setup."""
+    checks = _index_doctor_checks(doctor_report)
+    if checks.get("full_disk_access", {}).get("status") == "info":
+        return []  # macOS-specific checks are not applicable on other platforms.
+    hints = []
+    for name in ("wechat_app", "full_disk_access"):
+        check = checks.get(name, {})
+        if check.get("status") in ("fail", "warn") and check.get("hint"):
+            hints.append(f"{check.get('summary', '')} — {check['hint']}")
+    return hints
+
+
 def build_onboarding_steps(doctor_report: Dict[str, Any]) -> List[str]:
     """Build an ordered, plain-English onboarding checklist from a `run_doctor()` report."""
     by_id = _index_doctor_checks(doctor_report)
     rec = recommend_onboarding_path(doctor_report)
     if rec["key_strategy"] == "forward_zip" and by_id.get("imported_archive", {}).get("status") == "ok":
         return ["Search the imported conversations with wechat_core_imported_search or run chatvault-mcp setup --verify."]
-    raw_steps: List[str] = []
-
-    fda = by_id.get("full_disk_access", {})
-    if fda.get("status") in ("fail", "warn") and rec["key_strategy"] != "forward_zip":
-        raw_steps.append(
-            "Grant Full Disk Access to your terminal/IDE in System Settings -> Privacy & Security -> Full Disk Access (and sign into WeChat 4.x once)."
-        )
+    raw_steps = [] if rec["ready_for_query"] else storage_hints(doctor_report)
 
     keys = by_id.get("keys_file", {})
     if keys.get("status") in ("fail", "warn"):

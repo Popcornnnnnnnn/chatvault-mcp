@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -344,6 +345,104 @@ def test_trigger_engine_serializes_concurrent_threads_without_double_fire(
     persisted = json.loads(state_file.read_text(encoding="utf-8"))
     assert f"urgent_archive|wxid_alice|101|{now + 10}" in persisted["seen_keys"]
     assert persisted["cursors"]["wxid_alice"] == [now + 10, 101]
+
+
+def test_linux_wechat_search_roots(tmp_path: Path) -> None:
+    config = tmp_path / ".config" / "user-dirs.dirs"
+    config.parent.mkdir()
+    config.write_text('XDG_DOCUMENTS_DIR="$HOME/我的 文档"\n', encoding="utf-8")
+    roots = [
+        tmp_path / "Documents" / "xwechat_files",
+        tmp_path / ".local" / "share" / "weixin" / "data",
+        tmp_path / "我的 文档" / "xwechat_files",
+        tmp_path / "xwechat_files",
+        tmp_path / ".var" / "app" / "com.tencent.WeChat" / "xwechat_files",
+    ]
+    for root in roots:
+        (root / "sample" / "db_storage").mkdir(parents=True)
+
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots
+    config.write_text(f'XDG_DOCUMENTS_DIR="{tmp_path}/Documents"\n', encoding="utf-8")
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots[:2] + roots[3:]
+    config.write_bytes(b"\xff")
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == roots[:2] + roots[3:]
+
+
+@pytest.mark.parametrize("value", [
+    '"$HOME/Last # docs"',
+    '"${HOME}/Last # docs"',
+    '"$HOME/Last # docs"  # trailing comment',
+])
+def test_linux_xdg_last_assignment(tmp_path: Path, value: str) -> None:
+    config = tmp_path / ".config/user-dirs.dirs"
+    config.parent.mkdir()
+    config.write_text(f'XDG_DOCUMENTS_DIR="$HOME/First"\nXDG_DOCUMENTS_DIR={value}\n', encoding="utf-8")
+    (tmp_path / "First/xwechat_files").mkdir(parents=True)
+    root = tmp_path / "Last # docs/xwechat_files"
+    root.mkdir(parents=True)
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == [root]
+
+
+def test_linux_xdg_home_escape(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    config = home / ".config/user-dirs.dirs"
+    config.parent.mkdir(parents=True)
+    docs = tmp_path / "external"
+    root = docs / "xwechat_files"
+    root.mkdir(parents=True)
+    for prefix in ("$HOME", "${HOME}"):
+        config.write_text(f'XDG_DOCUMENTS_DIR="{prefix}/../external"\n', encoding="utf-8")
+        assert get_wechat_search_roots(home=home, platform="linux") == []
+
+
+def test_linux_xdg_absolute_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    config = home / ".config/user-dirs.dirs"
+    config.parent.mkdir(parents=True)
+    docs = tmp_path / "external"
+    root = docs / "xwechat_files"
+    root.mkdir(parents=True)
+    config.write_text(f'XDG_DOCUMENTS_DIR="{docs}"\n', encoding="utf-8")
+    assert get_wechat_search_roots(home=home, platform="linux") == [root]
+    original_stat = Path.stat
+
+    def foreign_owner(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == docs:
+            fields = list(info)
+            fields[stat.ST_UID] = info.st_uid + 1
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", foreign_owner)
+    assert get_wechat_search_roots(home=home, platform="linux") == []
+
+
+@pytest.mark.parametrize(("method", "error"), [("exists", PermissionError), ("resolve", RuntimeError)])
+def test_linux_skip_failed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method, error) -> None:
+    blocked = tmp_path / "Documents/xwechat_files"
+    good = tmp_path / "xwechat_files"
+    blocked.mkdir(parents=True)
+    good.mkdir()
+    original = getattr(Path, method)
+
+    def fail_one(path, *args, **kwargs):
+        if path == blocked:
+            raise error
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, fail_one)
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == [good]
+
+
+def test_linux_deduplicate_root_aliases(tmp_path: Path) -> None:
+    first = tmp_path / "Documents/xwechat_files"
+    first.mkdir(parents=True)
+    try:
+        (tmp_path / "xwechat_files").symlink_to(first, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    assert get_wechat_search_roots(home=tmp_path, platform="linux") == [first]
 
 
 def test_platform_paths_notifier_fs_kdf_and_service_manager(

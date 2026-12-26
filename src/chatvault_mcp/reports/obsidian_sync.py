@@ -26,12 +26,13 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
-from chatvault_mcp.db.media_crypto import AudioDecoderUnavailableError, MediaDecodeError
+from chatvault_mcp.db.media_crypto import AudioDecoderUnavailableError, MediaDecodeError, UnsupportedWXGFError
 from chatvault_mcp.db.message_format import (
     _safe_http_url,
     _safe_parse_xml,
     strip_group_sender_prefix,
 )
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.private_files import (
     _make_private_directory,
@@ -110,6 +111,7 @@ def _neutralize_managed_markers(text: str) -> str:
     """Prevent chat message payloads from injecting fake managed-block fences."""
     if not text or "<!--" not in text:
         return text
+    text = text.replace("<!-- pending-image:", "&lt;!-- pending-image:")
     return _SPOOFED_MARKER_RE.sub(r"&lt;!--\1", text)
 
 
@@ -251,6 +253,7 @@ def _message_canonical_id(msg: Mapping[str, Any]) -> str:
     lid = _safe_int(msg.get("local_id"), 0)
     if lid != 0:
         return f"l:{lid}"
+    msg = binding_message(dict(msg))
     ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
     payload = json.dumps(
         {
@@ -623,6 +626,8 @@ def _resolve_message_media_and_transcript(
                     media_skipped = False
                 else:
                     media_skipped = True
+        except UnsupportedWXGFError:
+            raise
         except (
             FileNotFoundError,
             MediaDecodeError,
@@ -752,6 +757,18 @@ def merge_managed_block(
     return merged, mode
 
 
+def pending_image_ids(entry: Mapping[str, Any] | None) -> list[int]:
+    values = (entry or {}).get("pending_images")
+    if not isinstance(values, list):
+        return []
+    return [v for v in values if type(v) is int and 0 < v < 2**63]
+
+
+def _pending_image_marker(session: str, msg: Mapping[str, Any]) -> str:
+    key = f"{session}:{_message_canonical_id(msg)}"
+    return f"<!-- pending-image:{hashlib.sha256(key.encode()).hexdigest()} -->"
+
+
 def _render_incremental_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -770,6 +787,7 @@ def _render_incremental_messages(
     last_existing_date: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Render newly arrived messages into Markdown lines and handle media/clippings side effects."""
+    pending_images: list[int] = []
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for raw_msg in messages:
         msg = dict(raw_msg)
@@ -877,16 +895,24 @@ def _render_incremental_messages(
                     lines.append(f"> - {t_label}{sp_link}: {content_line}")
 
             if with_media:
-                stored_name, created_new, media_skipped, voice_transcript = (
-                    _resolve_message_media_and_transcript(
-                        msg,
-                        session_id=session_id,
-                        attachments_dir=attachments_dir,
-                        media_manager=media_manager,
-                        multimodal_index=multimodal_index,
-                        redact=redact,
+                try:
+                    stored_name, created_new, media_skipped, voice_transcript = (
+                        _resolve_message_media_and_transcript(
+                            msg,
+                            session_id=session_id,
+                            attachments_dir=attachments_dir,
+                            media_manager=media_manager,
+                            multimodal_index=multimodal_index,
+                            redact=redact,
+                        )
                     )
-                )
+                except UnsupportedWXGFError:
+                    server_id = _safe_int(msg.get("server_id"), 0)
+                    if server_id > 0:
+                        pending_images.append(server_id)
+                        lines.append("  " + _pending_image_marker(session_id, msg))
+                    skipped_media += 1
+                    continue
                 if stored_name:
                     if created_new:
                         copied_media.append(stored_name)
@@ -904,6 +930,7 @@ def _render_incremental_messages(
                         lines.append(f"  > {tline}")
 
     return "\n".join(lines), {
+        "pending_images": pending_images,
         "copied_media": copied_media,
         "reused_media": reused_media,
         "skipped_media": skipped_media,
@@ -984,6 +1011,10 @@ def _is_favorite_excluded(
     return False
 
 
+def _favorite_hash(fav: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(fav, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:12]
+
+
 def _sync_favorites_into_vault(
     favorites: Sequence[Mapping[str, Any]],
     *,
@@ -1030,11 +1061,10 @@ def _sync_favorites_into_vault(
 
         lid = _safe_int(fav.get("local_id") or fav.get("fav_id"), 0)
         ut = _safe_int(fav.get("update_time") or fav.get("create_time"), 0)
-        fav_key = str(lid) if lid else hashlib.sha256(
-            json.dumps(fav, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()[:12]
+        legacy = fav.pop("_legacy_favorite", None)
+        fav_key = str(lid) if lid else _favorite_hash(fav)
 
-        if fav_key in synced_id_set:
+        if fav_key in synced_id_set or (not lid and legacy and _favorite_hash(legacy) in synced_id_set):
             skipped_existing += 1
             continue
 
@@ -1215,7 +1245,7 @@ def sync_obsidian_vault(
 ) -> Dict[str, Any]:
     """Incrementally sync sessions, media, clippings, and favorites into an Obsidian vault.
 
-    Strict no-op idempotency: when 0 new messages/clippings/favorites exist past the
+    Strict no-op idempotency: when no pending image resolves and 0 new messages/clippings/favorites exist past the
     watermark, neither Markdown notes nor the watermark state file are rewritten.
     """
     out_dir = Path(output_dir)
@@ -1313,6 +1343,15 @@ def sync_obsidian_vault(
             if isinstance(raw_stored_ids, list)
             else None
         )
+        # Old ID-less watermarks hashed the terminal WCDB NUL as part of the body.
+        if seen_last_second_ids and any(key.startswith("h:") for key in seen_last_second_ids):
+            for msg in sorted_msgs:
+                ts, server_id, local_id = _message_watermark(msg)
+                if server_id or local_id or ts != stored_entry.get("last_create_time"):
+                    continue
+                legacy = dict(msg, content=_extract_msg_text(msg) + "\0")
+                if _message_canonical_id(legacy) in seen_last_second_ids:
+                    seen_last_second_ids.add(_message_canonical_id(msg))
         new_msgs = [
             m
             for m in sorted_msgs
@@ -1324,7 +1363,41 @@ def sync_obsidian_vault(
             )
         ]
 
-        if not new_msgs:
+        # Retry only previously skipped, still-visible images in the managed block.
+        repaired = None
+        pending = set(pending_image_ids(stored_entry))
+        if with_media and media_manager and pending:
+            note = _resolve_session_note_path(out_dir_resolved, sid, resolved_name, stored_entry, used_filenames)
+            if note.is_file():
+                with open_private_input(note, mode="r") as fh:
+                    original = fh.read()
+                block = _find_managed_block(original)
+                if block:
+                    start, end = block[:2]
+                    body = original[start:end]
+                    for msg in sorted_msgs:
+                        server_id = _safe_int(msg.get("server_id"), 0)
+                        if msg.get("type") != 3 or server_id not in pending:
+                            continue
+                        marker = _pending_image_marker(sid, msg)
+                        if marker not in body:
+                            continue
+                        try:
+                            name, created, _, _ = _resolve_message_media_and_transcript(
+                                msg, session_id=sid, attachments_dir=attachments_dir,
+                                media_manager=media_manager, multimodal_index=multimodal_index, redact=redact,
+                            )
+                        except UnsupportedWXGFError:
+                            continue
+                        if name:
+                            pending.remove(server_id)
+                            body = body.replace(marker, f"![[attachments/{name}]]", 1)
+                            total_media_copied += int(created)
+                            total_media_reused += int(not created)
+                    if body != original[start:end]:
+                        repaired = original[:start] + body + original[end:]
+
+        if not new_msgs and repaired is None:
             sessions_unchanged += 1
             if stored_entry is not None:
                 existing_name = str(stored_entry.get("filename") or "")
@@ -1365,6 +1438,10 @@ def sync_obsidian_vault(
         if md_path.exists():
             with open_private_input(md_path, mode="r") as fh:
                 existing_text = fh.read()
+            if repaired is not None:
+                if existing_text != original:
+                    raise RuntimeError("Note changed during pending image recovery")
+                existing_text = repaired
             found_block = _find_managed_block(existing_text)
             if found_block is not None:
                 s_idx, e_idx, s_mark, _, _ = found_block
@@ -1392,7 +1469,9 @@ def sync_obsidian_vault(
         prev_synced = _safe_int(stored_entry.get("synced_count"), 0) if stored_entry else 0
         total_synced = prev_synced + len(new_msgs)
 
-        if existing_text is None:
+        if repaired is not None and not new_msgs:
+            final_text, mode = repaired, "media_retry"
+        elif existing_text is None:
             final_text = _build_new_session_note(
                 display_title,
                 sid,
@@ -1468,6 +1547,7 @@ def sync_obsidian_vault(
         if len(next_last_second_ids) > _MAX_LAST_SECOND_IDS:
             next_last_second_ids = next_last_second_ids[-_MAX_LAST_SECOND_IDS:]
 
+        pending.update(render_stats["pending_images"])
         sessions_state[sid] = {
             "session_name": display_title,
             "filename": md_path.name,
@@ -1476,6 +1556,7 @@ def sync_obsidian_vault(
             "last_local_id": max_wm[2],
             "last_second_ids": next_last_second_ids,
             "synced_count": total_synced,
+            **({"pending_images": sorted(pending)} if pending else {}),
         }
         # Persist immediately after each session note write so a later crash never duplicates this session
         save_obsidian_watermark(wm_path, state)

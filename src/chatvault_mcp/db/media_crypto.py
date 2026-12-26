@@ -77,6 +77,10 @@ class MediaDecodeError(ValueError):
     """Raised when a local media container cannot be decoded safely."""
 
 
+class UnsupportedWXGFError(MediaDecodeError):
+    """The local image needs a WXGF decoder or another cached variant."""
+
+
 class ImageKeyRequiredError(MediaDecodeError):
     """Raised when V1/V2 DAT decoding needs a key that is missing or cannot be inferred."""
 
@@ -254,6 +258,17 @@ def decode_dat_bytes(
             encrypted_tail = data[mid_end:]
             detected_tail_xk = detect_tail_xor_key(encrypted_tail, plain_head)
             xk = detected_tail_xk if detected_tail_xk is not None else xor_key
+            # Some V2 JPEGs append eight metadata bytes and the JPEG's MD5.
+            # The last two digest bytes can accidentally look like encrypted EOI.
+            if (container == "dat_v2" and xor_key is not None and xk != xor_key
+                    and sniff_plain_image_format(plain_head) == "JPEG" and xor_size >= 26
+                    and _xor_bytes(encrypted_tail[-26:-24], xor_key) == b"\xff\xd9"):
+                configured_tail = _xor_bytes(encrypted_tail, xor_key)
+                checksum = hashlib.md5(plain_head)
+                checksum.update(raw_middle)
+                checksum.update(configured_tail[:-24])
+                if checksum.digest() == configured_tail[-16:]:
+                    xk = xor_key
             if xk is None:
                 raise ImageKeyRequiredError(
                     "Unable to auto-detect DAT XOR tail key; configure CHATVAULT_IMAGE_XOR_KEY"

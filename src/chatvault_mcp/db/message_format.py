@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 
 _MAX_XML_CHARS = 65536
@@ -73,11 +74,7 @@ def extract_reply_to_server_id(
     """Extract normalized decimal-string ``<refermsg><svrid>`` from appmsg XML without altering raw text."""
     if not content:
         return None
-    raw = (
-        content.decode("utf-8", errors="replace")
-        if isinstance(content, bytes)
-        else (content if isinstance(content, str) else str(content))
-    )
+    raw = clean_content(content)
     if "<refermsg" not in raw.lower():
         return None
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
@@ -106,11 +103,7 @@ def extract_app_type(
             pass
     if not content:
         return 0
-    raw = (
-        content.decode("utf-8", errors="replace")
-        if isinstance(content, bytes)
-        else (content if isinstance(content, str) else str(content))
-    )
+    raw = clean_content(content)
     if "<appmsg" not in raw.lower():
         return 0
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
@@ -153,7 +146,8 @@ def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
     idx = raw.find("<")
     if idx < 0:
         return None
-    snippet = raw[idx:].strip()
+    # WCDB can retain the terminating NUL after a complete XML document.
+    snippet = clean_content(raw[idx:].strip())
     if not snippet.startswith("<"):
         return None
     try:
@@ -177,6 +171,16 @@ def strip_group_sender_prefix(content: str, sender_wxid: Optional[str] = None) -
     if m and m.group(2).lstrip().startswith("<"):
         return m.group(2)
     return content
+
+
+def extract_video_sender(content: str) -> str:
+    """Recover the video sender only from the outer message envelope."""
+    root = _safe_parse_xml(strip_group_sender_prefix(content))
+    if root is None or root.tag != "msg":
+        return ""
+    video = root.find("videomsg")
+    sender = video.get("fromusername", "") if video is not None else ""
+    return sender if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}(?:@openim)?", sender) else ""
 
 
 def _findtext_any(el: ET.Element, *paths: str) -> str:
@@ -327,6 +331,38 @@ def _format_appmsg(
             out["reply_to_server_id"] = q_svrid_str
         return out
 
+    if app_type in (8, 53, 62, 87):
+        kind, prefix = {
+            8: ("sticker", "[表情]"),
+            53: ("solitaire", "[接龙]"),
+            62: ("pat", "[拍一拍]"),
+            87: ("group_announcement", "[群公告]"),
+        }[app_type]
+        candidates = [title, des]
+        if app_type == 87:
+            record = _safe_parse_xml(_findtext_any(appmsg, "announcement"))
+            if record is not None:
+                candidates.insert(0, _findtext_any(record, ".//dataitem[@datatype='1']/datadesc"))
+
+        detail = ""
+        for label in candidates:
+            if not label or label == prefix or _SENSITIVE_ATTR_RE.search(label):
+                continue
+            # Announcements also use angle brackets around Chinese headings.
+            if re.search(r"<[A-Za-z/!?_][^>]*>", label):
+                continue
+            if app_type == 8 and re.search(r"(?i)\.gif$|^[a-f0-9]{32,}$", label):
+                continue
+            if app_type == 62 and re.search(r"(?i)wxid_|@chatroom|\$\{|\{\{", label):
+                continue
+            detail = label
+            break
+        return {
+            "text": _truncate_text(f"{prefix} {detail}".strip(), max_chars),
+            "kind": kind,
+            "is_compact_summary": True,
+        }
+
     # 2. File attachment
     if app_type == 6:
         file_name = title or _findtext_any(appmsg, "appattach/title") or "未命名文件"
@@ -413,10 +449,10 @@ def _format_appmsg(
 
     # 6. Transfer / Red packet
     if app_type in (2000, 2001):
-        detail = _findtext_any(
+        memo = _findtext_any(appmsg, "wcpayinfo/pay_memo")
+        fee = _findtext_any(appmsg, "wcpayinfo/feedesc")
+        detail = " ".join(dict.fromkeys(part for part in (memo, fee) if part)) or _findtext_any(
             appmsg,
-            "wcpayinfo/pay_memo",
-            "wcpayinfo/feedesc",
             "wcpayinfo/receivertitle",
             "wcpayinfo/sendertitle",
         ) or title or des
@@ -453,7 +489,7 @@ def format_message_for_agent(
     _depth: int = 0,
 ) -> Dict[str, Any]:
     """Convert raw WeChat message content into a compact, token-efficient agent representation."""
-    raw = "" if content is None else (content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content))
+    raw = clean_content(content)
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
     base_type = msg_type & 0xFFFFFFFF if msg_type > 0xFFFFFFFF else msg_type
 
@@ -571,9 +607,22 @@ def format_message_for_agent(
 
     if base_type in (10000, 10002):
         cleaned = _clean_sysmsg(body, root)
+        event = root.get("type") if root is not None and root.tag == "sysmsg" else None
+        kind = "system"
+        if base_type == 10002 or event == "revokemsg" or re.fullmatch(
+            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*(?:撤回|收回)了(?:一条消息|一則訊息|一條訊息)(?:\s*(?:重新编辑|重新編輯))?'
+            r'|(?:You|"[^"\n]+") recalled a message\.?(?:\s*Edit again)?', cleaned
+        ):
+            kind = "revoke"
+        elif event == "pat" or re.fullmatch(
+            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*拍了拍.+|(?:You|"[^"\n]+") (?:tickled|patted) .+', cleaned
+        ):
+            kind = "pat"
+        if event == "pat":
+            cleaned = "[拍一拍]"
         return {
             "text": _truncate_text(cleaned, max_chars),
-            "kind": "revoke" if base_type == 10002 else "system",
+            "kind": kind,
             "is_compact_summary": "<" in body,
         }
 

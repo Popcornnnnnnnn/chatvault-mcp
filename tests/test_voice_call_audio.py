@@ -17,6 +17,7 @@
 
 from array import array
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -472,8 +473,11 @@ def test_virtual_audio_session_restores_routes_when_capture_start_fails(monkeypa
     assert not (tmp_path / "audio-state.json").exists()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(audio_mod, "_process_identity", lambda pid: ("", ""))
     events = []
     state_path = tmp_path / "audio-state.json"
     monkeypatch.setattr(
@@ -531,8 +535,10 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     assert not state_path.exists()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.sys, "platform", "darwin")
     events = []
     state_path = tmp_path / "audio-state.json"
     state_path.write_text(
@@ -583,8 +589,10 @@ def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, 
     assert not state_path.exists()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_state_preserves_user_changed_volume_and_defaults(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.sys, "platform", "darwin")
     events = []
     state_path = tmp_path / "audio-state.json"
     state_path.write_text(
@@ -628,9 +636,10 @@ def test_pending_state_preserves_user_changed_volume_and_defaults(monkeypatch, t
     assert ("default", "output", 56) in events
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.sys, "platform", "darwin")
 
     state_path = tmp_path / "audio-state.json"
     payload = {
@@ -677,7 +686,7 @@ def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_p
     assert killed == []
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="POSIX 0600/0700 private permissions are macOS-only")
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 0600/0700 private permissions")
 def test_call_temp_workspace_is_private_and_stale_dirs_cleaned(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
 
@@ -763,9 +772,10 @@ def test_process_identity_parses_lstart_and_full_command(monkeypatch):
     assert ":0" in command.split()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS CoreAudio route restoration")
 def test_pending_state_refuses_restore_while_owner_alive(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod.sys, "platform", "darwin")
 
     state_path = tmp_path / "audio-state.json"
     payload = {

@@ -570,8 +570,8 @@ def test_media_manager_file_fallback_and_prepare_inline_image(
         )
         xml_msg = (
             "<msg><appmsg><title>ArchitectureSpec.docx</title><type>6</type>"
-            "<appattach><totallen>512</totallen><fileext>docx</fileext>"
-            "<md5>deadbeef1234567890abcdef12345678</md5></appattach></appmsg></msg>"
+            f"<appattach><totallen>{docx_path.stat().st_size}</totallen><fileext>docx</fileext>"
+            f"<md5>{hashlib.md5(docx_path.read_bytes()).hexdigest()}</md5></appattach></appmsg></msg>"
         )
         db.execute(
             f'INSERT INTO "{table}" (local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content) '
@@ -788,3 +788,568 @@ def test_prepare_inline_image_non_macos_pillow_fallback_and_degradation(
 
     asyncio.run(_call_degraded())
 
+
+
+def test_packed_media_wire_format():
+    from chatvault_mcp.db.media import _packed_media_id
+
+    token = b"A" * 32
+    image = b'\x1a\x22\x22\x20' + token
+    video = b'\x22\x22\x42\x20' + token
+    assert _packed_media_id(b"\x08\x81\x01" + image + b"\x58\x00", "image") == "a" * 32
+    assert _packed_media_id(video, "video") == "a" * 32
+    for bad in (
+        None, b"", token, video, image[:-1], image + b"\x80", image + image, image + b"\x09",
+        b"\x1a\x21\x22\x1f" + token[:-1], image[:-1] + b"g", b"\x1a\x22\x12\x20" + token,
+        b"\x80" * 12 + image, image + b"\x00\x00", b"\x1a\x44" + image[2:] * 2,
+    ):
+        assert _packed_media_id(bad, "image") == ""
+
+
+@pytest.mark.parametrize("xml,packed", [
+    ("a", "b"), ("", "b"), ("b", "b"), ("b", None), ("b", ""),
+])
+def test_packed_image_selection(tmp_path, xml, packed):
+    import datetime
+
+    session = "sample-chat"
+    ts = 1700000050
+    month = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m")
+    stem = "b" * 32
+    table = md5_table(session)
+    folder = tmp_path / "message"
+    folder.mkdir()
+    schema = f"""CREATE TABLE "{table}"(
+        local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT, real_sender_id INT,
+        create_time INT, status INT, source TEXT, message_content TEXT, compress_content TEXT,
+        WCDB_CT_message_content INT, WCDB_CT_source INT)"""
+    # A legacy shard for the same chat must not hide the new shard's optional column.
+    if xml == "a":
+        with contextlib.closing(sqlite3.connect(folder / "message_0.db")) as legacy, legacy:
+            legacy.execute(schema)
+    with contextlib.closing(sqlite3.connect(folder / "message_3.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER)")
+        db.execute(schema)
+        db.execute(f'INSERT INTO "{table}" VALUES(1, 21, 3, 1, 1, ?, 2, NULL, ?, NULL, 0, 0)',
+                   (ts, f'<msg><img md5="{xml * 32}" hdlength="{len(_make_png())}"/></msg>'))
+        if packed is not None:
+            db.execute(f'ALTER TABLE "{table}" ADD COLUMN packed_info_data BLOB')
+            blob = b"\x1a\x22\x22\x20" + stem.encode() if packed else b"\x1a\xff"
+            db.execute(f'UPDATE "{table}" SET packed_info_data=?', (blob,))
+
+    root = tmp_path / "msg" / "attach"
+    other = root / hashlib.md5(b"other").hexdigest() / month / "Img"
+    other.mkdir(parents=True)
+    outside = other / (stem + "_t.dat")
+    outside.write_bytes(_make_jpeg())
+    if xml == "a":
+        # A global checksum match must not supply another chat's image.
+        (tmp_path / "hardlink").mkdir()
+        with contextlib.closing(sqlite3.connect(tmp_path / "hardlink" / "hardlink.db")) as db, db:
+            db.execute("CREATE TABLE dir2id(username TEXT)")
+            db.executemany("INSERT INTO dir2id VALUES(?)", [(other.parents[1].name,), (month,)])
+            db.execute("CREATE TABLE image_hardlink_info_v4(md5, file_name, file_size, dir1, dir2, type)")
+            db.execute("INSERT INTO image_hardlink_info_v4 VALUES(?, ?, ?, 1, 2, 2)",
+                       ("c" * 32, outside.name, outside.stat().st_size))
+            db.execute("INSERT INTO image_hardlink_info_v4 VALUES(?, ?, ?, 1, 2, 2)",
+                       (xml * 32, outside.name, outside.stat().st_size))
+    img = root / hashlib.md5(session.encode()).hexdigest() / month / "Img"
+    img.mkdir(parents=True)
+    thumb = img / outside.name
+    with HistoryReader(tmp_path) as reader:
+        mgr = MediaManager(reader, tmp_path, tmp_path / "exports", tmp_path / "decoded")
+        thumb.symlink_to(outside)
+        if xml == "a":
+            assert mgr.local_blob(session, "21")[0] == _make_jpeg()
+            other_msg = reader.get_message_by_server_id(session, "21")
+            assert not mgr._attachment_candidates(session, other_msg, mgr.parse_media_reference(
+                {"type": 3, "content": '<msg><img md5="' + "e" * 32 + '"/></msg>'}
+            ))
+        else:
+            assert not mgr.media_status(session, "21")["media_bytes_available"]
+        assert reader.media_packed_info(session, {"shard": "shard_3"}) is None
+        thumb.unlink()
+        thumb.write_bytes(_make_png(64, 64))
+        if xml == "a":
+            (img / ("a" * 32 + "_t.dat")).write_bytes(_make_jpeg())
+        assert mgr.local_blob(session, "21")[0] == _make_png(64, 64)
+        assert mgr.media_inbox(session)["total"] == 1
+        (img / (stem + "_h.dat")).write_bytes(_make_png())
+        assert mgr.media_inbox(session)["total"] == 0
+        assert mgr.local_blob(session, "21", "original")[0] == _make_png()
+        status = mgr.media_status(session, "21")
+        assert [r["variant"] for r in status["resources"]] == ["hd", "thumb"]
+        exported = mgr.export_media(status["resources"][0]["resource_id"], session, "21")
+        derived = mgr.derive_image("default", session, "21")
+        assert Path(exported["exported_path"]).read_bytes() == _make_png()
+        assert derived["format"] == "PNG"
+        if packed:
+            assert stem not in repr((status, exported, derived))
+        assert "packed_info_data" not in reader.get_message_by_server_id(session, "21")
+        assert "packed_info_data" not in reader.iter_media_messages(session)[0]
+
+
+def test_packed_video_requires_checksum_and_length(tmp_path):
+    import datetime
+
+    stem = "d" * 32
+    ts = 1700000050
+    data = b"synthetic video"
+    digest = hashlib.md5(data).hexdigest()
+    path = tmp_path / "msg" / "video" / datetime.datetime.fromtimestamp(ts).strftime("%Y-%m") / (stem + ".mp4")
+    path.parent.mkdir(parents=True)
+
+    class Reader:
+        length = len(data)
+        raw_length = len(data) + 1
+
+        def get_message_by_server_id(self, session, sid):
+            xml = (f'<msg><videomsg md5="{digest.upper()}" length="{self.length}" '
+                   f'rawmd5="{"f" * 32}" rawlength="{self.raw_length}"/></msg>')
+            return {"type": 43, "content": xml, "create_time": ts}
+
+        def media_packed_info(self, session, msg):
+            return b"\x22\x22\x42\x20" + stem.encode()
+
+    mgr = MediaManager(Reader(), tmp_path)
+    for wrong in (data[:-1], data[::-1]):
+        path.write_bytes(wrong)
+        assert not mgr.media_status("sample", "1")["media_bytes_available"]
+    path.write_bytes(data)
+    assert mgr.local_blob("sample", "1")[0] == data
+    assert stem not in repr(mgr.media_status("sample", "1"))
+    mgr.reader.length = len(data) + 1
+    mgr.reader.raw_length = len(data)
+    assert not mgr.media_status("sample", "1")["media_bytes_available"]
+    path.write_bytes(data + b"x")
+    assert not mgr.media_status("sample", "1")["media_bytes_available"]
+
+
+def test_packed_info_qualified_main_shard(tmp_path):
+    table = md5_table("sample")
+    folder = tmp_path / "message"
+    folder.mkdir()
+    for i in (0, 1):
+        with contextlib.closing(sqlite3.connect(folder / f"message_{i}.db")) as db, db:
+            db.execute(f'CREATE TABLE "{table}"(local_id, server_id, create_time, local_type)')
+            db.execute(f'INSERT INTO "{table}" VALUES(1, 10, 20, 3)')
+            if not i:
+                db.execute(f'ALTER TABLE "{table}" ADD COLUMN packed_info_data BLOB')
+                db.execute(f'UPDATE "{table}" SET packed_info_data=?', (b"sample",))
+    with HistoryReader(tmp_path) as reader:
+        assert reader.shards.table_exists(table)
+        msg = dict(local_id=1, server_id=10, create_time=20, type=3, shard="main")
+        assert reader.media_packed_info("sample", msg) == b"sample"
+        assert reader.media_packed_info("sample", dict(msg, shard="shard_1")) is None
+
+
+@pytest.mark.parametrize("day,adjacent", [(1, "2026-05"), (30, "2026-07")])
+def test_wxgf_retry_and_month_boundary(tmp_path, day, adjacent):
+    import datetime
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.mcp.media_enrichment import enrich_messages
+    from chatvault_mcp.reports.obsidian_sync import sync_obsidian_vault
+
+    ts = int(datetime.datetime(2026, 6, day, 12).timestamp())
+    msg = dict(session="sample", server_id=22, type=3, create_time=ts, content="<msg><img/></msg>")
+    stem = "a" * 32
+
+    class Reader:
+        def get_message_by_server_id(self, *args):
+            return msg
+
+        def media_packed_info(self, *args):
+            return b"\x1a\x22\x22\x20" + stem.encode()
+
+        def iter_media_messages(self, **kwargs):
+            return [msg]
+
+    class OCR:
+        name = "test"
+
+        def available(self):
+            return True
+
+        def extract_batch(self, paths):
+            return {str(p): "readable" for p in paths}
+
+    reader = Reader()
+    mgr = MediaManager(reader, tmp_path, tmp_path / "export", tmp_path / "derived")
+    root = tmp_path / "msg" / "attach" / hashlib.md5(b"sample").hexdigest()
+    alt = root / adjacent / "Img"
+    alt.mkdir(parents=True)
+    (alt / (stem + ".dat")).write_bytes(_make_png())
+    assert mgr.derive_image("default", "sample", "22")["format"] == "PNG"
+    assert mgr._query_hardlink_candidates("image", [stem], "sample", ts)[0]["variant"] == "standard"
+    exact = root / "2026-06" / "Img"
+    exact.mkdir(parents=True)
+    wxgf = b"wxgf" + bytes(100)
+    (exact / (stem + ".dat")).write_bytes(wxgf)
+    with pytest.raises(MediaDecodeError, match="WXGF.*export_media"):
+        mgr.derive_image("default", "sample", "22")
+    assert Path(mgr.export_media("default", "sample", "22")["exported_path"]).read_bytes() == wxgf
+    idx = MultimodalIndex(tmp_path)
+    assert idx.index_images(reader, mgr, ocr_backend=OCR())["skipped_unavailable"] == 1
+    opts = dict(multimodal_index=idx, media_manager=mgr, mode="auto", ocr_backend=OCR())
+    assert enrich_messages([msg], **opts)[0][0]["media_enrichment"]["status"] == "unavailable_local"
+
+    def sync():
+        return sync_obsidian_vault({"sample": [msg]}, tmp_path / "vault", with_media=True, media_manager=mgr)
+
+    note = Path(sync()["files"][0]["path"])
+    assert "attachments/" not in note.read_text()
+    assert not sync()["changed"]
+    (exact / (stem + "_h.dat")).write_bytes(wxgf)
+    (exact / (stem + ".dat")).write_bytes(b"invalid")
+    (alt / (stem + "_t.dat")).write_bytes(_make_jpeg())
+    for rid in ("", "default", "primary"):
+        derived = mgr.derive_image(rid, "sample", "22")
+        assert derived["variant"] == "thumb" and derived["fallback_from"] == "WXGF"
+        assert "lower resolution" in derived["warning"]
+    with pytest.raises(MediaDecodeError, match="WXGF"):
+        mgr.derive_image("hd", "sample", "22")
+    assert sync()["new_message_count"] == 0
+    assert note.read_text().count("attachments/") == 1
+    assert not sync()["changed"]
+    assert enrich_messages([msg], **opts)[0][0]["media_text"]["text"] == "readable"
+
+
+def test_padded_file_recovers_renamed_copy_only_by_digest(tmp_path):
+    payload = b"verified"
+    digest = hashlib.md5(payload).hexdigest()
+    folder = tmp_path / "msg/file/2024-02"
+    folder.mkdir(parents=True)
+    (folder / "report.txt").write_bytes(payload[::-1])
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>report.txt</title><appattach>"
+                   f"<totallen>8</totallen><md5>{digest}</md5></appattach>"
+                   "<note>&#x01;</note></appmsg></msg>\x00\x00")
+            return {"type": 49, "content": xml}
+
+    mgr = MediaManager(Reader(), tmp_path)
+    assert mgr.media_status("sample", "1")["media_type"] == "file"
+    assert not mgr.media_status("sample", "1")["media_bytes_available"]
+    other = folder / "another.txt"
+    other.write_bytes(payload)
+    assert mgr.local_blob("sample", "1")[0] == payload
+    selected = mgr._resolve_message_and_resources("sample", "1")[2][0]
+    other.write_bytes(payload[::-1])
+    with pytest.raises(MediaDecodeError, match="checksum"):
+        mgr._read_resource_bytes(selected)
+
+
+def test_video_without_checksum_needs_unique_resource_record(tmp_path, monkeypatch):
+    import datetime
+
+    monkeypatch.setattr(hashlib, "md5", lambda *args: pytest.fail("Unexpected indexed video hash"))
+    stem = "d" * 32
+    ts = 1700000050
+    path = tmp_path / "msg/video" / datetime.datetime.fromtimestamp(ts).strftime("%Y-%m") / (stem + ".mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"video")
+
+    class Reader:
+        db_dir = tmp_path
+
+        def get_message_by_server_id(self, session, sid):
+            return {"type": 43, "content": '<msg><videomsg rawlength="8" length="5"/></msg>',
+                    "server_id": sid, "local_id": 2, "create_time": str(ts)}
+
+        def media_packed_info(self, session, msg):
+            return b"\x22\x22\x42\x20" + stem.encode()
+
+    mgr = MediaManager(Reader(), tmp_path)
+    (tmp_path / "message").mkdir()
+    with contextlib.closing(sqlite3.connect(tmp_path / "message/message_resource.db")) as db:
+        db.execute("CREATE TABLE ChatName2Id(user_name)")
+        db.execute("INSERT INTO ChatName2Id VALUES('sample')")
+        db.execute("CREATE TABLE MessageResourceInfo(message_id, chat_id, message_svr_id, message_local_id, "
+                   "message_create_time, message_local_type, packed_info)")
+        db.execute("CREATE TABLE MessageResourceDetail(message_id, type, size, status)")
+        db.execute("INSERT INTO MessageResourceInfo VALUES(3,1,1,2,?,43,?)",
+                   (ts, b"\x12\x22\x0a\x20" + stem.encode()))
+        db.execute("INSERT INTO MessageResourceDetail VALUES(3,131074,5,1)")
+        db.commit()
+        assert not mgr.media_status("other", "1")["media_bytes_available"]
+        assert mgr.local_blob("sample", "1")[0] == b"video"
+        db.execute("UPDATE MessageResourceDetail SET status=0")
+        db.commit()
+        assert not mgr.media_status("sample", "1")["media_bytes_available"]
+        db.execute("UPDATE MessageResourceDetail SET status=1")
+        db.execute("INSERT INTO MessageResourceDetail VALUES(3,131074,5,1)")
+        db.commit()
+        assert not mgr.media_status("sample", "1")["media_bytes_available"]
+
+
+def test_wrapped_opus_derivation_preserves_source(tmp_path, monkeypatch):
+    raw = b"#!OPUS_RAW_V1\x02\x01\x00\x03\x00\xf8\xff\xfe"
+    (tmp_path / "message").mkdir()
+    with contextlib.closing(sqlite3.connect(tmp_path / "message/media_2.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name)")
+        db.execute("INSERT INTO Name2Id VALUES('sample')")
+        db.execute("CREATE TABLE VoiceInfo(chat_name_id, svr_id, local_id, create_time, data_index TEXT, voice_data)")
+        db.execute("INSERT INTO VoiceInfo VALUES(1,1,2,3,'0',?)", (raw,))
+
+    class Reader:
+        db_dir = tmp_path
+
+        def get_message_by_server_id(self, session, sid):
+            return {"type": 34, "server_id": sid, "local_id": 2, "create_time": 3}
+
+    mgr = MediaManager(Reader(), audio_export_dir=tmp_path / "output")
+    assert mgr.media_status("sample", "1")["primary_variant"] == "opus"
+    assert mgr.local_blob("sample", "1")[0] == raw
+
+    def decode(data, path, sample_rate):
+        assert data == raw
+        path.write_bytes(b"wav")
+        return {"sha256": hashlib.sha256(b"wav").hexdigest()}
+
+    monkeypatch.setattr("chatvault_mcp.db.media.decode_audio_to_wav", decode)
+    mgr.derive_audio("default", "sample", "1")
+
+
+@pytest.mark.parametrize("case", ["unique", "wrong_size", "duplicate", "no_size", "bad_digest", "old_month"])
+def test_file_without_md5_requires_unique_name_and_exact_size(tmp_path, case):
+    import datetime
+
+    ts = int(datetime.datetime(2025, 1, 31, 12).timestamp())
+    folder = tmp_path / ("msg/file/2024-01" if case == "old_month" else "msg/file/2025-01")
+    folder.mkdir(parents=True)
+    (folder / "report.txt").write_bytes(b"hello")
+    if case == "duplicate":
+        other = folder.parent / "2025-02"
+        other.mkdir()
+        (other / "report.txt").write_bytes(b"other size")
+    length = 6 if case == "wrong_size" else 5
+    size = "" if case == "no_size" else f"<totallen>{length}</totallen>"
+    digest = "<md5>invalid</md5>" if case == "bad_digest" else ""
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>report.txt</title><appattach>"
+                   f"{size}{digest}</appattach></appmsg></msg>")
+            return {"type": 49, "content": xml, "create_time": ts}
+
+    mgr = MediaManager(Reader(), tmp_path)
+    status = mgr.media_status("sample", "1")
+    if case != "unique":
+        assert not status["media_bytes_available"]
+        assert not status["resources"]
+        return
+    assert not status["media_bytes_available"]
+    assert status["acquisition_plan"]["type"] == "possible_local_file"
+    assert status["resources"][0]["content_verified"] is False
+    assert status["acquisition_plan"]["verified"] is False
+    for call in (mgr.local_blob, mgr.export_media, mgr.extract_file_text):
+        with pytest.raises((FileNotFoundError, MediaDecodeError)):
+            call("sample", "1") if call == mgr.local_blob else call("default", "sample", "1")
+
+
+def test_attachment_budget_and_large_file_status(tmp_path, monkeypatch):
+    from chatvault_mcp.db import media
+
+    folder = tmp_path / "msg/file/2025-01"
+    folder.mkdir(parents=True)
+    data = b"abc" * 64
+    (folder / "renamed").write_bytes(data)
+    digest = hashlib.md5(data).hexdigest()
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>..</title><appattach>"
+                   f"<totallen>{len(data)}</totallen><md5>{digest}</md5></appattach></appmsg></msg>")
+            return dict(type=49, content=xml, server_id=sid, local_id=1, session=session, create_time=1)
+
+        def iter_media_messages(self, **kwargs):
+            return [self.get_message_by_server_id("sample", i) for i in range(20)]
+
+    mgr = MediaManager(Reader(), tmp_path)
+    monkeypatch.setattr(media, "MAX_MEDIA_BYTES", 100)
+    status = mgr.media_status("sample", "1")
+    assert status["media_bytes_available"]
+    assert status["resources"][0]["file_name"] == "attachment"
+    with pytest.raises(MediaDecodeError, match="maximum"):
+        mgr.local_blob("sample", "1")
+    monkeypatch.setattr(media, "_LIST_HASH_BYTES", len(data))
+    for method in (mgr.media_inbox, mgr.media_retention):
+        assert not method()["items"]
+    (folder / "renamed").write_bytes(data[::-1])
+    assert mgr.media_inbox()["total"] == 20
+    monkeypatch.setattr(media, "_LIST_HASH_BYTES", 1)
+    for method in (mgr.media_inbox, mgr.media_retention):
+        result = method()
+        assert result["total"] == 20
+        assert result["missing"] == 0 and result["unverified"] == 20
+        assert result["hash_budget_exhausted"] is True
+        assert all(item["verification_status"] == "unverified" for item in result["items"])
+        assert result.get("expired", 0) == 0
+
+
+def test_bad_raw_digest_and_unreadable_directory(tmp_path, monkeypatch):
+    from chatvault_mcp.db import media
+
+    data = b"video"
+    digest = hashlib.md5(data).hexdigest()
+    xml = f'<msg><videomsg rawmd5="bad" md5="{digest}" length="5"/></msg>'
+    ref = MediaManager.parse_media_reference({"type": 43, "content": xml})
+    assert ref["md5_candidates"] == [digest]
+    root = tmp_path / "msg/file"
+    for month in ("2025-01", "2025-02"):
+        (root / month).mkdir(parents=True)
+    (root / "2025-02" / "valid").write_bytes(data)
+    original = media.os.scandir
+
+    def scan(path):
+        if path == root / "2025-01":
+            raise PermissionError
+        return original(path)
+
+    monkeypatch.setattr(media.os, "scandir", scan)
+    mgr = media.MediaManager(object(), tmp_path)
+    file_ref = dict(media_type="file", expected_size=5, md5_candidates=[digest], title=".")
+    assert mgr._attachment_candidates("sample", {}, file_ref)[0]["file_name"] == "attachment"
+
+
+def test_v2_verified_jpeg_trailer_overrides_false_tail_detection(monkeypatch):
+    body = _make_jpeg(body_size=3000)
+    image = body + b"metadata" + hashlib.md5(body).digest()
+    key = b"0123456789abcdef"
+    data = _encode_v_dat(image, media_crypto.V2_MAGIC, key, xor_key=0x17)
+    monkeypatch.setattr(media_crypto, "detect_tail_xor_key", lambda *_: 0x20)
+    assert media_crypto.decode_dat_bytes(data, aes_key=key, xor_key=0x17)[0] == image
+    # A malformed checksum cannot override a correct detection.
+    damaged = data[:-1] + bytes([data[-1] ^ 1])
+    monkeypatch.setattr(media_crypto, "detect_tail_xor_key", lambda *_: 0x17)
+    assert media_crypto.decode_dat_bytes(damaged, aes_key=key, xor_key=0x20)[0][:-1] == image[:-1]
+
+
+def test_video_prefers_readable_variant_and_reports_oversized(tmp_path, monkeypatch):
+    from chatvault_mcp.db import media
+
+    raw, normal = b"raw video", b"movie"
+    raw_md5, md5 = (hashlib.md5(data).hexdigest() for data in (raw, normal))
+    xml = f'<msg><videomsg rawmd5="{raw_md5}" rawlength="9" md5="{md5}" length="5"/></msg>'
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            return {"type": 43, "content": xml}
+
+    mgr = MediaManager(Reader(), tmp_path)
+    paths = [tmp_path / "raw", tmp_path / "normal"]
+    for path, data in zip(paths, (raw, normal)):
+        path.write_bytes(data)
+
+    def candidates(*args):
+        return [dict(_path=p, size=p.stat().st_size, exists_locally=True, variant="video",
+                     kind="video", file_name="video.mp4", resource_id="video", encrypted_container=None)
+                for p in paths if p.exists()]
+
+    monkeypatch.setattr(mgr, "_query_hardlink_candidates", candidates)
+    monkeypatch.setattr(media, "MAX_MEDIA_BYTES", 6)
+    assert mgr.local_blob("sample", "1")[0] == normal
+    paths[1].unlink()
+    assert mgr.media_status("sample", "1")["media_bytes_available"]
+    with pytest.raises(MediaDecodeError, match="maximum"):
+        mgr.local_blob("sample", "1")
+
+
+def test_repeated_missing_files_share_one_directory_and_hash_pass(tmp_path, monkeypatch):
+    folder = tmp_path / "msg/file/2025-01"
+    folder.mkdir(parents=True)
+    for i in range(16):
+        (folder / str(i)).write_bytes(bytes([i]) * 256)
+    digest = hashlib.md5(b"z" * 256).hexdigest()
+    xml = (f"<msg><appmsg><type>6</type><appattach><totallen>256</totallen>"
+           f"<md5>{digest}</md5></appattach></appmsg></msg>")
+
+    class Reader:
+        def iter_media_messages(self, **kwargs):
+            return [dict(type=49, content=xml, server_id=i, local_id=i, session="sample", create_time=1)
+                    for i in range(20)]
+
+    scans, hashes = [], []
+    iterdir, md5 = Path.iterdir, hashlib.md5
+
+    def count_scan(path):
+        if path == folder:
+            scans.append(1)
+        return iterdir(path)
+
+    def count_hash(*args):
+        hashes.append(1)
+        return md5(*args)
+
+    monkeypatch.setattr(Path, "iterdir", count_scan)
+    monkeypatch.setattr(hashlib, "md5", count_hash)
+    mgr = MediaManager(Reader(), tmp_path)
+    for method in (mgr.media_inbox, mgr.media_retention):
+        scans.clear()
+        hashes.clear()
+        assert method()["total"] == 20
+        assert len(scans) == 1 and len(hashes) == 16
+
+
+@pytest.mark.parametrize("title", [".", "..", "a\x00b"])
+def test_renamed_file_prefers_current_month_and_sanitizes_title(tmp_path, monkeypatch, title):
+    import datetime
+    from chatvault_mcp.db import media
+
+    data = b"same contents"
+    for month in ("2024-01", "2025-02"):
+        folder = tmp_path / "msg/file" / month
+        folder.mkdir(parents=True)
+        (folder / "renamed").write_bytes(data)
+    ref = dict(media_type="file", title=title, expected_size=len(data),
+               md5_candidates=[hashlib.md5(data).hexdigest()])
+    ts = int(datetime.datetime(2025, 2, 12).timestamp())
+    mgr = media.MediaManager(object(), tmp_path)
+    result = mgr._attachment_candidates("sample", {"create_time": ts}, ref)[0]
+    assert result["_path"].parent.name == "2025-02"
+    assert result["file_name"] == "attachment"
+    assert mgr._read_resource_bytes(result) == data
+    result["_path"].write_bytes(data[::-1])
+    monkeypatch.setattr(media, "_stamp", lambda _: result["_stamp"])
+    with pytest.raises(MediaDecodeError, match="checksum"):
+        mgr._read_resource_bytes(result)
+
+
+@pytest.mark.parametrize("bound", ["entries", "hashes"])
+def test_single_file_scan_defers_only_fallback(tmp_path, monkeypatch, bound):
+    import datetime
+    from chatvault_mcp.db import media
+
+    folder = tmp_path / "msg/file/2025-01"
+    folder.mkdir(parents=True)
+    if bound == "entries":
+        monkeypatch.setattr(media, "_SCAN_ENTRIES", 3, raising=False)
+    for i in range(17):
+        (folder / str(i)).write_bytes(b"wrong" if bound == "hashes" else b"longer")
+    digest = hashlib.md5(b"right").hexdigest()
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>direct</title><appattach>"
+                   f"<totallen>5</totallen><md5>{digest}</md5></appattach></appmsg></msg>")
+            return dict(type=49, content=xml, create_time=int(datetime.datetime(2025, 1, 10).timestamp()))
+
+    mgr = MediaManager(Reader(), tmp_path)
+    status = mgr.media_status("sample", "1")
+    assert status["acquisition_plan"]["type"] == "unverified"
+    assert status["verification_status"] == "unverified"
+    assert not status["media_bytes_available"]
+    with pytest.raises(MediaDecodeError, match="budget"):
+        mgr.local_blob("sample", "1")
+    (folder / "direct").write_bytes(b"right")
+    assert mgr.local_blob("sample", "1")[0] == b"right"
+
+
+def test_subpath_rejects_drive_relative_components(tmp_path, monkeypatch):
+    from chatvault_mcp.db.media import _safe_subpath
+
+    # Simulate an existing entry without creating a drive-relative Windows path.
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+    assert _safe_subpath(tmp_path, "C:relative") is None
+    assert _safe_subpath(tmp_path, "month/d:relative") is None

@@ -28,6 +28,8 @@ import wave
 from chatvault_mcp.private_files import private_output
 
 OPUS_RAW_V1_MAGIC = b"OPUS_RAW_V1"
+_OPUS_HEADERS = (OPUS_RAW_V1_MAGIC, b"#!OPUS_RAW_V1\x02\x01\x00")
+OPUS_HEADER_BYTES = max(map(len, _OPUS_HEADERS))
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap on input payload
 MAX_DURATION_SECONDS = 600  # 10 minute hard cap on decoded audio
 MAX_PACKET_COUNT = 30000  # 30,000 packets (~10 min at 20 ms/frame)
@@ -49,12 +51,15 @@ class OpusUnavailableError(OpusDecodeError):
     """Raised when the system libopus library is missing or cannot be loaded."""
 
 
+def _header_size(data: bytes) -> int:
+    return next((len(header) for header in _OPUS_HEADERS if data.startswith(header)), 0)
+
+
 def is_opus_raw_v1(data: bytes) -> bool:
     """Detect WeChat 4.x OPUS_RAW_V1 header / frame stream safely."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         return False
-    buf = bytes(data)
-    return len(buf) >= len(OPUS_RAW_V1_MAGIC) and buf.startswith(OPUS_RAW_V1_MAGIC)
+    return _header_size(bytes(data[:OPUS_HEADER_BYTES])) > 0
 
 
 def find_libopus() -> Optional[str]:
@@ -101,10 +106,10 @@ def parse_opus_raw_v1_frames(data: bytes) -> List[bytes]:
         raise OpusDecodeError(
             f"OPUS_RAW_V1 payload exceeds maximum allowed size ({len(payload)} > {MAX_AUDIO_BYTES})"
         )
-    if not payload.startswith(OPUS_RAW_V1_MAGIC):
+    base_offset = _header_size(payload)
+    if not base_offset:
         raise OpusDecodeError("Missing OPUS_RAW_V1 magic header")
 
-    base_offset = len(OPUS_RAW_V1_MAGIC)
     if len(payload) <= base_offset:
         raise OpusDecodeError("Truncated OPUS_RAW_V1 stream with no audio frames")
 

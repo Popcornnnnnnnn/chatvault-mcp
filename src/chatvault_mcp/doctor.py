@@ -162,7 +162,15 @@ def _check_window_sharing(pid: Optional[int]) -> Dict[str, Any]:
             "window_sharing",
             "WeChat Window Sharing",
             "info",
-            "No visible on-screen WeChat standard window found (minimized, hidden, or on another Space)",
+            (
+                "macOS lists no WeChat window on this screen, so window capture cannot be checked "
+                "(minimized, on another Space, screen locked, or hidden from capture by WeChat itself)"
+            ),
+            hint=(
+                "WeChat 4.2.2 can hide its main window from screenshots even while it is open. "
+                "Reading, syncing, and searching local chats are unaffected; "
+                "only screenshot-based tooling may fail."
+            ),
             details={"checked_windows": 0, "unsharable_windows": 0},
         )
     if obs.unsharable_windows > 0:
@@ -189,7 +197,7 @@ def _check_window_sharing(pid: Optional[int]) -> Dict[str, Any]:
         "window_sharing",
         "WeChat Window Sharing",
         "ok",
-        f"All {obs.checked_windows} visible WeChat window(s) allow normal WindowServer sharing",
+        f"All {obs.checked_windows} WeChat window(s) listed by macOS allow normal WindowServer sharing",
         details={
             "checked_windows": obs.checked_windows,
             "unsharable_windows": 0,

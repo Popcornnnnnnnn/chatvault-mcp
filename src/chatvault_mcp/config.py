@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -252,35 +253,55 @@ def get_search_roots() -> List[Path]:
     return get_wechat_search_roots(home=get_user_home(), existing_only=True)
 
 
+def _account_from_entry(entry: Path, *, strict: bool) -> Optional[AccountInfo]:
+    db_storage = entry / "db_storage"
+    if not entry.is_dir() or not db_storage.is_dir():
+        return None
+    msg_dir = db_storage / "message"
+    target = msg_dir if msg_dir.is_dir() else db_storage
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return AccountInfo(
+        wxid=entry.name,
+        account_dir=entry.resolve(strict=strict),
+        db_storage_dir=db_storage.resolve(strict=strict),
+        last_active_time=mtime,
+    )
+
+
 def discover_accounts() -> List[AccountInfo]:
     """Scan search roots and return all detected WeChat accounts sorted by activity."""
     accounts: List[AccountInfo] = []
     ignored = {"all_users", "Backup", "temp", "crash", ".DS_Store"}
+    linux = sys.platform.startswith("linux")
+    # Only Linux isolates individual path failures; other platforms retain root-level handling.
+    linux_path_errors = (OSError, RuntimeError) if linux else ()
+    seen_storage: set[Path] = set()
 
     for root in get_search_roots():
-        if not root.is_dir():
+        try:
+            if not root.is_dir():
+                continue
+        except linux_path_errors:
             continue
         try:
             for entry in root.iterdir():
-                if entry.name in ignored or not entry.is_dir():
+                if entry.name in ignored:
                     continue
-                db_storage = entry / "db_storage"
-                if db_storage.is_dir():
-                    # Activity timestamp: check message dir mtime, fallback to db_storage
-                    msg_dir = db_storage / "message"
-                    target = msg_dir if msg_dir.is_dir() else db_storage
-                    try:
-                        mtime = target.stat().st_mtime
-                    except OSError:
-                        mtime = 0.0
-
-                    accounts.append(AccountInfo(
-                        wxid=entry.name,
-                        account_dir=entry.resolve(),
-                        db_storage_dir=db_storage.resolve(),
-                        last_active_time=mtime,
-                    ))
-        except (PermissionError, OSError):
+                try:
+                    account = _account_from_entry(entry, strict=linux)
+                except linux_path_errors:
+                    continue
+                if account is None:
+                    continue
+                if linux:
+                    if account.db_storage_dir in seen_storage:
+                        continue
+                    seen_storage.add(account.db_storage_dir)
+                accounts.append(account)
+        except OSError:
             continue
 
     # Sort descending by last active time (most recent first)

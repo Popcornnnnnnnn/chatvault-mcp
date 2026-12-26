@@ -596,6 +596,49 @@ def _escape_like(token: str) -> str:
     return token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def image_ocr_source(media_manager: Any, session: str, sid: str, derived: dict) -> str:
+    """An empty string is reserved for legacy entries whose source was never recorded."""
+    variant = derived.get("variant") or "unknown"
+    if derived.get("fallback_from") and hasattr(media_manager, "image_ocr_source"):
+        try:
+            return media_manager.image_ocr_source(session, sid, variant)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    return variant
+
+
+def retry_empty_ocr(media_manager: Any, session: str, sid: str, source: str) -> str | None:
+    """Return the next attempt stamp, or None if this source was already tried."""
+    variant = source.partition(":")[0] or "unavailable"
+    probe = getattr(media_manager, "image_ocr_source", None)
+    if not probe or variant == "hd":
+        return None if source else variant
+    try:
+        current = probe(session, sid, variant)
+    except (OSError, ValueError, sqlite3.Error):
+        return None if source else variant
+    if not source:
+        return current
+    if current in (variant, source):
+        return None
+    # A shell and a GUI can see different decoders. Remember both attempts
+    # for this file generation instead of alternating between the two stamps.
+    prefix, _, capability = current.rpartition(":")
+    previous, _, tried = source.rpartition(":")
+    if prefix and previous == prefix:
+        if capability in tried.split(","):
+            return None
+        return source + "," + capability
+    return current
+
+
+def merge_ocr_attempt(source: str, attempt: str | None) -> str:
+    """Keep the full attempt history when OCR used the same fallback again."""
+    if attempt and source.partition(":")[0] == attempt.partition(":")[0]:
+        return attempt
+    return source
+
+
 class MultimodalIndex:
     """Lazy private SQLite FTS5 trigram index stored in decrypted_dir/multimodal-index.sqlite."""
 
@@ -669,6 +712,8 @@ class MultimodalIndex:
                     """
                 )
                 conn.execute("BEGIN IMMEDIATE")
+                if "ocr_source" not in {row[1] for row in conn.execute("PRAGMA table_info(processed_assets)")}:
+                    conn.execute("ALTER TABLE processed_assets ADD COLUMN ocr_source TEXT NOT NULL DEFAULT ''")
                 self._backfill_fts_rowid_map(conn)
                 conn.commit()
 
@@ -813,19 +858,23 @@ class MultimodalIndex:
             """
             INSERT INTO processed_assets(doc_key, source_kind, processed_at, status)
             VALUES (?, ?, ?, 'indexed')
-            ON CONFLICT(doc_key) DO UPDATE SET processed_at=excluded.processed_at, status='indexed';
+            ON CONFLICT(doc_key) DO UPDATE SET processed_at=excluded.processed_at, status='indexed', ocr_source='';
             """,
             (doc_key, source_kind, now),
         )
 
-    def _mark_processed(self, conn: sqlite3.Connection, doc_key: str, source_kind: str, status: str) -> None:
+    def _mark_processed(
+        self, conn: sqlite3.Connection, doc_key: str, source_kind: str, status: str, ocr_source: str = ""
+    ) -> None:
         conn.execute(
             """
-            INSERT INTO processed_assets(doc_key, source_kind, processed_at, status)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(doc_key) DO UPDATE SET processed_at=excluded.processed_at, status=excluded.status;
+            INSERT INTO processed_assets(doc_key, source_kind, processed_at, status, ocr_source)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(doc_key) DO UPDATE SET processed_at=excluded.processed_at, status=excluded.status,
+                ocr_source=excluded.ocr_source
+            WHERE processed_assets.status != 'indexed';
             """,
-            (doc_key, source_kind, int(time.time()), status),
+            (doc_key, source_kind, int(time.time()), status, ocr_source),
         )
 
     def _load_processed_keys(self, conn: sqlite3.Connection, source_kind: str) -> set[str]:
@@ -965,23 +1014,27 @@ class MultimodalIndex:
         return out
 
     def get_processed_statuses(self, doc_keys: Sequence[str]) -> Dict[str, str]:
-        """Batch-fetch processed_assets statuses by doc_key without creating the index DB."""
+        return {key: status for key, (status, _) in self.get_processed_assets(doc_keys).items()}
+
+    def get_processed_assets(self, doc_keys: Sequence[str]) -> Dict[str, tuple[str, str]]:
+        """Read status and optional OCR provenance, including before the first schema upgrade."""
         keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
         if not keys or not self.exists():
             return {}
 
-        out: Dict[str, str] = {}
+        out: Dict[str, tuple[str, str]] = {}
         try:
             with contextlib.closing(self._connect_ro()) as conn:
                 for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
                     chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
                     placeholders = ",".join("?" for _ in chunk)
                     rows = conn.execute(
-                        f"SELECT doc_key, status FROM processed_assets WHERE doc_key IN ({placeholders});",
+                        f"SELECT * FROM processed_assets WHERE doc_key IN ({placeholders});",
                         chunk,
                     ).fetchall()
                     for row in rows:
-                        out[str(row["doc_key"])] = str(row["status"] or "")
+                        source = row["ocr_source"] if "ocr_source" in row.keys() else ""
+                        out[str(row["doc_key"])] = str(row["status"] or ""), str(source or "")
         except sqlite3.Error as exc:
             logger.debug("Multimodal batch processed status lookup failed: %s", exc)
         return out
@@ -1022,13 +1075,28 @@ class MultimodalIndex:
             logger.debug("Failed to persist derived media entry %s: %s", doc_key, exc)
             return False
 
-    def mark_media_processed(self, doc_key: str, source_kind: str, status: str) -> bool:
+    def claim_ocr_retry(self, key: str, source: str, attempt: str) -> bool:
+        """Reserve one retry before decoding, including for missing or unreadable files."""
+        try:
+            self._ensure_schema()
+            with self._lock, contextlib.closing(self._connect_rw()) as conn, conn:
+                return conn.execute(
+                    """UPDATE processed_assets SET ocr_source=?, processed_at=?
+                       WHERE doc_key=? AND status='empty_ocr' AND ocr_source=?""",
+                    (attempt, int(time.time()), key, source),
+                ).rowcount == 1
+        except (OSError, sqlite3.Error):
+            return False
+
+    def mark_media_processed(
+        self, doc_key: str, source_kind: str, status: str, *, ocr_source: str = ""
+    ) -> bool:
         """Record a non-text processing status (e.g. empty_ocr, empty_transcript, unsupported)."""
         try:
             self._ensure_schema()
             with self._lock:
                 with contextlib.closing(self._connect_rw()) as conn:
-                    self._mark_processed(conn, doc_key, source_kind, status)
+                    self._mark_processed(conn, doc_key, source_kind, status, ocr_source)
                     conn.commit()
             return True
         except (sqlite3.Error, OSError) as exc:
@@ -1293,29 +1361,34 @@ class MultimodalIndex:
             if int(m.get("type") or 0) == 3
         ]
 
-        with self._lock:
-            with contextlib.closing(self._connect_rw()) as conn:
-                already = self._load_processed_keys(conn, "image_ocr")
+        keys = [f"image_ocr:{m.get('session') or ''}:{m.get('server_id') or m.get('local_id') or ''}" for m in msgs]
+        already = self.get_processed_assets(keys)
 
-        pending_items: List[Tuple[str, Dict[str, Any], Path]] = []
+        pending_items: List[Tuple[str, Dict[str, Any], Path, str]] = []
         skipped_missing_key = 0
         skipped_unavailable = 0
         scanned = 0
 
-        for m in msgs:
+        for m, doc_key in zip(msgs, keys):
             if scanned >= limit:
                 break
             sess = str(m.get("session") or "")
             sid = str(m.get("server_id") or m.get("local_id") or "")
-            doc_key = f"image_ocr:{sess}:{sid}"
+            attempt = None
             if doc_key in already:
-                continue
+                status, source = already[doc_key]
+                if status != "empty_ocr":
+                    continue
+                attempt = retry_empty_ocr(media_manager, sess, sid, source)
+                if not attempt or not self.claim_ocr_retry(doc_key, source, attempt):
+                    continue
             scanned += 1
             try:
                 derived = media_manager.derive_image("default", sess, sid)
                 img_path = Path(derived.get("image_path") or derived.get("path") or "")
                 if img_path.is_file():
-                    pending_items.append((doc_key, m, img_path))
+                    used = image_ocr_source(media_manager, sess, sid, derived)
+                    pending_items.append((doc_key, m, img_path, merge_ocr_attempt(used, attempt)))
                 else:
                     skipped_unavailable += 1
             except ImageKeyRequiredError:
@@ -1324,11 +1397,11 @@ class MultimodalIndex:
                 logger.debug("Image decode skipped for %s/%s: %s", sess, sid, exc)
                 skipped_unavailable += 1
 
-        ocr_map = backend.extract_batch([item[2] for item in pending_items])
+        ocr_map = backend.extract_batch([item[2] for item in pending_items]) if pending_items else {}
         indexed = 0
         with self._lock:
             with contextlib.closing(self._connect_rw()) as conn:
-                for doc_key, m, img_path in pending_items:
+                for doc_key, m, img_path, source in pending_items:
                     ocr_text = (ocr_map.get(str(img_path)) or "").strip()
                     if ocr_text:
                         sess = str(m.get("session") or "")
@@ -1347,7 +1420,7 @@ class MultimodalIndex:
                         )
                         indexed += 1
                     else:
-                        self._mark_processed(conn, doc_key, "image_ocr", "empty_ocr")
+                        self._mark_processed(conn, doc_key, "image_ocr", "empty_ocr", source)
                 conn.commit()
 
         return {
@@ -1852,8 +1925,8 @@ class MultimodalIndex:
                     text = (decompress_content(r[4], r[6], r[5]) or "").strip()
                     if text:
                         shard_tag = forced_shard or r[7] or "main"
-                        sender_wxid, sender_name = reader.sender.resolve(
-                            shard_tag, r[8] or 0
+                        sender_wxid, sender_name = reader.sender.resolve_message(
+                            shard_tag, r[8] or 0, r[2] or 0, text
                         )
                         raw_type = r[2] or 0
                         base_type = (

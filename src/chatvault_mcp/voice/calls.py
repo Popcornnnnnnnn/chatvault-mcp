@@ -21,6 +21,8 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Optional
 
+from chatvault_mcp.db.decompress import clean_content
+
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _DURATION_HMS_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})")
 _DURATION_MS_RE = re.compile(r"(\d{1,3}):(\d{2})")
@@ -151,7 +153,7 @@ def parse_call_record(
 
     Returns ``None`` when the payload carries no recognizable call information.
     """
-    raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content or "")
+    raw = clean_content(content)
     body = raw.strip()
     if not body:
         return None

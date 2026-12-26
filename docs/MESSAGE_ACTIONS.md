@@ -6,7 +6,7 @@
 
 | Server options | Tools | Scope |
 | --- | ---: | --- |
-| Standard stdio or legacy SSE | 48 or 38 | Existing interface, including explicit adapter configuration |
+| Standard stdio or legacy SSE | 50 or 40 | Existing interface, including explicit adapter configuration |
 | `--connection-profile DIR` | 9 | [Scoped reads](COMPANION.md) over stdio or authenticated Streamable HTTP |
 | Add `--message-tools` | 11 | Also expose allowed session summaries and message counts |
 | Add `--action-sandbox --companion PATH` to a fresh action demo | 16 | The 11 reads and five synthetic tools. Stdio only. No live adapter, real account, outbound queue or HTTP endpoint |

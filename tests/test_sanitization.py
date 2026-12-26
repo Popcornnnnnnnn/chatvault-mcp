@@ -179,7 +179,8 @@ def test_no_private_bundle_or_denylist_identifiers():
         rel = str(fpath.relative_to(PROJECT_ROOT))
         for m in bundle_regex.finditer(content):
             bundle_id = m.group(0)
-            if not bundle_id.startswith(allowed_bundle_prefixes):
+            # Exact public Flathub application ID, not a prefix for other bundles.
+            if bundle_id != "com.tencent.WeChat" and not bundle_id.startswith(allowed_bundle_prefixes):
                 violations.append((rel, bundle_id))
         if denylist:
             lowered = content.lower()

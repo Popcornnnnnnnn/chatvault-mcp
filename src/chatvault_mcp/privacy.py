@@ -720,6 +720,17 @@ class PrivacyPolicy:
                 kept.append(filtered)
         return kept
 
+    @staticmethod
+    def _is_known_direct_chat(hit: Mapping[str, Any], meta_lookup: Mapping[str, Mapping[str, Any]]) -> bool:
+        """In a direct chat the session check alone covers both possible senders."""
+        session = str(hit.get("session") or "").strip()
+        meta = meta_lookup.get(session)
+        # An unmapped Msg_<md5> table is listed as non-group although its type is unknown.
+        if not isinstance(meta, Mapping) or meta.get("is_group") is not False:
+            return False
+        names = (session, str(meta.get("username") or session).strip())
+        return not any(name.startswith("Msg_") or _is_group_session_id(name) for name in names)
+
     def is_index_hit_excluded(
         self,
         hit: Mapping[str, Any],
@@ -735,6 +746,11 @@ class PrivacyPolicy:
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
         )
         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
+        # Older index entries may predate sender recovery and contain only a snippet.
+        if str(meta.get("type")) == "43" and hit.get("source_kind") == "chat":
+            actor = str(meta.get("sender_wxid") or "").strip()
+            if (not actor or actor.isdigit()) and not self._is_known_direct_chat(hit, meta_lookup):
+                return True
         sess_id = str(hit.get("session") or meta.get("table") or "").strip()
         if sess_id:
             s_meta = meta_lookup.get(sess_id) or {}

@@ -49,6 +49,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "summary_default_template": "quick_brief",
   "whisper_model_path": null,
   "transcribe_cmd": null,
+  "embed_url": null,
+  "embed_model": null,
+  "embed_provider": "auto",
+  "embed_timeout_seconds": 15.0,
   "summary_timeout_seconds": 30,
   "image_aes_key": null,
   "image_xor_key": null,
@@ -74,6 +78,9 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "send_approval_mode": "off",
   "send_reply_jitter_min_seconds": 2.0,
   "send_reply_jitter_max_seconds": 6.0,
+  "send_toxic_flow_guard_enabled": true,
+  "send_toxic_flow_ttl_seconds": 900.0,
+  "send_toxic_flow_min_overlap_chars": 24,
   "excluded_contacts": [],
   "excluded_groups": [],
   "excluded_tags": [],
@@ -131,10 +138,22 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_SEND_APPROVAL_MODE` | `off` | Approval gating mode: `off`, `non_allowlist`, or `all` |
 | `CHATVAULT_REPLY_JITTER_MIN_SECONDS` | `2.0` | Minimum human-like delay in seconds between `ReplyEngine` deliveries |
 | `CHATVAULT_REPLY_JITTER_MAX_SECONDS` | `6.0` | Maximum human-like delay in seconds between `ReplyEngine` deliveries |
+| `CHATVAULT_SEND_TOXIC_FLOW_GUARD` | `1` (`true`) | Downgrade suspected cross-session exfiltration payloads to `awaiting_approval` (`send_toxic_flow_guard_enabled`) |
+| `CHATVAULT_SEND_TOXIC_FLOW_TTL_SECONDS` | `900.0` | Window in seconds for tracking untrusted read content in the toxic-flow guard (`send_toxic_flow_ttl_seconds`) |
+| `CHATVAULT_SEND_TOXIC_FLOW_MIN_OVERLAP_CHARS` | `24` | Minimum character overlap before toxic-flow guard triggers (`send_toxic_flow_min_overlap_chars`) |
 | `CHATVAULT_EXCLUDED_CONTACTS` | Empty | Comma-separated contact wxids, remarks, nicknames, or aliases hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_GROUPS` | Empty | Comma-separated `@chatroom` IDs or group display names hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
-| `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 38 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
+| `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 40 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
+| `CHATVAULT_MCP_TOOLSETS` | Unset (all/core) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`) |
+| `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Fail-closed filter exposing only `readOnlyHint=True` MCP tools (`34` full / `26` core) |
+| `CHATVAULT_MCP_DEMO` | `0` (`false`) | Start `chatvault-mcp mcp` against an isolated synthetic demo sandbox |
+| `CHATVAULT_MCP_SPOTLIGHTING` | `1` (`true`) | Frame untrusted chat content with Spotlighting metadata (`--spotlighting` / `--no-spotlighting`) |
+| `CHATVAULT_MCP_SPOTLIGHTING_MODE` | `envelope` | Spotlighting mode: `envelope` or `delimited` |
+| `CHATVAULT_EMBED_URL` | None | Loopback-only embedding endpoint URL (`embed_url`) for hybrid/semantic search |
+| `CHATVAULT_EMBED_MODEL` | None | Embedding model name (`embed_model`) |
+| `CHATVAULT_EMBED_PROVIDER` | `auto` | Embedding provider (`auto`, `ollama`, `openai`; `embed_provider`) |
+| `CHATVAULT_EMBED_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for local embedding calls (`embed_timeout_seconds`) |
 | `CHATVAULT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
 | `CHATVAULT_MCP_AUTO_SYNC` | `1` (`true`) | Automatically run core incremental sync (`sync_core_if_stale`) before MCP queries |
 | `CHATVAULT_MCP_AUTO_SYNC_INTERVAL` | `1.0` | Throttle interval (seconds) between MCP pre-query `sync_core_if_stale` checks |
@@ -175,7 +194,7 @@ check their ownership and permissions before reusing them.
 }
 ```
 
-> **Quick onboarding (`chatvault-mcp setup`):** Run `chatvault-mcp setup --interactive` for a guided walkthrough, `chatvault-mcp setup --verify` for a read-only query smoke check, `chatvault-mcp setup --outbound --outbound-mode ilink` to configure a localhost send bridge safely (`0600` + allowlist enabled), or `chatvault-mcp setup --client <client> --write` / `--print` (creating a `.bak` backup). Add `--demo` to connect an isolated synthetic sandbox first.
+> **Quick onboarding (`chatvault-mcp setup`):** Run `chatvault-mcp setup --interactive` for a guided walkthrough, `chatvault-mcp setup --verify` for a read-only query smoke check, `chatvault-mcp setup --outbound --outbound-mode ilink` to configure a localhost send bridge safely (`0600` + allowlist enabled), or `chatvault-mcp setup --client <client> --write` (JSON clients only: `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`, with `.bak` backup) / `--print` (required for `codex` and `claude-code`). Add `--demo` to connect an isolated synthetic sandbox first.
 
 ### Cursor (`~/.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json
@@ -244,17 +263,6 @@ Existing legacy SSE client configs pointing at `http://localhost:8301/sse` must 
 
 For legacy SSE clients that cannot send Bearer headers yet, pass `--insecure-no-auth` (only supported with `--transport sse`, never with `--transport streamable-http` or `--connection-profile`). This emits a loud security warning while keeping loopback binding and `Host`/`Origin` DNS-rebinding checks enforced.
 
-### Optional scoped reads and action rehearsal
-
-`mcp --connection-profile DIR --message-tools` enables two more read-only tools. For stdio, `companion client-config` accepts the same flag. For HTTP, use it on the server.
-
-For [contacts, groups, Moments and notes](SOCIAL.md), use `--social-tools` with a registered snapshot or a new demo created with `companion init-demo --with-social`. Both `mcp` and `companion client-config` require a profile, explicit `--companion` and stdio. `--social-sandbox` includes these reads and enables private rehearsals on that demo only. The owner CLI uses `companion social` and requires `--sandbox` for rehearsals and operation lookup. Demo data and receipts stay under `social/` inside the profile. Saving a ZIP uses `social-exports/`. No global setting activates either surface.
-
-For the [desktop workspace](DESKTOP.md), use `companion init-demo --with-desktop` for a new synthetic profile or `companion init-desktop` with an explicit registered instance and generation. The private store lives under `desktop/` inside that profile. The owner invokes `companion desk` for JSON commands or `companion desktop` with a trusted `--app` and `--companion` for a local window. Specify `--profile` once per login. The optional `--desktop-tools` flag on `mcp` or `companion client-config` requires stdio and a trusted helper. It grants no authority to edit rules or record observations. Existing send and reply settings are independent.
-
-For local media jobs, initialize a new demo with `companion init-demo --with-media` or add an empty job store to a registered snapshot profile with `companion init-media`. Both `mcp` and `companion client-config` accept `--media-tools` only with a profile, explicit Companion and stdio. Read and media grants are required. Only synthetic profiles have a fixture publisher. See [media jobs](MEDIA_JOBS.md) for owner-only rules, authorization, output storage and examples.
-
-`companion init-demo --with-actions` creates a **new synthetic profile** with private exercise files. The separate `--action-sandbox` flag requires this profile, an explicit Swift Companion executable and stdio. It includes the additional read tools. No setting in a standard profile, environment variable or send adapter can activate the sandbox. See [the walkthrough](MESSAGE_ACTIONS.md).
 ```json
 {
   "mcpServers": {
@@ -270,6 +278,18 @@ For local media jobs, initialize a new demo with `companion init-demo --with-med
 
 > **Runtime Token Note:** Starting the REST service via `chatvault-mcp serve --mode api`, `chatvault-mcp api`, or `chatvault-mcp serve --mode all` creates `<runtime_dir>/api-token` (`0600`) on first launch. Starting single-account MCP over `--transport streamable-http`, `--transport sse`, or `chatvault-mcp serve --mode all` creates `<runtime_dir>/mcp-http-token` (`0600`) when `--http-token-file` / `CHATVAULT_MCP_HTTP_TOKEN_FILE` is not specified.
 
+### Optional scoped reads and action rehearsal
+
+`mcp --connection-profile DIR --message-tools` enables two more read-only tools. For stdio, `companion client-config` accepts the same flag. For HTTP, use it on the server.
+
+For [contacts, groups, Moments and notes](SOCIAL.md), use `--social-tools` with a registered snapshot or a new demo created with `companion init-demo --with-social`. Both `mcp` and `companion client-config` require a profile, explicit `--companion` and stdio. `--social-sandbox` includes these reads and enables private rehearsals on that demo only. The owner CLI uses `companion social` and requires `--sandbox` for rehearsals and operation lookup. Demo data and receipts stay under `social/` inside the profile. Saving a ZIP uses `social-exports/`. No global setting activates either surface.
+
+For the [desktop workspace](DESKTOP.md), use `companion init-demo --with-desktop` for a new synthetic profile or `companion init-desktop` with an explicit registered instance and generation. The private store lives under `desktop/` inside that profile. The owner invokes `companion desk` for JSON commands or `companion desktop` with a trusted `--app` and `--companion` for a local window. Specify `--profile` once per login. The optional `--desktop-tools` flag on `mcp` or `companion client-config` requires stdio and a trusted helper. It grants no authority to edit rules or record observations. Existing send and reply settings are independent.
+
+For local media jobs, initialize a new demo with `companion init-demo --with-media` or add an empty job store to a registered snapshot profile with `companion init-media`. Both `mcp` and `companion client-config` accept `--media-tools` only with a profile, explicit Companion and stdio. Read and media grants are required. Only synthetic profiles have a fixture publisher. See [media jobs](MEDIA_JOBS.md) for owner-only rules, authorization, output storage and examples.
+
+`companion init-demo --with-actions` creates a **new synthetic profile** with private exercise files. The separate `--action-sandbox` flag requires this profile, an explicit Swift Companion executable and stdio. It includes the additional read tools. No setting in a standard profile, environment variable or send adapter can activate the sandbox. See [the walkthrough](MESSAGE_ACTIONS.md).
+
 ### Read-only window observation
 
 Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path to the trusted project desktop program. Add `--stdio` for the separate [one-tool server](TOOLS.md#native-window-status). These options are local to this command. No profile, login, listening port, client configuration or default tool catalog is changed. See [how to interpret the counts](COMPANION.md#native-window-check).
@@ -284,6 +304,7 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | --- | --- | --- |
 | `CHATVAULT_WXID` | Auto-discovered | Explicit Desktop Chat 4.x account `wxid` override when `CHATVAULT_DB_DIR` is unset |
 | `SQLCIPHER_PATH`, `CHATVAULT_SQLCIPHER_PATH` | Auto-discovered (`PATH` / Homebrew) | Explicit path to the `sqlcipher` CLI binary |
+| `CHATVAULT_FFMPEG_PATH`, `FFMPEG_PATH` | Auto-discovered (`PATH` / common install paths) | Optional path to `ffmpeg` with HEVC decoding, used to read full-size WXGF images. An invalid `CHATVAULT_FFMPEG_PATH` disables decoding instead of using another binary. Without `ffmpeg`, the local thumbnail is used |
 | `CHATVAULT_SYNC_INTERVAL_SECONDS` | `20` (alias of `CHATVAULT_SYNC_INTERVAL`) | Interval in seconds between WAL sync checks |
 | `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Kqueue file event debounce duration in milliseconds |
 | `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum file descriptors watched by `kqueue` |
@@ -322,4 +343,6 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 - **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS Desktop Chat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `chatvault-mcp doctor`, `chatvault-mcp demo`, `chatvault-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading client container directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In Desktop Chat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
+- **Linux and Windows key acquisition (BYOK only, unverified on live desktop clients):** Neither Linux nor Windows has built-in live key extraction (`--method vm`, `--method lldb`, and `--shadow-bootstrap` target macOS). Signing into the desktop client does not create `keys.json`. Supply your own authorized, matching key file or 32-byte raw passphrase via `chatvault-mcp keys --import <file>` (`wxkey`, `wechat-cli`, `wcdb-key-tool`, `greenbubbles`, or standard `keys.json`), `chatvault-mcp keys --passphrase-file <file>`, or `chatvault-mcp keys --discover-external`; without keys, use `chatvault-mcp demo` or `chatvault-mcp import-zip`.
+- **`window_sharing` warning on macOS Desktop Chat 4.2.2 (`kCGWindowSharingState=0` / `NSWindowSharingNone`):** The main window blocks screenshots, which only affects screenshot/GUI tooling (such as `wxsend`); local database decryption, sync, search, MCP, and REST reads are unaffected.
 - **`database is locked` during decryption:** `chatvault-mcp` reads live WAL frames into memory snapshots; if contention persists, run `chatvault-mcp sync --force`.

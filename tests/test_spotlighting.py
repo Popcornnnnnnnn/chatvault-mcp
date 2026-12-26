@@ -528,6 +528,22 @@ def test_spotlighting_covers_timeline_search_dossier_media_ocr_stt_and_doc(
     assert inline_meta["spotlighting"]["enabled"] is True
     assert "\u200b" not in inline_meta["ocr_text"]
 
+    from chatvault_mcp.db.media_crypto import MediaDecodeError
+
+    def reject_inline(*args, **kwargs):
+        raise MediaDecodeError("unavailable inline")
+
+    import importlib
+    monkeypatch.setattr(importlib.import_module("chatvault_mcp.mcp.server"), "prepare_inline_image", reject_inline)
+    rejected = asyncio.run(server.call_tool("wechat_core_image_derive", {
+        "resource_id": "default", "session": "wxid_alice", "source_server_id": "1001",
+        "ocr": True, "return_image": True,
+    }))
+    rejected_meta = json.loads(rejected[0].text)
+    assert rejected_meta["spotlighting"]["enabled"]
+    assert not rejected_meta["inline_image"]["included"]
+    assert "\u200b" not in rejected_meta["ocr_text"]
+
     stt_res = server.call_tool_sync(
         "wechat_core_audio_derive",
         {
