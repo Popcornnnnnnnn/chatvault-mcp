@@ -237,6 +237,8 @@ class TimelineReader:
                 continue
             if uname.startswith("Msg_") and uname in reverse_table_map:
                 uname = reverse_table_map[uname]
+            elif not uname.startswith("Msg_"):
+                reverse_table_map.setdefault(md5_table(uname), uname)
             _append_session(uname, chat)
 
         # Include any Msg_<hash> tables present in shards (attached + overflow) that were absent from session.db

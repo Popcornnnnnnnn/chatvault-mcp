@@ -436,6 +436,8 @@ class HistoryReader:
 
             # 3. Messages count and time span
             total_messages = 0
+            msg_min_ts: Optional[int] = None
+            msg_max_ts: Optional[int] = None
             timestamps: List[int] = []
 
             if discovered_shards:
@@ -444,7 +446,7 @@ class HistoryReader:
                     attached_tables = set(self.shards.list_chat_tables())
                     overflow_tables = self.shards.get_overflow_tables()
 
-                    # Check TimeStamp tables across attached and overflow shards
+                    # Check TimeStamp tables across attached and overflow shards (fallback when no messages exist)
                     for schema in self.shards.attached_schemas():
                         try:
                             ts_row = conn.execute(
@@ -465,27 +467,39 @@ class HistoryReader:
                         except sqlite3.OperationalError:
                             pass
 
-                    # Count messages across all chat views and overflow shards
+                    # Count messages and compute actual create_time span across all chat views and overflow shards
                     for tname in chat_tables:
                         if tname in attached_tables and self.shards.ensure_table_view(tname):
                             try:
-                                row = conn.execute(f'SELECT COUNT(*) FROM "v_{tname}";').fetchone()
+                                row = conn.execute(
+                                    f'SELECT COUNT(*), MIN(CASE WHEN create_time > 0 THEN create_time END), MAX(create_time) FROM "v_{tname}";'
+                                ).fetchone()
                                 if row:
                                     total_messages += row[0]
+                                    if row[1]:
+                                        msg_min_ts = row[1] if msg_min_ts is None else min(msg_min_ts, row[1])
+                                    if row[2] and row[2] > 0:
+                                        msg_max_ts = row[2] if msg_max_ts is None else max(msg_max_ts, row[2])
                             except sqlite3.OperationalError:
                                 pass
                         for _label, oconn in overflow_tables.get(tname, ()):
                             try:
-                                row = oconn.execute(f'SELECT COUNT(*) FROM "{tname}";').fetchone()
+                                row = oconn.execute(
+                                    f'SELECT COUNT(*), MIN(CASE WHEN create_time > 0 THEN create_time END), MAX(create_time) FROM "{tname}";'
+                                ).fetchone()
                                 if row:
                                     total_messages += row[0]
+                                    if row[1]:
+                                        msg_min_ts = row[1] if msg_min_ts is None else min(msg_min_ts, row[1])
+                                    if row[2] and row[2] > 0:
+                                        msg_max_ts = row[2] if msg_max_ts is None else max(msg_max_ts, row[2])
                             except sqlite3.OperationalError:
                                 pass
                 except Exception as e:
                     logger.debug("Error computing message stats: %s", e)
 
-            from_ts = min(timestamps) if timestamps else 0
-            to_ts = max(timestamps) if timestamps else int(time.time())
+            from_ts = msg_min_ts if msg_min_ts is not None else (min(timestamps) if timestamps else 0)
+            to_ts = msg_max_ts if msg_max_ts is not None else (max(timestamps) if timestamps else int(time.time()))
 
             return {
                 "chats": chats_count,
