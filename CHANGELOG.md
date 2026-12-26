@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Message paging, order and totals:** Pages no longer skip or repeat messages when recalls, hidden people, noise filtering or `max_chars` are involved. Session search covers all sessions instead of the first 5,000. Statistics and unread counts match the visible messages.
+- **Joint search with a hide list ranks and pages only what is visible:** Hidden items no longer shift ranks, repeat across pages or cut results short. A favorite saved from a group is found by its group or its speaker. If one index is unusable, the other still answers and the response says why.
+- **Timeline search continues past long stretches without a match** instead of ending after one bounded scan.
 - **Searches no longer fail while a sync replaces a database.** If the database keeps changing, MCP returns the retryable error `snapshot_unstable` and REST returns 503 with `Retry-After`.
 - **Triggers deliver reliably:** Messages that arrive up to 300 seconds late are no longer missed, failed actions retry up to eight times over about ten minutes, and progress survives restarts. A crash can repeat one action, so deduplicate webhooks by `event_id`. Old messages are not sent again after upgrading.
 - **Moments and favorites:** More posts, cached images, comments, notes and nested chat records parse correctly. Private tokens are removed from shared links. Favorites totals and pages are exact, and `from_user` and `chat` no longer swap the speaker and the group.

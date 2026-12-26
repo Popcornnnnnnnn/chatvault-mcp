@@ -71,6 +71,10 @@ _PAT_RE = re.compile(r"<patinfo\b|<type>\s*(?:<!\[CDATA\[)?62(?:\]\]>)?\s*<", re
 _NOTICE_QUOTED_RE = re.compile('"([^"]*)"|「([^」]*)」|“([^”]*)”')
 _NOTICE_LIST_RE = re.compile("[、,]")
 _NOTICE_TAG_RE = re.compile(r"</?\w[^>]*>")
+# Words WeChat itself uses in notices. A person with such a name is matched only inside quotes or by ID.
+_NOTICE_WORDS = frozenset(
+    "你 自己 群 群聊 群主 管理员 群管理员 红包 群收款 消息 链接 二维码 公告 群公告 you group chat message members".split()
+) | {"group chat"}
 _NOTICE_RENAME_RE = re.compile(r"修改了?群(?:聊)?名(?:称)?为|changed (?:the )?group name to")
 _BARE_AMP = re.compile(r"&(?!#(?:\d+|x[\da-fA-F]+);|(?:amp|gt|lt|apos|quot);)")
 _FORWARD_ID_TAGS = {
@@ -193,14 +197,19 @@ def _names_in_room(keys: Iterable[str], room: str) -> set[str]:
     return names - {""}
 
 
-def _name_pattern(name: str) -> str:
-    """Match a name in running text, but not inside a longer Latin word."""
+def _find_name(name: str, text: str) -> Optional[re.Match]:
+    """Find a name in unquoted text, but not a fixed notice word or part of a longer Latin word."""
+    if name not in text or name in _NOTICE_WORDS or not name.strip("\"“”「」、,:.。"):
+        return None
     if len(name) == 1:
         # A single character is common inside other words, so it must stand between separators or verbs.
-        return r"(?<![^\s\"、,:拍请了])" + re.escape(name) + r"(?![^\s\"、,:拍支参邀加发的])"
-    before = r"(?<![0-9a-z_])" if re.match("[0-9a-z_]", name) else ""
-    after = r"(?![0-9a-z_])" if re.search("[0-9a-z_]$", name) else ""
-    return before + re.escape(name) + after
+        before, after = r"(?<![^\s\"、,:拍请了])", r"(?![^\s\"、,:拍支参邀加发的])"
+        if name == "a":
+            after += r"(?! (?:group|chat|message|new|red|gift|qr)\b)"
+    else:
+        before = r"(?<![0-9a-z_])" if re.match("[0-9a-z_]", name) else ""
+        after = r"(?![0-9a-z_])" if re.search("[0-9a-z_]$", name) else ""
+    return re.search(before + re.escape(name) + after, text)
 
 
 def _names_hidden_person(text: str, hidden: Iterable[str], visible: Iterable[set[str]]) -> bool:
@@ -212,18 +221,19 @@ def _names_hidden_person(text: str, hidden: Iterable[str], visible: Iterable[set
         quoted.extend([name] if known else (part.strip() for part in _NOTICE_LIST_RE.split(name)))
     rest = _NOTICE_QUOTED_RE.sub('"', text)
     for names in visible:
-        if match := next((name for name in quoted if name in names), None):
-            quoted.remove(match)
-            continue
-        for name in sorted(names, key=len, reverse=True):
-            if name in rest and (found := re.search(_name_pattern(name), rest)):
+        # A name nobody hidden shares identifies this person best.
+        for name in sorted(names, key=lambda name: (name in hidden, -len(name))):
+            if name in quoted:
+                quoted.remove(name)
+                break
+            if found := _find_name(name, rest):
                 rest = rest[:found.start()] + '"' + rest[found.end():]
                 break
     return any(
         name in quoted
-        or name in rest and re.search(_name_pattern(name), rest)
+        or _find_name(name, rest)
         # Quotes or separators inside a name make splitting unreliable.
-        or name in text and re.search('["“”「」、,]', name)
+        or len(name) > 1 and name in text and re.search('["“”「」、,]', name)
         for name in hidden
     )
 

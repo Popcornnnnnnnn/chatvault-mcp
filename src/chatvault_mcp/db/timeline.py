@@ -920,7 +920,8 @@ class TimelineReader:
             reverse=(norm_order == "desc"),
         )
 
-        has_more = len(collected) > clamped_limit
+        # After a capped scan, the next page can go on from the last message returned.
+        has_more = len(collected) > clamped_limit or (scan_capped and bool(collected))
         page = collected[:clamped_limit]
         next_cursor: Optional[str] = None
         if has_more and page:

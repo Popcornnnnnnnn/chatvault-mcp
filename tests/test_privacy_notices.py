@@ -37,7 +37,7 @@ ROOM = "synthetic_room@chatroom"
 META = {
     ROOM: {"username": ROOM, "display_name": "Room", "is_group": True},
     "wxid_hidden": {"username": "wxid_hidden", "nick_name": "Same Name", "group_aliases": [(ROOM, "Card Name")]},
-    "wxid_twin": {"username": "wxid_twin", "nick_name": "Same Name"},
+    "wxid_twin": {"username": "wxid_twin", "nick_name": "Same Name", "remark": "Twin"},
     "wxid_alice": {"username": "wxid_alice", "nick_name": "Alice"},
 }
 
@@ -91,6 +91,7 @@ def _joined(uid: str, name: str) -> tuple[int, int, str]:
         ((49, 0, '<msg><appmsg><type>62</type><des>"Same Name" 拍了拍 "Alice"</des></appmsg></msg>'), False),
         ((10000, 0, '"Alice"修改了群名为“Same Name”'), True),
         ((10000, 0, 'Alice changed group name to "Same Name"'), True),
+        (_pat("wxid_unknown", "wxid_twin", '"Same Name" 拍了拍 "Twin"'), False),
         ((1, 0, 'The log has <patinfo> and "Same Name"'), True),
     ],
 )
@@ -105,21 +106,33 @@ def test_group_notice_follows_its_participants(notice, visible: bool, compact: b
 
 
 @pytest.mark.parametrize(
-    ("text", "visible"),
+    ("hidden", "text", "visible"),
     [
-        ("云支付了Alice发起的群收款", False),
-        ("Alice 拍了拍 云", False),
-        ("你邀请云加入了群聊", False),
-        ('"Alice"邀请"Bob、云"加入了群聊', False),
-        ("你邀请白云加入了群聊", True),
+        ("云", "云支付了Alice发起的群收款", False),
+        ("云", "Alice 拍了拍 云", False),
+        ("云", "你邀请云加入了群聊", False),
+        ("云", '"Alice"邀请"Bob、云"加入了群聊', False),
+        ("云", "你邀请白云加入了群聊", True),
+        ("A", "A tickled Bob", False),
+        ("A", "Bob invited A to join", False),
+        ("A", "You joined a group chat with members: Bob, Carol", True),
+        ("A", "You joined a group chat with members: Bob, A", False),
+        ("A", "Bob pinned a message", True),
+        ("群聊", '"Alice"邀请"Bob"加入了群聊', True),
+        ("群聊", '"Alice"邀请"群聊"加入了群聊', False),
+        ("、", "群聊参与人还有:Alice、Bob", True),
     ],
 )
-def test_one_character_name_must_stand_alone(text: str, visible: bool):
+def test_short_or_common_name_is_not_found_in_fixed_text(hidden: str, text: str, visible: bool):
     row = {"session": ROOM, "type": 10000, "sender_wxid": "", "content": text}
-    assert (PrivacyPolicy(excluded_contacts=("云",)).filter_message(row, META) is not None) is visible
+    assert (PrivacyPolicy(excluded_contacts=(hidden,)).filter_message(row, META) is not None) is visible
 
 
-def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monkeypatch):
+HIDDEN_NOTICE = (10000, '"Hidden Person" joined')
+
+
+def _store(tmp_path, monkeypatch, rows):
+    """Write one group chat and return a config that hides a member."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CHATVAULT_MCP_AUTO_SYNC", "0")
     for name in ("contact", "session", "message"):
@@ -137,17 +150,21 @@ def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monk
         table = md5_table(ROOM)
         db.execute(
             f"CREATE TABLE {table}(local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT,"
-            " real_sender_id INT, create_time INT, message_content TEXT, compress_content TEXT, WCDB_CT_message_content INT)"
+            " real_sender_id INT, create_time INT, status INT, source TEXT, message_content TEXT, compress_content TEXT, WCDB_CT_message_content INT)"
         )
-        db.execute(f"INSERT INTO {table} VALUES(1, 11, 1, 1, 1, 1, 'joined the club', NULL, 0)")
-        db.executemany(f"INSERT INTO {table} VALUES(?, ?, 10000, ?, 0, ?, '\"Hidden Person\" joined', NULL, 0)", [
-            (i, 10 + i, i, i) for i in range(2, 9)])
+        db.executemany(f"INSERT INTO {table} VALUES(?, ?, ?, ?, ?, ?, 0, NULL, ?, NULL, 0)", [
+            (i, 10 + i, base_type, i, int(base_type == 1), i, text) for i, (base_type, text) in enumerate(rows, 1)])
 
     config = tmp_path / "config.json"
     config.write_text(json.dumps({
         "db_dir": str(tmp_path / "raw"), "decrypted_dir": str(tmp_path), "keys_file": str(tmp_path / "keys.json"),
         "wxid": "wxid_self", "excluded_contacts": ["wxid_hidden"],
     }), encoding="utf-8")
+    return config
+
+
+def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monkeypatch):
+    config = _store(tmp_path, monkeypatch, [(1, "joined the club"), *[HIDDEN_NOTICE] * 7])
     with HistoryReader(tmp_path) as reader:
         MultimodalIndex(tmp_path).index_chats(reader)
         server = create_mcp_server(config=load_config(config), reader=reader, core_only=True)
@@ -158,3 +175,20 @@ def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monk
     assert (near["found"], near["count"], near["anchor_server_id"]) == (False, 0, None)
     result = CliRunner().invoke(main, ["find", "joined", "--limit", "1", "--json", "-c", str(config)])
     assert [hit["content"] for hit in json.loads(result.output)["chats"]] == ["joined the club"]
+    result = CliRunner().invoke(main, ["find", "joined", "--limit", "0", "--json", "-c", str(config)])
+    assert json.loads(result.output)["chats"] == []
+
+
+def test_timeline_query_reaches_matches_beyond_one_scan(tmp_path, monkeypatch):
+    rows = [(1, "joined first"), *[(1, "other")] * 4998, (1, "joined later"), HIDDEN_NOTICE]
+    config = _store(tmp_path, monkeypatch, rows)
+    found, cursor = [], None
+    with HistoryReader(tmp_path) as reader:
+        server = create_mcp_server(config=load_config(config), reader=reader, core_only=True)
+        while True:
+            page = server.call_tool_sync("wechat_core_timeline", {"query": "joined", "limit": 1, "cursor": cursor})
+            found += [message["content"] for message in page["messages"]]
+            cursor = page["next_cursor"]
+            if not page["has_more"]:
+                break
+    assert found == ["joined later", "joined first"]

@@ -3838,7 +3838,7 @@ def find_cmd(
                         msg, meta_index.meta_map, _name_index=meta_index.name_index, query=query
                     ),
                     limit=limit, offset=0,
-                ).items
+                ).items[:max(0, limit)]
 
         eff_mode = "hybrid" if (semantic and mode == "lexical") else mode
         idx_mode_info: dict[str, Any] = {"mode": eff_mode}
