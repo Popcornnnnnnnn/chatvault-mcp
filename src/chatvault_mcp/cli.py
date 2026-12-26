@@ -5933,7 +5933,7 @@ def _run_obsidian_incremental_cmd(
         if all_favorites:
             fav_reader = FavoritesReader(data_dir, reader=reader)
             if fav_reader.available():
-                favorites_list = list(fav_reader.iter_all())
+                favorites_list = list(fav_reader.iter_all(for_export=True))
 
         tags_list = list(tags_opt) if tags_opt else None
         if with_media:

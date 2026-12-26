@@ -28,6 +28,7 @@ import io
 import json
 import logging
 import os
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.env import get_env, get_env_with_source
 from pathlib import Path
 import re
@@ -393,11 +394,7 @@ class MediaManager:
     def parse_media_reference(msg: Dict[str, Any]) -> Dict[str, Any]:
         """Extract media kind, MD5 candidates, and expected byte size from a message row."""
         base_type = _safe_int(msg.get("type"), 0)
-        raw_content = msg.get("content")
-        if isinstance(raw_content, bytes):
-            content = raw_content.decode("utf-8", errors="replace")
-        else:
-            content = str(raw_content or "")
+        content = clean_content(msg.get("content"))
         idx = content.find("<")
         root: Optional[ET.Element] = None
         if idx >= 0:

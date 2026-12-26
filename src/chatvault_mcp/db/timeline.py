@@ -289,12 +289,12 @@ class TimelineReader:
             raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
             shard_tag = str(raw_shard or "main")
         real_sender = row["real_sender_id"] or 0
-        sender_wxid, sender_name = self.reader.sender.resolve(shard_tag, real_sender)
 
         wc_ct = row["WCDB_CT_message_content"] if "WCDB_CT_message_content" in keys else None
         content = decompress_content(row["message_content"], wc_ct, row["compress_content"])
 
         raw_type = row["local_type"] or 0
+        sender_wxid, sender_name = self.reader.sender.resolve_message(shard_tag, real_sender, raw_type, content)
         base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
         sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
         create_time = int(row["create_time"] or 0)
