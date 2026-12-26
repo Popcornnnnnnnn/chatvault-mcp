@@ -28,6 +28,17 @@ from typing import Dict, List, Optional, Tuple
 logger = logging.getLogger("chatvault_mcp.db.sender")
 
 
+class VerifiedSenderId(str):
+    """str subclass carrying Name2Id/contact provenance without altering JSON/SQLite serialization."""
+
+    verified: bool
+
+    def __new__(cls, value: str, verified: bool = False) -> "VerifiedSenderId":
+        obj = super().__new__(cls, value)
+        obj.verified = bool(verified)
+        return obj
+
+
 class SenderResolver:
     """Caches per-shard Name2Id mappings and contact.db directory.
 
@@ -66,13 +77,18 @@ class SenderResolver:
     def reload(self) -> None:
         """Reload contact and Name2Id caches via atomic dict swap under lock."""
         with self._lock:
-            new_contacts = self._read_contacts()
-            new_name2id = self._read_all_name2id()
-            new_state = self._compute_source_state()
+            state = self._compute_source_state()
+            for _ in range(3):
+                new_contacts = self._read_contacts()
+                new_name2id = self._read_all_name2id()
+                # A sync can replace files mid-load. Never cache old rows under a new fingerprint.
+                new_state, state = state, self._compute_source_state()
+                if new_state == state:
+                    break
             self._contact_cache = new_contacts
             self._name2id_cache = new_name2id
             self._source_state = new_state
-            self._loaded = True
+            self._loaded = new_state == state
 
     def reload_if_changed(self) -> bool:
         """Reload contact/Name2Id caches only when disk files changed."""
@@ -165,23 +181,19 @@ class SenderResolver:
             name2id[shard_file.name] = shard_mapping
         return name2id
 
-    def resolve_sender_wxid(self, shard_tag: Optional[str], real_sender_id: int) -> str:
-        """Map (shard, real_sender_id) to wxid. Fallback to str(real_sender_id)."""
+    def resolve_sender_wxid(self, shard_tag: Optional[str], real_sender_id: int) -> VerifiedSenderId:
+        """Map (shard, real_sender_id) to VerifiedSenderId. Fallback to unverified str(real_sender_id)."""
         with self._lock:
             self._ensure_loaded()
             if not shard_tag or not isinstance(shard_tag, str):
                 shard_tag = "main"
-            mapping = self._name2id_cache.get(shard_tag, {})
-            # If not found directly, also try normalized keys
-            if real_sender_id in mapping:
-                return mapping[real_sender_id]
-
-            # Check if shard_tag is a filename or schema
             for key in (shard_tag, shard_tag.replace("shard_", "message_") + ".db"):
-                if key in self._name2id_cache and real_sender_id in self._name2id_cache[key]:
-                    return self._name2id_cache[key][real_sender_id]
-
-            return str(real_sender_id)
+                mapping = self._name2id_cache.get(key)
+                if mapping is not None and real_sender_id in mapping:
+                    raw = mapping[real_sender_id]
+                    val = "" if raw is None else str(raw)
+                    return VerifiedSenderId(val, bool(val.strip()))
+            return VerifiedSenderId(str(real_sender_id), False)
 
     def resolve_display_name(self, username: str) -> str:
         """Resolve wxid to remark > nick_name > alias > username."""
@@ -205,7 +217,12 @@ class SenderResolver:
 
             recovered = extract_video_sender(content)
             if recovered:
-                return recovered, self.resolve_display_name(recovered)
+                with self._lock:
+                    self._ensure_loaded()
+                    known = recovered in self._contact_cache or any(
+                        recovered in m.values() for m in self._name2id_cache.values()
+                    )
+                return VerifiedSenderId(recovered, known), self.resolve_display_name(recovered)
         return actor, display
 
     def resolve(self, shard_tag: Optional[str], real_sender_id: int) -> Tuple[str, str]:

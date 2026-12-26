@@ -20,9 +20,17 @@ import re
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
 from chatvault_mcp.db.decompress import clean_content
+from chatvault_mcp.db.emoticons import _extract_recorditem, _sanitize_pagepath
 from chatvault_mcp.db.favorites import _strip_sensitive_url
+from chatvault_mcp.privacy import (
+    ForwardPreview, MiniProgramPreview, NoticePreview, QuotePreview,
+    _is_forward, is_forward_message, mini_program_sources,
+)
 
 _MAX_XML_CHARS = 65536
 _UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -151,8 +159,8 @@ def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
     if not snippet.startswith("<"):
         return None
     try:
-        return ET.fromstring(snippet)
-    except (ET.ParseError, ValueError, RecursionError):
+        return safe_xml_fromstring(snippet, max_bytes=_MAX_XML_CHARS * 4)
+    except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         return None
 
 
@@ -248,11 +256,31 @@ _TRANSFER_SUBTYPE_LABELS: Dict[int, str] = {
 }
 
 
-def _sanitize_weapp_pagepath(raw_path: str) -> str:
-    cleaned = (raw_path or "").strip()
-    if not cleaned:
-        return ""
-    return cleaned.split("?", 1)[0]
+def forwarded_items(root: ET.Element) -> list[Dict[str, Any]]:
+    """Project only the checked record, bounding compact item expansion across nested records."""
+    app = root if root.tag == "appmsg" else root.find("appmsg")
+    record = app.find("recorditem") if app is not None else None
+    if record is None:
+        return []
+    items, error = _extract_recorditem(record)
+    if error:
+        return []
+    remaining = 100
+
+    def bound(rows: list) -> bool:
+        nonlocal remaining
+        remaining -= len(rows)
+        if remaining < 0:
+            return False
+        for item in rows:
+            for key, value in item.items():
+                if isinstance(value, str):
+                    item[key] = _truncate_text(value, 1200)
+                elif key == "items" and not bound(value):
+                    return False
+        return True
+
+    return items if bound(items) else []
 
 
 def _summarize_forwarded_items(items: list[Dict[str, Any]], *, max_preview: int = 5) -> str:
@@ -481,7 +509,7 @@ def _format_appmsg(
         weapp = appmsg.find("weappinfo")
         app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
         weapp_appid = _findtext_any(weapp, "appid") if weapp is not None else ""
-        weapp_pagepath = _sanitize_weapp_pagepath(_findtext_any(weapp, "pagepath") if weapp is not None else "")
+        weapp_pagepath = _sanitize_pagepath(_findtext_any(weapp, "pagepath") if weapp is not None else "")
         weapp_username = _findtext_any(weapp, "username") if weapp is not None else ""
         label = title or des or "小程序"
         prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
@@ -510,15 +538,10 @@ def _format_appmsg(
     # 5. Merged forward chat history
     if app_type == 19:
         label = title or "聊天记录"
-        recorditem_el = appmsg.find("recorditem")
-        forwarded_items: list[Dict[str, Any]] = []
-        if recorditem_el is not None:
-            from chatvault_mcp.db.emoticons import _extract_recorditem
-
-            forwarded_items, _ = _extract_recorditem(recorditem_el)
-        if forwarded_items:
-            preview = _summarize_forwarded_items(forwarded_items)
-            text = f"[聊天记录] {label} — {preview}" if preview else f"[聊天记录] {label} (共{len(forwarded_items)}条)"
+        items = forwarded_items(appmsg)
+        if items:
+            preview = _summarize_forwarded_items(items)
+            text = f"[聊天记录] {label} — {preview}" if preview else f"[聊天记录] {label} (共{len(items)}条)"
         else:
             summary = f" ({_truncate_text(' '.join(des.split()), 140)})" if des and des != label else ""
             text = f"[聊天记录] {label}{summary}"
@@ -529,9 +552,9 @@ def _format_appmsg(
         }
         if title:
             out["title"] = title
-        if forwarded_items:
-            out["forwarded_items"] = forwarded_items
-            out["item_count"] = len(forwarded_items)
+        if items:
+            out["forwarded_items"] = items
+            out["item_count"] = len(items)
         return out
 
     # 6. Transfer / Red packet
@@ -553,10 +576,11 @@ def _format_appmsg(
         if detail:
             out["title"] = detail
         if app_type == 2000 and wcpay is not None:
-            pay_sub_type = _optional_int(wcpay.findtext("paysubtype"))
+            raw_subtype = _findtext_any(wcpay, "paysubtype")
+            pay_sub_type = _optional_int(raw_subtype) if len(raw_subtype) <= 10 else None
             status_label = _TRANSFER_SUBTYPE_LABELS.get(pay_sub_type, "") if pay_sub_type is not None else ""
             transfer_id = _findtext_any(wcpay, "transferid")
-            tx_id = _findtext_any(wcpay, "transcationid")
+            tx_id = _findtext_any(wcpay, "transcationid", "transactionid")
             transfer_meta: Dict[str, Any] = {}
             if fee:
                 transfer_meta["amount"] = fee
@@ -632,7 +656,33 @@ def format_message_for_agent(
     root = _safe_parse_xml(body)
 
     if base_type == 49:
-        return _format_appmsg(body, root, sub_type, max_chars=max_chars, depth=_depth)
+        fmt = _format_appmsg(body, root, sub_type, max_chars=max_chars, depth=_depth)
+        if sub_type == 19 or (_is_forward(root) if root is not None else is_forward_message(body)):
+            preview = ForwardPreview(fmt["text"])
+            preview.source = body
+            fmt["text"] = preview
+        elif fmt["kind"] == "quote_reply":
+            preview = QuotePreview(fmt["text"])
+            preview.source = body
+            fmt["text"] = preview
+        elif fmt["kind"] == "mini_program" and root is not None:
+            preview = MiniProgramPreview(fmt["text"])
+            preview.source_ids = mini_program_sources(root, sub_type) or ()
+            fmt["text"] = preview
+        elif fmt["kind"] in ("pat", "group_announcement", "transfer_or_red_packet"):
+            preview = NoticePreview(fmt["text"])
+            preview.source = body
+            fmt["text"] = preview
+        if fmt["kind"] in ("merged_forward", "mini_program", "transfer_or_red_packet"):
+            for key in ("title", "app_name"):
+                if key in fmt:
+                    fmt[key] = _truncate_text(fmt[key], max_chars)
+        for field in ("transfer", "red_packet", "mini_program", "pat", "announcement"):
+            if field in fmt:
+                for key, value in fmt[field].items():
+                    if isinstance(value, str):
+                        fmt[field][key] = _truncate_text(value, max_chars)
+        return fmt
 
     if base_type == 3:
         dims = ""
@@ -752,8 +802,10 @@ def format_message_for_agent(
             kind = "pat"
         if event == "pat":
             cleaned = "[拍一拍]"
+        preview = NoticePreview(_truncate_text(cleaned, max_chars))
+        preview.source = body
         return {
-            "text": _truncate_text(cleaned, max_chars),
+            "text": preview,
             "kind": kind,
             "is_compact_summary": "<" in body,
         }

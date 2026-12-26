@@ -13,7 +13,7 @@ body:
     attributes:
       label: ChatVault MCP Version
       description: Run `chatvault-mcp --version`
-      placeholder: "chatvault-mcp, version 0.9.0"
+      placeholder: "chatvault-mcp, version 0.9.1"
     validations:
       required: true
 

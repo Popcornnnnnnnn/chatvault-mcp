@@ -16,9 +16,10 @@ from chatvault_mcp.db.media_crypto import MAX_MEDIA_BYTES, sniff_plain_image_for
 from chatvault_mcp.media_jobs.gif import frames
 from chatvault_mcp.media_jobs.model import MAX_READ, Login
 from chatvault_mcp.messaging.assets import media_type
+from chatvault_mcp.messaging.model import digest
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.social.directory import label_rows, matches, page
-from chatvault_mcp.social.records import Attachment, Favorite, Post
+from chatvault_mcp.social.records import Attachment, Comment, Favorite, Post
 from chatvault_mcp.social.scope import Access, Visible, require
 
 
@@ -127,11 +128,39 @@ def comments(view: Visible, post: Post) -> list[dict] | None:
     ]
 
 
-def brief(post: Post) -> dict:
+def visible_revision(view: Visible, post: Post) -> int:
+    """Compute public revision from visible post content only (synthetic uses monotonic revision)."""
+    if view.scope.access.synthetic:
+        return post.revision
+    vis_likes = None if post.likes is None else [a for a in post.likes if a in view.allowed]
+    vis_comments_dicts = comments(view, post)
+    vis_comments = (
+        None
+        if vis_comments_dicts is None
+        else [
+            Comment(id=c["id"], author=c["author"], text=c["text"], parent=c["parent"])
+            for c in vis_comments_dicts
+        ]
+    )
+    visible_labels = {row["id"] for row in label_rows(view)} if post.labels else set()
+    projected = post.model_copy(
+        update={
+            "revision": 0,
+            "likes": vis_likes,
+            "comments": vis_comments,
+            "recipients": [a for a in post.recipients if a in view.allowed],
+            "mentions": [a for a in post.mentions if a in view.allowed],
+            "labels": [key for key in post.labels if key in visible_labels],
+        }
+    )
+    return int(digest(projected.model_dump())[:13], 16) + 1
+
+
+def brief(post: Post, view: Visible | None = None) -> dict:
     return {
         "id": post.id,
         "author": post.author,
-        "revision": post.revision,
+        "revision": visible_revision(view, post) if view is not None else post.revision,
         "created": post.created,
         "text": redact_sensitive(post.text),
         "media_count": len(post.media),
@@ -140,7 +169,7 @@ def brief(post: Post) -> dict:
 
 def details(view: Visible, post: Post, location: bool = False, *, check_media: bool = True) -> dict:
     result = {
-        **brief(post),
+        **brief(post, view),
         "likes": None if post.likes is None else [a for a in post.likes if a in view.allowed],
         "comments": comments(view, post),
         "media": describe_assets(view, post.media, check=check_media),
@@ -211,7 +240,7 @@ class Feed:
     ) -> dict:
         with self.access.read(login, section="timeline") as view:
             posts = selected(view, author, since, until)
-            return {**page([brief(p) for p in posts], offset, limit), **coverage(view), "album": author}
+            return {**page([brief(p, view) for p in posts], offset, limit), **coverage(view), "album": author}
 
     def post(self, login: Login, post_id: str, include_location: bool = False, check_media: bool = False) -> dict:
         with self.access.read(login, media=check_media, section="timeline") as view:
@@ -279,12 +308,14 @@ class Feed:
             if source == "post":
                 row = visible_post(view, source_id)
                 assets = row.media
+                current_revision = visible_revision(view, row)
             elif source == "note":
                 row = visible_note(view, source_id)
                 assets = row.attachments
+                current_revision = row.revision
             else:
                 raise ConnectionProblem("invalid_source")
-            require(row.revision == revision, "revision_changed")
+            require(current_revision == revision, "revision_changed")
             require(0 <= index < len(assets), "item_unavailable")
             data, ext = read_asset(view, assets[index])
             require(offset <= len(data), "invalid_range")
@@ -292,7 +323,7 @@ class Feed:
             end = offset + len(block)
             return {
                 "format": ext,
-                "revision": row.revision,
+                "revision": current_revision,
                 "index": index,
                 "kind": assets[index].kind,
                 "variant": assets[index].variant,

@@ -43,6 +43,8 @@ class EventPush:
         send_timeout: float = 2.0,
         *,
         scoped: bool = False,
+        head_reader: Optional[Callable[[str], dict]] = None,
+        privacy_active: Optional[Callable[[], bool]] = None,
     ):
         if not 0.01 <= interval <= 60 or not 0.01 <= send_timeout <= 60:
             raise ValueError("Bounded subscription timing required")
@@ -51,6 +53,8 @@ class EventPush:
         self.interval = interval
         self.send_timeout = send_timeout
         self.scoped = scoped
+        self.head_reader = head_reader
+        self.privacy_active = privacy_active
 
         initial_groups = list(groups or [])
         if journal and hasattr(journal, "groups"):
@@ -80,8 +84,8 @@ class EventPush:
         """Read current resource head state."""
         group = self.group(uri)
         try:
-            if self.journal and hasattr(self.journal, "head"):
-                head = await asyncio.to_thread(self.journal.head, group)
+            if self.head_reader or (self.journal and hasattr(self.journal, "head")):
+                head = await asyncio.to_thread(self.head_reader or self.journal.head, group)
             else:
                 head = {
                     "group": group,
@@ -97,6 +101,8 @@ class EventPush:
                 "recovery": "query_persisted_cursor_without_automatic_reset",
             }
 
+        if self.privacy_active and self.privacy_active() and head.get("head_cursor") == "0":
+            return {"schema": SCHEMA, "state": "unavailable", "head_cursor": "0"}
         head = dict(head)
         head.pop("subscription_scope", None)
         return {
@@ -109,10 +115,14 @@ class EventPush:
             "resume": "wechat_core_events_from_persisted_processing_cursor",
         }
 
+    async def discoverable(self, uri: Union[str, AnyUrl]) -> bool:
+        head = await self.read(uri)
+        return head.get("state") == "available" and head.get("head_cursor") != "0"
+
     async def _token(self, group: str) -> Tuple[str, str, str]:
         try:
-            if self.journal and hasattr(self.journal, "head"):
-                head = await asyncio.to_thread(self.journal.head, group)
+            if self.head_reader or (self.journal and hasattr(self.journal, "head")):
+                head = await asyncio.to_thread(self.head_reader or self.journal.head, group)
                 return self._head_token(head)
             return ("available", "static_token", "")
         except Exception as error:
@@ -262,13 +272,20 @@ def install_event_push(
     send_timeout: float = 2.0,
     *,
     scoped: bool = False,
+    head_reader: Optional[Callable[[str], dict]] = None,
+    privacy_active: Optional[Callable[[], bool]] = None,
 ) -> EventPush:
     """Attach standard resources/subscribe to the FastMCP server."""
     low = getattr(server, "_mcp_server", None)
-    push = EventPush(journal=journal, interval=interval, send_timeout=send_timeout, scoped=scoped)
+    push = EventPush(
+        journal=journal, interval=interval, send_timeout=send_timeout, scoped=scoped,
+        head_reader=head_reader, privacy_active=privacy_active,
+    )
     owners: dict[int, list[Any]] = {}
 
-    if scoped:
+    # Reading a hidden-only group must look like reading an unknown group,
+    # even though the underlying static registry was built from raw journal IDs.
+    if scoped or (journal and privacy_active and privacy_active()):
 
         @server.resource("wechat-core://events/{group}", mime_type="application/json")
         async def event_head(group: str) -> str:

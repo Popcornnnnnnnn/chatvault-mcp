@@ -890,3 +890,51 @@ async def test_toxic_flow_blocks_elicitation_auto_dispatch_and_rechecks_edited_b
     assert res_edited["toxic_flow"]["triggered"] is True
     assert res_edited["body_edited"] is True
     assert len(http_calls) == 0
+
+
+def test_spotlighting_marks_moments_location_and_music_fields():
+    payload = {
+        "schema": "wechat.core.v1",
+        "posts": [
+            {
+                "tid": 1,
+                "location": {
+                    "latitude": "31.23",
+                    "longitude": "121.47",
+                    "name": "Harbor\u202e Cafe",
+                    "city": "Shang\u200bhai",
+                    "address": "100\u2066 Bund Rd",
+                    "country": "C\ufeffN",
+                },
+                "music": {
+                    "singer": "Artist\u202eName",
+                    "album": "Album\u200bTitle",
+                    "duration": 210,
+                },
+            }
+        ],
+    }
+    env_out = apply_spotlighting(payload, mode="envelope")
+    post = env_out["posts"][0]
+    assert post["location"]["name"] == "Harbor Cafe"
+    assert post["location"]["city"] == "Shanghai"
+    assert post["location"]["address"] == "100 Bund Rd"
+    assert post["location"]["country"] == "CN"
+    assert post["music"]["singer"] == "ArtistName"
+    assert post["music"]["album"] == "AlbumTitle"
+    unt = set(env_out["spotlighting"]["untrusted_fields"])
+    assert {"location.name", "city", "address", "country", "singer", "album"} <= unt
+
+    delim_out = apply_spotlighting(payload, mode="delimited")
+    dpost = delim_out["posts"][0]
+    nonce = delim_out["spotlighting"]["nonce"]
+    marker = f"<<<UNTRUSTED_EXTERNAL_DATA_{nonce}>>>"
+    for val in (
+        dpost["location"]["name"],
+        dpost["location"]["city"],
+        dpost["location"]["address"],
+        dpost["location"]["country"],
+        dpost["music"]["singer"],
+        dpost["music"]["album"],
+    ):
+        assert marker in val

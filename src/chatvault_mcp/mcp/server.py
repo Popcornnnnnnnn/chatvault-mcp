@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 from contextvars import ContextVar
 import hashlib
 import inspect
@@ -25,9 +26,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
+import stat
 import sys
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote
 
 import mcp.types as mcp_types
@@ -41,18 +44,25 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from chatvault_mcp.cursors import InvalidCursor, parse_snapshot_cursor
 from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
-from chatvault_mcp.db.favorites import FavoritesReader
+from chatvault_mcp.db.favorites import (
+    FavoritesReader,
+    normalize_favorites_pagination,
+    strip_internal_favorite_fields,
+)
+from chatvault_mcp.db.local_extras import FriendRequestReader, SolitaireReader
 from chatvault_mcp.db.media import MediaManager, media_list_counts, prepare_inline_image
 from chatvault_mcp.db.media_crypto import MediaDecodeError
-from chatvault_mcp.db.moments import MomentsReader
+from chatvault_mcp.db.moments import MAX_MOMENTS_BYTES, MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.relationships import RelationshipAnalyzer
+from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
@@ -73,9 +83,8 @@ from chatvault_mcp.mcp.media_enrichment import (
     summarize_enrichment,
 )
 from chatvault_mcp.mcp.metadata import (
-    CORE_SERVER_INSTRUCTIONS,
-    READ_ONLY_SERVER_INSTRUCTIONS,
     TOOLSETS,
+    main_server_instructions,
     resolve_allowed_tools,
     tool_annotation_for,
 )
@@ -84,6 +93,7 @@ from chatvault_mcp.mcp.progress import (
     report_progress,
     run_sync_with_progress,
 )
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.spotlighting import (
     ToxicFlowGuard,
@@ -100,17 +110,26 @@ from chatvault_mcp.privacy_scope import (
     SessionMetaIndex,
     filter_dossier_payload,
     filter_favorite,
-    filter_favorites_payload,
+    filter_moment_post,
     filter_paged_items,
-    filter_recall,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    query_visible_favorites,
+    filter_session,
+    recent_visible_messages,
+    resolve_visible_session,
+    scoped_history_stats,
+    scoped_recall_stats,
+    scoped_index_stats,
+    search_scoped_index,
+    media_source_visible,
+    visible_event_page,
     is_moment_author_excluded,
+    is_moment_finder_excluded,
     is_session_excluded,
     is_target_excluded,
     resolve_meta_matches_by_name,
 )
-from chatvault_mcp.reply.ledger import OutboundLedger
+from chatvault_mcp.reply.ledger import LedgerUnavailable, OutboundLedger
 from chatvault_mcp.reply.receipts import account_scope, operation_view
 from chatvault_mcp.reply.reconcile import check_history
 from chatvault_mcp.send import (
@@ -122,17 +141,25 @@ from chatvault_mcp.send import (
 from chatvault_mcp.send_policy import SendSafetyPolicy, TOXIC_FLOW_REVIEW_REASON
 from chatvault_mcp.watcher.recall import RecallArchive, _safe_int
 from chatvault_mcp.watcher.recall_merge import (
+    DEFAULT_MESSAGE_SCAN_CAP,
     RecalledRecord,
+    StreamKey,
+    build_message_cursor_aad,
+    collect_known_usernames,
     compute_page_window_bounds,
+    decode_message_cursor,
+    filter_recall_dict,
     load_recalls_readonly,
     merge_recalls_inline,
+    paginate_unified_messages,
+    privacy_policy_digest,
 )
 
 logger = logging.getLogger("chatvault_mcp.mcp.server")
 
-# Authoritative required argument schema for all 49 FastMCP tools
+# Authoritative required argument schema for all registered FastMCP tools
 TOOL_REQUIRED: Dict[str, List[str]] = {
-    # 39 Core tools
+    # Core tools
     "wechat_core_health": [],
     "wechat_core_sessions": [],
     "wechat_core_stats": [],
@@ -147,6 +174,8 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_core_dossier": ["contact"],
     "wechat_core_relationships": [],
     "wechat_core_favorites": [],
+    "wechat_core_solitaires": [],
+    "wechat_core_friend_requests": [],
     "wechat_core_timeline": [],
     "wechat_core_recalls": [],
     "wechat_core_recall_stats": [],
@@ -156,6 +185,7 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_core_imported_search": ["query"],
     "wechat_core_moments": [],
     "wechat_core_moments_search": ["query"],
+    "wechat_core_moments_interactions": [],
     "wechat_core_moments_image_export": ["tid"],
     "wechat_core_moments_cache_export": [],
     "wechat_core_refresh": [],
@@ -243,11 +273,9 @@ def create_mcp_server(
     resolved_spotlighting = resolve_spotlighting_enabled(spotlighting)
     resolved_spotlighting_mode = resolve_spotlighting_mode(spotlighting_mode)
 
-    instructions = (
-        READ_ONLY_SERVER_INSTRUCTIONS if resolved_read_only else CORE_SERVER_INSTRUCTIONS
-    )
-    server = FastMCP("wechat", instructions=instructions)
-    sync_handlers: Dict[str, Callable[..., Any]] = {}
+    instructions = main_server_instructions(allowed_tools, read_only=resolved_read_only, demo=demo_mode)
+    server = ChatVaultMCP("wechat", instructions=instructions)
+    sync_handlers = server.sync_handlers
 
     def _register_tool(
         name: Optional[str] = None, **kwargs: Any
@@ -259,6 +287,7 @@ def create_mcp_server(
                 return fn
             if resolved_read_only and annotation.readOnlyHint is not True:
                 return fn
+            sync_handlers.setdefault(tool_name, fn)
             return server.tool(
                 name=name,
                 annotations=annotation,
@@ -278,7 +307,7 @@ def create_mcp_server(
             else:
                 raise
         except Exception as e:
-            logger.warning("Could not auto-load config for HistoryReader: %s", e)
+            logger.warning("Could not auto-load config for HistoryReader: %s", redact_sensitive(str(e)))
 
     auto_sync_core: Optional[Callable[[], Any]] = None
     core_refresh_syncer: Optional[Callable[[], Any]] = None
@@ -348,6 +377,9 @@ def create_mcp_server(
         recall_dir if recall_dir is not None else Path("decrypted"),
         container_dir=config.wechat_base_dir if config else None,
         account_id=config.wxid if config else None,
+        image_aes_key=config.image_aes_key if config else None,
+        image_xor_key=config.image_xor_key if config else None,
+        keys_file=config.keys_file if config else None,
     )
     active_media = media_manager or MediaManager(
         reader=reader,
@@ -451,10 +483,15 @@ def create_mcp_server(
             return None
         env_override = get_env("CHATVAULT_SEND_LEDGER")
         if env_override:
-            return Path(env_override).expanduser().resolve()
+            path = Path(env_override).expanduser()
+            return path if resolved_read_only else path.resolve()
         return resolve_outbound_ledger_path(config=config)
 
     def _get_outbound_ledger(create: bool = False) -> Optional[OutboundLedger]:
+        if resolved_read_only:
+            # Never reuse a writable injected ledger: even get/counts can recover leases.
+            path = outbound_ledger.db_path if outbound_ledger is not None else _resolve_ledger_path()
+            return OutboundLedger.open_read_only(path) if path is not None else None
         if ledger_cache["instance"] is not None:
             return ledger_cache["instance"]
         path = _resolve_ledger_path()
@@ -522,6 +559,16 @@ def create_mcp_server(
             ingest_toxic_flow=ingest_toxic_flow,
         )
 
+    def _media_mode(value: EnrichMediaMode) -> EnrichMediaMode:
+        mode = normalize_enrich_media(value)
+        return "cached" if resolved_read_only and mode == "auto" else mode
+
+    def _refresh_reader() -> None:
+        if demo_mode and resolved_read_only:
+            reader.invalidate_caches()
+        else:
+            reader.refresh()
+
     def _ensure_fresh(refresh: bool = False) -> None:
         """Keep core DBs fresh automatically or via explicit refresh without failing reads."""
         if reader is None:
@@ -532,7 +579,7 @@ def create_mcp_server(
                 if hasattr(reader, "invalidate_caches"):
                     reader.invalidate_caches()
                     return
-            reader.refresh()
+            _refresh_reader()
             return
         if auto_sync_core is not None:
             try:
@@ -604,33 +651,29 @@ def create_mcp_server(
             meta_index_cache = (key, built)
         return built
 
-    def _filter_favorites_response(res: Dict[str, Any]) -> Dict[str, Any]:
-        policy = _get_privacy_policy()
-        if policy.is_empty or not isinstance(res.get("favorites"), list):
-            return res
-        meta_index = _build_session_meta_index(policy)
-        return filter_favorites_payload(policy, res, meta_index)
-
     def _parse_offset_cursor(cursor: Optional[str], offset: int) -> int:
         if cursor and offset > 0:
-            raise ValueError("Use either a snapshot cursor or offset, not both")
-        parsed_offset = max(0, int(offset))
+            raise InvalidCursor("Use either a snapshot cursor or offset, not both")
         if cursor is not None and cursor != "":
-            if isinstance(cursor, int) and not isinstance(cursor, bool):
-                parsed_offset = cursor
-            elif isinstance(cursor, str):
-                c_str = cursor.strip()
-                if c_str.startswith("cursor_"):
-                    c_str = c_str[7:]
-                try:
-                    parsed_offset = int(c_str)
-                except ValueError as exc:
-                    raise ValueError(f"Invalid cursor format: {cursor}") from exc
-            else:
-                raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
-            if parsed_offset < 0:
-                raise ValueError("Cursor offset must be non-negative")
-        return parsed_offset
+            return parse_snapshot_cursor(cursor)
+        return max(0, int(offset))
+
+    unavailable_session = {
+        "session_found": False,
+        "hint": "Review the filters and use wechat_core_resolve_session to select a conversation.",
+    }
+
+    def _session_status(session: str, rows: list) -> dict:
+        """Call only after privacy filtering. A contact alone is not a conversation."""
+        if rows:
+            return {"session_found": True}
+        if not isinstance(reader, HistoryReader):
+            return {}
+        if reader.shards.table_exists_anywhere(md5_table(session)) or (
+            reader.session_db.is_file() and reader.list_chats(limit=1, allowed_sessions=frozenset({session}))
+        ):
+            return {"session_found": True}
+        return unavailable_session
 
     def _apply_max_chars_budget(
         messages: List[Dict[str, Any]],
@@ -674,6 +717,12 @@ def create_mcp_server(
         kept = [messages[i] for i in kept_indices]
         if len(kept) == 1 and used > budget:
             single = dict(kept[0])
+            # Remove optional duplicate payloads before shortening the only remaining message.
+            extras = ("forwarded_items", "item_count", "mini_program", "transfer", "red_packet",
+                      "announcement", "pat", "voice_transcript")
+            if any(key in single for key in extras):
+                for field in (*extras, "app_name", "title"):
+                    single.pop(field, None)
             media_text = single.get("media_text")
             if (
                 isinstance(media_text, Mapping)
@@ -901,6 +950,29 @@ def create_mcp_server(
     # 39 Core Tools
     # -----------------------------------------------------------------------
 
+    def _queue_info() -> dict:
+        try:
+            ledger = _get_outbound_ledger(create=False)
+            counts = ledger.counts() if ledger is not None else {}
+            state = ledger.queue_state() if ledger is not None else {}
+        except LedgerUnavailable as exc:
+            return {"available": False, "reason": "ledger_unavailable", "hint": str(exc)}
+
+        info = {
+            "paused": state.get("paused", False),
+            "paused_reason": redact_sensitive(state["paused_reason"]) if state.get("paused_reason") else None,
+            "consecutive_failures": state.get("consecutive_failures", 0),
+            **{key: counts.get(key, 0) for key in (
+                "pending", "sending", "submitted", "unknown", "unbound", "staged", "sent", "failed",
+                "awaiting_approval", "rejected",
+            )},
+        }
+        if counts.get("inferred_unknown"):
+            info.update(
+                inferred_unknown=counts["inferred_unknown"], inference_reason="lease_expired", inference_persisted=False,
+            )
+        return info
+
     @_register_tool()
     def wechat_core_health() -> dict:
         """Version, service health, configured read/event/send scope and queue state."""
@@ -936,46 +1008,7 @@ def create_mcp_server(
             except WeChatConfigError:
                 pass
 
-            ledger = _get_outbound_ledger(create=False)
-            if ledger is not None:
-                counts = ledger.counts()
-                qstate = ledger.queue_state()
-                queue_info: Dict[str, Any] = {
-                    "paused": qstate["paused"],
-                    "paused_reason": (
-                        redact_sensitive(qstate["paused_reason"])
-                        if qstate["paused_reason"]
-                        else None
-                    ),
-                    "consecutive_failures": qstate["consecutive_failures"],
-                    "pending": counts["pending"],
-                    "sending": counts["sending"],
-                    "submitted": counts["submitted"],
-                    "unknown": counts["unknown"],
-                    "unbound": counts["unbound"],
-                    "staged": counts.get("staged", 0),
-                    "sent": counts["sent"],
-                    "failed": counts["failed"],
-                    "awaiting_approval": counts["awaiting_approval"],
-                    "rejected": counts["rejected"],
-                }
-            else:
-                queue_info = {
-                    "paused": False,
-                    "paused_reason": None,
-                    "consecutive_failures": 0,
-                    "pending": 0,
-                    "sending": 0,
-                    "submitted": 0,
-                    "unknown": 0,
-                    "unbound": 0,
-                    "sent": 0,
-                    "failed": 0,
-                    "rejected": 0,
-                    "staged": 0,
-                    "awaiting_approval": 0,
-                }
-
+            queue_info = _queue_info()
             policy = _get_privacy_policy()
             visible_blocked_targets = list(send_cfg.blocked_targets)
             if not policy.is_empty and visible_blocked_targets:
@@ -1022,7 +1055,7 @@ def create_mcp_server(
         unread_only: bool = False,
         since: Optional[int] = None,
     ) -> dict:
-        """Read existing all-account history sessions with optional filters; freshness is explicit."""
+        """Read existing all-account history sessions with optional filters; freshness is explicit. New activity can shift items between pages."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
             filter_kw: Dict[str, Any] = {}
@@ -1047,33 +1080,43 @@ def create_mcp_server(
                 sessions = raw_sessions[:eff_limit]
             else:
                 meta_index = _build_session_meta_index(policy)
-                paged = filter_transform_paged_items(
-                    lambda lim, off: reader.list_chats(limit=lim, offset=off, **filter_kw),
-                    lambda sess: (
-                        policy.sanitize_session(
-                            sess,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if not is_session_excluded(
-                            policy,
-                            str(sess.get("username") or ""),
-                            meta_index,
-                            extra_display=str(sess.get("display_name") or ""),
-                            extra_remark=str(sess.get("remark") or ""),
-                            extra_nick=str(sess.get("nick_name") or ""),
-                            extra_alias=str(sess.get("alias") or ""),
-                            extra_tags=sess.get("tags"),
-                            is_group=sess.get("is_group")
-                            if isinstance(sess.get("is_group"), bool)
-                            else None,
-                        )
-                        else None
-                    ),
-                    limit=eff_limit,
-                    offset=eff_offset,
-                )
-                sessions, has_more = paged.items, paged.has_more
+                unqueried_filter_kw = {k: v for k, v in filter_kw.items() if k != "query"}
+
+                def _filter_sanitize_session(sess: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    return filter_session(
+                        policy, sess, meta_index, query, require_visible_preview=unread_only or since is not None
+                    )
+
+                matched: List[Dict[str, Any]] = []
+                need_count = eff_offset + eff_limit + 1
+                batch_sz = 1000
+                has_more = False
+
+                def _iter_batches():
+                    if hasattr(reader, "iter_chats_snapshot"):
+                        yield from reader.iter_chats_snapshot(batch_size=batch_sz, **unqueried_filter_kw)
+                        return
+                    scan_off = 0
+                    while True:
+                        raw_b = reader.list_chats(limit=batch_sz, offset=scan_off, **unqueried_filter_kw)
+                        if not raw_b:
+                            break
+                        yield raw_b
+                        if len(raw_b) < batch_sz:
+                            break
+                        scan_off += len(raw_b)
+
+                for raw_batch in _iter_batches():
+                    for sess in raw_batch:
+                        kept_sess = _filter_sanitize_session(sess)
+                        if kept_sess is not None:
+                            matched.append(kept_sess)
+                            if len(matched) >= need_count:
+                                has_more = True
+                                break
+                    if has_more:
+                        break
+                sessions = matched[eff_offset : eff_offset + eff_limit]
             return {
                 "schema": "wechat.core.v1",
                 "sessions": sessions,
@@ -1090,15 +1133,23 @@ def create_mcp_server(
         """Count stored sessions/messages and their time span across all existing shards."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
-            s = reader.get_stats()
+            policy = _get_privacy_policy()
+            if policy.is_empty:
+                s = reader.get_stats()
+                return {
+                    "schema": "wechat.core.v1",
+                    "chats": s["chats"],
+                    "messages": s["messages"],
+                    "contacts": s["contacts"],
+                    "from": s["from"],
+                    "to": s["to"],
+                    "shard_count": s.get("shard_count", 0),
+                    "freshness": int(time.time()),
+                }
+
             return {
                 "schema": "wechat.core.v1",
-                "chats": s["chats"],
-                "messages": s["messages"],
-                "contacts": s["contacts"],
-                "from": s["from"],
-                "to": s["to"],
-                "shard_count": s.get("shard_count", 0),
+                **scoped_history_stats(policy, reader),
                 "freshness": int(time.time()),
             }
         return safe(_impl)
@@ -1274,57 +1325,7 @@ def create_mcp_server(
         def _impl() -> dict:
             _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
-            needle_l = (query or "").strip().lower()
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                res = dict(reader.resolve_session(query, limit=eff_limit))
-            else:
-                meta_index = _build_session_meta_index(policy)
-                fetch_lim = min(100, max(eff_limit * 4, 20))
-                raw_res = reader.resolve_session(query, limit=fetch_lim)
-                raw_cands = list(raw_res.get("candidates") or [])
-                visible_cands = [
-                    dict(c)
-                    for c in raw_cands
-                    if isinstance(c, Mapping)
-                    and not is_session_excluded(
-                        policy,
-                        str(c.get("username") or c.get("session") or ""),
-                        meta_index,
-                        extra_display=str(c.get("display_name") or ""),
-                        extra_remark=str(c.get("remark") or ""),
-                        extra_nick=str(c.get("nick_name") or ""),
-                        extra_alias=str(c.get("alias") or ""),
-                        is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
-                    )
-                ]
-                if not visible_cands:
-                    res = {
-                        "query": query,
-                        "found": False,
-                        "ambiguous": False,
-                        "session": None,
-                        "display_name": None,
-                        "is_group": False,
-                        "candidates": [],
-                    }
-                else:
-                    first = visible_cands[0]
-                    first_uname = str(first.get("username") or "").lower()
-                    if len(visible_cands) == 1 or first_uname == needle_l:
-                        ambiguous = False
-                    else:
-                        ambiguous = first.get("match_type") == visible_cands[1].get("match_type")
-                    winner = None if ambiguous else first
-                    res = {
-                        "query": query,
-                        "found": True,
-                        "ambiguous": ambiguous,
-                        "session": winner.get("username") if winner else None,
-                        "display_name": winner.get("display_name") if winner else None,
-                        "is_group": bool(winner.get("is_group")) if winner else False,
-                        "candidates": visible_cands[:eff_limit],
-                    }
+            res = resolve_visible_session(reader, _get_privacy_policy(), query, eff_limit)
             return {
                 "schema": "wechat.core.v1",
                 **res,
@@ -1352,17 +1353,31 @@ def create_mcp_server(
         max_enrich: int = DEFAULT_MAX_ENRICH,
         exclude_noise: bool = False,
     ) -> dict:
-        """Page one session's bounded snapshot (use latest=True, compact=True, exclude_noise=True for concise reads; enrich_media='cached'|'auto' attaches inline OCR/STT)."""
+        """Read one session. Use latest=True to start from the newest messages, and pass next_cursor to continue. If a cursor is rejected, omit it to start again. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
-            parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
+            scan_desc = bool(latest or order == "desc")
+            expected_dir = "desc" if scan_desc else "asc"
+            since_val = since or None
+            policy = _get_privacy_policy()
+            cursor_aad = build_message_cursor_aad(
+                session=session,
+                direction=expected_dir,
+                since_time=since_val,
+                until_time=until,
+                type_=type_,
+                sender=sender,
+                include_recalls=include_recalls,
+                exclude_noise=exclude_noise,
+                policy_digest=privacy_policy_digest(policy),
+            )
+            parsed_cur = decode_message_cursor(cursor, offset, aad=cursor_aad)
 
             _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
             meta_index = SessionMetaIndex.empty()
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
@@ -1375,10 +1390,11 @@ def create_mcp_server(
                     excl_out: Dict[str, Any] = {
                         "schema": "wechat.core.v1",
                         "session": session,
+                        **unavailable_session,
                         "messages": [],
                         "total": 0,
                         "count": 0,
-                        "offset": parsed_offset,
+                        "offset": parsed_cur.display_offset,
                         "limit": eff_limit,
                         "has_more": False,
                         "next_cursor": None,
@@ -1392,312 +1408,153 @@ def create_mcp_server(
                         excl_out["filtered_noise_count"] = 0
                     return excl_out
 
-            base_kwargs: Dict[str, Any] = {"since_time": since or None}
-            if type_ is not None:
-                base_kwargs["type_"] = type_
-            if until is not None:
-                base_kwargs["until_time"] = until
-            if order != "asc":
-                base_kwargs["order"] = order
-            if latest:
-                base_kwargs["latest"] = True
-            if compact:
-                base_kwargs["compact"] = True
-            if sender is not None:
-                base_kwargs["sender"] = sender
-
-            def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                page_res = reader.get_messages(
-                    session, limit=lim, offset=off, **base_kwargs
-                )
-                return list(page_res.get("messages") or [])
-
-            def _transform_msg_no_count(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                if not policy.is_empty:
-                    fm = policy.filter_message(
-                        m,
-                        session_meta_map=meta_index.meta_map,
-                        _name_index=meta_index.name_index,
-                    )
-                    if fm is None:
-                        return None
-                else:
-                    fm = dict(m)
-                if exclude_noise and is_noise_message(fm):
-                    return None
-                return fm
-
-            total_is_exact = True
-            filtered_noise_count = 0
-            if policy.is_empty and not exclude_noise:
-                res = reader.get_messages(
-                    session, limit=eff_limit, offset=parsed_offset, **base_kwargs
-                )
-                messages = list(res.get("messages") or [])
-                raw_count = int(res.get("count", len(messages)))
-                visible_total = int(res.get("total", raw_count))
-                if latest:
-                    has_more = visible_total > raw_count
-                    next_cursor = None
-                else:
-                    has_more = (parsed_offset + raw_count) < visible_total or (
-                        visible_total == 0 and raw_count == eff_limit
-                    )
-                    next_cursor = f"cursor_{parsed_offset + eff_limit}" if has_more else None
-            elif exclude_noise:
-                visible_seen = 0
-                trailing_noise_count = 0
-                count_start = 0 if latest else parsed_offset
-                count_end = count_start + eff_limit
-
-                def _transform_msg_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                    nonlocal visible_seen, filtered_noise_count, trailing_noise_count
-                    if not policy.is_empty:
-                        fm = policy.filter_message(
-                            m,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if fm is None:
-                            return None
-                    else:
-                        fm = dict(m)
-                    if is_noise_message(fm):
-                        if count_start <= visible_seen < count_end:
-                            filtered_noise_count += 1
-                        elif visible_seen == count_end:
-                            trailing_noise_count += 1
-                        return None
-                    visible_seen += 1
-                    return fm
-
-                if latest:
-                    desc_kwargs = {
-                        k: v for k, v in base_kwargs.items() if k not in ("latest", "order")
-                    }
-                    desc_kwargs["order"] = "desc"
-
-                    def _fetch_desc_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        page_res = reader.get_messages(
-                            session, limit=lim, offset=off, **desc_kwargs
-                        )
-                        return list(page_res.get("messages") or [])
-
-                    paged = filter_transform_paged_items(
-                        _fetch_desc_page,
-                        _transform_msg_counting,
-                        limit=eff_limit,
-                        offset=0,
-                    )
-                    messages = list(reversed(paged.items)) if order == "asc" else paged.items
-                    has_more = paged.has_more
-                    if not has_more:
-                        filtered_noise_count += trailing_noise_count
-                    next_cursor = None
-                    visible_total = len(messages)
-                    total_is_exact = not has_more
-                else:
-                    paged = filter_transform_paged_items(
-                        _fetch_msg_page,
-                        _transform_msg_counting,
-                        limit=eff_limit,
-                        offset=parsed_offset,
-                    )
-                    messages, has_more = paged.items, paged.has_more
-                    if not has_more:
-                        filtered_noise_count += trailing_noise_count
-                    visible_total = parsed_offset + len(messages)
-                    total_is_exact = not has_more
-                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
-            else:
-                if latest:
-                    fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
-                    res = reader.get_messages(
-                        session, limit=fetch_lim, offset=0, **base_kwargs
-                    )
-                    raw_messages = list(res.get("messages") or [])
-                    raw_total = int(res.get("total", len(raw_messages)))
-                    filtered = [
-                        fm
-                        for fm in (
-                            policy.filter_message(
-                                m,
-                                session_meta_map=meta_index.meta_map,
-                                _name_index=meta_index.name_index,
-                            )
-                            for m in raw_messages
-                        )
-                        if fm is not None
-                    ]
-                    messages = (
-                        filtered[-eff_limit:]
-                        if order == "asc"
-                        else filtered[:eff_limit]
-                    )
-                    has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
-                    next_cursor = None
-                    visible_total = len(filtered)
-                    total_is_exact = raw_total <= len(raw_messages)
-                else:
-                    paged = filter_transform_paged_items(
-                        _fetch_msg_page,
-                        _transform_msg_no_count,
-                        limit=eff_limit,
-                        offset=parsed_offset,
-                    )
-                    messages, has_more = paged.items, paged.has_more
-                    visible_total = parsed_offset + len(messages)
-                    total_is_exact = not has_more
-                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
-
+            recalls: List[RecalledRecord] = []
+            db_recall_rows: Dict[int, List[Dict[str, Any]]] = {}
+            tip_db_rows: List[Dict[str, Any]] = []
             if include_recalls:
                 arch_path = _get_recall_archive_path()
                 if arch_path is not None:
-                    recalls = load_recalls_readonly(
-                        arch_path,
-                        session=session,
-                        since_time=since or None,
-                        until_time=until,
-                    )
+                    # Load all recalls for this session (not pre-clipped by page) so ownership &
+                    # revoke-tip suppression are 100% invariant across all page boundaries.
+                    recalls = load_recalls_readonly(arch_path, session=session)
                     if recalls:
-                        prev_tail_ts: Optional[int] = None
-                        if not latest and parsed_offset > 0:
-                            if policy.is_empty and not exclude_noise:
-                                prev_res = reader.get_messages(
-                                    session,
-                                    limit=1,
-                                    offset=parsed_offset - 1,
-                                    **base_kwargs,
-                                )
-                                prev_msgs = list(prev_res.get("messages") or [])
-                            else:
-                                prev_paged = filter_transform_paged_items(
-                                    _fetch_msg_page,
-                                    _transform_msg_no_count,
-                                    limit=1,
-                                    offset=parsed_offset - 1,
-                                )
-                                prev_msgs = prev_paged.items
-                            if prev_msgs:
-                                pts = int(
-                                    prev_msgs[0].get("create_time")
-                                    or prev_msgs[0].get("ts")
-                                    or 0
-                                )
-                                if pts > 0:
-                                    prev_tail_ts = pts
-                        window_bounds = compute_page_window_bounds(
-                            messages,
-                            order=order,
-                            offset=parsed_offset,
-                            has_more=has_more,
-                            latest=latest,
-                            prev_page_tail_ts=prev_tail_ts,
+                        recall_sids = [r.server_id for r in recalls if r.server_id > 0]
+                        tip_ts = [
+                            r.recalled_at
+                            for r in recalls
+                            if r.source == "tip" and r.recalled_at > 0 and r.content.strip()
+                        ]
+                        db_recall_rows, tip_db_rows = reader.find_recall_db_rows(
+                            session, recall_sids, tip_timestamps=tip_ts
                         )
-                        messages = merge_recalls_inline(
-                            messages,
-                            recalls,
-                            session=session,
-                            order=order,
-                            compact=compact,
-                            since_time=since or None,
-                            until_time=until,
-                            window_bounds=window_bounds,
-                            sender=sender,
-                            type_=type_,
-                        )
-                        if not policy.is_empty:
-                            messages = [
-                                fm
-                                for fm in (
-                                    policy.filter_message(
-                                        m,
-                                        session_meta_map=meta_index.meta_map,
-                                        _name_index=meta_index.name_index,
-                                    )
-                                    for m in messages
-                                )
-                                if fm is not None
-                            ]
-                        if len(messages) > visible_total:
-                            visible_total = len(messages)
 
-            enrichment_summary: Optional[Dict[str, Any]] = None
+            # When recalls exist and compact=True, fetch raw DB content so <newmsgid> XML stays intact
+            # for exact revoke-tip suppression, then compact emitted DB rows inside the unified stream.
+            has_recalls = bool(recalls)
+            fetch_compact = bool(compact and not has_recalls)
+            compact_after_merge = bool(compact and has_recalls)
+
+            def _fetch_db_batch(
+                after_key: Optional[StreamKey],
+                batch_limit: int,
+                init_off: int,
+            ) -> Tuple[List[Tuple[StreamKey, Dict[str, Any]]], bool]:
+                return reader.fetch_message_keyset_batch(
+                    session,
+                    limit=batch_limit,
+                    since_time=since_val,
+                    until_time=until,
+                    type_=type_,
+                    sender=sender,
+                    desc=scan_desc,
+                    after_key=after_key,
+                    initial_offset=init_off,
+                    compact=fetch_compact,
+                )
+
+            def _count_unfiltered() -> int:
+                return int(
+                    reader.count_messages(
+                        session,
+                        since_time=since_val,
+                        until_time=until,
+                        type_=type_,
+                        sender=sender,
+                    )
+                )
+
+            filter_msg_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = (
+                None
+                if policy.is_empty
+                else lambda m: policy.filter_message(
+                    m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                )
+            )
+
+            enrich_fn: Optional[Callable[[List[Dict[str, Any]]], Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]]] = None
             if norm_enrich != "none":
                 model_p, cmd_str = _resolve_stt_config()
-                messages, enrichment_summary = enrich_messages(
-                    messages,
-                    multimodal_index=multimodal_index,
-                    media_manager=active_media,
-                    mode=norm_enrich,
-                    max_enrich=eff_max_enrich,
-                    default_session=session,
-                    prefer_newest=(latest and order == "asc"),
-                    whisper_model_path=model_p,
-                    transcribe_cmd=cmd_str,
-                )
 
-            pre_budget_messages = messages
-            messages, truncated, omitted_count = _apply_max_chars_budget(
-                messages, max_chars, keep_tail=(latest and order == "asc")
+                def _run_enrich(msgs: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+                    return enrich_messages(
+                        msgs,
+                        multimodal_index=multimodal_index,
+                        media_manager=_request_media(policy),
+                        mode=norm_enrich,
+                        max_enrich=eff_max_enrich,
+                        default_session=session,
+                        prefer_newest=(latest and order == "asc"),
+                        whisper_model_path=model_p,
+                        transcribe_cmd=cmd_str,
+                    )
+                enrich_fn = _run_enrich
+
+            page = paginate_unified_messages(
+                session=session,
+                fetch_db_batch=_fetch_db_batch,
+                cursor_aad=cursor_aad,
+                recalls=recalls,
+                db_recall_rows=db_recall_rows,
+                tip_db_rows=tip_db_rows,
+                order=order,
+                latest=latest,
+                limit=eff_limit,
+                compact=compact,
+                since_time=since_val,
+                until_time=until,
+                sender=sender,
+                type_=type_,
+                parsed_cursor=parsed_cur,
+                filter_message_fn=filter_msg_fn,
+                exclude_noise=exclude_noise,
+                max_chars=max_chars,
+                apply_budget_fn=lambda msgs, mc, keep_tail: _apply_max_chars_budget(
+                    msgs, mc, keep_tail=keep_tail
+                ),
+                enrich_fn=enrich_fn,
+                scan_cap=DEFAULT_MESSAGE_SCAN_CAP,
+                count_unfiltered_fn=_count_unfiltered,
+                compact_after_merge=compact_after_merge,
+                known_usernames=collect_known_usernames(reader, meta_index.meta_map),
             )
-            if (
-                truncated
-                and not latest
-                and omitted_count > 0
-                and not any(not m.get("restored_from_recall") for m in messages)
-            ):
-                first_db_idx = next(
-                    (
-                        idx
-                        for idx, m in enumerate(pre_budget_messages)
-                        if not m.get("restored_from_recall")
-                    ),
-                    None,
-                )
-                if first_db_idx is not None:
-                    messages = pre_budget_messages[: first_db_idx + 1]
-                    omitted_count = len(pre_budget_messages) - len(messages)
-                    truncated = omitted_count > 0
 
             payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
-                "messages": messages,
-                "total": visible_total,
-                "count": len(messages),
-                "offset": parsed_offset,
+                **_session_status(session, page.messages),
+                "messages": page.messages,
+                "total": page.total,
+                "count": len(page.messages),
+                "offset": parsed_cur.display_offset,
                 "limit": eff_limit,
-                "has_more": has_more,
-                "next_cursor": next_cursor,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor,
                 "freshness": int(time.time()),
             }
             if norm_enrich != "none":
                 payload["media_enrichment"] = (
                     summarize_enrichment(
                         norm_enrich,
-                        messages,
+                        page.messages,
                         max_enrich=(eff_max_enrich if norm_enrich == "auto" else None),
                     )
-                    if truncated
-                    else enrichment_summary
+                    if page.truncated
+                    else page.enrichment_summary
                 )
             if exclude_noise:
                 payload["exclude_noise"] = True
-                payload["filtered_count"] = filtered_noise_count
-                payload["filtered_noise_count"] = filtered_noise_count
-            if not total_is_exact:
+                payload["filtered_count"] = page.filtered_noise_count
+                payload["filtered_noise_count"] = page.filtered_noise_count
+            if not page.total_is_exact:
                 payload["total_is_exact"] = False
-            if truncated:
+            if page.scan_limit_reached:
+                payload["scan_limit_reached"] = True
+                payload["scan_limit_note"] = (
+                    "Scan limit reached before filling page; pass next_cursor to continue scanning."
+                )
+            if page.truncated:
                 payload["truncated"] = True
-                payload["omitted_count"] = omitted_count
-                if not latest and messages and omitted_count:
-                    consumed_db_rows = sum(
-                        1 for m in messages if not m.get("restored_from_recall")
-                    )
-                    if consumed_db_rows > 0:
-                        payload["has_more"] = True
-                        payload["next_cursor"] = f"cursor_{parsed_offset + consumed_db_rows}"
+                payload["omitted_count"] = page.omitted_count
             return payload
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
 
@@ -1738,6 +1595,7 @@ def create_mcp_server(
                     return {
                         "schema": "wechat.core.v1",
                         "session": session,
+                        **unavailable_session,
                         "threads": [],
                         "thread_count": 0,
                         "total_threads": 0,
@@ -1778,7 +1636,7 @@ def create_mcp_server(
                     if not policy.is_empty:
                         fm = policy.filter_message(
                             m,
-                            session_meta_map=meta_index.meta_map,
+                            session=session, session_meta_map=meta_index.meta_map,
                             _name_index=meta_index.name_index,
                         )
                         if fm is None:
@@ -1815,6 +1673,13 @@ def create_mcp_server(
                             has_more=window_truncated,
                             latest=True,
                         )
+                        _thr_filter_fn = (
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(
+                                m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                            )
+                        )
                         visible_messages = merge_recalls_inline(
                             visible_messages,
                             recalls,
@@ -1824,19 +1689,13 @@ def create_mcp_server(
                             since_time=since or None,
                             until_time=until,
                             window_bounds=window_bounds,
+                            filter_message_fn=_thr_filter_fn,
+                            reader=reader,
+                            known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                         )
-                        if not policy.is_empty:
+                        if _thr_filter_fn is not None:
                             visible_messages = [
-                                fm
-                                for fm in (
-                                    policy.filter_message(
-                                        m,
-                                        session_meta_map=meta_index.meta_map,
-                                        _name_index=meta_index.name_index,
-                                    )
-                                    for m in visible_messages
-                                )
-                                if fm is not None
+                                fm for m in visible_messages if (fm := _thr_filter_fn(m)) is not None
                             ]
 
             reconstructed = reconstruct_threads(
@@ -1855,6 +1714,7 @@ def create_mcp_server(
             return {
                 "schema": "wechat.core.v1",
                 **reconstructed,
+                **_session_status(session, visible_messages),
                 "freshness": int(time.time()),
             }
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
@@ -1876,7 +1736,7 @@ def create_mcp_server(
         def _impl() -> dict:
             if server_id is None and around_time is None:
                 raise ValueError("Provide either server_id or around_time")
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             eff_before = max(0, min(int(before), 100))
             eff_after = max(0, min(int(after), 100))
@@ -1889,6 +1749,7 @@ def create_mcp_server(
                     return {
                         "schema": "wechat.core.v1",
                         "session": session,
+                        **unavailable_session,
                         "found": False,
                         "messages": [],
                         "count": 0,
@@ -1937,17 +1798,26 @@ def create_mcp_server(
                                 order="asc",
                                 compact=compact,
                                 window_bounds=ctx_bounds,
+                                filter_message_fn=(
+                                    None
+                                    if policy.is_empty
+                                    else lambda m: policy.filter_message(
+                                        m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                                    )
+                                ),
+                                reader=reader,
+                                known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                             )
                             if messages and not res.get("found") and around_time is not None:
                                 res["found"] = True
             if not policy.is_empty and messages:
-                messages = policy.filter_messages(messages, session_meta_map=meta_index.meta_map)
+                messages = policy.filter_messages(messages, session=session, session_meta_map=meta_index.meta_map)
             if norm_enrich != "none":
                 model_p, cmd_str = _resolve_stt_config()
                 messages, enrichment_summary = enrich_messages(
                     messages,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     default_session=session,
@@ -1957,15 +1827,16 @@ def create_mcp_server(
                 res["media_enrichment"] = enrichment_summary
             anchor_index: Optional[int] = None
             for idx, msg in enumerate(messages):
-                if isinstance(msg, Mapping) and (
-                    msg.get("is_anchor") is True
-                    or (
-                        res.get("anchor_server_id") is not None
-                        and msg.get("server_id") == res.get("anchor_server_id")
-                    )
-                ):
+                if isinstance(msg, Mapping) and msg.get("is_anchor") is True:
                     anchor_index = idx
                     break
+            if anchor_index is None:
+                anchor_sid = res.get("anchor_server_id")
+                if isinstance(anchor_sid, int) and not isinstance(anchor_sid, bool) and anchor_sid > 0:
+                    for idx, msg in enumerate(messages):
+                        if isinstance(msg, Mapping) and msg.get("server_id") == anchor_sid:
+                            anchor_index = idx
+                            break
             res["messages"] = messages
             res["count"] = len(messages)
             res["anchor_index"] = anchor_index
@@ -1975,11 +1846,12 @@ def create_mcp_server(
             elif not policy.is_empty:
                 res["before_count"] = 0
                 res["after_count"] = 0
-                if server_id is not None:
-                    res["found"] = False
+                res["anchor_server_id"] = server_id
+                res["found"] = server_id is None and bool(messages)
             return {
                 "schema": "wechat.core.v1",
                 **res,
+                **_session_status(session, messages),
                 "freshness": int(time.time()),
             }
         return safe_untrusted(_impl, source_session=session, ingest_toxic_flow=True)
@@ -1996,7 +1868,7 @@ def create_mcp_server(
     ) -> dict:
         """Summarize unread sessions with optional compact previews of the latest messages in one call."""
         def _impl() -> dict:
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
@@ -2023,49 +1895,41 @@ def create_mcp_server(
                         unread_only=True,
                         is_group=group_filter,
                     ),
-                    lambda sess: (
-                        policy.sanitize_session(
-                            sess,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if not is_session_excluded(
-                            policy,
-                            str(sess.get("username") or ""),
-                            meta_index,
-                            extra_display=str(sess.get("display_name") or ""),
-                            extra_remark=str(sess.get("remark") or ""),
-                            extra_nick=str(sess.get("nick_name") or ""),
-                            extra_alias=str(sess.get("alias") or ""),
-                            extra_tags=sess.get("tags"),
-                            is_group=sess.get("is_group")
-                            if isinstance(sess.get("is_group"), bool)
-                            else None,
-                        )
-                        else None
-                    ),
+                    lambda sess: filter_session(policy, sess, meta_index, require_visible_preview=True),
                     limit=eff_limit,
                     offset=0,
                 )
                 chats, has_more = paged.items, paged.has_more
 
             enriched: List[Dict[str, Any]] = []
+            any_preview_capped = False
+            unread_preview_scan_cap = 1000
             for sess in chats:
                 item = dict(sess)
                 uname = str(item.get("username") or "")
                 if eff_preview > 0 and uname:
-                    try:
+                    if policy.is_empty:
                         mres = reader.get_messages(
                             uname, limit=eff_preview, latest=True, compact=compact
                         )
-                    except TypeError:
-                        mres = reader.get_messages(uname, limit=eff_preview)
-                    recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
-                    if not policy.is_empty and recent:
-                        recent = policy.filter_messages(
-                            recent, session_meta_map=meta_index.meta_map
+                        recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
+                        item["recent_messages"] = recent
+                    else:
+                        scan_info: Dict[str, bool] = {}
+                        item["recent_messages"] = recent_visible_messages(
+                            reader,
+                            policy,
+                            uname,
+                            meta_index,
+                            eff_preview,
+                            compact=compact,
+                            max_scan=unread_preview_scan_cap,
+                            scan_info=scan_info,
                         )
-                    item["recent_messages"] = recent
+                        if scan_info.get("scan_limit_reached"):
+                            any_preview_capped = True
+                            item["preview_truncated"] = True
+                            item["preview_scan_limit_reached"] = True
                 enriched.append(item)
 
             enrichment_summary: Optional[Dict[str, Any]] = None
@@ -2081,7 +1945,7 @@ def create_mcp_server(
                 grouped_enriched, enrichment_summary = enrich_session_message_groups(
                     groups,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     prefer_newest_within_group=True,
@@ -2100,6 +1964,8 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
+            if any_preview_capped:
+                payload["preview_scan_limit_reached"] = True
             if norm_enrich != "none":
                 payload["media_enrichment"] = enrichment_summary
             return payload
@@ -2221,6 +2087,80 @@ def create_mcp_server(
             )
         return safe_untrusted(_impl, ingest_toxic_flow=False)
 
+    def _query_visible_favorites(
+        *,
+        query: Optional[str] = None,
+        fav_type: Optional[str] = None,
+        tag: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict:
+        eff_limit, eff_offset = normalize_favorites_pagination(
+            limit, offset, max_limit=200
+        )
+        if not favorites_reader.available():
+            return {
+                "schema": "wechat.core.v1",
+                "available": False,
+                "query": query,
+                "favorites": [],
+                "count": 0,
+                "total": 0,
+                "limit": eff_limit,
+                "offset": eff_offset,
+                "has_more": False,
+                "freshness": int(time.time()),
+            }
+
+        policy = _get_privacy_policy()
+        if policy.is_empty:
+            if query and query.strip():
+                raw = favorites_reader.search_favorites(
+                    query, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
+                )
+            else:
+                raw = favorites_reader.list_favorites(
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
+                )
+            raw_favs = list(raw.get("favorites") or []) if isinstance(raw, Mapping) else []
+            favs = [
+                strip_internal_favorite_fields(dict(item))
+                if isinstance(item, Mapping)
+                else item
+                for item in raw_favs
+            ]
+            total_out = (
+                int(raw["total"])
+                if isinstance(raw, Mapping) and raw.get("total") is not None
+                else len(favs)
+            )
+            has_more = bool(raw.get("has_more")) if isinstance(raw, Mapping) else False
+        else:
+            meta_index = _build_session_meta_index(policy)
+            _, visible = query_visible_favorites(
+                policy,
+                favorites_reader,
+                meta_index,
+                query=query or "",
+                type_filter=fav_type,
+                tag=tag,
+            )
+            total_out = len(visible)
+            favs = visible[eff_offset : eff_offset + eff_limit]
+            has_more = (eff_offset + len(favs)) < total_out
+        return {
+            "schema": "wechat.core.v1",
+            "available": True,
+            "query": query,
+            "favorites": favs,
+            "count": len(favs),
+            "total": total_out,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": has_more,
+            "freshness": int(time.time()),
+        }
+
     @_register_tool()
     def wechat_core_favorites(
         query: Optional[str] = None,
@@ -2233,72 +2173,10 @@ def create_mcp_server(
         """List or search parsed WeChat Favorites (links, files, notes, images, locations) with privacy filtering."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
-            eff_limit = max(1, min(int(limit), 200))
-            eff_offset = max(0, int(offset))
-            if not favorites_reader.available():
-                return {
-                    "schema": "wechat.core.v1",
-                    "available": False,
-                    "query": query,
-                    "favorites": [],
-                    "total": 0,
-                    "limit": eff_limit,
-                    "offset": eff_offset,
-                    "has_more": False,
-                    "freshness": int(time.time()),
-                }
-
-            raw_total_box: Dict[str, Optional[int]] = {"total": None}
-
-            def _fetch(lim: int, off: int) -> List[Dict[str, Any]]:
-                if query and query.strip():
-                    raw = favorites_reader.search_favorites(
-                        query, limit=lim, offset=off, type_filter=fav_type, tag=tag
-                    )
-                else:
-                    raw = favorites_reader.list_favorites(
-                        limit=lim, offset=off, type_filter=fav_type, tag=tag
-                    )
-                if isinstance(raw, Mapping):
-                    if raw.get("total") is not None and raw_total_box["total"] is None:
-                        raw_total_box["total"] = int(raw["total"])
-                    return list(raw.get("favorites") or [])
-                return []
-
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                fetched = _fetch(eff_limit + 1, eff_offset)
-                has_more = len(fetched) > eff_limit
-                favs = fetched[:eff_limit]
-                total_out = (
-                    raw_total_box["total"]
-                    if raw_total_box["total"] is not None
-                    else len(favs)
-                )
-            else:
-                meta_index = _build_session_meta_index(policy)
-                paged = filter_transform_paged_items(
-                    _fetch,
-                    lambda item: filter_favorite(policy, item, meta_index),
-                    limit=eff_limit,
-                    offset=eff_offset,
-                    max_batch=500,
-                )
-                favs, has_more = paged.items, paged.has_more
-                total_out = len(favs)
-            return {
-                "schema": "wechat.core.v1",
-                "available": True,
-                "query": query,
-                "favorites": favs,
-                "count": len(favs),
-                "total": total_out,
-                "limit": eff_limit,
-                "offset": eff_offset,
-                "has_more": has_more,
-                "freshness": int(time.time()),
-            }
+                _refresh_reader()
+            return _query_visible_favorites(
+                query=query, fav_type=fav_type, tag=tag, limit=limit, offset=offset
+            )
         return safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True)
 
     @_register_tool()
@@ -2319,7 +2197,7 @@ def create_mcp_server(
     ) -> dict:
         """Query unified chronological messages across decrypted sessions with privacy filtering."""
         def _impl() -> dict:
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
@@ -2391,6 +2269,21 @@ def create_mcp_server(
                     has_more=bool(res.get("has_more")),
                     prev_page_tail_ts=prev_tl_ts,
                 )
+                meta_index = (
+                    _build_session_meta_index(policy)
+                    if not policy.is_empty
+                    else SessionMetaIndex.empty()
+                )
+                _tl_filter_fn = (
+                    None
+                    if policy.is_empty
+                    else lambda m: policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                        query=query,
+                    )
+                )
                 merged = merge_recalls_inline(
                     tl_msgs,
                     effective_recalls,
@@ -2401,31 +2294,17 @@ def create_mcp_server(
                     window_bounds=window_bounds,
                     query=query,
                     timeline_sort=True,
-                )
-                meta_index = (
-                    _build_session_meta_index(policy)
-                    if not policy.is_empty
-                    else SessionMetaIndex.empty()
+                    filter_message_fn=_tl_filter_fn,
+                    reader=reader,
+                    known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                 )
                 for msg in merged:
                     if not msg.get("session_display_name") and msg.get("session"):
                         msg["session_display_name"] = _resolve_recall_display_name(
                             str(msg["session"]), meta_index.meta_map
                         )
-                if not policy.is_empty:
-                    merged = [
-                        fm
-                        for fm in (
-                            policy.filter_message(
-                                m,
-                                session_meta_map=meta_index.meta_map,
-                                _name_index=meta_index.name_index,
-                                query=query,
-                            )
-                            for m in merged
-                        )
-                        if fm is not None
-                    ]
+                if _tl_filter_fn is not None:
+                    merged = [fm for m in merged if (fm := _tl_filter_fn(m)) is not None]
                 if defer_redact:
                     merged = [redact_message(m)[0] for m in merged]
                     meta_out = dict(res.get("meta") or {})
@@ -2444,7 +2323,7 @@ def create_mcp_server(
                 enriched_tl, enrichment_summary = enrich_messages(
                     tl_messages,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     redact=redact,
@@ -2469,7 +2348,7 @@ def create_mcp_server(
         refresh: bool = True,
         compact: bool = True,
     ) -> dict:
-        """List withdrawn messages with the body kept; refresh syncs first (60 s cache)."""
+        """List preserved withdrawn messages. With a session, refresh=True scans for recalls except in read-only demo."""
         def _impl() -> dict:
             recalls_list: List[Dict[str, Any]] = []
             policy = _get_privacy_policy()
@@ -2496,7 +2375,7 @@ def create_mcp_server(
                         "excluded": True,
                         "freshness": {"refreshed_at": int(time.time())},
                     }
-                if refresh and session:
+                if refresh and session and not (demo_mode and resolved_read_only):
                     try:
                         recall_archive.scan(session)
                     except Exception as e:
@@ -2504,9 +2383,18 @@ def create_mcp_server(
                 if policy.is_empty:
                     recalls_list = _fetch_recalls(limit, offset)
                 else:
+                    known_u = collect_known_usernames(reader, meta_index.meta_map)
+                    db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
                     paged = filter_transform_paged_items(
                         _fetch_recalls,
-                        lambda rec: filter_recall(policy, rec, meta_index),
+                        lambda rec: filter_recall_dict(
+                            rec,
+                            reader=reader,
+                            policy=policy,
+                            meta_index=meta_index,
+                            known_usernames=known_u,
+                            db_cache=db_cache,
+                        ),
                         limit=limit,
                         offset=offset,
                     )
@@ -2525,6 +2413,11 @@ def create_mcp_server(
         """Report recall archive coverage: indexed messages, recall rows and their sources."""
         def _impl() -> dict:
             if recall_archive is not None:
+                policy = _get_privacy_policy()
+                if not policy.is_empty:
+                    return {"schema": "wechat.core.v1", **scoped_recall_stats(
+                        policy, recall_archive, _build_session_meta_index(policy), reader=reader
+                    )}
                 stats = recall_archive.get_recall_stats()
                 return {
                     "schema": "wechat.core.v1",
@@ -2564,10 +2457,16 @@ def create_mcp_server(
         def _impl() -> dict:
             parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
-            if not query or not query.strip():
+            # The reader interprets a blank session as cross-chat search.
+            if not session.strip() or not query.strip():
+                policy = _get_privacy_policy()
+                visible = bool(session.strip()) and (
+                    policy.is_empty or not is_session_excluded(policy, session, _build_session_meta_index(policy))
+                )
                 empty_payload: Dict[str, Any] = {
                     "schema": "wechat.core.v1",
                     "session": session,
+                    **(_session_status(session, []) if visible else unavailable_session),
                     "query": query,
                     "results": [],
                     "matches": 0,
@@ -2583,27 +2482,13 @@ def create_mcp_server(
             since_val = since or None
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
-                if is_session_excluded(policy, session, meta_index):
+                if is_session_excluded(policy, session, meta_index) or (
+                    sender and is_target_excluded(policy, sender, meta_index, is_group=False)
+                ):
                     excl_payload: Dict[str, Any] = {
                         "schema": "wechat.core.v1",
                         "session": session,
-                        "query": query,
-                        "results": [],
-                        "matches": 0,
-                        "offset": parsed_offset,
-                        "has_more": False,
-                        "next_cursor": None,
-                        "excluded": True,
-                        "freshness": int(time.time()),
-                    }
-                    if not compact:
-                        excl_payload["messages"] = []
-                    return excl_payload
-
-                if sender and is_target_excluded(policy, sender, meta_index, is_group=False):
-                    excl_payload = {
-                        "schema": "wechat.core.v1",
-                        "session": session,
+                        **unavailable_session,
                         "query": query,
                         "results": [],
                         "matches": 0,
@@ -2669,6 +2554,7 @@ def create_mcp_server(
             out_payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
+                **_session_status(session, res),
                 "query": query,
                 "results": res,
                 "matches": len(res),
@@ -2804,96 +2690,40 @@ def create_mcp_server(
                 check_cancelled()
                 embed_client = build_embedding_client(config) if semantic else None
 
-                def _run_idx_query(lim: int, off: int) -> Dict[str, Any]:
-                    if semantic:
-                        return multimodal_index.search_hybrid(
-                            query,
-                            client=embed_client,
-                            mode="hybrid",
-                            limit=lim,
-                            offset=off,
-                        )
-                    return multimodal_index.search(query, limit=lim, offset=off)
-
                 if policy.is_empty:
-                    idx_res = _run_idx_query(eff_limit, 0)
+                    idx_res = (
+                        multimodal_index.search_hybrid(query, client=embed_client, mode="hybrid", limit=eff_limit, offset=0)
+                        if semantic
+                        else multimodal_index.search(query, limit=eff_limit, offset=0)
+                    )
                     idx_hits = idx_res.get("results", [])
                     completed_steps += 1
                     check_cancelled()
-                    report_progress(
-                        completed_steps,
-                        total=total_steps,
-                        message="Searching Favorites...",
-                    )
-                    fav_hits = (
-                        favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", [])
-                        if favorites_reader.available()
-                        else []
-                    )
+                    report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
+                    fav_hits = [
+                        strip_internal_favorite_fields(dict(f)) if isinstance(f, Mapping) else f
+                        for f in (favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", []) if favorites_reader.available() else [])
+                    ]
                 else:
-                    idx_mode_seen: List[str] = []
-
-                    def _fetch_idx_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        check_cancelled()
-                        try:
-                            res_page = _run_idx_query(lim, off)
-                        except TypeError:
-                            if off > 0:
-                                return []
-                            res_page = _run_idx_query(lim, 0)
-                        if isinstance(res_page, dict) and res_page.get("mode"):
-                            idx_mode_seen.append(str(res_page["mode"]))
-                        return list(res_page.get("results", []))
-
-                    def _fetch_fav_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        check_cancelled()
-                        if not favorites_reader.available():
-                            return []
-                        try:
-                            return list(
-                                favorites_reader.search_favorites(query, limit=lim, offset=off).get(
-                                    "favorites", []
-                                )
-                            )
-                        except TypeError:
-                            if off > 0:
-                                return []
-                            return list(
-                                favorites_reader.search_favorites(query, limit=lim).get(
-                                    "favorites", []
-                                )
-                            )
-
-                    idx_hits = filter_paged_items(
-                        _fetch_idx_page,
-                        lambda hit: is_index_hit_visible(policy, hit, meta_index),
-                        limit=eff_limit,
-                        offset=0,
-                        max_batch=200,
-                    ).items
-                    idx_res = {"mode": idx_mode_seen[0] if idx_mode_seen else ("hybrid" if semantic else "lexical")}
+                    _, vis_favs = query_visible_favorites(
+                        policy, favorites_reader, meta_index, query=query, include_placeholders=False
+                    )
+                    idx_res = search_scoped_index(
+                        policy, multimodal_index, favorites_reader, meta_index, query,
+                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit, offset=0,
+                        embed_client=embed_client, visible_favorites=vis_favs, check_cancelled=check_cancelled,
+                    )
+                    idx_hits = list(idx_res.get("results") or [])
                     completed_steps += 1
                     check_cancelled()
-                    report_progress(
-                        completed_steps,
-                        total=total_steps,
-                        message="Searching Favorites...",
-                    )
-                    fav_hits = (
-                        filter_transform_paged_items(
-                            _fetch_fav_page,
-                            lambda f: filter_favorite(policy, f, meta_index),
-                            limit=eff_limit,
-                            offset=0,
-                            max_batch=500,
-                        ).items
-                        if favorites_reader.available()
-                        else []
-                    )
+                    report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
+                    fav_hits = vis_favs[:eff_limit]
                 payload["index_results"] = idx_hits
                 payload["index_matches"] = len(idx_hits)
                 if semantic:
                     payload["index_mode"] = idx_res.get("mode", "lexical")
+                    if idx_res.get("fallback_reason"):
+                        payload["index_fallback_reason"] = idx_res["fallback_reason"]
                 payload["favorite_results"] = fav_hits
                 payload["favorite_matches"] = len(fav_hits)
             return payload
@@ -3161,6 +2991,55 @@ def create_mcp_server(
             scan_offset += len(posts_list)
         return None
 
+    def _redact_text_value(val: Any) -> Any:
+        if isinstance(val, str) and val:
+            return redact_sensitive(redact_text(val)[0])
+        return val
+
+    def _redact_moment_post(post: Mapping[str, Any]) -> Dict[str, Any]:
+        out = dict(post)
+        for fld in ("text", "title", "description", "nickname", "url"):
+            if fld in out:
+                out[fld] = _redact_text_value(out[fld])
+        # Place names, street addresses and coordinates need no recognizable PII pattern.
+        out["location"] = None
+        if isinstance(out.get("finder"), Mapping):
+            finder_copy = dict(out["finder"])
+            for fld in ("nickname", "description"):
+                if fld in finder_copy:
+                    finder_copy[fld] = _redact_text_value(finder_copy[fld])
+            out["finder"] = finder_copy
+        if isinstance(out.get("music"), Mapping):
+            music_copy = dict(out["music"])
+            for fld in ("singer", "album"):
+                if fld in music_copy:
+                    music_copy[fld] = _redact_text_value(music_copy[fld])
+            out["music"] = music_copy
+        if isinstance(out.get("comments"), list):
+            redacted_comments: List[Any] = []
+            for comment in out["comments"]:
+                if isinstance(comment, Mapping):
+                    c_copy = dict(comment)
+                    for fld in ("text", "nickname"):
+                        if fld in c_copy:
+                            c_copy[fld] = _redact_text_value(c_copy[fld])
+                    redacted_comments.append(c_copy)
+                else:
+                    redacted_comments.append(comment)
+            out["comments"] = redacted_comments
+        if isinstance(out.get("likes"), list):
+            redacted_likes: List[Any] = []
+            for like in out["likes"]:
+                if isinstance(like, Mapping):
+                    l_copy = dict(like)
+                    if "nickname" in l_copy:
+                        l_copy["nickname"] = _redact_text_value(l_copy["nickname"])
+                    redacted_likes.append(l_copy)
+                else:
+                    redacted_likes.append(like)
+            out["likes"] = redacted_likes
+        return out
+
     @_register_tool()
     def wechat_core_moments(
         limit: int = 20,
@@ -3169,16 +3048,26 @@ def create_mcp_server(
         since: int = 0,
         until: Optional[int] = None,
         refresh: bool = False,
+        redact: bool = False,
     ) -> dict:
         """Read paged Moments (朋友圈) posts from the local decrypted snapshot."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
             if policy.is_empty:
-                return moments_reader.posts(
+                res = moments_reader.posts(
                     limit=limit, offset=offset, user=user, since=since, until=until
                 )
+                if redact and isinstance(res, Mapping) and isinstance(res.get("posts"), list):
+                    out_open = dict(res)
+                    out_open["posts"] = [
+                        _redact_moment_post(p) if isinstance(p, Mapping) else p
+                        for p in res["posts"]
+                    ]
+                    out_open["redacted"] = True
+                    return out_open
+                return res
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
             meta_index = _build_session_meta_index(policy)
@@ -3199,25 +3088,43 @@ def create_mcp_server(
             def _fetch_moments_page(lim: int, off: int) -> List[Dict[str, Any]]:
                 try:
                     res = moments_reader.posts(
-                        limit=lim, offset=off, user=user, since=since, until=until
+                        limit=lim,
+                        offset=off,
+                        user=user,
+                        since=since,
+                        until=until,
+                        max_comments=None,
+                        max_likes=None,
+                        _preserve_privacy_hints=True,
                     )
                 except TypeError:
-                    res = (
-                        moments_reader.posts(limit=lim, user=user, since=since, until=until)
-                        if off == 0
-                        else {}
-                    )
+                    try:
+                        res = moments_reader.posts(
+                            limit=lim, offset=off, user=user, since=since, until=until
+                        )
+                    except TypeError:
+                        res = (
+                            moments_reader.posts(limit=lim, user=user, since=since, until=until)
+                            if off == 0
+                            else {}
+                        )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            def _transform_moment(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                cleaned = filter_moment_post(policy, post, meta_index)
+                if cleaned is None:
+                    return None
+                return _redact_moment_post(cleaned) if redact else cleaned
+
+            paged = filter_transform_paged_items(
                 _fetch_moments_page,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                _transform_moment,
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
             )
             posts_page, has_more = paged.items, paged.has_more
-            return {
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "posts": posts_page,
                 "total": len(posts_page),
@@ -3226,6 +3133,9 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
+            if redact:
+                payload["redacted"] = True
+            return payload
         return safe_untrusted(
             _impl,
             source_session=user or "__moments__",
@@ -3239,51 +3149,75 @@ def create_mcp_server(
         offset: int = 0,
         user: Optional[str] = None,
         refresh: bool = False,
+        redact: bool = False,
     ) -> dict:
-        """Search Moments (朋友圈) posts by text, shared title/description, or author name."""
+        """Search Moments (朋友圈) posts by text, shared title/description, author name, or location."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
-            if policy.is_empty:
-                return moments_reader.search(query, limit=limit, offset=offset, user=user)
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
-            meta_index = _build_session_meta_index(policy)
-            if user and is_target_excluded(
-                policy, user, meta_index, is_group=False
-            ):
-                return {
-                    "schema": "wechat.core.v1",
-                    "query": query,
-                    "posts": [],
-                    "matches": 0,
-                    "offset": eff_offset,
-                    "limit": eff_limit,
-                    "has_more": False,
-                    "excluded": True,
-                }
+            if policy.is_empty and not redact:
+                return moments_reader.search(query, limit=limit, offset=offset, user=user)
+            meta_index = SessionMetaIndex.empty()
+            if not policy.is_empty:
+                meta_index = _build_session_meta_index(policy)
+                if user and is_target_excluded(
+                    policy, user, meta_index, is_group=False
+                ):
+                    return {
+                        "schema": "wechat.core.v1",
+                        "query": query,
+                        "posts": [],
+                        "matches": 0,
+                        "offset": eff_offset,
+                        "limit": eff_limit,
+                        "has_more": False,
+                        "excluded": True,
+                    }
 
             def _fetch_moments_search(lim: int, off: int) -> List[Dict[str, Any]]:
                 try:
-                    res = moments_reader.search(query, limit=lim, offset=off, user=user)
-                except TypeError:
-                    res = (
-                        moments_reader.search(query, limit=lim, user=user)
-                        if off == 0
-                        else {}
+                    res = moments_reader.search(
+                        query,
+                        limit=lim,
+                        offset=off,
+                        user=user,
+                        max_comments=None,
+                        max_likes=None,
+                        _preserve_privacy_hints=True,
                     )
+                except TypeError:
+                    try:
+                        res = moments_reader.search(query, limit=lim, offset=off, user=user)
+                    except TypeError:
+                        res = (
+                            moments_reader.search(query, limit=lim, user=user)
+                            if off == 0
+                            else {}
+                        )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            def _transform_search_hit(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                cleaned = filter_moment_post(policy, post, meta_index)
+                if cleaned is None:
+                    return None
+                if redact:
+                    cleaned = _redact_moment_post(cleaned)
+                if query and not MomentsReader.matches_query(cleaned, query):
+                    return None
+                return cleaned
+
+            paged = filter_transform_paged_items(
                 _fetch_moments_search,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                _transform_search_hit,
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
             )
             posts_page, has_more = paged.items, paged.has_more
-            return {
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "query": query,
                 "posts": posts_page,
@@ -3292,11 +3226,98 @@ def create_mcp_server(
                 "limit": eff_limit,
                 "has_more": has_more,
             }
+            if redact:
+                payload["redacted"] = True
+            return payload
         return safe_untrusted(
             _impl,
             source_session=user or "__moments__",
             ingest_toxic_flow=True,
         )
+
+    @_register_tool()
+    def wechat_core_moments_interactions(
+        limit: int = 50,
+        offset: int = 0,
+        feed_id: Optional[Union[int, str]] = None,
+        interaction_type: str = "all",
+        user: Optional[str] = None,
+        since: int = 0,
+        until: Optional[int] = None,
+        refresh: bool = False,
+        redact: bool = False,
+    ) -> dict:
+        """Moments notifications by actor or recipient. Types: all, like, comment."""
+        def _impl() -> dict:
+            if refresh:
+                _refresh_reader()
+            policy = _get_privacy_policy()
+            meta = _build_session_meta_index(policy)
+
+            def visible(uid: str, nickname: str) -> bool:
+                return not is_moment_author_excluded(
+                    policy, {"user_name": uid, "nickname": nickname}, meta
+                )
+
+            return moments_reader.interactions(
+                limit=limit, offset=offset, feed_id=feed_id,
+                interaction_type=interaction_type,
+                user=user, since=since, until=until,
+                visible=None if policy.is_empty else visible,
+                redact=_redact_text_value if redact else None,
+            )
+        return safe_untrusted(
+            _impl,
+            source_session=user or "__moments__",
+            ingest_toxic_flow=True,
+        )
+
+    solitaire_reader = SolitaireReader(recall_dir)
+    friend_request_reader = FriendRequestReader(recall_dir)
+
+    @_register_tool()
+    def wechat_core_solitaires(
+        chat: Optional[str] = None,
+        query: Optional[str] = None,
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+        offset: int = 0,
+        refresh: bool = False,
+        redact: bool = False,
+    ) -> dict:
+        """List visible group signups (群接龙) by group, text and time, newest first."""
+        def _impl() -> dict:
+            if refresh and not resolved_read_only:
+                _refresh_reader()
+            return solitaire_reader.list_solitaires(
+                chat=chat, query=query, since=since, until=until, limit=limit, offset=offset,
+                policy=_get_privacy_policy(), redact=redact,
+            )
+
+        return safe_untrusted(_impl, source_session=chat or "__solitaires__")
+
+    @_register_tool()
+    def wechat_core_friend_requests(
+        direction: str = "all",
+        query: Optional[str] = None,
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+        offset: int = 0,
+        refresh: bool = False,
+        redact: bool = False,
+    ) -> dict:
+        """List visible friend requests (好友申请), newest first. Direction is all, incoming or outgoing."""
+        def _impl() -> dict:
+            if refresh and not resolved_read_only:
+                _refresh_reader()
+            return friend_request_reader.list_requests(
+                direction=direction, query=query, since=since, until=until, limit=limit, offset=offset,
+                policy=_get_privacy_policy(), redact=redact,
+            )
+
+        return safe_untrusted(_impl, source_session="__friend_requests__")
 
     def _sync_wechat_core_moments_image_export(
         tid: int,
@@ -3313,13 +3334,37 @@ def create_mcp_server(
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
                 post = _find_moment_post_by_tid(tid)
-                if post is not None and is_moment_author_excluded(policy, post, meta_index):
-                    return {
-                        "schema": "wechat.core.v1",
-                        "status": "excluded",
-                        "tid": tid,
-                        "excluded": True,
-                    }
+                if post is not None:
+                    if is_moment_author_excluded(policy, post, meta_index):
+                        return {
+                            "schema": "wechat.core.v1",
+                            "status": "excluded",
+                            "tid": tid,
+                            "excluded": True,
+                        }
+                    raw_candidates = [
+                        m for m in (post.get("media") or [])
+                        if isinstance(m, Mapping) and m.get("type") in ("image", "video")
+                    ]
+                    if media_id:
+                        raw_candidates = [
+                            m for m in raw_candidates if m.get("id") == media_id
+                        ] or raw_candidates
+                    selected = raw_candidates[0] if raw_candidates else None
+                    if (
+                        selected is not None
+                        and is_moment_finder_excluded(policy, post.get("finder"), meta_index)
+                        and (
+                            bool(selected.get("_from_finder"))
+                            or post.get("content_type") in (28, 34)
+                        )
+                    ):
+                        return {
+                            "schema": "wechat.core.v1",
+                            "status": "excluded",
+                            "tid": tid,
+                            "excluded": True,
+                        }
             check_cancelled()
             report_progress(1, total=2, message="Decoding and exporting Moments image...")
             out_dir = (
@@ -3418,77 +3463,237 @@ def create_mcp_server(
             check_cancelled()
             report_progress(1, total=3, message="Filtering Moments cache by privacy policy...")
 
-            token_to_posts: Dict[str, List[Mapping[str, Any]]] = {}
+            token_to_posts: Dict[str, set[str]] = {}
+            blocked_tokens: set[str] = set()
+            video_post_ids: set[str] = set()
+            parse_errors = 0
 
-            def _add_token(tok: Any, post_obj: Mapping[str, Any]) -> None:
-                s = str(tok or "").strip()
+            def _url_hashes(raw_url: Any) -> List[str]:
+                u = str(raw_url or "").strip()
+                if not u:
+                    return []
+                out_h = [hashlib.md5(u.encode("utf-8")).hexdigest().lower()]
+                stripped = MomentsReader._strip_url_query(u)
+                if stripped and stripped != u:
+                    out_h.append(hashlib.md5(stripped.encode("utf-8")).hexdigest().lower())
+                return out_h
+
+            def _record_token(tok: Any, post_id: str, blocked: bool) -> None:
+                s = str(tok or "").strip().lower()
                 if not s:
                     return
-                token_to_posts.setdefault(s.lower(), []).append(post_obj)
+                if blocked:
+                    blocked_tokens.add(s)
+                elif post_id:
+                    token_to_posts.setdefault(s, set()).add(post_id)
 
             for post in all_posts:
-                _add_token(post.get("id"), post)
-                if post.get("tid") is not None:
-                    _add_token(post.get("tid"), post)
-                for media_item in post.get("media") or ():
-                    if isinstance(media_item, Mapping):
-                        _add_token(media_item.get("id"), post)
-                        _add_token(media_item.get("md5"), post)
+                try:
+                    author_blocked = is_moment_author_excluded(policy, post, meta_index)
+                    finder_blocked = is_moment_finder_excluded(policy, post.get("finder"), meta_index)
+                    ctype = post.get("content_type")
+                    pid = str(post.get("tid") if post.get("tid") is not None else (post.get("id") or "")).strip()
+                    _record_token(post.get("id"), pid, author_blocked)
+                    if post.get("tid") is not None:
+                        _record_token(post.get("tid"), pid, author_blocked)
+                    for media_item in post.get("media") or ():
+                        if not isinstance(media_item, Mapping):
+                            continue
+                        media_blocked = author_blocked or (
+                            finder_blocked and (bool(media_item.get("_from_finder")) or ctype in (28, 34))
+                        )
+                        if not media_blocked and pid and (
+                            str(media_item.get("type") or "").lower() == "video"
+                            or media_item.get("videomd5")
+                            or media_item.get("live_photo")
+                        ):
+                            video_post_ids.add(pid)
+                        for fld in ("id", "md5", "videomd5"):
+                            _record_token(media_item.get(fld), pid, media_blocked)
+                        for ufld in ("url", "thumb"):
+                            for h in _url_hashes(media_item.get(ufld)):
+                                _record_token(h, pid, media_blocked)
+                        lp = media_item.get("live_photo")
+                        if isinstance(lp, Mapping):
+                            for fld in ("id", "md5"):
+                                _record_token(lp.get(fld), pid, media_blocked)
+                            for ufld in ("url", "thumb"):
+                                for h in _url_hashes(lp.get(ufld)):
+                                    _record_token(h, pid, media_blocked)
+                    finder_obj = post.get("finder")
+                    if isinstance(finder_obj, Mapping):
+                        f_blocked = author_blocked or finder_blocked
+                        for ufld in ("cover_url", "url", "thumb"):
+                            for h in _url_hashes(finder_obj.get(ufld)):
+                                _record_token(h, pid, f_blocked)
+                except Exception:
+                    parse_errors += 1
 
             known_users_by_token: Dict[str, List[str]] = {}
-            candidate_users = set(meta_map.keys()) | {
+            for uname in set(meta_map.keys()) | {
                 str(p.get("user_name") or "").strip() for p in all_posts if p.get("user_name")
-            }
-            for uname in candidate_users:
+            }:
                 if not uname:
                     continue
                 known_users_by_token.setdefault(uname.lower(), []).append(uname)
                 uname_md5 = hashlib.md5(uname.encode("utf-8")).hexdigest().lower()
                 known_users_by_token.setdefault(uname_md5, []).append(uname)
 
-            skipped_excluded = 0
             skipped_unattributable = 0
+            file_md5_cache: Dict[str, List[str]] = {}
+
+            def _content_md5s(data: bytes) -> List[str]:
+                digests = [hashlib.md5(data).hexdigest().lower()]
+                if len(data) > 24:
+                    trimmed = hashlib.md5(data[:-24]).hexdigest().lower()
+                    if trimmed not in digests:
+                        digests.append(trimmed)
+                return digests
+
+            def _file_md5s(path_obj: Path) -> List[str]:
+                key = str(path_obj)
+                if key in file_md5_cache:
+                    return file_md5_cache[key]
+                vals: List[str] = []
+                try:
+                    fd = os.open(path_obj, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                    with os.fdopen(fd, "rb") as fh:
+                        st = os.fstat(fh.fileno())
+                        if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_MOMENTS_BYTES:
+                            full_h, trim_h, tail, total = hashlib.md5(), hashlib.md5(), b"", 0
+                            while chunk := fh.read(65536):
+                                total += len(chunk)
+                                if total > MAX_MOMENTS_BYTES:
+                                    total = -1
+                                    break
+                                full_h.update(chunk)
+                                buf = tail + chunk
+                                if len(buf) > 24:
+                                    trim_h.update(buf[:-24])
+                                    tail = buf[-24:]
+                                else:
+                                    tail = buf
+                            if total > 0:
+                                vals.append(full_h.hexdigest().lower())
+                                if total > 24 and (td := trim_h.hexdigest().lower()) not in vals:
+                                    vals.append(td)
+                except OSError:
+                    pass
+                file_md5_cache[key] = vals
+                return vals
+
+            def _filename_keys(path_obj: Path) -> set[str]:
+                keys = {k for k in (path_obj.name.lower(), path_obj.stem.lower()) if k}
+                if len(path_obj.parent.name) == 2 and len(path_obj.stem) == 30:
+                    keys.add(f"{path_obj.parent.name.lower()}{path_obj.stem.lower()}")
+                return keys
+
+            def _evaluate_key_groups(groups: List[Iterable[str]]) -> Optional[bool]:
+                matched_sets: List[set[str]] = []
+                for grp in groups:
+                    grp_keys = [k for k in grp if k]
+                    if any(k in blocked_tokens for k in grp_keys):
+                        return False
+                    pids: set[str] = set()
+                    for k in grp_keys:
+                        pids.update(token_to_posts.get(k, ()))
+                    if pids:
+                        matched_sets.append(pids)
+                if not matched_sets:
+                    return None
+                if len(matched_sets) >= 2 and not set.intersection(*matched_sets):
+                    return None
+                return True
 
             def _allow_cache_item(item: Mapping[str, Any]) -> bool:
-                nonlocal skipped_excluded, skipped_unattributable
+                nonlocal skipped_unattributable
                 check_cancelled()
                 raw_path = item.get("path")
                 if not raw_path:
                     skipped_unattributable += 1
                     return False
                 p = Path(str(raw_path))
-                keys = {k for k in (p.name.lower(), p.stem.lower()) if k}
-                matched_posts: List[Mapping[str, Any]] = []
-                for k in keys:
-                    matched_posts.extend(token_to_posts.get(k, ()))
-                if matched_posts:
-                    if any(
-                        is_moment_author_excluded(policy, post, meta_index)
-                        for post in matched_posts
-                    ):
-                        skipped_excluded += 1
-                        return False
-                    return True
+                keys = _filename_keys(p)
+                kind = str(item.get("kind") or "")
+                source = str(item.get("source") or "")
+                is_bkg = source == "bkg" or (not source and "business/sns/bkg" in p.as_posix())
 
-                matched_users: List[str] = []
-                for k in keys:
-                    matched_users.extend(known_users_by_token.get(k, ()))
+                if kind == "video":
+                    verdict = _evaluate_key_groups([keys, _file_md5s(p)])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
+
+                if kind == "video_cover":
+                    sibling_mp4 = p.with_suffix(".mp4")
+                    sib_keys: Iterable[str] = ()
+                    sib_md5s: Iterable[str] = ()
+                    if not sibling_mp4.is_symlink() and sibling_mp4.is_file():
+                        sib_keys = _filename_keys(sibling_mp4)
+                        sib_md5s = _file_md5s(sibling_mp4)
+                    verdict = _evaluate_key_groups([keys, sib_keys, sib_md5s])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
+
+                if not is_bkg:
+                    if any(k in blocked_tokens for k in keys):
+                        return False
+                    if item.get("encrypted"):
+                        # Encrypted Sns/Img files with unknown filenames are checked by content MD5 after decode.
+                        return True
+                    verdict = _evaluate_key_groups([keys, _file_md5s(p)])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
+
+                verdict = _evaluate_key_groups([keys])
+                if verdict is not None:
+                    return verdict is True
+                matched_users = [u for k in keys for u in known_users_by_token.get(k, ())]
                 if matched_users:
-                    if any(
-                        is_session_excluded(policy, uname, meta_index, is_group=False)
-                        for uname in matched_users
-                    ):
-                        skipped_excluded += 1
-                        return False
-                    return True
-
+                    return not any(
+                        is_session_excluded(policy, u, meta_index, is_group=False)
+                        for u in matched_users
+                    )
                 skipped_unattributable += 1
                 return False
+
+            def _allow_decoded_payload(
+                item: Mapping[str, Any], decoded_bytes: bytes, actual_kind: str
+            ) -> bool:
+                nonlocal skipped_unattributable
+                check_cancelled()
+                raw_path = item.get("path")
+                if not raw_path:
+                    skipped_unattributable += 1
+                    return False
+                keys = _filename_keys(Path(str(raw_path)))
+                decoded_keys = _content_md5s(decoded_bytes)
+                is_bkg = str(item.get("source") or "") == "bkg" or "business/sns/bkg" in Path(str(raw_path)).as_posix()
+                if is_bkg or str(item.get("kind") or "") == "video_cover":
+                    return not any(k in blocked_tokens for k in decoded_keys)
+                verdict = _evaluate_key_groups([keys, decoded_keys])
+                if verdict is False:
+                    return False
+                if verdict is None:
+                    skipped_unattributable += 1
+                    return False
+                if item.get("kind") != actual_kind and actual_kind == "video":
+                    content_pids = {pid for k in decoded_keys for pid in token_to_posts.get(k, ())}
+                    fn_pids = {pid for k in keys for pid in token_to_posts.get(k, ())}
+                    if not content_pids and fn_pids and not (fn_pids & video_post_ids):
+                        skipped_unattributable += 1
+                        return False
+                return True
 
             report_progress(2, total=3, message="Exporting visible cached Moments media...")
             try:
                 res = moments_reader.export_cache(
-                    output, limit=limit, item_filter=_allow_cache_item
+                    output,
+                    limit=limit,
+                    item_filter=_allow_cache_item,
+                    payload_filter=_allow_decoded_payload,
                 )
             except TypeError:
                 return {
@@ -3496,15 +3701,15 @@ def create_mcp_server(
                     "exported": [],
                     "count": 0,
                     "privacy_filtered": True,
-                    "excluded_count": 0,
                     "skipped_unattributable": 0,
                 }
             check_cancelled()
             if isinstance(res, Mapping):
                 out_res = dict(res)
                 out_res["privacy_filtered"] = True
-                out_res["excluded_count"] = skipped_excluded
                 out_res["skipped_unattributable"] = skipped_unattributable
+                if parse_errors:
+                    out_res["parse_errors"] = parse_errors
                 return out_res
             return res
         return safe(_impl)
@@ -3547,49 +3752,66 @@ def create_mcp_server(
         limit: int = 100,
         refresh: bool = False,
     ) -> dict:
-        """Resumable discovery poll. Persist cursor after processing; duplicates are possible."""
+        """Poll journal events. Reuse the decimal next_cursor for the same group across policy changes."""
         def _impl() -> dict:
+            if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
+                raise InvalidCursor("Invalid event cursor; use the decimal next_cursor from the previous poll")
             _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if not policy.is_empty:
-                meta_index = _build_session_meta_index(policy)
-                if is_target_excluded(policy, group, meta_index):
-                    return {
-                        "schema": "wechat.core.events.v1",
-                        "group": group,
-                        "events": [],
-                        "head_cursor": "0",
-                        "next_cursor": cursor or "0",
-                        "has_more": False,
-                        "excluded": True,
-                    }
-
-            events: List[Dict[str, Any]] = []
-            head_cursor = "0"
-            next_cursor = cursor or "0"
-            has_more = False
-
-            if journal is not None:
-                events = journal.drain(cursor=cursor, limit=limit, chatroom_id=group)
-                if hasattr(journal, "head"):
-                    head_info = journal.head(chatroom_id=group)
-                    head_cursor = str(head_info.get("head_cursor", "0"))
-                if events:
-                    next_cursor = str(events[-1].get("seq", next_cursor))
-                    try:
-                        has_more = int(head_cursor) > int(next_cursor)
-                    except (ValueError, TypeError):
-                        has_more = False
-
-            return {
+            result = {
                 "schema": "wechat.core.events.v1",
                 "group": group,
-                "events": events,
-                "head_cursor": head_cursor,
-                "next_cursor": next_cursor,
-                "has_more": has_more,
+                "events": [],
+                "head_cursor": "0",
+                "next_cursor": cursor or "0",
+                "has_more": False,
+                "available": journal is not None,
             }
+            if journal is None:
+                result.update(
+                    reason="journal_not_configured",
+                    hint="Use snapshot reads or connect to a server with an event journal.",
+                )
+            policy = _get_privacy_policy()
+            if not policy.is_empty:
+                return {**result, **visible_event_page(
+                    policy, journal, group, _build_session_meta_index(policy),
+                    cursor=cursor, limit=max(1, min(limit, 1000)),
+                )}
+            if journal is None:
+                return result
+
+            events = journal.drain(cursor=cursor, limit=limit, chatroom_id=group)
+            result["events"] = events
+            if hasattr(journal, "head"):
+                result["head_cursor"] = str(journal.head(chatroom_id=group).get("head_cursor", "0"))
+            if events:
+                result["next_cursor"] = str(events[-1].get("seq", result["next_cursor"]))
+                try:
+                    result["has_more"] = int(result["head_cursor"]) > int(result["next_cursor"])
+                except (ValueError, TypeError):
+                    pass
+            return result
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=True)
+
+    def _request_media(policy, meta=None):
+        if policy.is_empty or not isinstance(active_media, MediaManager):
+            return active_media
+        meta = meta or _build_session_meta_index(policy)
+        def sessions():
+            visible = []
+            for uid, row in meta.sessions.items():
+                if filter_session(policy, row, meta) is not None:
+                    visible.append(uid)
+                    if len(visible) == 25:
+                        break
+            return visible
+
+        return active_media.scoped(
+            lambda row: media_source_visible(
+                policy, reader, str(row.get("session") or ""), str(row.get("server_id") or ""), meta, item=row
+            ),
+            sessions,
+        )
 
     @_register_tool()
     def wechat_core_media_status(
@@ -3602,44 +3824,57 @@ def create_mcp_server(
         def _impl() -> dict:
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
-            if not policy.is_empty:
-                meta_index = _build_session_meta_index(policy)
-                if is_target_excluded(policy, group, meta_index):
-                    return {
-                        "schema": "wechat.core.v1",
-                        "media_schema": "wechat.media.v1",
-                        "recipient": group,
-                        "server_id": source_server_id,
-                        "found_message": False,
-                        "media_type": None,
-                        "media_bytes_available": False,
-                        "encrypted_container": False,
-                        "resources": [],
-                        "acquisition_plan": {"type": "excluded", "verified": False},
-                        "excluded": True,
-                    }
-            return active_media.media_status(
+            meta_index = _build_session_meta_index(policy) if not policy.is_empty else None
+            if meta_index and not media_source_visible(policy, reader, group, source_server_id, meta_index):
+                return {
+                    "schema": "wechat.core.v1",
+                    "media_schema": "wechat.media.v1",
+                    "recipient": group,
+                    "found_message": False,
+                    "media_type": None,
+                    "media_bytes_available": False,
+                    "encrypted_container": False,
+                    "resources": [],
+                    "acquisition_plan": {"type": "excluded", "verified": False},
+                    "excluded": True,
+                }
+            return _request_media(policy, meta_index).media_status(
                 group=group,
                 source_server_id=source_server_id,
                 verify_after_open=verify_after_open,
             )
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
 
-    def _media_item_visible(
-        policy: PrivacyPolicy,
-        item: Mapping[str, Any],
-        meta_index: SessionMetaIndex,
-    ) -> bool:
-        sess = str(item.get("session") or "").strip()
-        if sess and is_session_excluded(policy, sess, meta_index):
-            return False
-        sender_id = str(item.get("sender_wxid") or "").strip()
-        sender_name = str(item.get("sender") or "").strip()
-        if (sender_id or sender_name) and is_session_excluded(
-            policy, sender_id, meta_index, extra_display=sender_name, is_group=False
-        ):
-            return False
-        return True
+    def _media_list(session, since, until, limit, refresh, retention_seconds=None):
+        _ensure_fresh(refresh)
+        policy = _get_privacy_policy()
+        meta = _build_session_meta_index(policy) if not policy.is_empty else None
+        retention = retention_seconds is not None
+        options = {"retention_seconds": retention_seconds} if retention else {}
+        if meta and session and is_target_excluded(policy, session, meta):
+            return {
+                "schema": "wechat.core.v1", "media_schema": "wechat.media.v1",
+                "items": [], **media_list_counts([]), "excluded": True, "freshness": int(time.time()),
+                **({"expired": 0, **options} if retention else {}),
+            }
+        manager = _request_media(policy, meta)
+        fetch = manager.media_retention if retention else manager.media_inbox
+        if policy.is_empty or isinstance(manager, MediaManager):
+            return fetch(session=session, since=since, until=until, limit=limit, **options)
+        # Third-party managers may only expose a bounded list, without author metadata.
+        raw = fetch(session=session, since=since, until=until, limit=5000, **options)
+        items = [
+            it for it in raw.get("items") or [] if isinstance(it, Mapping) and media_source_visible(
+                policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta, item=it
+            )
+        ][:max(1, min(int(limit), 1000))]
+        out = {**raw, "items": items, **media_list_counts(items)}
+        if retention:
+            out["expired"] = sum(
+                1 for it in items if it.get("verification_status") != "unverified"
+                and (it.get("expired") or int(it.get("age_seconds") or 0) >= max(1, int(retention_seconds)))
+            )
+        return out
 
     @_register_tool()
     def wechat_core_media_inbox(
@@ -3651,36 +3886,7 @@ def create_mcp_server(
     ) -> dict:
         """List exact media messages whose original is not verified locally; read-only, no download."""
         def _impl() -> dict:
-            _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                return active_media.media_inbox(
-                    session=session, since=since, until=until, limit=limit
-                )
-            eff_limit = max(1, min(int(limit), 1000))
-            meta_index = _build_session_meta_index(policy)
-            if session and is_target_excluded(policy, session, meta_index):
-                return {
-                    "schema": "wechat.core.v1",
-                    "media_schema": "wechat.media.v1",
-                    "items": [],
-                    **media_list_counts([]),
-                    "excluded": True,
-                    "freshness": int(time.time()),
-                }
-            internal_limit = eff_limit if session else min(5000, max(eff_limit * 10, 500))
-            raw = active_media.media_inbox(
-                session=session, since=since, until=until, limit=internal_limit
-            )
-            items = [
-                it
-                for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
-            ][:eff_limit]
-            out = dict(raw)
-            out["items"] = items
-            out.update(media_list_counts(items))
-            return out
+            return _media_list(session, since, until, limit, refresh)
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     @_register_tool()
@@ -3709,11 +3915,17 @@ def create_mcp_server(
             error_type="NotImplementedError",
         )
 
-    def _enforce_session(policy: PrivacyPolicy, session: str) -> Optional[Dict[str, Any]]:
+    def _enforce_session(
+        policy: PrivacyPolicy, session: str, *, media_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         if policy.is_empty:
             return None
         meta_index = _build_session_meta_index(policy)
-        if is_target_excluded(policy, session, meta_index):
+        excluded = (
+            is_target_excluded(policy, session, meta_index) if media_id is None
+            else not media_source_visible(policy, reader, session, media_id, meta_index)
+        )
+        if excluded:
             return safe_error(
                 PermissionError("Session is excluded by privacy policy."),
                 error_type="PrivacyPolicyExcluded",
@@ -3732,52 +3944,7 @@ def create_mcp_server(
     ) -> dict:
         """List missing originals with arrival age and an age-based risk hint; read-only."""
         def _impl() -> dict:
-            _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                return active_media.media_retention(
-                    session=session,
-                    since=since,
-                    until=until,
-                    limit=limit,
-                    retention_seconds=retention_seconds,
-                )
-            eff_limit = max(1, min(int(limit), 1000))
-            meta_index = _build_session_meta_index(policy)
-            if session and is_target_excluded(policy, session, meta_index):
-                return {
-                    "schema": "wechat.core.v1",
-                    "media_schema": "wechat.media.v1",
-                    "items": [],
-                    **media_list_counts([]),
-                    "expired": 0,
-                    "retention_seconds": retention_seconds,
-                    "excluded": True,
-                    "freshness": int(time.time()),
-                }
-            internal_limit = eff_limit if session else min(5000, max(eff_limit * 10, 500))
-            raw = active_media.media_retention(
-                session=session,
-                since=since,
-                until=until,
-                limit=internal_limit,
-                retention_seconds=retention_seconds,
-            )
-            items = [
-                it
-                for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
-            ][:eff_limit]
-            out = dict(raw)
-            out["items"] = items
-            out.update(media_list_counts(items))
-            out["expired"] = sum(
-                1
-                for it in items
-                if it.get("verification_status") != "unverified"
-                and (it.get("expired") or int(it.get("age_seconds") or 0) >= max(1, int(retention_seconds)))
-            )
-            return out
+            return _media_list(session, since, until, limit, refresh, retention_seconds)
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     def _sync_wechat_core_media_export(
@@ -3795,11 +3962,12 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Exporting local media bytes...")
-            res = active_media.export_media(
+            res = _request_media(policy).export_media(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -3876,11 +4044,12 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Decoding voice audio to WAV...")
-            res = active_media.derive_audio(
+            res = _request_media(policy).derive_audio(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -3962,10 +4131,11 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
-            res = active_media.derive_image(
+            res = _request_media(policy).derive_image(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -4346,6 +4516,7 @@ def create_mcp_server(
                 and res.get("status") == "awaiting_approval"
                 and not res.get("deduplicated")
                 and not str(res.get("result") or "").startswith("bridge_approval_required:")
+                and not (res.get("receipt") or {}).get("approval_id")
             ):
                 active_ledger = existing_ledger or _get_outbound_ledger(create=False)
                 res = await asyncio.to_thread(
@@ -4390,6 +4561,8 @@ def create_mcp_server(
             result["reconciliation"] = {}
         if not ledger or not rec or (rec.get("account_scope") and rec["account_scope"] != account_scope(actor)):
             return result
+        if not rec.get("target"):
+            raise LedgerUnavailable("This ledger lacks a target for the operation. Check the ledger version.")
         blocked = _enforce_session(_get_privacy_policy(), rec["target"])
         if blocked:
             return blocked
@@ -4405,18 +4578,23 @@ def create_mcp_server(
             observation = "already_confirmed"
 
         evidence = operation_view(rec)
-        error = redact_sensitive(rec["last_error"]) if rec["last_error"] else None
+        error = redact_sensitive(rec["last_error"]) if rec.get("last_error") else None
         # Preserve local diagnostics. Never publish helper output, rejection notes or body echoes.
-        if error and (rec["attempt_id"] or rec["state"] == "rejected" or redact_sensitive(rec["body"]) in error):
+        if error and (
+            rec.get("attempt_id") or rec["state"] == "rejected"
+            or not rec.get("body") or redact_sensitive(rec["body"]) in error
+        ):
             error = evidence["receipt"].get("reason") or rec["state"]
         view = {
             **evidence,
             "idempotency_key": key, "status": rec["state"], "target": rec["target"],
             "last_error": error,
-            "created_at": rec["created_at"], "updated_at": rec["updated_at"],
+            "created_at": rec.get("created_at"), "updated_at": rec.get("updated_at"),
         }
         result.update(view)
-        result["attempt_history"] = ledger.attempt_history(rec["operation_id"])
+        if rec.get("inference_reason"):
+            result.update(inference_reason=rec["inference_reason"], inference_persisted=False)
+        result["attempt_history"] = ledger.attempt_history(rec.get("operation_id"))
         if reconcile:
             result["reconciliation"] = {
                 "idempotency_key": key, "status": rec["state"], "record": view,
@@ -4544,6 +4722,7 @@ def create_mcp_server(
             since: int = 0,
             until: Optional[int] = None,
             refresh: bool = False,
+            redact: bool = False,
         ) -> dict:
             """Compatibility alias for paged Moments (朋友圈) reading."""
             return wechat_core_moments(
@@ -4553,6 +4732,7 @@ def create_mcp_server(
                 since=since,
                 until=until,
                 refresh=refresh,
+                redact=redact,
             )
 
         @_register_tool()
@@ -4562,10 +4742,16 @@ def create_mcp_server(
             offset: int = 0,
             user: Optional[str] = None,
             refresh: bool = False,
+            redact: bool = False,
         ) -> dict:
             """Compatibility alias for Moments (朋友圈) search."""
             return wechat_core_moments_search(
-                query=query, limit=limit, offset=offset, user=user, refresh=refresh
+                query=query,
+                limit=limit,
+                offset=offset,
+                user=user,
+                refresh=refresh,
+                redact=redact,
             )
 
         @_register_tool()
@@ -4588,7 +4774,20 @@ def create_mcp_server(
             return _sync_wechat_core_moments_cache_export(limit=limit, refresh=refresh)
 
     # Attach event push resource subscription
-    install_event_push(server, journal=journal)
+    def _event_head(group: str) -> dict:
+        policy = _get_privacy_policy()
+        if policy.is_empty:
+            if journal and hasattr(journal, "head"):
+                return journal.head(group)
+            return {"group": group, "change_token": "token_0", "head_cursor": "0"}
+        page = visible_event_page(policy, journal, group, _build_session_meta_index(policy))
+        cursor = page["head_cursor"]
+        return {"head_cursor": cursor, "change_token": f"token_{cursor}"}
+
+    install_event_push(
+        server, journal=journal, head_reader=_event_head,
+        privacy_active=lambda: not _get_privacy_policy().is_empty,
+    )
 
     # Native MCP Resources & Resource Templates (read-only JSON)
     @server.resource(
@@ -4632,7 +4831,7 @@ def create_mcp_server(
     )
     def resource_favorites() -> str:
         def _impl() -> dict:
-            return _filter_favorites_response(favorites_reader.list_favorites(limit=50))
+            return _query_visible_favorites(limit=50)
         return json.dumps(
             safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
             ensure_ascii=False,
@@ -4646,9 +4845,7 @@ def create_mcp_server(
     )
     def resource_favorites_search(query: str) -> str:
         def _impl() -> dict:
-            return _filter_favorites_response(
-                favorites_reader.search_favorites(unquote(query), limit=30)
-            )
+            return _query_visible_favorites(query=unquote(query), limit=30)
         return json.dumps(
             safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
             ensure_ascii=False,
@@ -4662,7 +4859,13 @@ def create_mcp_server(
     )
     def resource_index_stats() -> str:
         def _impl() -> dict:
-            return multimodal_index.stats()
+            policy = _get_privacy_policy()
+            return scoped_index_stats(
+                policy,
+                multimodal_index,
+                _build_session_meta_index(policy),
+                reader,
+            )
         return json.dumps(safe(_impl), ensure_ascii=False)
 
     def _build_open_loops_digest(days: int = 14) -> str:
@@ -4862,7 +5065,7 @@ def create_mcp_server(
                 msgs = policy.filter_messages(
                     msgs,
                     meta_index.meta_map,
-                    name_index=meta_index.name_index,
+                    session=target, name_index=meta_index.name_index,
                 )
             lines = [f"# Group Digest Context: {sanitize_untrusted_text(group_name) if resolved_spotlighting else group_name} (`{target}`)", ""]
             for m in msgs:
@@ -4911,13 +5114,7 @@ def create_mcp_server(
 
         handler = sync_handlers.get(name)
         if handler is None:
-            tool_obj = server._tool_manager.get_tool(name) if hasattr(server._tool_manager, "get_tool") else None
-            if not tool_obj:
-                tool_obj = server._tool_manager._tools.get(name)
-
-            if not tool_obj:
-                return safe_error(f"Tool not registered: {name}", error_type="ToolNotFound")
-            handler = tool_obj.fn
+            return safe_error(f"Tool not registered: {name}", error_type="ToolNotFound")
 
         try:
             return handler(**arguments)

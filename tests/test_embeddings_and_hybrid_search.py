@@ -403,7 +403,8 @@ def test_privacy_enforced_across_cli_rest_and_mcp_semantic_search(
             ],
         )
         assert res_idx.exit_code == 0, res_idx.output
-        assert json.loads(res_idx.output)["embeddings"]["embedded"] == 3
+        report = json.loads(res_idx.output)
+        assert "embeddings" not in report and "omitted" in report["note"]
 
         res_find = runner.invoke(
             cli_main,

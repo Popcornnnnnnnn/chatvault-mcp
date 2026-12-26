@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "chatvault-mcp",
   "display_name": "ChatVault MCP",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "On-device Desktop Chat 4.x archive, SQLCipher 4 decryption, hybrid search, and guarded retrieval MCP server.",
   "long_description": "ChatVault MCP indexes and searches encrypted Desktop Chat 4.x databases on-device across macOS and Windows with SQLCipher 4 decryption, FTS5 and semantic retrieval, privacy exclusions, media decoding, and guarded outbound delivery.",
   "author": {

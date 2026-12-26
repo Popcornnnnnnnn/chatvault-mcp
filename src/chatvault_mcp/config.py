@@ -559,7 +559,11 @@ def _extract_embed_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _extract_privacy_and_live_settings(
+    json_cfg: Dict[str, Any],
+    *,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Parse privacy hide-lists and live SQLCipher toggle from env + config JSON."""
     nested_privacy = json_cfg.get("privacy")
     if nested_privacy is not None and not isinstance(nested_privacy, dict):
@@ -569,13 +573,13 @@ def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, An
     privacy_section = nested_privacy if isinstance(nested_privacy, dict) else {}
 
     def _pick_list(env_name: str, cfg_key: str) -> List[str]:
-        raw_env = get_env_raw(env_name)
+        raw_env = get_env_raw(env_name, env=env)
         if raw_env is not None:
             return _parse_privacy_list(raw_env, field_name=env_name)
         raw_cfg = json_cfg[cfg_key] if cfg_key in json_cfg else privacy_section.get(cfg_key)
         return _parse_privacy_list(raw_cfg, field_name=cfg_key)
 
-    raw_live, live_env_source = get_env_with_source("CHATVAULT_LIVE_SQLCIPHER")
+    raw_live, live_env_source = get_env_with_source("CHATVAULT_LIVE_SQLCIPHER", env=env)
     if raw_live is not None and raw_live != "":
         live_val: Any = raw_live
         live_field = live_env_source or "CHATVAULT_LIVE_SQLCIPHER"

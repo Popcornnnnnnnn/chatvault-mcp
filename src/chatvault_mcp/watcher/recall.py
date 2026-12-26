@@ -26,6 +26,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.reader import HistoryReader
 
 from chatvault_mcp.private_files import _reject_path_symlinks, prepare_private_database
@@ -200,7 +201,7 @@ class RecallArchive:
 
         if "<revokemsg>" in content or "<sysmsg" in content:
             try:
-                root = ET.fromstring(content)
+                root = safe_xml_fromstring(content, max_bytes=MAX_MESSAGE_XML_BYTES)
                 revokemsg = None
                 if root.tag == "sysmsg":
                     revokemsg = root.find("revokemsg")
@@ -400,11 +401,12 @@ class RecallArchive:
                     sid = target.get("server_id")
                     if sid and not self._is_recalled(sid):
                         now_ts = int(time.time())
+                        _raw_wxid = target.get("sender_wxid") or ""
                         rec = {
                             "server_id": sid,
                             "session": session,
                             "sender": target.get("sender", ""),
-                            "sender_wxid": target.get("sender_wxid") or target.get("sender", ""),
+                            "sender_wxid": str(_raw_wxid) if getattr(_raw_wxid, "verified", True) else "",
                             "chatroom_id": session if "@chatroom" in session else None,
                             "content": target.get("content", ""),
                             "media_path": self._extract_media_path(target.get("content", "")),
@@ -445,11 +447,12 @@ class RecallArchive:
                         continue
                     if not self._is_recalled(sid):
                         now_ts = int(time.time())
+                        _raw_wxid = old_m.get("sender_wxid") or ""
                         rec = {
                             "server_id": sid,
                             "session": session,
                             "sender": old_m.get("sender", ""),
-                            "sender_wxid": old_m.get("sender_wxid") or old_m.get("sender", ""),
+                            "sender_wxid": str(_raw_wxid) if getattr(_raw_wxid, "verified", True) else "",
                             "chatroom_id": session if "@chatroom" in session else None,
                             "content": old_m.get("content", ""),
                             "media_path": self._extract_media_path(old_m.get("content", "")),
@@ -489,7 +492,7 @@ class RecallArchive:
                             _safe_int(rec.get("recalled_at"), int(time.time())),
                             rec.get("source"),
                             rec.get("media_path"),
-                            rec.get("sender_wxid") or rec.get("sender"),
+                            rec.get("sender_wxid") or "",
                             rec.get("chatroom_id")
                             or (
                                 rec.get("session")

@@ -623,7 +623,7 @@ def test_mcp_zip_import_and_imported_search_privacy_and_doctor(
     reader = HistoryReader(dec_dir)
     server = create_mcp_server(config=cfg, reader=reader)
 
-    assert len(TOOL_REQUIRED) == 50
+    assert len(server.TOOL_REQUIRED) == 50
     assert TOOL_REQUIRED["wechat_core_import_zip"] == ["zip_path"]
     assert TOOL_REQUIRED["wechat_core_imported_search"] == ["query"]
     assert len(asyncio.run(server.list_tools())) == 50
