@@ -110,3 +110,30 @@ def test_favorites_combined_filters_and_exact_attachment_read(social):
         feed.attachment(LOGIN, "note", "9003", note["revision"] + 1, 0)
     with pytest.raises(ConnectionProblem, match="media_missing"):
         feed.attachment(LOGIN, "note", "9003", note["revision"], 2)
+
+
+def test_local_snapshot_parses_local_extra_comments_likes_and_poiname(registered):
+    root = registered.profile.snapshot() / "decrypted"
+    xml = (
+        "<SnsDataItem><TimelineObject>"
+        f"<id>8001</id><username>{ALICE}</username><createTime>1700000000</createTime>"
+        "<contentDesc>Hello</contentDesc>"
+        "<location latitude=\"31.23\" longitude=\"121.47\" poiName=\"Harbor Pier\"/>"
+        "</TimelineObject><LocalExtraInfo><tid>8001</tid><nickname>Alice</nickname>"
+        "<comment_user_list>"
+        f"<user_comment><comment_id>1</comment_id><comment_64id>501</comment_64id><username>{BOB}</username><content>Nice</content><b_deleted>0</b_deleted><ref_comment_64id>0</ref_comment_64id></user_comment>"
+        f"<user_comment><comment_id>2</comment_id><comment_64id>502</comment_64id><username>{ALICE}</username><content>Thx</content><b_deleted>0</b_deleted><ref_comment_64id>501</ref_comment_64id></user_comment>"
+        "</comment_user_list>"
+        "<like_user_list>"
+        f"<user_comment><username>{BOB}</username><b_deleted>0</b_deleted></user_comment>"
+        "</like_user_list>"
+        "</LocalExtraInfo></SnsDataItem>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute("UPDATE SnsTimeLine SET content=? WHERE tid=8001", (xml,))
+    feed = Feed(registered)
+    post = feed.post(LOGIN, "8001", include_location=True)
+    assert post["location"] == "Harbor Pier"
+    assert post["likes"] == [BOB]
+    assert [c["id"] for c in post["comments"]] == ["501", "502"]
+    assert post["comments"][1]["parent"] == "501"
