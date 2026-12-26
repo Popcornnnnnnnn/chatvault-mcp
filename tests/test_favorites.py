@@ -20,6 +20,8 @@ import contextlib
 from pathlib import Path
 import sqlite3
 
+import pytest
+
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.db.sender import SenderResolver
 
@@ -482,8 +484,7 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
         "backend": "favorite_xml",
         "metadata": {"from_user": "wxid_alice", "chat": "wxid_alice"},
     }
-    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=fav_reader) is None
-    assert filter_index_hit(policy, legacy_hit, meta, favorites_reader=None) is None
+    assert filter_index_hit(policy, legacy_hit, meta) is None
 
     cfg = Config(
         db_dir=tmp_path / "raw_db",
@@ -697,11 +698,6 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         assert len(shared_joint["favorite_results"]) == 1 and len(shared_joint["index_results"]) == 1
         assert "SecretBeta" not in str(shared_joint)
         # R5-#2: Semantic mode reloads live visible favorite by local_id without requiring stale title/text equality
-        stale_hit = {"doc_key": "fav:1", "source_kind": "favorite", "source_id": "1",
-                     "backend": "favorite_xml", "title": "Team Sync Record", "text": "old"}
-        sem_reloaded = filter_index_hit(policy, stale_hit, meta, "semantic query", favorites_reader=fav_reader, semantic=True)
-        assert sem_reloaded is not None and sem_reloaded["title"] == "Team LiveTitle"
-        assert "SecretBeta" not in str(sem_reloaded) and "old" not in str(sem_reloaded)
         # P1-6: resource search computes has_more strictly from visible results (not hidden count)
         with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
             fdb.executemany(
@@ -712,16 +708,6 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         res_hid = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/SecretBeta"))[0].content)
         res_abs = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/NoSuchToken99"))[0].content)
         assert (res_hid["total"], res_hid["has_more"]) == (0, False) == (res_abs["total"], res_abs["has_more"])
-        # R4-#1: non-favorite index exceeding scan cap omits exact total and sets total_omitted=True
-        from chatvault_mcp.privacy_scope import search_scoped_index
-
-        class _EndlessChatIdx:
-            def exists(self): return True
-            def search(self, query, *, limit=20, offset=0, **_kw):
-                return {"available": True, "results": [{"doc_key": f"c:{offset + i}", "source_kind": "chat", "session": "wxid_alice", "text": query, "created_at": 1710000000 - offset - i} for i in range(limit)]}
-
-        inexact = search_scoped_index(policy, _EndlessChatIdx(), fav_reader, meta, "EndlessTok", kind="chat", limit=5, offset=0)
-        assert "total" not in inexact and inexact["total_omitted"] is True and inexact["has_more"] is True
     reader.shards.close()
 
 
@@ -990,13 +976,68 @@ def test_round6_single_shot_semantic_pushdown_cap_and_real_fav_sources(tmp_path)
     assert (len(p0["results"]), p0.get("total"), p0["has_more"], p0.get("total_omitted")) == (20, 31, True, None)
     assert (len(p1["results"]), p1.get("total"), p1["has_more"]) == (11, 31, False)
 
-    # Move all 5500 hidden-sender chats into visible group room_ok@chatroom so scan cap triggers:
-    # favorites must still be returned without empty pages, and has_more stops cleanly after page 2!
+    # 5,500 hidden senders in a visible group cannot block an older visible chat, and pages never overlap.
     with contextlib.closing(mm._connect_rw()) as conn, conn:
         conn.execute("UPDATE index_entries SET session='room_ok@chatroom' WHERE source_kind='chat'")
-        conn.commit()
-    c0 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=0)
-    c1 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=20)
-    assert len(c0["results"]) == 20 and c0["has_more"] is True and c0.get("total_omitted") is True
-    assert len(c1["results"]) == 11 and c1["has_more"] is False and c1.get("total_omitted") is True
+        mm._upsert_entry(conn, doc_key="chat:last", source_kind="chat", session="room_ok@chatroom", source_id="9999",
+                         title="", text="CapTok", created_at=1, backend="chat", metadata={"sender_wxid": "wxid_alice"})
+    pages = [search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=o) for o in (0, 20)]
+    keys = [hit["doc_key"] for page in pages for hit in page["results"]]
+    assert len(set(keys)) == len(keys) == 32 == pages[0]["total"] == pages[1]["total"]
+    assert keys[-1] == "chat:last" and [page["has_more"] for page in pages] == [True, False]
     reader.shards.close()
+
+
+@pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
+def test_search_ranks_live_visible_favorites_and_matches_group_or_speaker(tmp_path, mode):
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, search_scoped_index
+
+    (tmp_path / "favorite").mkdir()
+    db_path = tmp_path / "favorite/favorite.db"
+
+    def save(local_id: int, speaker: str, title: str) -> None:
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS fav_db_item(local_id INTEGER PRIMARY KEY, type INT, update_time INT, content TEXT)")
+            db.execute("INSERT OR REPLACE INTO fav_db_item VALUES(?, 1, ?, ?)", (
+                local_id, local_id, f"<favitem type='1'><title>{title}</title><source><fromusr>room@chatroom</fromusr>"
+                f"<realchatname>{speaker}</realchatname></source></favitem>"))
+
+    class Embed:
+        model = "offline"
+
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    favorites, index, embed = FavoritesReader(tmp_path), MultimodalIndex(tmp_path), Embed()
+    policy = PrivacyPolicy(excluded_contacts=("wxid_hidden",))
+
+    def search(query: str) -> dict:
+        return search_scoped_index(policy, index, favorites, SessionMetaIndex.empty(), query, mode=mode, embed_client=embed)
+
+    save(1, "wxid_alice", "needle")
+    save(2, "wxid_hidden", "unrelated")
+    index.index_favorites(favorites)
+    index.index_embeddings(embed)
+    before = search("needle")
+    assert [hit["doc_key"] for hit in before["results"]] == ["fav:1"]
+
+    # A hidden favorite that starts to match must not move the visible result's rank or score.
+    save(2, "wxid_hidden", "needle")
+    index.index_favorites(favorites)
+    index.index_embeddings(embed)
+    assert search("needle") == before
+
+    # Without a hide list, the same favorite is found by its group and by its speaker.
+    for session in ("room@chatroom", "wxid_alice"):
+        plain = index.search("needle", session=session) if mode == "lexical" else index.search_hybrid(
+            "needle", client=embed, mode=mode, session=session)
+        assert "fav:1" in {hit["doc_key"] for hit in plain["results"]}
+
+    # Text edited after indexing is matched live.
+    save(1, "wxid_alice", "edited")
+    if mode != "semantic":
+        ranks = [hit.get("lexical_rank", 1) for hit in search("edited")["results"]]
+        assert ranks == [1]
+        assert not any("lexical_rank" in hit for hit in search("needle")["results"])

@@ -1274,18 +1274,14 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
     assert zero_lim["matches"] >= 1
 
     # P2 #1: pagination rescues visible index/favorite hits buried past excluded hits
-    class _StarvedIdx:
-        def exists(self):
-            return True
-
-        def search(self, query, limit=20, offset=0, **_kw):
-            items = [{"session": "wxid_bob", "source_kind": "chat", "metadata": {"table": md5_table("wxid_bob")}}] * 4 + [
-                {"session": "wxid_alice", "source_kind": "chat", "metadata": {"table": md5_table("wxid_alice")}}
-            ]
-            return {"results": items[offset : offset + limit]}
-
-        def stats(self):
-            return {"exists": True}
+    starved_idx = MultimodalIndex(tmp_path / "starved")
+    starved_idx._ensure_schema()
+    with contextlib.closing(starved_idx._connect_rw()) as conn, conn:
+        for i, owner in enumerate(["wxid_alice"] + ["wxid_bob"] * 4):
+            starved_idx._upsert_entry(
+                conn, doc_key=f"chat:{i}", source_kind="chat", session=owner, source_id=str(i), title="",
+                text="hit", created_at=i, backend="chat", metadata={"table": md5_table(owner)},
+            )
 
     class _StarvedFavs:
         def available(self):
@@ -1322,7 +1318,7 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
             ]
 
     # Verify index & favorite starvation directly on MultimodalIndex / FavoritesReader mocks
-    with patch("chatvault_mcp.mcp.server.MultimodalIndex", return_value=_StarvedIdx()), patch(
+    with patch("chatvault_mcp.mcp.server.MultimodalIndex", return_value=starved_idx), patch(
         "chatvault_mcp.mcp.server.FavoritesReader", return_value=_StarvedFavs()
     ):
         s2 = create_mcp_server(config=cfg, reader=_MockStarvedReader(reader))

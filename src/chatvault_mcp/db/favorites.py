@@ -739,44 +739,23 @@ class FavoritesReader:
         available, matched = self.query_all(query=query, type_filter=type_filter, tag=tag)
         return self._page_envelope(available, matched, limit, offset, query=query)
 
-    @contextlib.contextmanager
-    def open_lookup(self) -> Iterator[Callable[[Sequence[int]], Dict[int, Dict[str, Any]]]]:
-        """Open one read-only connection for bounded chunked local_id lookups."""
-        if not self.available():
-            yield lambda _ids: {}
-            return
+    def get_by_local_id(self, local_id: int) -> Optional[Dict[str, Any]]:
+        """Look up a single favorite row by local_id (including multi-source privacy hints)."""
+        lid = _safe_int(local_id)
+        if not self.available() or lid is None or not (_INT64_MIN <= lid <= _INT64_MAX):
+            return None
         try:
             with contextlib.closing(self._connect()) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
                 if "fav_db_item" not in tables:
-                    yield lambda _ids: {}
-                    return
-                tag_map = self._load_tag_map(conn, tables)
-                name_id_map = self._load_name_id_map(conn, tables)
-
-                def _fetch(ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
-                    valid = [lid for raw in ids if (lid := _safe_int(raw)) is not None and _INT64_MIN <= lid <= _INT64_MAX]
-                    out: Dict[int, Dict[str, Any]] = {}
-                    for i in range(0, len(valid), 500):
-                        chunk = valid[i : i + 500]
-                        qs = ",".join("?" for _ in chunk)
-                        for row in conn.execute(f"SELECT * FROM fav_db_item WHERE local_id IN ({qs});", chunk):
-                            item = self._row_to_item(row, tag_map, name_id_map)
-                            out[int(item["local_id"])] = item
-                    return out
-
-                yield _fetch
+                    return None
+                row = conn.execute("SELECT * FROM fav_db_item WHERE local_id = ? LIMIT 1;", (lid,)).fetchone()
+                if row is None:
+                    return None
+                return self._row_to_item(row, self._load_tag_map(conn, tables), self._load_name_id_map(conn, tables))
         except sqlite3.Error as exc:
-            logger.debug("Error opening favorite lookup: %s", exc)
-            yield lambda _ids: {}
-
-    def get_by_local_id(self, local_id: int) -> Optional[Dict[str, Any]]:
-        """Look up a single favorite row by local_id (including multi-source privacy hints)."""
-        lid = _safe_int(local_id)
-        if lid is None:
+            logger.debug("Error looking up favorite local_id=%s: %s", lid, exc)
             return None
-        with self.open_lookup() as fetch:
-            return fetch([lid]).get(lid)
 
     def query_all(
         self,

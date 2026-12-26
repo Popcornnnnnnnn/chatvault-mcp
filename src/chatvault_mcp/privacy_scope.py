@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 from chatvault_mcp.db.shards import consistent_read, md5_table
 from chatvault_mcp.privacy import ForwardSummary, PrivacyPolicy
@@ -1039,17 +1039,12 @@ def query_visible_favorites(
     return True, visible
 
 
-def favorite_to_index_hit(
-    fav: Mapping[str, Any],
-    query: str = "",
-    *,
-    base_hit: Optional[Mapping[str, Any]] = None,
-) -> Dict[str, Any]:
+def favorite_to_index_hit(fav: Mapping[str, Any], query: str = "") -> Dict[str, Any]:
     """Build a canonical index search hit strictly from a current visible favorite."""
     lid = fav.get("local_id")
     title = str(fav.get("title") or "").strip()
     text = str(fav.get("text") or "").strip()
-    hit: Dict[str, Any] = {
+    return {
         "doc_key": f"fav:{lid}",
         "source_kind": "favorite",
         "session": str(fav.get("chat") or fav.get("from_user") or ""),
@@ -1069,11 +1064,6 @@ def favorite_to_index_hit(
             "chat_name": fav.get("chat_name", ""),
         },
     }
-    if isinstance(base_hit, Mapping):
-        for k in ("score", "semantic_score", "rrf_score", "lexical_rank", "indexed_at"):
-            if k in base_hit:
-                hit[k] = base_hit[k]
-    return hit
 
 
 def filter_favorite(
@@ -1516,19 +1506,6 @@ def filter_moment_post(
     return cleaned
 
 
-def _load_live_favorite(
-    local_id: int, favorites_reader: Optional[Any], favorites_cache: Optional[Dict[str, Any]]
-) -> Optional[Dict[str, Any]]:
-    if favorites_reader is None:
-        return None
-    if favorites_cache is not None:
-        if "__items__" not in favorites_cache:
-            avail, items = favorites_reader.query_all() if hasattr(favorites_reader, "query_all") else (False, [])
-            favorites_cache["__items__"] = {int(i["local_id"]): i for i in items if i.get("local_id") is not None} if avail else None
-        return (favorites_cache["__items__"] or {}).get(local_id)
-    return favorites_reader.get_by_local_id(local_id) if hasattr(favorites_reader, "get_by_local_id") else None
-
-
 def _build_visible_snippet(title: str, text: str, query: str) -> str:
     body = (text or title or "").strip()
     if not body:
@@ -1578,39 +1555,14 @@ def filter_index_hit(
     meta: MetaSource,
     query: str = "",
     *,
-    favorites_reader: Optional[Any] = None,
-    favorites_cache: Optional[Dict[str, Any]] = None,
-    semantic: bool = False,
     session: Optional[str] = None,
     verified_sources: Optional[dict[tuple[str, str], tuple[int, int]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Recheck stored chat XML, derived media, and semantic Favorites; lexical favorites bypass index."""
+    """Recheck stored chat XML and derived media. Favorites are always read live instead."""
     if policy.is_empty:
         return dict(hit)
     if str(hit.get("source_kind") or "").strip().lower() == "favorite":
-        if not semantic:
-            return None
-        raw_sid = str(hit.get("source_id") or "").strip()
-        if not raw_sid.isdigit():
-            return None
-        live_fav = _load_live_favorite(int(raw_sid), favorites_reader, favorites_cache)
-        if live_fav is None:
-            return None
-        visible_fav = filter_favorite(policy, live_fav, meta)
-        if visible_fav is None or visible_fav.get("redacted"):
-            return None
-        if session and session not in (visible_fav.get("chat"), visible_fav.get("from_user")):
-            return None
-        if (
-            hit.get("lexical_rank") is not None
-            and hit.get("semantic_score") is None
-            and query.strip()
-        ):
-            from chatvault_mcp.db.favorites import FavoritesReader
-
-            if not FavoritesReader.matches_query(visible_fav, query):
-                return None
-        return favorite_to_index_hit(visible_fav, query, base_hit=hit)
+        return None
 
     if session and str(hit.get("session") or "").strip() != session:
         return None
@@ -1656,9 +1608,6 @@ def filter_index_batch(
     meta: MetaSource,
     query: str = "",
     *,
-    favorites_reader: Any = None,
-    favorites_cache: Optional[Dict[str, Any]] = None,
-    semantic: bool = False,
     session: Optional[str] = None,
 ) -> list:
     """Keep raw page positions (None for hidden hits) so pagination advances by source rows."""
@@ -1688,30 +1637,13 @@ def filter_index_batch(
                     verified[key] = (row["type"], row["create_time"])
             seen.add(key)
     return [
-        filter_index_hit(
-            policy, hit, meta, query, favorites_reader=favorites_reader,
-            favorites_cache=favorites_cache, semantic=semantic, session=session, verified_sources=verified,
-        )
+        filter_index_hit(policy, hit, meta, query, session=session, verified_sources=verified)
         for hit in hits
     ]
 
 
 def _hit_sort_key(hit: Mapping[str, Any]) -> Tuple[int, int, str]:
     return (-int(hit.get("created_at") or 0), -int(hit.get("indexed_at") or 0), str(hit.get("doc_key") or ""))
-
-
-def _excluded_index_sessions(policy: PrivacyPolicy, meta: MetaSource) -> List[str]:
-    out = list(excluded_search_sessions(policy, meta))
-    seen = set(out)
-    for sid in (*list(out), *policy.excluded_contacts, *policy.excluded_groups):
-        s = str(sid or "").strip()
-        if s and s not in seen:
-            seen.add(s)
-            out.append(s)
-        if s and not s.startswith("Msg_") and (tbl := md5_table(s)) not in seen:
-            seen.add(tbl)
-            out.append(tbl)
-    return out
 
 
 def search_scoped_index(
@@ -1752,241 +1684,99 @@ def search_scoped_index(
             out["requested_mode"] = "semantic"
         return out
 
-    def _fallback_lexical(reason: Optional[str] = None, err: Optional[str] = None) -> Dict[str, Any]:
-        res = search_scoped_index(
-            policy, index, favorites_reader, meta, query, reader=reader, mode="lexical",
-            kind=kind, session=session, limit=eff_limit, offset=eff_offset,
-            visible_favorites=visible_favorites, check_cancelled=check_cancelled,
-        )
-        res["requested_mode"] = "hybrid"
-        if reason:
-            res["fallback_reason"] = reason
-        if err:
-            res["semantic_error"] = err
-        return res
-
-    excl_sessions = _excluded_index_sessions(policy, meta)
-
-    # Path 1: Semantic / Hybrid — single candidate query (1 embedding call), chunked filtering + lazy hydration.
     if norm_mode != "lexical":
-        if norm_mode == "hybrid" and (embed_client is None or not index.exists()):
-            return _fallback_lexical("embedding_client_unconfigured" if (embed_client is None and index.exists()) else None)
-        if check_cancelled is not None:
-            check_cancelled()
-        idx_session = None if (session and (kind is None or kind == "favorite")) else session
-        try:
-            raw = index.search_hybrid(
-                query, client=embed_client, mode=norm_mode, kind=kind,
-                session=idx_session, exclude_sessions=excl_sessions, candidate_only=True,
-            )
-        except TypeError:
-            raw = index.search_hybrid(query, client=embed_client, mode=norm_mode, limit=eff_offset + eff_limit)
-        if not isinstance(raw, Mapping):
-            raw = {"available": False, "results": []}
-        if norm_mode == "hybrid" and raw.get("mode") == "lexical":
-            return _fallback_lexical(raw.get("fallback_reason"), raw.get("semantic_error"))
-        if norm_mode == "semantic" and not raw.get("available"):
-            return {**base, **raw, "offset": eff_offset, "limit": eff_limit, "results": [], "total": 0, "has_more": False}
+        base["requested_mode"] = norm_mode
+    if not index.exists() and norm_mode != "semantic":
+        return {**base, "available": False, "mode": "lexical", "results": [], "total": 0, "has_more": False}
 
-        candidates = raw.get("results") or ()
-        sess_excl_cache: Dict[str, bool] = {}
-
-        def _is_sess_excl(sess: str) -> bool:
-            if not sess:
-                return False
-            if sess not in sess_excl_cache:
-                sess_excl_cache[sess] = is_target_excluded(policy, sess, meta)
-            return sess_excl_cache[sess]
-
-        def _cand_to_dict(cand: Any) -> Dict[str, Any]:
-            if isinstance(cand, tuple):
-                d: Dict[str, Any] = {
-                    "doc_key": cand[0], "source_kind": cand[1], "session": cand[2],
-                    "source_id": cand[3], "created_at": cand[4], "indexed_at": cand[5],
-                }
-                if cand[6] is not None:
-                    d["semantic_score"] = cand[6]
-                if cand[7] is not None:
-                    d["lexical_rank"] = cand[7]
-                if cand[8] is not None:
-                    d["rrf_score"] = cand[8]
-                return d
-            return dict(cand)
-
-        fav_ctx = (
-            favorites_reader.open_lookup()
-            if favorites_reader is not None and hasattr(favorites_reader, "open_lookup")
-            else contextlib.nullcontext(None)
-        )
-        fallback_fav_cache: Dict[str, Any] = {}
-        page: List[Dict[str, Any]] = []
-        visible_total = 0
-        with fav_ctx as fav_fetch:
-            for start in range(0, len(candidates), 500):
-                if check_cancelled is not None:
-                    check_cancelled()
-                chunk = candidates[start : start + 500]
-                need_hydrate: List[str] = []
-                need_fav_ids: List[int] = []
-                surviving: List[Tuple[bool, Any]] = []
-                for cand in chunk:
-                    is_t = isinstance(cand, tuple)
-                    sk = (cand[1] if is_t else str(cand.get("source_kind") or "")).strip().lower()
-                    if sk == "favorite":
-                        sid = (cand[3] if is_t else str(cand.get("source_id") or "")).strip()
-                        if sid.isdigit():
-                            need_fav_ids.append(int(sid))
-                            surviving.append((True, cand))
-                    else:
-                        csess = (cand[2] if is_t else str(cand.get("session") or "")).strip()
-                        if (session and csess != session) or _is_sess_excl(csess):
-                            continue
-                        dk = cand[0] if is_t else str(cand.get("doc_key") or "")
-                        if (is_t or "text" not in cand) and dk:
-                            need_hydrate.append(dk)
-                        surviving.append((False, cand))
-
-                hydrated = index.fetch_entries(need_hydrate) if need_hydrate and hasattr(index, "fetch_entries") else {}
-                fav_map = fav_fetch(need_fav_ids) if (fav_fetch is not None and need_fav_ids) else None
-                non_fav_inputs: List[Dict[str, Any]] = []
-                for is_fav, cand in surviving:
-                    if not is_fav:
-                        base_c = _cand_to_dict(cand)
-                        dk = base_c.get("doc_key", "")
-                        entry = dict(hydrated[dk]) if dk in hydrated else base_c
-                        for rk in ("rrf_score", "semantic_score", "lexical_rank"):
-                            if rk in base_c:
-                                entry[rk] = base_c[rk]
-                        non_fav_inputs.append(entry)
-                non_fav_checked = (
-                    filter_index_batch(policy, reader, non_fav_inputs, meta, query, session=session)
-                    if non_fav_inputs
-                    else []
-                )
-                nf_i = 0
-                for is_fav, cand in surviving:
-                    if not is_fav:
-                        cleaned = non_fav_checked[nf_i]
-                        nf_i += 1
-                    else:
-                        lid = int((cand[3] if isinstance(cand, tuple) else str(cand.get("source_id"))).strip())
-                        live = (
-                            fav_map.get(lid)
-                            if fav_map is not None
-                            else _load_live_favorite(lid, favorites_reader, fallback_fav_cache)
-                        )
-                        if live is None:
-                            continue
-                        if session and session not in (live.get("chat"), live.get("from_user")):
-                            continue
-                        cleaned = filter_index_hit(
-                            policy, _cand_to_dict(cand), meta, query, favorites_reader=favorites_reader,
-                            favorites_cache={"__items__": {lid: live}}, semantic=True, session=session,
-                        )
-                    if cleaned is not None:
-                        if eff_offset <= visible_total < eff_offset + eff_limit:
-                            page.append(cleaned)
-                        visible_total += 1
-
-        out = {**base, **raw}
-        out.update(offset=eff_offset, limit=eff_limit, results=page, total=visible_total, has_more=(eff_offset + len(page)) < visible_total)
-        return out
-
-    # Path 2: Lexical — SQL session pushdown + live favorites ordered merge.
+    # Collect every match first, then filter, rank and page only what is visible.
     live_favs = kind is None or kind == "favorite"
-    if live_favs and not index.exists():
-        return {**base, "available": False, "results": [], "total": 0, "has_more": False}
-
-    fav_hits: List[Dict[str, Any]] = []
-    if live_favs:
-        vis_favs = visible_favorites
-        if vis_favs is None:
-            _, vis_favs = query_visible_favorites(policy, favorites_reader, meta, query=query, include_placeholders=False)
-        if session:
-            vis_favs = [f for f in vis_favs if session in (f.get("chat"), f.get("from_user"))]
-        fav_hits = sorted((favorite_to_index_hit(f, query) for f in vis_favs), key=_hit_sort_key)
-        if kind == "favorite":
-            page = fav_hits[eff_offset : eff_offset + eff_limit]
-            return {**base, "available": True, "results": page, "total": len(fav_hits), "has_more": (eff_offset + len(page)) < len(fav_hits)}
-
-    envelope_box: Dict[str, Any] = {}
-    exclude_kinds = ("favorite",) if live_favs else None
-    batch_size = 200
-    eff_max_batches = min(_MAX_METADATA_BATCHES, max(25, ((eff_offset + eff_limit) // batch_size) + 25))
-    idx_buf: deque[Dict[str, Any]] = deque()
-    scan_offset = batches_used = non_fav_total = 0
-    idx_exhausted = False
-
-    def _raw_fetch(lim: int, off: int) -> Any:
-        if check_cancelled is not None:
-            check_cancelled()
-        try:
-            return index.search(
-                query, kind=kind, exclude_kinds=exclude_kinds, session=session,
-                exclude_sessions=excl_sessions, limit=lim, offset=off,
-            )
-        except TypeError:
-            try:
-                return index.search(query, kind=kind, exclude_kinds=exclude_kinds, session=session, limit=lim, offset=off)
-            except TypeError:
-                return index.search(query, limit=lim) if off == 0 else None
-
-    def _refill() -> bool:
-        nonlocal scan_offset, batches_used, idx_exhausted, non_fav_total
-        while not idx_buf and not idx_exhausted and batches_used < eff_max_batches:
-            raw = _raw_fetch(batch_size, scan_offset)
-            batches_used += 1
-            if not isinstance(raw, Mapping):
-                idx_exhausted = True
-                break
-            if not envelope_box:
-                envelope_box.update(raw)
-            rows = list(raw.get("results") or [])
-            if not rows:
-                idx_exhausted = True
-                break
-            scan_offset += len(rows)
-            for item in filter_index_batch(policy, reader, rows, meta, query, favorites_reader=favorites_reader):
-                if item is not None:
-                    idx_buf.append(item)
-                    non_fav_total += 1
-            if len(rows) < batch_size:
-                idx_exhausted = True
-                break
-        return bool(idx_buf)
-
-    page: List[Dict[str, Any]] = []
-    fav_i, fav_n, merged_pos, need = 0, len(fav_hits), 0, eff_offset + eff_limit
-    while merged_pos < need:
-        has_idx = bool(idx_buf) or _refill()
-        if not has_idx:
-            if fav_i >= fav_n:
-                break
-            nxt, fav_i = fav_hits[fav_i], fav_i + 1
-        elif fav_i >= fav_n or _hit_sort_key(idx_buf[0]) <= _hit_sort_key(fav_hits[fav_i]):
-            nxt = idx_buf.popleft()
+    scope = {"kind": kind, "session": None if live_favs else session, "brief": True}
+    ranked: List[Mapping[str, Any]] = []
+    if norm_mode != "lexical":
+        raw = (
+            index.search_semantic(query, embed_client, **scope)
+            if embed_client is not None else {"available": False, "fallback_reason": "embedding_client_unconfigured"}
+        )
+        if raw["available"]:
+            base["model"] = raw["model"]
+            ranked = raw["results"]
+        elif norm_mode == "semantic":
+            return {**raw, **base, "results": [], "total": 0, "has_more": False}
         else:
-            nxt, fav_i = fav_hits[fav_i], fav_i + 1
-        if merged_pos >= eff_offset:
-            page.append(nxt)
-        merged_pos += 1
+            norm_mode = base["mode"] = "lexical"
+            base["fallback_reason"] = raw["fallback_reason"]
+            if raw.get("error"):
+                base["semantic_error"] = raw["error"]
+    matched: List[Mapping[str, Any]] = []
+    if norm_mode != "semantic":
+        raw = {"available": True, "results": []} if kind == "favorite" else index.search(query, exclude_kinds=("favorite",), **scope)
+        if not raw["available"]:
+            return {**base, "available": False, "error": raw.get("error"), "results": [], "total": 0, "has_more": False}
+        matched = raw["results"]
 
-    idx_buf.clear()
-    while not idx_exhausted and batches_used < eff_max_batches:
-        _refill()
-        idx_buf.clear()
+    favs: Dict[str, Dict[str, Any]] = {}
+    if live_favs:
+        if visible_favorites is None or ranked:
+            needle = "" if ranked else query
+            _, visible_favorites = query_visible_favorites(policy, favorites_reader, meta, query=needle, include_placeholders=False)
+        favs = {
+            f"fav:{fav['local_id']}": fav for fav in visible_favorites
+            if not session or session in (fav.get("chat"), fav.get("from_user"))
+        }
 
-    out = {**base, **(envelope_box if envelope_box else {"available": index.exists()})}
-    out.update(offset=eff_offset, limit=eff_limit, results=page)
-    known_total = non_fav_total + fav_n
-    if idx_exhausted:
-        out["total"] = known_total
-        out["has_more"] = (eff_offset + len(page)) < known_total
-    else:
-        out.pop("total", None)
-        out["total_omitted"] = True
-        out["has_more"] = (eff_offset + len(page)) < known_total
-    return out
+    def _load(keys: List[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+        for start in range(0, len(keys), 500):
+            if check_cancelled is not None:
+                check_cancelled()
+            entries = list(index.get_entries_by_keys(keys[start : start + 500]).values())
+            for hit in filter_index_batch(policy, reader, entries, meta, query, session=session):
+                if hit is not None:
+                    yield hit["doc_key"], hit
+
+    hidden_sessions: Dict[str, bool] = {}
+    candidates: Dict[str, None] = {}
+    for item in (*matched, *ranked):
+        sess = item["session"]
+        if item["source_kind"] == "favorite" or (session and sess != session):
+            continue
+        if sess not in hidden_sessions:
+            hidden_sessions[sess] = is_target_excluded(policy, sess, meta)
+        if not hidden_sessions[sess]:
+            candidates[item["doc_key"]] = None
+    visible = {key for key, _ in _load(list(candidates))}
+
+    lexical = [_hit_sort_key(item) for item in matched if item["doc_key"] in visible]
+    if norm_mode != "semantic":
+        from chatvault_mcp.db.favorites import FavoritesReader
+
+        lexical += [
+            (-int(fav.get("update_time") or 0), 0, key) for key, fav in favs.items() if FavoritesReader.matches_query(fav, query)
+        ]
+    lex_keys = [key for _, _, key in sorted(lexical)]
+    scores = {item["doc_key"]: item["semantic_score"] for item in ranked if item["doc_key"] in visible or item["doc_key"] in favs}
+    keys, fused = (list(scores) if norm_mode == "semantic" else lex_keys), {}
+    if norm_mode == "hybrid":
+        from chatvault_mcp.db.embeddings import rrf_fuse
+
+        fused = dict(rrf_fuse(lex_keys, list(scores)))
+        keys = list(fused)
+    page = keys[eff_offset : eff_offset + eff_limit]
+    hits = dict(_load([key for key in page if key not in favs]))
+    lex_rank = {key: rank for rank, key in enumerate(lex_keys, start=1)} if fused else {}
+    results = []
+    for key in page:
+        hit = favorite_to_index_hit(favs[key], query) if key in favs else hits.get(key)
+        if hit is None:
+            continue
+        if key in fused:
+            hit["rrf_score"] = round(fused[key], 6)
+        if key in lex_rank:
+            hit["lexical_rank"] = lex_rank[key]
+        if key in scores:
+            hit["semantic_score"] = scores[key]
+        results.append(hit)
+    return {**base, "available": True, "results": results, "total": len(keys), "has_more": eff_offset + len(page) < len(keys)}
 
 
 def scoped_recall_stats(
