@@ -26,7 +26,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar, Union
 
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
@@ -47,7 +47,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.db.shards import ShardManager, consistent_read, md5_table
 from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -102,6 +102,10 @@ def _fast_decode(
             except Exception:
                 return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
     return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
+
+
+_T = TypeVar("_T")
+_READ_ATTEMPTS = 4
 
 
 class _SourceText(str):
@@ -327,6 +331,7 @@ class HistoryReader:
         self._table_map_loaded = False
         self._table_map_source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
         self._shadow = ShadowSearch(self.fts_db)
+        self._reading = threading.local()
 
     @staticmethod
     def _serialize_sync_result(sync_res: Any) -> Optional[Dict[str, Any]]:
@@ -361,6 +366,37 @@ class HistoryReader:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+    def read_consistently(self, read: Callable[[], _T]) -> _T:
+        """Rerun a read whose databases were replaced midway, so it never mixes two versions."""
+        if getattr(self._reading, "active", False):
+            return read()
+
+        def session_state() -> Tuple[int, ...]:
+            try:
+                st = os.stat(self.session_db)
+            except OSError:
+                return ()
+            return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+        self._reading.active = True
+        try:
+            for _ in range(_READ_ATTEMPTS):
+                self.sender.reload_if_changed()
+                before = self.sender._source_state, session_state()
+                try:
+                    result = read()
+                except sqlite3.Error:
+                    if before == (self.sender._compute_source_state(), session_state()):
+                        raise
+                    continue
+                if before == (self.sender._compute_source_state(), session_state()):
+                    if self.shards.pin_is_stale():
+                        break
+                    return result
+            raise sqlite3.OperationalError("Databases kept changing during the read. Try again.")
+        finally:
+            self._reading.active = False
 
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
@@ -477,6 +513,7 @@ class HistoryReader:
             "last_timestamp": 0,
         }
 
+    @consistent_read
     def get_stats(self) -> Dict[str, Any]:
         """Return aggregate statistics across chats, messages, and contacts."""
         self.sender.reload_if_changed()
@@ -615,6 +652,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     stats = get_stats
 
+    @consistent_read
     def list_chats(
         self,
         limit: int = 100,
@@ -804,6 +842,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     sessions = list_chats
 
+    @consistent_read
     def resolve_session(
         self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
     ) -> Dict[str, Any]:
@@ -1087,6 +1126,7 @@ class HistoryReader:
 
         return True, att_pred, ovf_preds, skip_shards
 
+    @consistent_read
     def count_messages(
         self,
         username: str,
@@ -1156,6 +1196,7 @@ class HistoryReader:
                             total += group[0]
         return total
 
+    @consistent_read
     def get_messages(
         self,
         username: str,
@@ -1396,6 +1437,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    @consistent_read
     def export_page(
         self, session: str, position: tuple | None, limit: int = 128
     ) -> tuple[list[dict[str, Any]], tuple | None]:
@@ -1427,6 +1469,7 @@ class HistoryReader:
         journals = [Path(str(path) + "-wal") for path in shards]
         return self.shards._shard_fingerprints([*shards, *journals])
 
+    @consistent_read
     def get_context(
         self,
         session: str,
@@ -1574,6 +1617,7 @@ class HistoryReader:
                 "messages": msgs,
             }
 
+    @consistent_read
     def search_messages(
         self,
         query: str,
@@ -1655,7 +1699,11 @@ class HistoryReader:
             verify = False
             if global_order and use_fast_decomp:
                 candidates = self._shadow.candidates(self.shards.discover_shards(), query_lower)
-                verify = not where_sql and not sender_low and self._shadow.needs_coverage()
+                # The index is verified against files on disk, so it cannot vouch for an older connection.
+                current = self.shards.connection_is_current()
+                if not current:
+                    candidates = {}
+                verify = current and not where_sql and not sender_low and self._shadow.needs_coverage()
 
             def table_hits(tname: str):
                 ids = candidates.get(tname)
@@ -1814,6 +1862,7 @@ class HistoryReader:
     search = search_messages
     search_all = search_messages
 
+    @consistent_read
     def list_contacts(
         self,
         query: str = "",
@@ -1874,6 +1923,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     contacts = list_contacts
 
+    @consistent_read
     def get_group_members(
         self,
         group: str,
@@ -2008,6 +2058,7 @@ class HistoryReader:
                 logger.debug("Error querying group members: %s", e)
                 return empty_result
 
+    @consistent_read
     def get_message_by_server_id(
         self, session: str, server_id: Union[int, str]
     ) -> Optional[Dict[str, Any]]:
@@ -2046,6 +2097,7 @@ class HistoryReader:
                 pass  # Older message tables have no packed_info_data.
         return None
 
+    @consistent_read
     def iter_media_messages(
         self,
         session: str = "",
@@ -2144,6 +2196,7 @@ class HistoryReader:
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
 
+    @consistent_read
     def fetch_message_keyset_batch(
         self,
         username: str,
@@ -2197,7 +2250,7 @@ class HistoryReader:
             op = "<=" if desc else ">"
             return f"(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) {op} (?, ?)", [c_ct, c_ss]
 
-        with self.shards._lock:
+        with self.shards.pinned():
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
@@ -2351,6 +2404,7 @@ class HistoryReader:
             paired = [(_row_key(item), msg) for item, msg in zip(page_tagged, messages)]
             return paired, has_more
 
+    @consistent_read
     def find_recall_db_rows(
         self,
         username: str,
@@ -2368,7 +2422,7 @@ class HistoryReader:
         found: Dict[int, List[Dict[str, Any]]] = {}
         tip_rows: List[Dict[str, Any]] = []
 
-        with self.shards._lock:
+        with self.shards.pinned():
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:

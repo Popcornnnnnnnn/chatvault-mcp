@@ -28,7 +28,7 @@ import unicodedata
 
 from chatvault_mcp.db.open_loops import canonical_self_wxids, extract_at_userlist
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
-from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.shards import consistent_read, md5_table
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
@@ -1102,7 +1102,7 @@ class RelationshipAnalyzer:
 
         has_shards, dm_table_names, user_to_ids, id_to_user = self._snapshot_shard_inventory()
         shards_obj = getattr(self.reader, "shards", None)
-        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        pinned = shards_obj.pinned if shards_obj is not None else contextlib.nullcontext
 
         for runame in mutual_room_ids:
             rinfo = visible_rooms[runame]
@@ -1120,7 +1120,7 @@ class RelationshipAnalyzer:
             g_artifacts = _new_artifacts_rollup()
 
             if has_shards and tname in dm_table_names:
-                with lock_ctx:
+                with pinned():
                     conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
                     sources = self._table_sources(
                         tname, conn, table_shards, shard_labels, overflow_tables
@@ -1408,10 +1408,10 @@ class RelationshipAnalyzer:
             return est
 
         shards_obj = getattr(self.reader, "shards", None)
-        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        pinned = shards_obj.pinned if shards_obj is not None else contextlib.nullcontext
         for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
             chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
-            with lock_ctx:
+            with pinned():
                 conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
                 for u in chunk:
                     tname = md5_table(u)
@@ -1452,10 +1452,10 @@ class RelationshipAnalyzer:
             return counts
 
         shards_obj = getattr(self.reader, "shards", None)
-        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        pinned = shards_obj.pinned if shards_obj is not None else contextlib.nullcontext
         for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
             chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
-            with lock_ctx:
+            with pinned():
                 conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
                 for u in chunk:
                     tname = md5_table(u)
@@ -1497,10 +1497,10 @@ class RelationshipAnalyzer:
             return dm_by_user
 
         shards_obj = getattr(self.reader, "shards", None)
-        lock_ctx = shards_obj._lock if shards_obj is not None else contextlib.nullcontext()
+        pinned = shards_obj.pinned if shards_obj is not None else contextlib.nullcontext
         for start in range(0, len(need_sql), _LOCK_BATCH_SIZE):
             chunk = need_sql[start : start + _LOCK_BATCH_SIZE]
-            with lock_ctx:
+            with pinned():
                 conn, table_shards, shard_labels, overflow_tables = self._current_shard_maps()
                 for u in chunk:
                     tname = md5_table(u)
@@ -1610,6 +1610,7 @@ class RelationshipAnalyzer:
             "artifacts": dm["artifacts"],
         }
 
+    @consistent_read
     def analyze(
         self,
         *,
