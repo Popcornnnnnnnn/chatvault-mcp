@@ -16,6 +16,7 @@
 """Read Moments (朋友圈) from the decrypted ``sns/sns.db`` snapshot."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import ipaddress
 import json
@@ -561,33 +562,21 @@ class MomentsReader:
         return result
 
     def _db_fingerprint(self) -> Optional[Tuple[Any, ...]]:
-        """Lightweight stat + SQLite change-counter fingerprint for sns.db and its WAL."""
-        if (
-            self.db_path.is_symlink()
-            or self.db_path.parent.is_symlink()
-            or not self.db_path.is_file()
-        ):
-            return None
-        try:
-            st = self.db_path.stat()
-            with self.db_path.open("rb") as fh:
-                hdr = fh.read(32)
-            change_ctr = hdr[24:28] if len(hdr) >= 28 else b""
-            wal = Path(str(self.db_path) + "-wal")
-            if wal.is_file() and not wal.is_symlink():
-                wst = wal.stat()
-                with wal.open("rb") as wfh:
-                    whdr = wfh.read(32)
-                    tail = b""
-                    if wst.st_size >= 32:
-                        wfh.seek(max(0, wst.st_size - 32))
-                        tail = wfh.read(32)
-                wal_fp: Any = (wst.st_ino, wst.st_size, wst.st_mtime_ns, whdr, tail)
-            else:
-                wal_fp = None
-            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, change_ctr, wal_fp)
-        except OSError:
-            return None
+        """Identify the current sns.db and WAL by metadata alone.
+
+        Opening and closing the file here would drop the POSIX locks that SQLite holds on it.
+        """
+        parts: List[Any] = []
+        for path in (self.db_path, Path(f"{self.db_path}-wal")):
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                parts.append(None)
+                continue
+            except OSError:
+                return None
+            parts.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        return tuple(parts) if parts[0] else None
 
     def _all(self) -> List[Dict[str, Any]]:
         fp = self._db_fingerprint()
@@ -626,7 +615,8 @@ class MomentsReader:
     ) -> Dict[str, Any]:
         """Strip internal decryption seeds/tokens, sanitize public URLs, and cap interactions."""
         drop_top = {"enc_key"} if preserve_privacy_hints else {"enc_key", "_description_from_finder"}
-        clean = {k: v for k, v in post.items() if k not in drop_top}
+        # Parsed posts are cached, so callers must never receive shared objects.
+        clean = copy.deepcopy({k: v for k, v in post.items() if k not in drop_top})
         if isinstance(clean.get("url"), str) and clean["url"]:
             clean["url"] = sanitize_public_url(clean["url"])
         if isinstance(clean.get("finder"), dict):
@@ -730,15 +720,16 @@ class MomentsReader:
                 continue
             if until is not None and post["create_time"] > until:
                 continue
-            filtered.append(
-                self._public_post(
-                    post,
-                    max_comments=max_comments,
-                    max_likes=max_likes,
-                    preserve_privacy_hints=_preserve_privacy_hints,
-                )
+            filtered.append(post)
+        page = [
+            self._public_post(
+                post,
+                max_comments=max_comments,
+                max_likes=max_likes,
+                preserve_privacy_hints=_preserve_privacy_hints,
             )
-        page = filtered[offset : offset + limit]
+            for post in filtered[offset : offset + limit]
+        ]
         return {
             "schema": "wechat.core.v1",
             "posts": page,
@@ -769,15 +760,16 @@ class MomentsReader:
                 if user and user not in (post["user_name"], post["nickname"]):
                     continue
                 if self.matches_query(post, needle):
-                    matches.append(
-                        self._public_post(
-                            post,
-                            max_comments=max_comments,
-                            max_likes=max_likes,
-                            preserve_privacy_hints=_preserve_privacy_hints,
-                        )
-                    )
-        page = matches[offset : offset + limit]
+                    matches.append(post)
+        page = [
+            self._public_post(
+                post,
+                max_comments=max_comments,
+                max_likes=max_likes,
+                preserve_privacy_hints=_preserve_privacy_hints,
+            )
+            for post in matches[offset : offset + limit]
+        ]
         return {
             "schema": "wechat.core.v1",
             "query": query,
