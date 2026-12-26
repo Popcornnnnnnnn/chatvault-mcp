@@ -1,0 +1,916 @@
+# Copyright (C) 2026 chatvault-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Regression tests for wave/security defensive hardening across all 6 audit areas."""
+from __future__ import annotations
+
+import ast
+import contextlib
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+import urllib.request
+import zipfile
+
+from fastapi.testclient import TestClient
+import pytest
+
+from chatvault_mcp.api.server import create_api_app
+from chatvault_mcp.companion.profile import initialize_demo
+from chatvault_mcp.config import Config
+from chatvault_mcp.db.doc_parser import (
+    ZipSafetyError,
+    extract_document_text,
+    safe_xml_fromstring,
+    validate_zip_entry_name,
+)
+from chatvault_mcp.db.dossier import DossierBuilder, _extract_media_title
+from chatvault_mcp.db.favorites import FavoritesReader, _parse_fav_xml
+from chatvault_mcp.db.media import MediaManager
+from chatvault_mcp.db.message_format import _safe_parse_xml
+from chatvault_mcp.db.moments import MomentsReader
+from chatvault_mcp.db.multimodal_index import MultimodalIndex, VisionOCRBackend
+from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.relationships import RelationshipAnalyzer
+from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.timeline import TimelineReader
+from chatvault_mcp.importers import forward_zip
+from chatvault_mcp.importers.forward_zip import ZipImportError, import_forward_zip
+from chatvault_mcp.mcp.connection import Snapshot
+from chatvault_mcp.mcp.server import create_mcp_server
+from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import (
+    PrivacyMetadataError,
+    SessionMetaIndex,
+    is_index_hit_visible,
+)
+from chatvault_mcp.reply.ledger import OutboundLedger
+from chatvault_mcp.reply.models import OutboundRequest
+from chatvault_mcp.reports.exporters import _parse_rich_content
+from chatvault_mcp.reports.obsidian_sync import sync_obsidian_vault
+from chatvault_mcp.send_policy import TOXIC_FLOW_REVIEW_REASON
+from chatvault_mcp.voice.calls import parse_call_record
+from chatvault_mcp.voice.queries import list_call_records
+from chatvault_mcp.watcher.recall import RecallArchive
+from chatvault_mcp.watcher.triggers import TriggerRule, WatchTriggerEngine
+
+_TEST_TOKEN = "test-wave-security-token-0123456789abcdef"
+
+
+def _build_synthetic_db(root: Path, *, bidi_canary: bool = False) -> tuple[Config, HistoryReader]:
+    """Create a minimal synthetic decrypted WeChat DB tree for security tests."""
+    db_dir = root / "decrypted"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    session_dir = db_dir / "session"
+    fav_dir = db_dir / "favorite"
+    for d in (msg_dir, contact_dir, session_dir, fav_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    canary = "\u202e" if bidi_canary else ""
+
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute(
+            "CREATE TABLE contact("
+            "id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);"
+        )
+        cdb.execute(
+            "INSERT INTO contact VALUES(1, 'wxid_alice', 'alice_a', ?, 'AliceNick', 'work');",
+            (f"Alice{canary}",),
+        )
+        cdb.execute(
+            "INSERT INTO contact VALUES(2, 'wxid_secret_bob', 'bob_s', 'BobSecret', 'BobNick', 'secret');"
+        )
+        cdb.execute(
+            "INSERT INTO contact VALUES(3, 'room_team@chatroom', '', 'Team Room', 'Team Room', '');"
+        )
+        cdb.execute("CREATE TABLE chat_room(id INT, username TEXT, owner TEXT);")
+        cdb.execute("INSERT INTO chat_room VALUES(1, 'room_team@chatroom', 'wxid_alice');")
+        cdb.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
+        cdb.execute("INSERT INTO chatroom_member VALUES(1, 1);")
+        cdb.execute("INSERT INTO chatroom_member VALUES(1, 2);")
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as sdb, sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
+            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        sdb.execute(
+            "INSERT INTO SessionTable VALUES('wxid_alice', 1, 1, ?, 1700000500, 'wxid_alice');",
+            (f"Hello{canary} from Alice",),
+        )
+        sdb.execute(
+            "INSERT INTO SessionTable VALUES('wxid_secret_bob', 1, 1, 'Top secret', 1700000600, 'wxid_secret_bob');"
+        )
+        sdb.execute(
+            "INSERT INTO SessionTable VALUES('room_team@chatroom', 2, 1, 'Team msg', 1700000700, 'wxid_secret_bob');"
+        )
+        sdb.commit()
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(1700000700);")
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, 'wxid_secret_bob', 0);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(3, 'wxid_self', 0);")
+
+        alice_secret = (
+            "Confidential Q4 board memo: acquisition floor is 42.5M USD and escrow code ALPHA-994827-DELTA."
+        )
+        rows_by_session = {
+            "wxid_alice": [
+                (1, 1001, 1, 10, 1, 1700000400, 2, "", f"Hi{canary} urgent ping"),
+                (2, 1002, 1, 20, 1, 1700000500, 2, "", alice_secret),
+                (3, 1003, 50, 30, 1, 1700000550, 2, "", "<voipmsg><voipbubblemsg><msg>通话时长 01:20</msg></voipbubblemsg></voipmsg>"),
+            ],
+            "wxid_secret_bob": [
+                (1, 2001, 1, 10, 2, 1700000600, 2, "", "urgent secret bob dm"),
+                (2, 2002, 50, 20, 2, 1700000610, 2, "", "<voipmsg><voipbubblemsg><msg>未接听</msg></voipbubblemsg></voipmsg>"),
+            ],
+            "room_team@chatroom": [
+                (1, 3001, 1, 10, 1, 1700000650, 2, "", "urgent team notice from alice"),
+                (2, 3002, 1, 20, 2, 1700000700, 2, "", "urgent team notice from secret bob"),
+            ],
+        }
+        for uname, rows in rows_by_session.items():
+            tname = md5_table(uname)
+            mdb.execute(
+                f"""
+                CREATE TABLE "{tname}"(
+                    local_id INT, server_id INT, local_type INT, sort_seq INT,
+                    real_sender_id INT, create_time INT, status INT, source TEXT,
+                    message_content TEXT, compress_content TEXT,
+                    WCDB_CT_message_content INT, WCDB_CT_source INT
+                );
+                """
+            )
+            for row in rows:
+                mdb.execute(
+                    f'INSERT INTO "{tname}" VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0);',
+                    row,
+                )
+        mdb.commit()
+
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as fdb, fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item("
+            "local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, "
+            "content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 501, 5, 1700000500, "
+            "'<favitem><title>Tagged Secret Note</title><desc>classified alpha</desc>"
+            "<taglist><tag>secret</tag></taglist><fromusr>wxid_alice</fromusr></favitem>', "
+            "'s1', 'wxid_alice', '', 0);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(2, 502, 5, 1700000510, "
+            "'<favitem><title>Public Note</title><desc>classified alpha</desc>"
+            "<taglist><tag>work</tag></taglist><fromusr>wxid_alice</fromusr></favitem>', "
+            "'s2', 'wxid_alice', '', 0);"
+        )
+        fdb.commit()
+
+    cfg = Config(
+        db_dir=db_dir,
+        wechat_base_dir=root,
+        keys_file=root / "keys.json",
+        decrypted_dir=db_dir,
+        decoded_image_dir=root / "decoded_images",
+        runtime_dir=root / "runtime",
+        wxid="wxid_self",
+        send_api_url="http://127.0.0.1:19999/send_private_msg",
+        send_allowed_targets=["wxid_alice", "wxid_bob"],
+        send_min_global_interval_seconds=0.0,
+        send_min_target_interval_seconds=0.0,
+        send_max_per_minute=50,
+    )
+    return cfg, HistoryReader(db_dir)
+
+
+# ---------------------------------------------------------------------------
+# Area 1: Privacy Filter Fail-Closed
+# ---------------------------------------------------------------------------
+
+
+def test_watch_trigger_engine_enforces_excluded_tags_group_senders_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    _, reader = _build_synthetic_db(tmp_path)
+    try:
+        policy = PrivacyPolicy(excluded_tags=("secret",))
+        rule = TriggerRule(name="urgent_rule", keywords=("urgent",), action="log", cooldown_seconds=0)
+        engine = WatchTriggerEngine(
+            reader,
+            [rule],
+            state_path=tmp_path / "trigger-state.json",
+            privacy_policy=policy,
+            dry_run=True,
+            backfill_seconds=86400 * 365 * 20,
+        )
+
+        # Even with changed_sessions narrowed only to room_team@chatroom, Bob (excluded via contact.db tag)
+        # must be suppressed while Alice's message still matches.
+        res = engine.evaluate_once(changed_sessions=["room_team@chatroom"])
+        senders = [ev["sender_wxid"] for ev in res["events"]]
+        assert "wxid_alice" in senders
+        assert "wxid_secret_bob" not in senders
+
+        # Full scan must also hide wxid_secret_bob's DM session (excluded via contact.db tag)
+        res_all = engine.evaluate_once()
+        sessions = {ev["session"] for ev in res_all["events"]}
+        assert "wxid_secret_bob" not in sessions
+        assert "wxid_alice" in sessions
+
+        # Fail-closed when contact.db becomes corrupted
+        (tmp_path / "decrypted" / "contact" / "contact.db").write_bytes(b"not-a-sqlite-db")
+        with pytest.raises(PrivacyMetadataError):
+            engine.evaluate_once()
+    finally:
+        reader.close()
+
+
+def test_timeline_dossier_relationships_and_calls_fail_closed_on_corrupt_contact_db(
+    tmp_path: Path,
+) -> None:
+    _, reader = _build_synthetic_db(tmp_path)
+    try:
+        policy = PrivacyPolicy(excluded_tags=("secret",))
+
+        # Voice call records hide tag-excluded contact before corruption
+        calls = list_call_records(reader, privacy_policy=policy)
+        assert [c["session"] for c in calls] == ["wxid_alice"]
+
+        # Corrupt contact.db -> every privacy-filtered surface must fail closed
+        (tmp_path / "decrypted" / "contact" / "contact.db").write_bytes(b"corrupt-sqlite")
+
+        tl = TimelineReader(reader, privacy_policy=policy)
+        with pytest.raises(PrivacyMetadataError):
+            tl.query_timeline(limit=10)
+
+        dossier = DossierBuilder(reader, privacy_policy=policy)
+        with pytest.raises(PrivacyMetadataError):
+            dossier.build("wxid_alice")
+
+        rel = RelationshipAnalyzer(reader, privacy_policy=policy)
+        with pytest.raises(PrivacyMetadataError):
+            rel.analyze()
+
+        with pytest.raises(PrivacyMetadataError):
+            list_call_records(reader, privacy_policy=policy)
+    finally:
+        reader.close()
+
+
+def test_relationships_fail_closed_if_contact_db_breaks_after_meta_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, reader = _build_synthetic_db(tmp_path)
+    try:
+        policy = PrivacyPolicy(excluded_tags=("secret",))
+        analyzer = RelationshipAnalyzer(reader, privacy_policy=policy)
+
+        orig_build = SessionMetaIndex.build
+
+        def _build_then_corrupt(*args, **kwargs):
+            meta = orig_build(*args, **kwargs)
+            reader.contact_db.write_bytes(b"corrupted-after-meta-index")
+            return meta
+
+        monkeypatch.setattr(
+            "chatvault_mcp.db.relationships.SessionMetaIndex.build", _build_then_corrupt
+        )
+        with pytest.raises(PrivacyMetadataError):
+            analyzer.analyze()
+    finally:
+        reader.close()
+
+
+def test_multimodal_index_search_filters_excluded_favorite_tags(tmp_path: Path) -> None:
+    cfg, reader = _build_synthetic_db(tmp_path)
+    cfg.excluded_tags = ["secret"]
+    try:
+        idx = MultimodalIndex(cfg.decrypted_dir)
+        fav_reader = FavoritesReader(cfg.decrypted_dir, reader=reader)
+        idx.index_favorites(fav_reader)
+
+        policy = PrivacyPolicy(excluded_tags=("secret",))
+        hit = {
+            "doc_key": "fav:1",
+            "source_kind": "favorite",
+            "session": "wxid_alice",
+            "metadata": {"tags": ["secret"], "from_user": "wxid_alice"},
+        }
+        assert is_index_hit_visible(policy, hit, SessionMetaIndex.empty()) is False
+
+        # Verify through REST API /api/index/search
+        app = create_api_app(config=cfg, reader=reader, api_token=_TEST_TOKEN)
+        client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
+        res = client.get("/api/index/search?q=classified")
+        assert res.status_code == 200
+        titles = [r["title"] for r in res.json()["results"]]
+        assert "Public Note" in titles
+        assert "Tagged Secret Note" not in titles
+    finally:
+        reader.close()
+
+
+def test_obsidian_sync_filters_nested_favorite_items_and_excluded_authors(tmp_path: Path) -> None:
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret_bob",))
+    vault_dir = tmp_path / "vault"
+    favorites = [
+        {
+            "local_id": 10,
+            "title": "Merged Forward Containing Secret",
+            "from_user": "wxid_alice",
+            "from_name": "Alice",
+            "items": [{"sender_wxid": "wxid_secret_bob", "content": "hidden payload"}],
+            "update_time": 1700000100,
+        },
+        {
+            "local_id": 11,
+            "title": "Author Excluded Note",
+            "author": "wxid_secret_bob",
+            "text": "should not export",
+            "update_time": 1700000101,
+        },
+        {
+            "local_id": 12,
+            "title": "Visible Favorite Note",
+            "from_user": "wxid_alice",
+            "from_name": "Alice",
+            "text": "allowed payload",
+            "update_time": 1700000102,
+        },
+    ]
+    res = sync_obsidian_vault(
+        {},
+        vault_dir,
+        all_favorites=True,
+        favorites=favorites,
+        privacy_policy=policy,
+        session_meta_map={},
+    )
+    assert res["favorites"]["synced"] == 1
+    assert len(res["favorites"]["files"]) == 1
+    assert "Visible" in Path(res["favorites"]["files"][0]).name
+
+
+# ---------------------------------------------------------------------------
+# Area 2: Automated ALL-MCP-Tool _wrap_untrusted Coverage
+# ---------------------------------------------------------------------------
+
+
+CONTENT_RETURNING_TOOLS = frozenset(
+    {
+        "wechat_core_sessions",
+        "wechat_core_contacts",
+        "wechat_core_group_members",
+        "wechat_core_resolve_session",
+        "wechat_core_messages",
+        "wechat_core_threads",
+        "wechat_core_context",
+        "wechat_core_unread",
+        "wechat_core_dossier",
+        "wechat_core_relationships",
+        "wechat_core_favorites",
+        "wechat_core_timeline",
+        "wechat_core_recalls",
+        "wechat_core_search",
+        "wechat_core_search_all",
+        "wechat_core_imported_search",
+        "wechat_core_moments",
+        "wechat_core_moments_search",
+        "wechat_core_events",
+        "wechat_core_media_status",
+        "wechat_core_media_inbox",
+        "wechat_core_media_retention",
+        "wechat_core_media_export",
+        "wechat_core_audio_derive",
+        "wechat_core_image_derive",
+        # Legacy aliases delegating to content tools
+        "wechat_chats",
+        "wechat_messages",
+        "wechat_search",
+        "wechat_contacts",
+        "wechat_moments",
+        "wechat_moments_search",
+    }
+)
+
+NON_CONTENT_TOOLS = frozenset(
+    {
+        "wechat_core_health",
+        "wechat_core_stats",
+        "wechat_core_sync_history",
+        "wechat_core_recall_stats",
+        "wechat_core_import_zip",
+        "wechat_core_moments_image_export",
+        "wechat_core_moments_cache_export",
+        "wechat_core_refresh",
+        "wechat_core_download_original",
+        "wechat_core_media_operation",
+        "wechat_core_send_text",
+        "wechat_core_reply_quote",
+        "wechat_core_operation_get",
+        "wechat_core_reconcile",
+        "wechat_core_queue_control",
+        # Legacy aliases delegating to non-content tools
+        "wechat_stats",
+        "wechat_sync",
+        "wechat_moments_image_export",
+        "wechat_moments_cache_export",
+    }
+)
+
+
+def test_all_mcp_tools_spotlighting_and_error_coverage(tmp_path: Path) -> None:
+    """Automatically verify every registered MCP tool is classified, Spotlighted, and safely error-wrapped."""
+    cfg, reader = _build_synthetic_db(tmp_path, bidi_canary=True)
+    try:
+        server = create_mcp_server(config=cfg, reader=reader, core_only=False)
+        registered = {t.name for t in server._tool_manager.list_tools()}
+
+        # Fail immediately if a new MCP tool is added without explicit classification here.
+        assert registered == (CONTENT_RETURNING_TOOLS | NON_CONTENT_TOOLS)
+        assert not (CONTENT_RETURNING_TOOLS & NON_CONTENT_TOOLS)
+
+        # Static AST verification on server.py: every content tool (or its _sync_ handler) uses
+        # safe_untrusted or _wrap_untrusted (or delegates directly to another classified content tool).
+        server_src = Path(__file__).resolve().parents[1] / "src/chatvault_mcp/mcp/server.py"
+        tree = ast.parse(server_src.read_text(encoding="utf-8"))
+        fn_map = {
+            node.name: ast.unparse(node)
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for tool_name in sorted(CONTENT_RETURNING_TOOLS):
+            body_src = fn_map[tool_name]
+            sync_src = fn_map.get(f"_sync_{tool_name}", "")
+            combined = body_src + "\n" + sync_src
+            delegates = any(other in body_src for other in CONTENT_RETURNING_TOOLS if other != tool_name) or (
+                f"_sync_{tool_name}" in body_src
+            )
+            has_wrap = ("safe_untrusted(" in combined) or ("_wrap_untrusted(" in combined)
+            assert has_wrap or delegates, f"Tool {tool_name} is missing safe_untrusted/_wrap_untrusted"
+
+        # Runtime verification across content tools (success path returns spotlighting & strips BiDi canary)
+        runtime_calls: dict[str, dict] = {
+            "wechat_core_sessions": {},
+            "wechat_core_contacts": {},
+            "wechat_core_group_members": {"group": "room_team@chatroom"},
+            "wechat_core_resolve_session": {"query": "Alice"},
+            "wechat_core_messages": {"session": "wxid_alice"},
+            "wechat_core_threads": {"session": "room_team@chatroom"},
+            "wechat_core_context": {"session": "wxid_alice", "server_id": 1001},
+            "wechat_core_unread": {},
+            "wechat_core_dossier": {"contact": "wxid_alice"},
+            "wechat_core_relationships": {},
+            "wechat_core_favorites": {},
+            "wechat_core_timeline": {},
+            "wechat_core_recalls": {},
+            "wechat_core_search": {"session": "wxid_alice", "query": "urgent"},
+            "wechat_core_search_all": {"query": "urgent"},
+            "wechat_core_imported_search": {"query": "urgent"},
+            "wechat_core_moments": {},
+            "wechat_core_moments_search": {"query": "test"},
+            "wechat_core_events": {"group": "room_team@chatroom"},
+            "wechat_core_media_status": {"group": "wxid_alice", "source_server_id": "1001"},
+            "wechat_core_media_inbox": {},
+            "wechat_core_media_retention": {},
+            "wechat_chats": {},
+            "wechat_messages": {"username": "wxid_alice"},
+            "wechat_search": {"q": "urgent"},
+            "wechat_contacts": {},
+            "wechat_moments": {},
+            "wechat_moments_search": {"query": "test"},
+        }
+        for name, args in runtime_calls.items():
+            res = server.call_tool_sync(name, args)
+            assert isinstance(res, dict), f"{name} did not return dict"
+            assert res.get("schema") != "wechat.core.error.v1", f"{name} errored: {res}"
+            assert res.get("spotlighting", {}).get("enabled") is True, f"{name} missing spotlighting"
+            assert "\u202e" not in json.dumps(res, ensure_ascii=False), f"{name} leaked BiDi canary"
+
+        # Runtime error-branch verification: missing media -> safe error envelope, no raw path/wxid
+        err = server.call_tool_sync(
+            "wechat_core_media_export",
+            {"resource_id": "x", "session": "wxid_alice123456", "source_server_id": "999999"},
+        )
+        assert err["schema"] == "wechat.core.error.v1"
+        assert "wxid_alice123456" not in json.dumps(err)
+    finally:
+        reader.close()
+
+
+def test_connection_server_sessions_and_resolve_apply_spotlighting(tmp_path: Path) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX companion profile permissions test")
+    profile = initialize_demo(tmp_path / "profile", "sec")
+    dec = profile.root / "snapshot" / "decrypted"
+    with contextlib.closing(sqlite3.connect(dec / "session" / "session.db")) as sdb, sdb:
+        sdb.execute("UPDATE SessionTable SET summary = 'Evil\u202eOverride';")
+        sdb.commit()
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as cdb, cdb:
+        cdb.execute("UPDATE contact SET remark = 'Boss\u202eHidden' WHERE username = 'wxid_demo_alice';")
+        cdb.commit()
+
+    snap = Snapshot(profile)
+    try:
+        sess_res = snap.call("sessions", None)
+        assert sess_res.get("spotlighting", {}).get("enabled") is True
+        assert "\u202e" not in json.dumps(sess_res, ensure_ascii=False)
+
+        resolve_res = snap.call("resolve_session", None, query="Boss")
+        assert resolve_res.get("spotlighting", {}).get("enabled") is True
+        assert "\u202e" not in json.dumps(resolve_res, ensure_ascii=False)
+    finally:
+        snap.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 3: Local HTTP API Security
+# ---------------------------------------------------------------------------
+
+
+def test_rest_api_blocks_docs_bad_host_origin_and_redacts_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, reader = _build_synthetic_db(tmp_path)
+    try:
+        app = create_api_app(reader=reader, api_token=_TEST_TOKEN)
+        client = TestClient(app)
+
+        # OpenAPI / Swagger endpoints disabled (no unauthenticated schema leak)
+        for path in ("/openapi.json", "/docs", "/redoc"):
+            r = client.get(path)
+            assert r.status_code == 404
+
+        # DNS rebinding Host rejected with 421 + no-store
+        r_host = client.get(
+            "/api/stats",
+            headers={"Authorization": f"Bearer {_TEST_TOKEN}", "Host": "evil.example.com"},
+        )
+        assert r_host.status_code == 421
+        assert r_host.headers.get("cache-control") == "no-store"
+
+        # Cross-origin Origin rejected with 403 + no-store
+        r_orig = client.get(
+            "/api/stats",
+            headers={
+                "Authorization": f"Bearer {_TEST_TOKEN}",
+                "Host": "127.0.0.1:8300",
+                "Origin": "https://evil.example.com",
+            },
+        )
+        assert r_orig.status_code == 403
+        assert r_orig.headers.get("cache-control") == "no-store"
+
+        # Valid loopback Host + Origin succeeds and includes Cache-Control: no-store
+        r_ok = client.get(
+            "/api/stats",
+            headers={
+                "Authorization": f"Bearer {_TEST_TOKEN}",
+                "Host": "127.0.0.1:8300",
+                "Origin": "http://127.0.0.1:8300",
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get("cache-control") == "no-store"
+
+        # Strict allowed_hosts pins exact authority (rejects even testserver or other ports)
+        pinned_app = create_api_app(
+            reader=reader,
+            api_token=_TEST_TOKEN,
+            allowed_hosts=["127.0.0.1:8300"],
+        )
+        pinned_client = TestClient(pinned_app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
+        assert pinned_client.get("/api/stats").status_code == 421
+        assert pinned_client.get("/api/stats", headers={"Host": "127.0.0.1:9999"}).status_code == 421
+        assert pinned_client.get("/api/stats", headers={"Host": "127.0.0.1:8300"}).status_code == 200
+
+        # Error redaction on 422 ValueError in /api/relationships
+        monkeypatch.setattr(
+            RelationshipAnalyzer,
+            "analyze",
+            lambda self, **kw: (_ for _ in ()).throw(
+                ValueError("Bad path /Users/victim/data for wxid_secret123456")
+            ),
+        )
+        r_422 = client.get(
+            "/api/relationships",
+            headers={"Authorization": f"Bearer {_TEST_TOKEN}", "Host": "127.0.0.1:8300"},
+        )
+        assert r_422.status_code == 422
+        detail = r_422.json()["detail"]
+        assert "/Users/victim" not in detail
+        assert "wxid_secret123456" not in detail
+
+        # Unhandled exception returns generic 500 without leaking paths/wxids
+        monkeypatch.setattr(
+            reader,
+            "list_chats",
+            lambda **kw: (_ for _ in ()).throw(
+                RuntimeError("boom /Users/victim/secret wxid_secret123456")
+            ),
+        )
+        no_raise_client = TestClient(app, raise_server_exceptions=False)
+        r_500 = no_raise_client.get(
+            "/api/chats",
+            headers={"Authorization": f"Bearer {_TEST_TOKEN}", "Host": "127.0.0.1:8300"},
+        )
+        assert r_500.status_code == 500
+        assert r_500.json() == {"detail": "Internal server error"}
+    finally:
+        reader.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 4: Outbound Messaging Safety Flows
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_pending_ledger_row_does_not_bypass_elicitation_or_toxic_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, reader = _build_synthetic_db(tmp_path)
+    http_calls: list = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def read(self):
+            return b'{"status":"ok","retcode":0}'
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout: http_calls.append(req) or _FakeResp(),
+    )
+
+    try:
+        ledger_path = cfg.runtime_dir / "outbound.sqlite"
+        ledger = OutboundLedger(ledger_path)
+        leaked = "acquisition floor is 42.5M USD and escrow code ALPHA-994827-DELTA."
+        assert ledger.enqueue(
+            OutboundRequest(
+                idempotency_key="k_pending_clean",
+                target="wxid_bob",
+                body="Normal queued reply",
+                account_id=cfg.wxid,
+            )
+        )
+        assert ledger.enqueue(
+            OutboundRequest(
+                idempotency_key="k_pending_toxic",
+                target="wxid_bob",
+                body=leaked,
+                account_id=cfg.wxid,
+            )
+        )
+
+        server = create_mcp_server(config=cfg, reader=reader, core_only=True, outbound_ledger=ledger)
+        # Read wxid_alice to populate toxic-flow guard
+        server.call_tool_sync("wechat_core_messages", {"session": "wxid_alice"})
+
+        class _DecliningCtx:
+            supports_elicitation = True
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def elicit(self, *, message: str, schema):
+                self.calls += 1
+
+                class _Res:
+                    action = "decline"
+                    data = None
+
+                return _Res()
+
+        send_fn = server._tool_manager.get_tool("wechat_core_send_text").fn
+
+        # 1. Pre-existing pending clean row MUST still prompt elicitation (declining cancels dispatch)
+        ctx1 = _DecliningCtx()
+        res_clean = await send_fn(
+            target="wxid_bob",
+            body="Normal queued reply",
+            idempotency_key="k_pending_clean",
+            ctx=ctx1,
+        )
+        assert ctx1.calls == 1
+        assert res_clean["status"] == "cancelled_by_user"
+        assert len(http_calls) == 0
+
+        # 2. Pre-existing pending toxic row MUST still trigger toxic-flow hold with zero dispatch
+        ctx2 = _DecliningCtx()
+        res_toxic = await send_fn(
+            target="wxid_bob",
+            body=leaked,
+            idempotency_key="k_pending_toxic",
+            ctx=ctx2,
+        )
+        assert res_toxic["status"] == "awaiting_approval"
+        assert res_toxic["reason_code"] == TOXIC_FLOW_REVIEW_REASON
+        assert len(http_calls) == 0
+    finally:
+        reader.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 5: Import and Parser Limits (XML, ZIP, Documents)
+# ---------------------------------------------------------------------------
+
+
+def test_xml_parsers_reject_dtd_entity_expansion_and_deep_nesting(tmp_path: Path) -> None:
+    dtd_bomb = (
+        '<?xml version="1.0"?>'
+        "<!DOCTYPE lolz ["
+        ' <!ENTITY a "0123456789012345678901234567890123456789">'
+        ' <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">'
+        ' <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">'
+        ' <!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">'
+        "]>"
+        "<msg><appmsg><title>&d;</title></appmsg></msg>"
+    )
+    from chatvault_mcp.db import doc_parser
+
+    max_depth = getattr(doc_parser, "MAX_XML_DEPTH", 128)
+    deep_xml = ("<a>" * (max_depth + 50)) + "x" + ("</a>" * (max_depth + 50))
+
+    with pytest.raises(ValueError, match="DTD"):
+        safe_xml_fromstring(dtd_bomb)
+    with pytest.raises(ValueError, match="nesting depth"):
+        safe_xml_fromstring(deep_xml)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        safe_xml_fromstring("<a/>", max_bytes=2)
+
+    # All chat/media/exporter XML parsers reject DTD expansion and deep nesting cleanly
+    assert _safe_parse_xml(dtd_bomb) is None
+    assert _safe_parse_xml(deep_xml) is None
+
+    exp = _parse_rich_content({"content": dtd_bomb})
+    assert "0123456789" * 20 not in exp["text"]
+    exp_deep = _parse_rich_content({"content": deep_xml})
+    assert exp_deep["merged_items"] == []
+
+    fav_dtd = _parse_fav_xml(dtd_bomb)
+    assert fav_dtd["parse_error"] is True
+    assert fav_dtd["title"] == ""
+    fav_deep = _parse_fav_xml(deep_xml)
+    assert fav_deep["parse_error"] is True
+
+    assert MomentsReader._parse(1, "wxid_alice", dtd_bomb) is None
+    assert MomentsReader._parse(1, "wxid_alice", deep_xml) is None
+    assert _extract_media_title(dtd_bomb, 49) == "file_or_link"
+    assert MediaManager.parse_media_reference({"type": 49, "content": dtd_bomb})["is_media"] is False
+    assert RecallArchive._parse_revoke_tip(dtd_bomb)["is_revoke"] is False
+    assert parse_call_record(dtd_bomb) is None
+
+    # OOXML docx with deeply nested XML fails cleanly instead of crashing
+    deep_docx = tmp_path / "deep.docx"
+    with zipfile.ZipFile(deep_docx, "w") as zf:
+        zf.writestr("word/document.xml", deep_xml.encode("utf-8"))
+    doc_res = extract_document_text(deep_docx)
+    assert doc_res["status"] == "error"
+    assert "nesting depth" in doc_res["error"]
+
+
+def test_zip_entry_depth_length_and_container_size_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep_path = "/".join(["d"] * 35) + "/file.txt"
+    with pytest.raises(ZipSafetyError, match="nesting depth"):
+        validate_zip_entry_name(deep_path)
+
+    long_path = "a/" + ("b" * 520) + ".txt"
+    with pytest.raises(ZipSafetyError, match="maximum length"):
+        validate_zip_entry_name(long_path)
+
+    long_seg = ("x" * 260) + ".txt"
+    with pytest.raises(ZipSafetyError, match="255"):
+        validate_zip_entry_name(long_seg)
+
+    zp_deep = tmp_path / "deep.zip"
+    with zipfile.ZipFile(zp_deep, "w") as zf:
+        zf.writestr(deep_path, b"hello")
+    with pytest.raises(ZipImportError, match="nesting depth"):
+        import_forward_zip(zp_deep, tmp_path / "arch.sqlite")
+
+    zp_small = tmp_path / "small.zip"
+    with zipfile.ZipFile(zp_small, "w") as zf:
+        zf.writestr("chat.txt", b"2026-12-01 10:00:00 Alice: hi\n")
+    monkeypatch.setattr(forward_zip, "MAX_ZIP_FILE_BYTES", 10)
+    with pytest.raises(ZipImportError, match="maximum allowed size"):
+        import_forward_zip(zp_small, tmp_path / "arch2.sqlite")
+
+
+# ---------------------------------------------------------------------------
+# Area 6: Logs, Cache, and Index Permissions & Contents
+# ---------------------------------------------------------------------------
+
+
+def test_trigger_archive_dir_is_private_0700_and_log_redacts_wxid(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, reader = _build_synthetic_db(tmp_path)
+    try:
+        arch_dir = tmp_path / "new_trigger_dir"
+        arch_file = arch_dir / "events.jsonl"
+        rules = [
+            TriggerRule(name="arch_rule", keywords=("urgent",), action="archive_file", archive_path=str(arch_file), cooldown_seconds=0),
+            TriggerRule(name="log_rule", keywords=("urgent",), action="log", cooldown_seconds=0),
+        ]
+        engine = WatchTriggerEngine(
+            reader,
+            rules,
+            state_path=tmp_path / "tstate.json",
+            backfill_seconds=86400 * 365 * 20,
+        )
+        with caplog.at_level(logging.INFO, logger="chatvault_mcp.watcher.triggers"):
+            res = engine.evaluate_once(changed_sessions=["wxid_alice"])
+        assert res["fired"] >= 2
+        if sys.platform != "win32":
+            assert stat.S_IMODE(arch_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(arch_file.stat().st_mode) == 0o600
+        # Ensure raw wxid_ (6+ char suffix) never leaks into trigger log messages
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="chatvault_mcp.watcher.triggers"):
+            engine._dispatch_action(
+                rules[1],
+                {
+                    "rule": "log_rule",
+                    "session_display_name": "wxid_sensitive999",
+                    "sender": "wxid_sender99999",
+                    "preview": "urgent check",
+                },
+            )
+        assert caplog.records
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            assert "wxid_sensitive999" not in msg
+            assert "wxid_sender99999" not in msg
+            assert "[REDACTED_WXID]" in msg
+    finally:
+        reader.close()
+
+
+def test_vision_ocr_cache_binary_is_owner_only_0700(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX file mode test")
+
+    cache_dir = tmp_path / "ocr_cache"
+    cache_dir.mkdir(mode=0o755)
+    os.chmod(cache_dir, 0o755)
+
+    fake_swiftc = tmp_path / "fake_swiftc"
+    fake_swiftc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_swiftc, 0o700)
+
+    def _fake_run(cmd, **kwargs):
+        out_idx = cmd.index("-o") + 1
+        out_bin = Path(cmd[out_idx])
+        out_bin.write_bytes(b"#!/bin/sh\necho '{}'\n")
+
+        class _Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Proc()
+
+    monkeypatch.setattr("chatvault_mcp.db.multimodal_index.subprocess.run", _fake_run)
+    backend = VisionOCRBackend(cache_dir=cache_dir, swiftc_bin=str(fake_swiftc))
+    compiled = backend._ensure_compiled_binary()
+    assert compiled is not None
+    assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(compiled.stat().st_mode) == 0o700
+    assert hashlib.sha256(compiled.read_bytes()).hexdigest()

@@ -20,6 +20,9 @@ import re
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 
@@ -157,8 +160,8 @@ def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
     if not snippet.startswith("<"):
         return None
     try:
-        return ET.fromstring(snippet)
-    except (ET.ParseError, ValueError, RecursionError):
+        return safe_xml_fromstring(snippet, max_bytes=_MAX_XML_CHARS * 4)
+    except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         return None
 
 

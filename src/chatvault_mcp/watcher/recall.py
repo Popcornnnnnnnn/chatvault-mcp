@@ -26,6 +26,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.reader import HistoryReader
 
 from chatvault_mcp.private_files import _reject_path_symlinks, prepare_private_database
@@ -200,7 +201,7 @@ class RecallArchive:
 
         if "<revokemsg>" in content or "<sysmsg" in content:
             try:
-                root = ET.fromstring(content)
+                root = safe_xml_fromstring(content, max_bytes=512 * 1024)
                 revokemsg = None
                 if root.tag == "sysmsg":
                     revokemsg = root.find("revokemsg")
