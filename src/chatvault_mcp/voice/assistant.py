@@ -1,0 +1,369 @@
+# Copyright (C) 2026 chatvault-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Human-answered one-turn voice-call assistant over virtual loopback devices."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence
+
+from chatvault_mcp.voice.audio import (
+    AudioCaptureError,
+    DEFAULT_FRAME_MS,
+    EnergyVad,
+    VirtualAudioSession,
+    normalize_pcm16,
+    write_wav,
+)
+
+_URGENT_CUES = ("紧急", "很急", "急事", "马上", "立刻", "尽快", "需要尽快", "urgent", "asap", "emergency")
+_NOT_URGENT_CUES = ("不急", "不着急", "不用急", "没事", "不赶", "not urgent", "no hurry", "no rush")
+_FALLBACK_ERROR_REPLY = "抱歉，我这边暂时有点问题，请稍等，机主稍后会联系您。"
+_REPEAT_REPLY = "抱歉，我没听清，请再说一遍。"
+
+
+def classify_urgency(text: str) -> bool:
+    low = str(text or "").casefold()
+    if any(cue in low for cue in _NOT_URGENT_CUES):
+        return False
+    return any(cue in low for cue in _URGENT_CUES) or "急" in low
+
+
+@dataclass(frozen=True)
+class BrainReply:
+    text: str
+    done: bool = False
+    urgent: Optional[bool] = None
+    summary: Optional[str] = None
+
+
+class CallBrain(Protocol):
+    def respond(
+        self,
+        *,
+        disclosure: str,
+        caller_utterances: Sequence[str],
+        transcript: Sequence[Mapping[str, str]],
+    ) -> BrainReply: ...
+
+
+class ScriptedScreeningBrain:
+    """One-question/one-answer deterministic brain: judge urgency and close politely."""
+
+    def respond(
+        self,
+        *,
+        disclosure: str,
+        caller_utterances: Sequence[str],
+        transcript: Sequence[Mapping[str, str]],
+    ) -> BrainReply:
+        if not caller_utterances:
+            return BrainReply("请说。", False)
+        last = caller_utterances[-1]
+        urgent = classify_urgency(last)
+        summary = f"{'紧急' if urgent else '非紧急'}：{last}"
+        if urgent:
+            return BrainReply("明白，是急事，我马上通知机主。", True, urgent=True, summary=summary)
+        return BrainReply("好的，我记下了，会尽快转告机主。", True, urgent=False, summary=summary)
+
+
+class CommandBrain:
+    """External brain hook: JSON on stdin, JSON {'reply','done',...} or plain text on stdout."""
+
+    def __init__(self, command: str, *, timeout_seconds: float = 45.0) -> None:
+        self.command = str(command or "").strip()
+        if not self.command:
+            raise ValueError("brain command cannot be empty")
+        self.timeout_seconds = max(5.0, float(timeout_seconds))
+
+    def respond(
+        self,
+        *,
+        disclosure: str,
+        caller_utterances: Sequence[str],
+        transcript: Sequence[Mapping[str, str]],
+    ) -> BrainReply:
+        payload = {
+            "disclosure": disclosure,
+            "caller_utterances": list(caller_utterances),
+            "last_utterance": caller_utterances[-1] if caller_utterances else "",
+            "transcript": [dict(item) for item in transcript],
+        }
+        try:
+            proc = subprocess.run(
+                self.command,
+                shell=True,
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"brain command failed: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[:200]
+            raise RuntimeError(f"brain command exited {proc.returncode}: {detail}")
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            raise RuntimeError("brain command returned empty output")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return BrainReply(raw[:600], False)
+        if isinstance(data, dict):
+            reply = str(data.get("reply") or data.get("text") or "").strip()
+            if not reply:
+                raise RuntimeError("brain command JSON missing 'reply'")
+            urgent = data.get("urgent")
+            summary = data.get("summary")
+            return BrainReply(
+                reply[:600],
+                bool(data.get("done", False)),
+                urgent=bool(urgent) if urgent is not None else None,
+                summary=str(summary).strip()[:400] if summary else None,
+            )
+        if isinstance(data, str):
+            return BrainReply(data.strip()[:600], False)
+        raise RuntimeError("brain command returned unsupported JSON")
+
+
+class VirtualAudioCallBackend:
+    """Plan-A backend: caller already answered; capture/play audio through loopbacks."""
+
+    def __init__(
+        self,
+        *,
+        session: VirtualAudioSession,
+        transcriber: Any,
+        brain: CallBrain,
+        vad: Optional[EnergyVad] = None,
+        wait_for_audio: bool = False,
+        wait_timeout_seconds: float = 120.0,
+        vad_rms: float = 250.0,
+        idle_timeout_seconds: float = 12.0,
+        logger: Optional[Callable[[str], None]] = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.session = session
+        self.transcriber = transcriber
+        self.brain = brain
+        self.vad = vad or EnergyVad(rms_threshold=vad_rms, frame_ms=DEFAULT_FRAME_MS)
+        self.wait_for_audio = bool(wait_for_audio)
+        self.wait_timeout_seconds = max(0.1, float(wait_timeout_seconds))
+        self.vad_rms = max(1.0, float(vad_rms))
+        self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
+        self.logger = logger or (lambda _msg: None)
+        self.clock = clock
+        self.transcript: List[dict[str, str]] = []
+        self.caller_utterances: List[str] = []
+        self.assistant_replies: List[str] = []
+        self.metrics: Dict[str, float] = {}
+        self.urgent: Optional[bool] = None
+        self.summary_text: str = ""
+        self._call_started_at: Optional[float] = None
+        self._first_speak = True
+        self._first_reply_at: Optional[float] = None
+        self._first_speech_end_at: Optional[float] = None
+
+    def _log(self, message: str) -> None:
+        try:
+            self.logger(message)
+        except Exception:
+            pass
+
+    def _record_metric(self, name: str, value: float) -> None:
+        self.metrics[name] = round(float(value), 3)
+
+    def accept_call(self) -> bool:
+        started = self.clock()
+        try:
+            self.session.start()
+        except Exception as exc:
+            self._log(f"[audio] failed to start: {exc}")
+            return False
+        if self.wait_for_audio:
+            self._log("[audio] waiting for call audio...")
+            try:
+                heard = self.session.wait_for_audio(
+                    timeout=self.wait_timeout_seconds,
+                    rms_threshold=self.vad_rms,
+                    frame_bytes=self.vad.frame_bytes,
+                )
+            except AudioCaptureError as exc:
+                self._log(f"[audio] capture error: {exc}")
+                heard = False
+            if not heard:
+                self._log("[audio] no call audio heard before timeout")
+                self.session.close()
+                return False
+            self._log("[audio] call audio detected")
+        self._call_started_at = self.clock()
+        self._record_metric("startup_seconds", self._call_started_at - started)
+        return True
+
+    def speak(self, text: str) -> None:
+        clean = " ".join(str(text or "").split()).strip()
+        if not clean:
+            return
+        started = self.clock()
+        self.session.speak(clean)
+        elapsed = self.clock() - started
+        if self._first_speak:
+            self._first_speak = False
+            self._record_metric("disclosure_playback_seconds", elapsed)
+        self.transcript.append({"role": "assistant", "text": clean})
+        self.assistant_replies.append(clean)
+        self._log(f"[assistant] {clean}")
+
+    def _transcribe_pcm(self, pcm: bytes) -> str:
+        loud = normalize_pcm16(pcm, target_peak=18000, max_gain=64.0)
+        with tempfile.TemporaryDirectory(prefix="chatvault-call-stt-") as tmp:
+            wav_path = Path(tmp) / "utterance.wav"
+            write_wav(wav_path, loud)
+            text = self.transcriber.transcribe(wav_path)
+        return " ".join(str(text or "").split()).strip()[:1000]
+
+    def _reply(self, disclosure: str) -> BrainReply:
+        try:
+            reply = self.brain.respond(
+                disclosure=disclosure,
+                caller_utterances=list(self.caller_utterances),
+                transcript=list(self.transcript),
+            )
+            if not isinstance(reply, BrainReply):
+                reply = BrainReply(
+                    str(getattr(reply, "text", reply) or ""),
+                    bool(getattr(reply, "done", False)),
+                )
+            return BrainReply(
+                " ".join(reply.text.split()).strip()[:600],
+                bool(reply.done),
+                urgent=reply.urgent,
+                summary=" ".join(str(reply.summary).split()).strip()[:400] if reply.summary else None,
+            )
+        except Exception as exc:
+            self._log(f"[brain] fallback after error: {exc}")
+            return BrainReply(_FALLBACK_ERROR_REPLY, True, urgent=None, summary=None)
+
+    def _finalize_summary(self, reply: Optional[BrainReply]) -> None:
+        if reply is not None and reply.summary:
+            self.summary_text = reply.summary
+        elif not self.caller_utterances:
+            self.summary_text = "未听到有效内容"
+        else:
+            text = "；".join(self.caller_utterances)
+            self.summary_text = f"{'紧急' if self.urgent else '非紧急'}：{text}"
+        if self.urgent is None and self.caller_utterances:
+            self.urgent = classify_urgency(" ".join(self.caller_utterances))
+
+    def converse(self, disclosure: str, *, max_seconds: int) -> str:
+        start = self.clock()
+        deadline = start + max(1.0, float(max_seconds))
+        self.vad.reset()
+        last_voice = start
+        empty_rounds = 0
+        final_reply: Optional[BrainReply] = None
+        self.session.flush()
+        while self.clock() < deadline:
+            now = self.clock()
+            timeout = min(0.25, max(0.02, deadline - now))
+            try:
+                frame = self.session.read_frame(self.vad.frame_bytes, timeout=timeout)
+            except AudioCaptureError as exc:
+                self._log(f"[audio] capture ended: {exc}")
+                break
+            if not frame:
+                if self.clock() - last_voice >= self.idle_timeout_seconds:
+                    self._log("[audio] silence timeout; ending screening")
+                    break
+                continue
+            utterance, voiced = self.vad.feed(frame)
+            if voiced:
+                last_voice = self.clock()
+            if utterance is not None:
+                speech_end = self.clock()
+                t0 = speech_end
+                text = self._transcribe_pcm(utterance)
+                stt_elapsed = self.clock() - t0
+                self._record_metric("stt_seconds", stt_elapsed)
+                if not text:
+                    empty_rounds += 1
+                    if empty_rounds >= 3:
+                        self._log("[stt] empty transcript; ending screening")
+                        break
+                    self.speak(_REPEAT_REPLY)
+                    self.session.flush()
+                    self.vad.reset()
+                    last_voice = self.clock()
+                    continue
+                empty_rounds = 0
+                self.caller_utterances.append(text)
+                self.transcript.append({"role": "caller", "text": text})
+                self._log(f"[caller] {text}")
+                if self._first_speech_end_at is None:
+                    self._first_speech_end_at = speech_end
+                t1 = self.clock()
+                reply = self._reply(disclosure)
+                brain_elapsed = self.clock() - t1
+                self._record_metric("brain_seconds", brain_elapsed)
+                if reply.urgent is not None:
+                    self.urgent = bool(reply.urgent)
+                if reply.text:
+                    t2 = self.clock()
+                    self.speak(reply.text)
+                    reply_playback = self.clock() - t2
+                    self._record_metric("reply_playback_seconds", reply_playback)
+                    if self._first_reply_at is None:
+                        self._first_reply_at = self.clock()
+                final_reply = reply
+                if reply.done:
+                    break
+                self.session.flush()
+                self.vad.reset()
+                last_voice = self.clock()
+            if self.clock() - last_voice >= self.idle_timeout_seconds:
+                self._log("[audio] silence timeout; ending screening")
+                break
+
+        self._finalize_summary(final_reply)
+        if self._call_started_at is not None:
+            end = self.clock()
+            self._record_metric("total_seconds", end - self._call_started_at)
+            if self._first_reply_at is not None:
+                self._record_metric("call_start_to_reply_seconds", self._first_reply_at - self._call_started_at)
+            if self._first_speech_end_at is not None and self._first_reply_at is not None:
+                self._record_metric(
+                    "caller_speech_to_reply_seconds", self._first_reply_at - self._first_speech_end_at
+                )
+        return "\n".join(f"{item['role'].title()}: {item['text']}" for item in self.transcript)
+
+    def hang_up(self) -> None:
+        self.session.close()
+
+
+__all__ = [
+    "BrainReply",
+    "CallBrain",
+    "CommandBrain",
+    "ScriptedScreeningBrain",
+    "VirtualAudioCallBackend",
+    "classify_urgency",
+]

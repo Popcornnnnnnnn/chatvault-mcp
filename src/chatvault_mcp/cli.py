@@ -3164,6 +3164,246 @@ def calls_cmd(
         )
 
 
+@main.command("call-assistant")
+@click.option("--capture-device", default="BlackHole 2ch", show_default=True, help="Loopback input device carrying the call audio")
+@click.option("--playback-device", default=None, help="Loopback output device for TTS injection (default: another virtual loopback)")
+@click.option("--list-devices", is_flag=True, default=False, help="List ffmpeg capture/playback devices and exit")
+@click.option("--policy", type=click.Path(exists=True, dir_okay=False), default=None, help="Screening policy JSON file")
+@click.option("--caller", default=None, help="Caller wxid/name keys (comma-separated) for allowlist/human-only checks")
+@click.option("--disclosure", default=None, help="Override the initial AI disclosure text")
+@click.option("--tts-voice", default="", help="macOS say voice name (full name from `say -v '?'`)")
+@click.option("--brain-cmd", default=None, help="External brain command: JSON on stdin, JSON {'reply','done'} or text on stdout")
+@click.option("--whisper-model", type=click.Path(dir_okay=False), default=None, help="Path to a local ggml whisper model")
+@click.option("--transcribe-cmd", default=None, help="Custom local STT command template receiving {wav}")
+@click.option("--language", default="auto", show_default=True, help="Whisper language code or auto")
+@click.option("--max-seconds", type=int, default=None, help="Screening budget in seconds (default: policy value or 120)")
+@click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
+@click.option("--vad-rms", type=float, default=250.0, show_default=True, help="Speech energy threshold (RMS)")
+@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for call audio before speaking")
+@click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
+@click.option("--switch-defaults/--no-switch-defaults", default=False, show_default=True, help="Route system default input/output through the virtual devices and restore on exit")
+@click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def call_assistant_cmd(
+    ctx: click.Context,
+    capture_device: str,
+    playback_device: Optional[str],
+    list_devices: bool,
+    policy: Optional[str],
+    caller: Optional[str],
+    disclosure: Optional[str],
+    tts_voice: str,
+    brain_cmd: Optional[str],
+    whisper_model: Optional[str],
+    transcribe_cmd: Optional[str],
+    language: str,
+    max_seconds: Optional[int],
+    idle_timeout: float,
+    vad_rms: float,
+    wait_for_audio: bool,
+    wait_timeout: float,
+    switch_defaults: bool,
+    notify: bool,
+    as_json: bool,
+) -> None:
+    """Human-answered call assistant using two virtual loopback devices (no UI automation)."""
+    import dataclasses
+
+    from chatvault_mcp.db.multimodal_index import CommandTranscriber, WhisperCliTranscriber
+    from chatvault_mcp.platform.notifier import send_notification
+    from chatvault_mcp.voice.assistant import (
+        CommandBrain,
+        ScriptedScreeningBrain,
+        VirtualAudioCallBackend,
+    )
+    from chatvault_mcp.voice.audio import (
+        DEFAULT_AUDIO_STATE_PATH,
+        AudioDeviceError,
+        EnergyVad,
+        VirtualAudioSession,
+        choose_playback_device,
+        list_capture_devices,
+        list_playback_devices,
+        resolve_device,
+    )
+    from chatvault_mcp.voice.screening import (
+        DEFAULT_DISCLOSURE,
+        ScreeningOutcome,
+        ScreeningPolicy,
+        VoiceCallScreener,
+    )
+
+    if list_devices:
+        try:
+            captures = list_capture_devices()
+            playbacks = list_playback_devices()
+        except AudioDeviceError as exc:
+            raise click.ClickException(str(exc)) from exc
+        payload = {
+            "schema": "wechat.core.call_audio_devices.v1",
+            "capture": [{"index": d.index, "name": d.name} for d in captures],
+            "playback": [{"index": d.index, "name": d.name} for d in playbacks],
+        }
+        if as_json:
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            click.echo("Capture devices (ffmpeg avfoundation):")
+            for dev in captures:
+                click.echo(f"  [{dev.index}] {dev.name}")
+            click.echo("Playback devices (ffmpeg audiotoolbox):")
+            for dev in playbacks:
+                click.echo(f"  [{dev.index}] {dev.name}")
+        return
+
+    if sys.platform != "darwin":
+        raise click.ClickException("call-assistant currently supports macOS virtual audio devices only")
+    try:
+        captures = list_capture_devices()
+        playbacks = list_playback_devices()
+        capture_dev = resolve_device(capture_device, captures, kind="capture")
+        if playback_device:
+            playback_dev = resolve_device(playback_device, playbacks, kind="playback")
+        else:
+            playback_dev = choose_playback_device(capture_dev, playbacks)
+    except AudioDeviceError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    caller_keys = tuple(part.strip() for part in (caller or "").split(",") if part.strip())
+    if policy:
+        try:
+            raw_policy = json.loads(Path(policy).read_text(encoding="utf-8"))
+            active_policy = ScreeningPolicy.from_mapping(raw_policy)
+        except (OSError, ValueError, TypeError) as exc:
+            raise click.ClickException(f"Invalid policy file: {exc}") from exc
+    else:
+        active_policy = ScreeningPolicy(
+            enabled=True,
+            auto_answer=True,
+            allowlist=caller_keys,
+            disclosure=DEFAULT_DISCLOSURE,
+            max_call_seconds=120,
+        )
+    if disclosure is not None:
+        active_policy = dataclasses.replace(active_policy, disclosure=disclosure)
+    if max_seconds is not None:
+        active_policy = dataclasses.replace(active_policy, max_call_seconds=max_seconds)
+    if not active_policy.enabled or not active_policy.auto_answer:
+        raise click.ClickException("Policy must set enabled=true and auto_answer=true for the call assistant")
+    if not active_policy.allow_any and not caller_keys:
+        raise click.ClickException(
+            "Pass --caller NAME[,NAME] for the allowlist checks, or use a policy JSON with allow_any=true explicitly."
+        )
+
+    transcriber = (
+        CommandTranscriber(transcribe_cmd)
+        if transcribe_cmd and transcribe_cmd.strip()
+        else WhisperCliTranscriber(model_path=whisper_model, language=language)
+    )
+    if not transcriber.available():
+        hint = (
+            "Set --whisper-model / CHATVAULT_WHISPER_MODEL to a ggml-*.bin file "
+            "(or pass --transcribe-cmd)."
+            if isinstance(transcriber, WhisperCliTranscriber)
+            else ""
+        )
+        raise click.ClickException(f"Speech transcription unavailable: {transcriber.reason()} {hint}".strip())
+
+    try:
+        brain = CommandBrain(brain_cmd) if brain_cmd else ScriptedScreeningBrain()
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    def log(message: str) -> None:
+        click.echo(message, err=True)
+
+    session = VirtualAudioSession(
+        capture_device=capture_dev,
+        playback_device=playback_dev,
+        tts_voice=tts_voice,
+        switch_defaults=switch_defaults,
+        state_path=DEFAULT_AUDIO_STATE_PATH,
+    )
+    backend = VirtualAudioCallBackend(
+        session=session,
+        transcriber=transcriber,
+        brain=brain,
+        vad=EnergyVad(rms_threshold=vad_rms),
+        wait_for_audio=wait_for_audio,
+        wait_timeout_seconds=wait_timeout,
+        vad_rms=vad_rms,
+        idle_timeout_seconds=idle_timeout,
+        logger=log,
+    )
+    screener = VoiceCallScreener(active_policy, notifier=lambda reason: log(f"[notify] {reason}"))
+    log(
+        f"[setup] capture={capture_dev.name}[{capture_dev.index}] "
+        f"playback={playback_dev.name}[{playback_dev.index}]"
+    )
+    previous_sigterm = None
+    try:
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: (_ for _ in ()).throw(KeyboardInterrupt()))
+    except (ValueError, OSError):
+        previous_sigterm = None
+    outcome = None
+    try:
+        outcome = screener.screen_incoming_call(backend, caller_keys=caller_keys)
+    except KeyboardInterrupt:
+        log("[interrupted] stopping call assistant")
+        outcome = ScreeningOutcome(action="interrupted", reason="keyboard_interrupt")
+    finally:
+        backend.hang_up()
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
+
+    notification_outcome = ""
+    if outcome.answered and notify:
+        subtitle = ",".join(caller_keys[:1]) if caller_keys else ""
+        try:
+            notification_outcome = send_notification(
+                title="Call assistant",
+                subtitle=subtitle,
+                message=(backend.summary_text or "No speech captured")[:220],
+            )
+        except Exception as exc:
+            notification_outcome = f"notify_error: {exc}"
+
+    payload = {
+        "schema": "wechat.core.call_assistant.v1",
+        "capture_device": {"index": capture_dev.index, "name": capture_dev.name},
+        "playback_device": {"index": playback_dev.index, "name": playback_dev.name},
+        "caller_keys": list(caller_keys),
+        "outcome": outcome.to_dict(),
+        "summary": backend.summary_text,
+        "urgent": backend.urgent,
+        "metrics": backend.metrics,
+        "recognition": {
+            "caller_utterances": backend.caller_utterances,
+            "transcript": backend.transcript,
+        },
+        "transcript": backend.transcript,
+        "caller_utterances": backend.caller_utterances,
+        "assistant_replies": backend.assistant_replies,
+        "session_warnings": session.warnings,
+        "notification": notification_outcome,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        click.echo(
+            f"Call assistant finished: action={outcome.action} answered={outcome.answered} "
+            f"reason={outcome.reason} utterances={len(backend.caller_utterances)}"
+        )
+        for item in backend.transcript:
+            click.echo(f"  {item['role']}: {item['text']}")
+    if outcome.action != "auto_answer" or outcome.error:
+        ctx.exit(1)
+
+
 @main.command("index")
 @click.option("--favorites/--no-favorites", default=True, show_default=True, help="Index decrypted Favorites")
 @click.option("--chats/--no-chats", default=False, show_default=True, help="Incrementally index decrypted chat messages into FTS5")

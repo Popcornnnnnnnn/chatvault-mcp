@@ -27,7 +27,7 @@ import re
 import time
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Tuple
 
-DEFAULT_DISCLOSURE = "Hi, this is the owner's local AI assistant. How can I help, and is this urgent?"
+DEFAULT_DISCLOSURE = "你好，我是机主的本地 AI 助理，请问有什么事、急不急？"
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
@@ -59,6 +59,7 @@ class ScreeningPolicy:
     disclosure: str = DEFAULT_DISCLOSURE
     allowlist: Tuple[str, ...] = ()
     blocklist: Tuple[str, ...] = ()
+    allow_any: bool = False
     human_only: Tuple[str, ...] = ()
     max_call_seconds: int = 120
 
@@ -79,6 +80,7 @@ class ScreeningPolicy:
             disclosure=str(raw.get("disclosure", DEFAULT_DISCLOSURE)),
             allowlist=_entries(raw.get("allowlist")),
             blocklist=_entries(raw.get("blocklist")),
+            allow_any=bool(raw.get("allow_any", False)),
             human_only=_entries(raw.get("human_only") or raw.get("vip") or ()),
             max_call_seconds=int(raw.get("max_call_seconds", 120)),
         )
@@ -110,7 +112,7 @@ def decide_incoming_call(
         return ScreeningDecision("notify", "auto_answer_disabled")
     if keys & human:
         return ScreeningDecision("notify", "human_only")
-    if not (keys & allowed):
+    if not policy.allow_any and not (keys & allowed):
         return ScreeningDecision("notify", "not_allowlisted")
     if not policy.disclosure:
         return ScreeningDecision("notify", "missing_disclosure")
