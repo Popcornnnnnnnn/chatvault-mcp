@@ -422,7 +422,12 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
 
         r_live = engine.evaluate_once()
         assert r_live["seeded"] is False
-        assert r_live["fired"] == 1
+        assert r_live["fired"] == 1, {
+            "matched": r_live.get("matched"),
+            "events": r_live.get("events"),
+            "abandoned": r_live.get("abandoned"),
+            "warning": r_live.get("warning"),
+        }
         assert len(received_webhooks) == 1
         assert received_webhooks[0]["session"] == "wxid_alice"
         assert "Urgent" in received_webhooks[0]["preview"]
