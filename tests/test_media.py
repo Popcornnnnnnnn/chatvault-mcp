@@ -570,8 +570,8 @@ def test_media_manager_file_fallback_and_prepare_inline_image(
         )
         xml_msg = (
             "<msg><appmsg><title>ArchitectureSpec.docx</title><type>6</type>"
-            "<appattach><totallen>512</totallen><fileext>docx</fileext>"
-            "<md5>deadbeef1234567890abcdef12345678</md5></appattach></appmsg></msg>"
+            f"<appattach><totallen>{docx_path.stat().st_size}</totallen><fileext>docx</fileext>"
+            f"<md5>{hashlib.md5(docx_path.read_bytes()).hexdigest()}</md5></appattach></appmsg></msg>"
         )
         db.execute(
             f'INSERT INTO "{table}" (local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content) '
@@ -1012,3 +1012,99 @@ def test_wxgf_retry_and_month_boundary(tmp_path, day, adjacent):
     assert note.read_text().count("attachments/") == 1
     assert not sync()["changed"]
     assert enrich_messages([msg], **opts)[0][0]["media_text"]["text"] == "readable"
+
+
+def test_padded_file_recovers_renamed_copy_only_by_digest(tmp_path):
+    payload = b"verified"
+    digest = hashlib.md5(payload).hexdigest()
+    folder = tmp_path / "msg/file/2024-02"
+    folder.mkdir(parents=True)
+    (folder / "report.txt").write_bytes(payload[::-1])
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>report.txt</title><appattach>"
+                   f"<totallen>8</totallen><md5>{digest}</md5></appattach>"
+                   "<note>&#x01;</note></appmsg></msg>\x00\x00")
+            return {"type": 49, "content": xml}
+
+    mgr = MediaManager(Reader(), tmp_path)
+    assert mgr.media_status("sample", "1")["media_type"] == "file"
+    assert not mgr.media_status("sample", "1")["media_bytes_available"]
+    other = folder / "another.txt"
+    other.write_bytes(payload)
+    assert mgr.local_blob("sample", "1")[0] == payload
+    selected = mgr._resolve_message_and_resources("sample", "1")[2][0]
+    other.write_bytes(payload[::-1])
+    with pytest.raises(MediaDecodeError, match="checksum"):
+        mgr._read_resource_bytes(selected)
+
+
+def test_video_without_checksum_needs_unique_resource_record(tmp_path):
+    import datetime
+
+    stem = "d" * 32
+    ts = 1700000050
+    path = tmp_path / "msg/video" / datetime.datetime.fromtimestamp(ts).strftime("%Y-%m") / (stem + ".mp4")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"video")
+
+    class Reader:
+        db_dir = tmp_path
+
+        def get_message_by_server_id(self, session, sid):
+            return {"type": 43, "content": '<msg><videomsg rawlength="8" length="5"/></msg>',
+                    "server_id": sid, "local_id": 2, "create_time": ts}
+
+        def media_packed_info(self, session, msg):
+            return b"\x22\x22\x42\x20" + stem.encode()
+
+    mgr = MediaManager(Reader(), tmp_path)
+    (tmp_path / "message").mkdir()
+    with contextlib.closing(sqlite3.connect(tmp_path / "message/message_resource.db")) as db:
+        db.execute("CREATE TABLE ChatName2Id(user_name)")
+        db.execute("INSERT INTO ChatName2Id VALUES('sample')")
+        db.execute("CREATE TABLE MessageResourceInfo(message_id, chat_id, message_svr_id, message_local_id, "
+                   "message_create_time, message_local_type, packed_info)")
+        db.execute("CREATE TABLE MessageResourceDetail(message_id, type, size, status)")
+        db.execute("INSERT INTO MessageResourceInfo VALUES(3,1,1,2,?,43,?)",
+                   (ts, b"\x12\x22\x0a\x20" + stem.encode()))
+        db.execute("INSERT INTO MessageResourceDetail VALUES(3,131074,5,1)")
+        db.commit()
+        assert not mgr.media_status("other", "1")["media_bytes_available"]
+        assert mgr.local_blob("sample", "1")[0] == b"video"
+        db.execute("UPDATE MessageResourceDetail SET status=0")
+        db.commit()
+        assert not mgr.media_status("sample", "1")["media_bytes_available"]
+        db.execute("UPDATE MessageResourceDetail SET status=1")
+        db.execute("INSERT INTO MessageResourceDetail VALUES(3,131074,5,1)")
+        db.commit()
+        assert not mgr.media_status("sample", "1")["media_bytes_available"]
+
+
+def test_wrapped_opus_derivation_preserves_source(tmp_path, monkeypatch):
+    raw = b"#!OPUS_RAW_V1\x02\x01\x00\x03\x00\xf8\xff\xfe"
+    (tmp_path / "message").mkdir()
+    with contextlib.closing(sqlite3.connect(tmp_path / "message/media_2.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name)")
+        db.execute("INSERT INTO Name2Id VALUES('sample')")
+        db.execute("CREATE TABLE VoiceInfo(chat_name_id, svr_id, local_id, create_time, data_index TEXT, voice_data)")
+        db.execute("INSERT INTO VoiceInfo VALUES(1,1,2,3,'0',?)", (raw,))
+
+    class Reader:
+        db_dir = tmp_path
+
+        def get_message_by_server_id(self, session, sid):
+            return {"type": 34, "server_id": sid, "local_id": 2, "create_time": 3}
+
+    mgr = MediaManager(Reader(), audio_export_dir=tmp_path / "output")
+    assert mgr.media_status("sample", "1")["primary_variant"] == "opus"
+    assert mgr.local_blob("sample", "1")[0] == raw
+
+    def decode(data, path, sample_rate):
+        assert data == raw
+        path.write_bytes(b"wav")
+        return {"sha256": hashlib.sha256(b"wav").hexdigest()}
+
+    monkeypatch.setattr("chatvault_mcp.db.media.decode_audio_to_wav", decode)
+    mgr.derive_audio("default", "sample", "1")

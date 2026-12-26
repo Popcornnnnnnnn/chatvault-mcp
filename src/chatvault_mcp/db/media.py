@@ -54,7 +54,7 @@ from chatvault_mcp.db.media_crypto import (
     parse_image_format_and_dimensions,
 )
 from chatvault_mcp.db.media_output import MediaScope, publish_media
-from chatvault_mcp.db.opus_audio import is_opus_raw_v1
+from chatvault_mcp.db.opus_audio import OPUS_HEADER_BYTES, is_opus_raw_v1
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
 
@@ -398,6 +398,9 @@ class MediaManager:
             content = raw_content.decode("utf-8", errors="replace")
         else:
             content = str(raw_content or "")
+        if base_type == 49:
+            # Migrated app messages can contain a control reference and NUL padding.
+            content = content.rstrip("\x00").replace("&#x01;", "\ufffd")
         idx = content.find("<")
         root: Optional[ET.Element] = None
         if idx >= 0:
@@ -483,6 +486,8 @@ class MediaManager:
         resources = self._query_hardlink_candidates(
             kind, ref["md5_candidates"], session, created, str(ref.get("title") or ""),
         )
+        if kind in ("file", "video"):
+            resources = self._verified_attachments(resources, ref)
         read_info = getattr(self.reader, "media_packed_info", None)
         base = self.wechat_base_dir
         if (kind not in ("image", "video") or not read_info or not base or not session or created <= 0
@@ -507,7 +512,18 @@ class MediaManager:
         if kind == "video":
             if not any(r["exists_locally"] for r in resources):
                 for month in months:
-                    video = self._packed_video(base / "msg" / "video", month, packed, ref)
+                    path = _safe_subpath(base / "msg" / "video", month, packed + ".mp4")
+                    if not path:
+                        continue
+                    pairs = ref["video_pairs"]
+                    indexed_only = not ref["md5_candidates"]
+                    if indexed_only:
+                        # Resource type 131074 stores the standard video, not the raw original.
+                        length = pairs[1][1]
+                        if month != months[0] or not self._indexed_video(session, msg, packed, length):
+                            continue
+                        pairs = [("", length)]
+                    video = self._checked_attachment(path, "video", pairs, indexed_only=indexed_only)
                     if video:
                         resources.insert(0, video)
                         break
@@ -548,15 +564,38 @@ class MediaManager:
         resources.sort(key=lambda r: (not r["exists_locally"], r["_rank"], -r["size"]))
         return resources or forwarded
 
-    @staticmethod
-    def _packed_video(root: Path, month: str, packed: str, ref: dict) -> dict | None:
-        # The video cache is shared across chats. Require both XML size and checksum.
-        path = _safe_subpath(root, month, packed + ".mp4")
+    def _indexed_video(self, session: str, msg: dict, packed: str, size: int) -> bool:
+        """Bind checksum-less video to one downloaded resource in the same account."""
+        sid, lid = _safe_int(msg.get("server_id")), _safe_int(msg.get("local_id"))
+        if not self._db_dir or min(sid, lid, size) <= 0:
+            return False
+        path = _safe_subpath(self._db_dir, "message", "message_resource.db")
         if not path:
-            return None
+            return False
+        try:
+            with contextlib.closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+                rows = db.execute(
+                    """SELECT i.packed_info, d.size, d.status
+                       FROM MessageResourceInfo i JOIN ChatName2Id c ON c.rowid=i.chat_id
+                       JOIN MessageResourceDetail d ON d.message_id=i.message_id
+                       WHERE c.user_name=? AND i.message_svr_id=? AND i.message_local_id=?
+                         AND i.message_create_time=? AND i.message_local_type=43
+                         AND d.type=131074 AND length(i.packed_info)<=65536 LIMIT 2""",
+                    (session, sid, lid, msg["create_time"]),
+                ).fetchall()
+            if len(rows) != 1 or rows[0][1:] != (size, 1) or not isinstance(rows[0][0], bytes):
+                return False
+            return _protobuf_bytes(_protobuf_bytes(rows[0][0], 2), 1) == packed.encode()
+        except (sqlite3.Error, ValueError, IndexError, OSError, OverflowError):
+            return False
+
+    @staticmethod
+    def _checked_attachment(
+        path: Path, kind: str, pairs: list[tuple[str, int]], *, indexed_only: bool = False,
+    ) -> dict | None:
         try:
             with _safe_media_file(path, MAX_MEDIA_BYTES) as (fh, size):
-                if not size or not any(md5 and length == size for md5, length in ref["video_pairs"]):
+                if not size or not any(length == size for _, length in pairs):
                     return None
                 checksum = hashlib.md5()
                 remaining = size
@@ -569,14 +608,68 @@ class MediaManager:
         except (OSError, MediaDecodeError):
             return None
         digest = checksum.hexdigest()
-        if (digest, size) not in ref["video_pairs"]:
+        if not indexed_only and (digest, size) not in pairs:
             return None
         return {
-            "resource_id": "video:local", "kind": "video", "variant": "video",
-            "file_name": "video.mp4", "md5": digest, "exists_locally": True,
-            "size": size, "encrypted_container": None, "_rank": 1,
+            "resource_id": f"{kind}:local", "kind": kind, "variant": kind,
+            "file_name": "video.mp4" if kind == "video" else path.name,
+            "md5": digest, "exists_locally": True, "size": size,
+            "encrypted_container": None, "_rank": 1,
             "_indexed_size": size, "_path": path, "_verify_md5": True,
         }
+
+    def _verified_attachments(self, resources: list[dict], ref: dict) -> list[dict]:
+        kind = ref["media_type"]
+        size = ref["expected_size"]
+        missing = [r for r in resources if not r["exists_locally"]]
+        digest = next(iter(ref["md5_candidates"]), "").lower()
+        if not re.fullmatch("[a-f0-9]{32}", digest):
+            return missing
+        pairs = ref.get("video_pairs", [(digest, size)])
+        for item in resources:
+            if not item["exists_locally"]:
+                continue
+            indexed_pairs = [(md5, length or item["size"]) for md5, length in pairs if md5]
+            checked = self._checked_attachment(item["_path"], kind, indexed_pairs)
+            if checked:
+                item.update(_verify_md5=True, _indexed_size=checked["size"], md5=checked["md5"])
+                return [item, *missing]
+
+        # A renamed download may have no hardlink entry. Probe sizes first, then
+        # verify content. Bound both directory traversal and checksum work.
+        base = self.wechat_base_dir
+        if (kind != "file" or not base or not 0 < size <= MAX_MEDIA_BYTES
+                or base.is_symlink() or (base / "msg").is_symlink()):
+            return missing
+        root = base / "msg" / "file"
+        if root.is_symlink() or not root.is_dir():
+            return missing
+        budget = 10000
+        hashes = 16
+        try:
+            for folder in root.iterdir():
+                budget -= 1
+                if budget <= 0:
+                    break
+                if not re.fullmatch(r"\d{4}-\d{2}", folder.name) or folder.is_symlink() or not folder.is_dir():
+                    continue
+                for path in folder.iterdir():
+                    budget -= 1
+                    if budget <= 0 or not hashes:
+                        return missing
+                    if path.is_symlink() or path.stat().st_size != size:
+                        continue
+                    candidate = _safe_subpath(root, folder.name, path.name)
+                    if candidate:
+                        hashes -= 1
+                        checked = self._checked_attachment(candidate, kind, pairs)
+                        if checked:
+                            title = ref["title"]
+                            checked["file_name"] = title if title and not re.search(r"[/\\]", title) else "attachment"
+                            return [checked, *missing]
+        except OSError:
+            pass
+        return missing
 
     def _query_hardlink_candidates(
         self,
@@ -886,21 +979,19 @@ class MediaManager:
                         """
                         SELECT v.chat_name_id AS chat_id, v.svr_id, v.local_id, v.create_time, v.data_index,
                                length(v.voice_data) AS vlen,
-                               substr(v.voice_data, 1, 11) AS vhead
+                               substr(v.voice_data, 1, ?) AS vhead
                         FROM VoiceInfo v
                         JOIN Name2Id n ON n.rowid = v.chat_name_id
                         WHERE n.user_name = ?
                           AND (v.svr_id = ? OR (COALESCE(v.svr_id,0) = 0
                                 AND v.local_id = ? AND v.create_time = ?));
                         """,
-                        (session, server_id, local_id, create_time),
+                        (OPUS_HEADER_BYTES, session, server_id, local_id, create_time),
                     ).fetchall()
                     for r in rows:
                         vlen = _safe_int(r["vlen"], 0)
                         vhead = r["vhead"]
-                        is_opus = isinstance(vhead, (bytes, bytearray, memoryview)) and is_opus_raw_v1(
-                            bytes(vhead)
-                        )
+                        is_opus = is_opus_raw_v1(vhead)
                         idx = str(r["data_index"] or "0")
                         svr = _safe_int(r["svr_id"], 0)
                         variant = "opus" if is_opus else "silk"
@@ -1084,6 +1175,8 @@ class MediaManager:
         expected_size = ref["expected_size"]
         if kind == "video":
             matching_sizes = {size for digest, size in ref["video_pairs"] if digest == chosen["md5"].lower() and size}
+            if not ref["md5_candidates"] and chosen.get("_verify_md5"):
+                expected_size = ref["video_pairs"][1][1]
             if matching_sizes:
                 if chosen["size"] not in matching_sizes:
                     raise MediaDecodeError("Inconsistent attachment size")
