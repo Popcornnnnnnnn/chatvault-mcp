@@ -61,16 +61,23 @@ def _unescape_bounded(text: str, *, max_rounds: int = 6) -> str:
     return cur
 
 
-_FORWARD_RE = re.compile(
-    r"(?:<|&(?:amp;)*lt;)(?:recorditem\b|recordinfo\b|dataitem\b|"
-    r"type(?:>|&(?:amp;)*gt;)\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|&|$))", re.I
+_FORWARD_RE = re.compile(r"<(?:recorditem\b|type>\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|$))", re.I)
+_EMPTY_RECORD = frozenset(("", "(null)"))
+_INVALID_XML = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f]|&#(?:0*(?:[0-8]|1[124-9]|2\d|3[01])|x0*(?:[0-8bce-f]|1[\da-f]));"
+    r"|<\?xml\s[^?]*\?>", re.I,
 )
-_FORWARD_CHAT_TAGS = frozenset({"realchatname", "sourcechatname", "chatroom", "chatroomid"})
-_FORWARD_ID_TAGS = _FORWARD_CHAT_TAGS | {
+_BARE_AMP = re.compile(r"&(?!#(?:\d+|x[\da-fA-F]+);|(?:amp|gt|lt|apos|quot);)")
+_FORWARD_ID_TAGS = {
+    "realchatname", "sourcechatname", "chatroom", "chatroomid", "tousr",
     "sourceusername", "sourceusr", "fromusr", "fromusername", "hashusername", "chatusr", "username",
 }
 _FORWARD_NAME_TAGS = frozenset({"sourcename", "srcdisplayname", "displayname", "sender"})
 _FORWARD_HIDDEN = "[聊天记录] [内容已隐藏]"
+
+
+class ForwardSummary(str):
+    """Mark a SessionTable 49/19 preview without adding public fields."""
 
 
 class ForwardPreview(str):
@@ -100,109 +107,168 @@ def _forward_sources(node: Element) -> tuple[list[str], list[str], list[str]]:
                 continue
             if tag in _FORWARD_NAME_TAGS:
                 names.append(value)
-            elif tag in _FORWARD_CHAT_TAGS or value.endswith(_GROUP_SUFFIXES):
+            elif _is_group_session_id(value):
                 rooms.append(value)
             else:
                 people.append(value)
     return people, rooms, names
 
 
-def _clean_record_xml(
-    text: str, hidden: Callable[[Element], bool], *, reference: bool = False,
-) -> Optional[Element]:
-    """Validate complete inner records before exposing any item, ignoring untrusted previews."""
+def _parse_envelope(raw: str) -> Element:
+    from chatvault_mcp.db.decompress import clean_content
     from chatvault_mcp.db.doc_parser import safe_xml_fromstring
     from chatvault_mcp.db.message_format import strip_group_sender_prefix
 
-    def parse(raw: str, depth: int, require_items: bool) -> Element:
+    for _ in range(7):
+        raw = strip_group_sender_prefix(clean_content(raw.strip())).strip()
+        if raw.startswith("<"):
+            break
+        raw = html.unescape(raw)
+    try:
+        return safe_xml_fromstring(raw)
+    except ExpatError:
+        # WCDB can contain a second declaration, illegal controls, or bare URL ampersands.
+        repaired = _BARE_AMP.sub("&amp;", _INVALID_XML.sub("", raw))
+        if repaired == raw:
+            raise
+        return safe_xml_fromstring(repaired)
+
+
+def _has_record_items(scope: Element) -> bool:
+    return any(len(item) or (item.text or "").strip() not in _EMPTY_RECORD for item in scope.findall("recorditem"))
+
+
+def _is_forward(root: Element) -> bool:
+    app = root if root.tag == "appmsg" else root.find("appmsg")
+    if app is None:
+        return _has_record_items(root)
+    return app.findtext("type", "").strip() == "19" or _has_record_items(app)
+
+
+def is_forward_message(text: str) -> bool:
+    """Look at the outer envelope only. Ordinary app messages have empty recorditem fields."""
+    if "<" not in text and "&" not in text:
+        return False
+    candidate = text if "<" in text else _unescape_bounded(text)
+    if not _FORWARD_RE.search(candidate):
+        return False
+    try:
+        return _is_forward(_parse_envelope(text))
+    except (ParseError, ExpatError, ValueError, RecursionError):
+        return True
+
+
+def _record_preview(root: Element) -> str:
+    bodies = (item.findtext("datadesc") or item.findtext("datatitle") or "" for item in root.iter("dataitem"))
+    return " | ".join(islice((body.strip() for body in bodies if body.strip()), 3))[:140]
+
+
+def _clean_record_xml(
+    text: str, hidden: Callable[[Element], bool], *, reference: bool = False,
+) -> tuple[Optional[Element], bool]:
+    """Validate all records. Return the original quote bytes unless a nested payload changed."""
+    def parse(raw: str, depth: int, require_items: bool, *, note: bool = False) -> tuple[Element, bool]:
         if depth > 8:
             raise ValueError
-        for _ in range(7):
-            raw = strip_group_sender_prefix(raw.strip().rstrip("\0"))
-            if raw.startswith("<"):
-                break
-            raw = html.unescape(raw)
-        root = safe_xml_fromstring(raw)
+        root = _parse_envelope(raw)
+        changed = False
+        app = root if root.tag == "appmsg" else root.find("appmsg")
+        note_shell = app is not None and app.findtext("type") in ("24", "87")
+        for shell in root.iter():
+            if shell.tag in ("recordinfo", "favitem") or (shell.tag == "appmsg" and _is_forward(shell)):
+                for child in shell:
+                    if child.tag in ("title", "des", "desc"):
+                        child.clear()
+                        if child.tag == "title":
+                            child.text = "聊天记录"
+                changed = True
         for node in list(root.iter()):
             tag = node.tag.rsplit("}", 1)[-1].lower()
-            if tag in ("dataitem", "refermsg") and hidden(node):
+            if tag == "refermsg":
+                body = node.find("content")
+                people, _, names = _forward_sources(node)
+                if not people and not names:
+                    if body is None or (not len(body) and not (body.text or "").strip()):
+                        continue
+                    if reference and node is not root:
+                        node.clear()
+                        changed = True
+                        continue
+            # A note's own text, links and file blocks belong to its already checked publisher.
+            authored_block = tag == "dataitem" and note and not any(_forward_sources(node))
+            if tag in ("dataitem", "refermsg") and not authored_block and hidden(node):
                 raise ValueError
-            if tag in ("title", "des", "desc") and require_items:
-                node.clear()
-                if tag == "title":
-                    node.text = "聊天记录"
-                continue
             value = (node.text or "").strip()
             record = tag in ("recorditem", "recordxml")
-            if record and not value and next(node.iter("dataitem"), None) is None:
-                raise ValueError
+            if record and value in _EMPTY_RECORD and not len(node):
+                continue
             if tag == "datalist" and (
                 not len(node) or value or node.get("count", str(len(node))).strip() != str(len(node))
                 or any(child.tag.lower() != "dataitem" or (child.tail or "").strip() for child in node)
             ):
                 raise ValueError
-            if value and (record or "<" in value or "&" in value):
-                nested = record or bool(_FORWARD_RE.search(value))
-                if nested or "refermsg" in value.lower():
-                    inner = parse(value, depth + 1, nested)
+            if not value or not (record or "<" in value or "&" in value):
+                continue
+            nested = record or is_forward_message(value) or value.startswith("<recordinfo")
+            if nested or "refermsg" in value.lower():
+                if not nested:
+                    # Some quoted messages append plain punctuation after a complete XML envelope.
+                    before, end, suffix = value.rpartition("</msg>")
+                    if end and "<" not in suffix and "&" not in suffix:
+                        value = before + end
+                elif reference and tag == "content" and "dataitem" not in value.lower():
+                    # A quote can carry just a type-19 title/summary, without the underlying items.
+                    node.text = _FORWARD_HIDDEN
+                    changed = True
+                    continue
+                inner, modified = parse(value, depth + 1, nested, note=record and note_shell)
+                if not modified:
+                    continue
+                if nested and require_items:
+                    node.text = None
+                    node.append(inner)
+                else:
                     if nested:
-                        node.text = None
-                        node.append(inner)
+                        quoted_app = inner if inner.tag == "appmsg" else inner.find("appmsg")
+                        if quoted_app is not None and (summary := quoted_app.find("des")) is not None:
+                            summary.text = _record_preview(inner)
+                    node.text = tostring(inner, encoding="unicode")
+                changed = True
         if require_items and next(root.iter("dataitem"), None) is None:
             raise ValueError
-        return root
+        return root, changed
 
     try:
         return parse(text, 0, not reference)
     except (ParseError, ExpatError, ValueError, RecursionError):
-        return None
+        return None, True
 
 
-def _scrub_refermsg_blocks(
-    text: str,
-    is_excluded_block: Callable[[str], bool],
-) -> Tuple[str, bool]:
-    """Replace top-level ``<refermsg>...</refermsg>`` blocks (including literal nested tags) that match *is_excluded_block*."""
-    out: List[str] = []
-    pos = 0
-    redacted = False
-    depth = 0
-    block_start = -1
-
+def _scrub_refermsg_blocks(text: str, clean_block: Callable[[str], Optional[str]]) -> tuple[str, bool]:
+    """Rewrite changed quotes only, preserving untouched bytes and visible outer references."""
+    out = []
+    pos = depth = 0
+    removed = False
     for m in _REFERMSG_OPEN_CLOSE_RE.finditer(text):
-        is_close = m.group(1) == "/"
-        attrs = m.group(2) or ""
-        is_self_closing = (not is_close) and attrs.rstrip().endswith("/")
-        if is_self_closing:
+        if (m.group(2) or "").rstrip().endswith("/"):
             continue
-        if not is_close:
+        if not m.group(1):
             if depth == 0:
-                block_start = m.start()
+                start = m.start()
             depth += 1
-        else:
-            if depth > 0:
-                depth -= 1
-                if depth == 0 and block_start >= 0:
-                    block = text[block_start : m.end()]
-                    if is_excluded_block(block):
-                        out.append(text[pos:block_start])
-                        out.append("<refermsg/>")
-                        pos = m.end()
-                        redacted = True
-                    block_start = -1
-
-    if depth > 0 and block_start >= 0:
-        tail_block = text[block_start:]
-        if is_excluded_block(tail_block):
-            out.append(text[pos:block_start])
-            out.append("<refermsg/>")
-            pos = len(text)
-            redacted = True
-
-    if not redacted:
-        return text, False
-    out.append(text[pos:])
-    return "".join(out), True
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                block = text[start:m.end()]
+                clean = clean_block(block)
+                if clean != block:
+                    removed |= clean is None
+                    out.extend((text[pos:start], clean or "<refermsg/>"))
+                    pos = m.end()
+    if depth:
+        out.extend((text[pos:start], "<refermsg/>"))
+        return "".join(out), True
+    return ("".join(out) + text[pos:] if out else text), removed
 
 
 def _strip_quoted_reply_prefix(text: str, *, replacement: str = "[回复 已隐藏]") -> str:
@@ -494,7 +560,7 @@ class PrivacyPolicy:
         *,
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
     ) -> Tuple[Dict[str, Any], bool]:
-        """Scrub excluded sender previews and return (sanitized_session, summary_was_hidden)."""
+        """Return the safe session and whether its activity metadata must be suppressed."""
         out = dict(sess)
         if self.is_empty:
             return out, False
@@ -506,10 +572,25 @@ class PrivacyPolicy:
         summary = str(out.get("summary") or "")
         room = str(sess.get("username") or "")
         group = sess.get("is_group") or _is_group_session_id(room)
-        hide_preview = bool(group and (
+        unknown = group and (
             not last_sender or last_sender.isdecimal() or _is_group_session_id(last_sender)
             or (meta_lookup.get(last_sender) or {}).get("is_group")
-        )) or self._is_person_excluded(last_sender, last_sender, meta_lookup, name_index, room)
+        )
+        if unknown:
+            hide_preview = any(
+                self._is_person_excluded("", summary[:i].strip(), meta_lookup, name_index, room)
+                for i, char in enumerate(summary[:256]) if char in ":：" and summary[i + 1:i + 2].isspace()
+            )
+            if not hide_preview:
+                out.pop("summary", None)
+                return out, False
+        else:
+            hide_preview = self._is_person_excluded(last_sender, last_sender, meta_lookup, name_index, room)
+        if not hide_preview and (isinstance(sess.get("summary"), ForwardSummary) or (
+            str(sess.get("last_msg_type")) == "49" and str(sess.get("last_msg_sub_type")) == "19"
+        )):
+            out["summary"] = "[聊天记录]"
+            return out, False
         if not hide_preview and ("<" in summary or "&" in summary):
             clean = self.filter_message({"content": summary}, meta_lookup, _name_index=name_index, session=room)
             hide_preview = not clean or clean["content"] != summary
@@ -646,11 +727,8 @@ class PrivacyPolicy:
             self._is_person_excluded("", name, meta, index, room) for name in names for room in rooms or ("",)
         )
 
-    def filter_record_xml(self, text: str, meta, index, *, reference: bool = False) -> Optional[Element]:
-        return _clean_record_xml(
-            text, lambda node: self.record_author_hidden(*_forward_sources(node), meta, index),
-            reference=reference,
-        )
+    def filter_record_xml(self, text: str, meta, index) -> Optional[Element]:
+        return _clean_record_xml(text, lambda node: self.record_author_hidden(*_forward_sources(node), meta, index))[0]
 
     def filter_message(
         self,
@@ -727,10 +805,7 @@ class PrivacyPolicy:
             return self._is_person_excluded("", name, meta_lookup, name_index, sid)
 
         if isinstance(source, str) and (
-            isinstance(content, ForwardPreview) or msg.get("sub_type") in (19, "19")
-            or (("<" in source or "&" in source) and (
-                _FORWARD_RE.search(source) or ("<appmsg" in source and "</appmsg>" not in source)
-            ))
+            isinstance(content, ForwardPreview) or msg.get("sub_type") in (19, "19") or is_forward_message(source)
         ):
             root = self.filter_record_xml(source, meta_lookup, name_index)
             for field in ("snippet", "title", "description", "summary", "quoted", "reply_to_server_id"):
@@ -744,9 +819,8 @@ class PrivacyPolicy:
                 if query and query.strip().casefold() not in xml.casefold():
                     return None
                 if isinstance(content, ForwardPreview):
-                    bodies = (item.findtext("datadesc", "").strip() for item in islice(root.iter("dataitem"), 3))
                     # Recall merging can run the policy again on the compact projection.
-                    preview = ForwardPreview("[聊天记录] " + " | ".join(b for b in bodies if b)[:140])
+                    preview = ForwardPreview("[聊天记录] " + _record_preview(root))
                     preview.source = xml
                     out["content"] = preview
                 else:
@@ -755,13 +829,28 @@ class PrivacyPolicy:
                     out["title"] = "聊天记录"
             return out
 
-        quote_redacted = False
+        def clean_quote(block: str) -> Optional[str]:
+            root, changed = _clean_record_xml(
+                block, lambda node: self.record_author_hidden(*_forward_sources(node), meta_lookup, name_index),
+                reference=True,
+            )
+            if root is None:
+                return None
+            return tostring(root, encoding="unicode") if changed else block
+
+        quote_redacted = quote_modified = False
         quoted_obj = out.get("quoted")
         if isinstance(content, QuotePreview):
+            from chatvault_mcp.db.message_format import format_message_for_agent
+
+            source, quote_redacted = _scrub_refermsg_blocks(content.source, clean_quote)
             out["content"] = str(content)
-            quote_redacted = self.filter_record_xml(content.source, meta_lookup, name_index, reference=True) is None
-            if quote_redacted:
-                out.pop("quoted", None)
+            if source != content.source:
+                quote_modified = True
+                fmt = format_message_for_agent(source, 49, 57)
+                out["content"] = str(fmt["text"])
+                if not quote_redacted and quoted_obj is not None:
+                    out["quoted"] = fmt.get("quoted")
         elif isinstance(quoted_obj, Mapping):
             q_wxid = strip_invisible_controls(_unescape_bounded(str(quoted_obj.get("sender_wxid") or ""))).strip()
             q_name = strip_invisible_controls(_unescape_bounded(str(quoted_obj.get("sender") or ""))).strip()
@@ -788,15 +877,16 @@ class PrivacyPolicy:
         if isinstance(content_val, str) and "refermsg" in content_val.lower():
             encoded = "<refermsg" not in content_val.lower()
 
-            content_val, xml_redacted = _scrub_refermsg_blocks(
-                _unescape_bounded(content_val) if encoded else content_val,
-                lambda block: self.filter_record_xml(block, meta_lookup, name_index, reference=True) is None,
-            )
-            if not xml_redacted and encoded:
-                content_val = out["content"]
-            if xml_redacted:
-                quote_redacted = True
-            out["content"] = content_val
+            original = _unescape_bounded(content_val) if encoded else content_val
+            cleaned, removed = _scrub_refermsg_blocks(original, clean_quote)
+            if original != cleaned:
+                out["content"] = cleaned
+                quote_modified = True
+                quote_redacted |= removed
+                if not removed and isinstance(quoted_obj, Mapping):
+                    from chatvault_mcp.db.message_format import format_message_for_agent
+
+                    out["quoted"] = format_message_for_agent(cleaned, 49, 57).get("quoted")
 
         if (
             not quote_redacted
@@ -813,9 +903,11 @@ class PrivacyPolicy:
                     break
 
         if quote_redacted:
+            out.pop("quoted", None)
             out.pop("reply_to_server_id", None)
             if isinstance(out.get("content"), str) and "[回复" in out["content"]:
                 out["content"] = _strip_quoted_reply_prefix(out["content"])
+        if quote_redacted or quote_modified:
             q_str = query.strip() if isinstance(query, str) else ""
             searchable = str(out.get("content") or "").replace("[回复 已隐藏]", "").replace("<refermsg/>", "")
             if q_str and q_str.casefold() not in searchable.casefold():

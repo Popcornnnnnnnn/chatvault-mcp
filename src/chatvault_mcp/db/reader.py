@@ -108,6 +108,14 @@ _T = TypeVar("_T")
 _READ_ATTEMPTS = 4
 
 
+def _session_fields(db: sqlite3.Connection) -> str:
+    fields = "username, type, unread_count, summary, last_timestamp, last_msg_sender"
+    columns = {row[1] for row in db.execute("PRAGMA table_info(SessionTable)")}
+    if {"last_msg_type", "last_msg_sub_type"} <= columns:
+        return fields + ", (last_msg_type = 49 AND last_msg_sub_type = 19) AS is_forward"
+    return fields + ", 0 AS is_forward"
+
+
 class _SourceText(str):
     """Carry non-serialized binding data through shallow copies of a visible message."""
 
@@ -680,13 +688,18 @@ class HistoryReader:
     def _session_row_dict(self, r: sqlite3.Row, *, summary: Optional[str] = None) -> Dict[str, Any]:
         uname = r["username"]
         ts = r["last_timestamp"]
+        summary = r["summary"] if summary is None else summary
+        if r["is_forward"] and isinstance(summary, str):
+            from chatvault_mcp.privacy import ForwardSummary
+
+            summary = ForwardSummary(summary)
         return {
             "username": uname,
             "display_name": self.sender.resolve_display_name(uname),
             "is_group": uname.endswith("@chatroom") if uname else False,
             "type": r["type"],
             "unread_count": r["unread_count"],
-            "summary": r["summary"] if summary is None else summary,
+            "summary": summary,
             "last_timestamp": ts,
             "last_time": fmt_time(ts),
             "last_msg_sender": r["last_msg_sender"],
@@ -730,7 +743,7 @@ class HistoryReader:
                         )
                         if q_low:
                             cur = db.execute(
-                                f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                                f"SELECT {_session_fields(db)} "
                                 f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
                                 params,
                             )
@@ -757,7 +770,7 @@ class HistoryReader:
                             return results
 
                         cur = db.execute(
-                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"SELECT {_session_fields(db)} "
                             f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC "
                             f"LIMIT ? OFFSET ?;",
                             (*params, limit, offset),
@@ -848,7 +861,7 @@ class HistoryReader:
                     db.execute("BEGIN DEFERRED;")
                     try:
                         cur = db.execute(
-                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"SELECT {_session_fields(db)} "
                             f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
                             params,
                         )

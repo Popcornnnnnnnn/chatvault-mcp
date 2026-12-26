@@ -27,7 +27,7 @@ import threading
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from chatvault_mcp.db.shards import consistent_read, md5_table
-from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy import ForwardSummary, PrivacyPolicy
 
 logger = logging.getLogger("chatvault_mcp.privacy_scope")
 
@@ -740,6 +740,8 @@ def filter_session(
     probe = dict(sess)
     if "last_msg_sender" not in probe and snapshot.get("last_msg_sender"):
         probe["last_msg_sender"] = snapshot["last_msg_sender"]
+    if not policy.is_empty and "summary" in probe and isinstance(snapshot.get("summary"), ForwardSummary):
+        probe["summary"] = snapshot["summary"]
     clean, preview_hidden = policy.sanitize_session_with_status(probe, meta.meta_map, _name_index=meta.name_index)
     if "last_msg_sender" not in sess:
         clean.pop("last_msg_sender", None)
@@ -1992,6 +1994,10 @@ def _history_counts(reader: Any, policy: PrivacyPolicy) -> Dict[str, Any]:
     return out
 
 
+class DossierFavorite(dict):
+    """A public projection of a favorite already checked before its items were removed."""
+
+
 def filter_dossier_payload(
     policy: PrivacyPolicy,
     built: Dict[str, Any],
@@ -2086,7 +2092,7 @@ def filter_dossier_payload(
     if isinstance(out.get("favorites"), list):
         filtered_favs: List[Dict[str, Any]] = []
         for fav in out["favorites"]:
-            cleaned_fav = filter_favorite(policy, fav, meta)
+            cleaned_fav = fav if isinstance(fav, DossierFavorite) else filter_favorite(policy, fav, meta)
             if cleaned_fav is not None:
                 filtered_favs.append(cleaned_fav)
         out["favorites"] = filtered_favs
