@@ -201,7 +201,7 @@ def test_first_dispatch_interrupted_keeps_original_backfill(tmp_path, clock, mon
     check_delivery(ids(restarted.evaluate_once()), [1, 2])
 
 
-def test_abandon_after_three_attempts(tmp_path, clock, monkeypatch, caplog):
+def test_abandon_after_eight_attempts(tmp_path, clock, monkeypatch, caplog):
     reader = Reader()
     reader.add(1)
     reader.add(2)
@@ -216,17 +216,55 @@ def test_abandon_after_three_attempts(tmp_path, clock, monkeypatch, caplog):
     def run():
         return WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "state", backfill_seconds=1).evaluate_once()
 
-    assert ids(run()) == [1, 2]
-    clock.now += 5
-    assert ids(run()) == [1]
-    clock.now += 9
-    assert not ids(run())
-    clock.now += 1
-    last = run()
-    assert last["abandoned"] == 1 and last["events"][0]["outcome"] == "abandoned"
+    result = run()
+    assert ids(result) == [1, 2]
+    for attempt, delay in enumerate((5, 10, 20, 40, 80, 160, 320), start=1):
+        event = result["events"][0]
+        assert event["outcome"] == "error" and event["attempts"] == attempt
+        assert event["retry_at"] == clock.now + delay
+        clock.now += delay - 1
+        assert not ids(run())
+        clock.now += 1
+        result = run()
+        assert ids(result) == [1]
+    assert clock.now == START + 635
+    assert result["events"][0]["attempts"] == 8
+    assert result["abandoned"] == 1 and result["events"][0]["outcome"] == "abandoned"
     assert "abandon" in caplog.text.lower()
     clock.now += 300
     assert not ids(run())
+
+
+def test_outage_respects_byte_limit_and_recovers(tmp_path, clock, monkeypatch):
+    path = tmp_path / "state"
+    monkeypatch.setattr(triggers, "_MAX_STATE_FILE_BYTES", 1024)
+    reader = Reader()
+    for sid in range(1, 41):
+        reader.add(sid, START + sid)
+
+    def dispatch(self, rule, event):
+        if clock.now < START + 635:
+            raise OSError
+        return "ok"
+
+    monkeypatch.setattr(WatchTriggerEngine, "_dispatch_action", dispatch)
+
+    def run():
+        result = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1).evaluate_once()
+        assert path.stat().st_size <= 1024
+        return result
+
+    initial = run()
+    first = ids(initial)
+    assert initial["deferred"] and 0 < len(first) < 40
+    reader.add(41, START)  # A deferred earlier row must not starve due retries.
+    for delay in (5, 10, 20, 40, 80, 160):
+        clock.now += delay
+        assert ids(run()) == first
+    clock.now += 320
+    delivered = ids(run())
+    delivered.extend(ids(run()))
+    check_delivery(delivered, range(1, 42))
 
 
 def test_legacy_cursor_and_seen_survive_multiple_pages(tmp_path, clock):

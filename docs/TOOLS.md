@@ -213,15 +213,20 @@ Each check scans oldest first, normally handling up to 40 new messages per chat
 plus up to 40 due retries. It remembers completed messages over the latest 300
 seconds to catch out-of-order arrivals. This window never extends the initial
 backfill. Under storage pressure the engine closes whole seconds early, so very
-late arrivals can be skipped. An incomplete second or an outstanding retry can
-temporarily keep the state above its size target until the backlog drains.
+late arrivals can be skipped. The engine reserves space for retries before
+dispatch. When pending retries or an unfinished second prevent compaction
+within 512 KiB, checks log a warning and return `deferred: true`. New rows
+stay in the source for a later check while outstanding retries continue. If a
+single second alone exceeds the limit, it cannot drain without more space.
 A non-match or a message suppressed by cooldown is final, as in 0.9.0.
 
 Delivery is **at least once** with bounded retries. Each successful action is
 checkpointed atomically. If the process dies between delivery and the checkpoint,
 one action can replay. Deduplicate webhook requests by `event_id`, which is stable
-for the rule, chat and message. Failed actions retry on subsequent checks after
-5 and 10 seconds, even across restarts. The third failure logs a warning and
+for the rule, chat and message. Each action gets up to eight attempts, including
+the first. Subsequent checks retry after delays of 5, 10, 20, 40, 80, 160 and
+320 seconds, even across restarts. The final attempt is due no sooner than
+10 minutes and 35 seconds after the first. The eighth failure logs a warning and
 appears in the JSON result as `outcome: "abandoned"` and an `abandoned` count.
 Retries recheck privacy and matching rules. They do not repeat successful actions
 or compete with new messages for the same batch limit.

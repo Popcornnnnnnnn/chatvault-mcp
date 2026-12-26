@@ -48,7 +48,8 @@ logger = logging.getLogger("chatvault_mcp.watcher.triggers")
 
 VALID_TRIGGER_ACTIONS = ("notify", "webhook", "archive_file", "log")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 8
+_MAX_TIMESTAMP = 2**63 - 1
 _DEFAULT_LOOKBACK_SECONDS = 300
 _MAX_PROCESSED_KEYS_PER_SESSION = 2000
 _MAX_TOTAL_PROCESSED_KEYS = 8000
@@ -276,7 +277,7 @@ def _initial_state(start: int) -> dict:
 
 
 def _timestamp(value: Any) -> int:
-    if type(value) is not int or not 0 <= value < 2**63:
+    if type(value) is not int or not 0 <= value <= _MAX_TIMESTAMP:
         raise ValueError("Invalid trigger timestamp")
     return value
 
@@ -348,6 +349,37 @@ def _compact(sessions: list[dict], excess: int) -> bool:
     for index, floor in floors.items():
         _advance(sessions[index], floor)
     return bool(floors)
+
+
+def _encode(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _reservation(name: str, key: str, ts: int, actions: dict) -> int:
+    if not actions:
+        return len(_encode({key: ts}))
+    # Any subset of actions may fail. Allow room for both retries and cooldowns.
+    retries = {r: [_MAX_ATTEMPTS - 1, _MAX_TIMESTAMP] for r in actions}
+    cooldowns = {f"{r}|{name}": _MAX_TIMESTAMP for r in actions}
+    return len(_encode({key: {"time": ts, "rules": retries}})) + len(_encode(cooldowns))
+
+
+def _headroom(state: dict, needed: int = 0) -> int:
+    # Pending actions must still fit after a restart, including unfinished
+    # siblings whose initial retry time is zero.
+    cooldowns = state["last_fired"].copy()
+    padding = 0
+    for name, session in state["sessions"].items():
+        for field in ("safe", "floor"):
+            padding += len(str(_MAX_TIMESTAMP)) - len(str(session[field]))
+        for pending in session["pending"].values():
+            for rule, (_, at) in pending["rules"].items():
+                cooldowns[f"{rule}|{name}"] = _MAX_TIMESTAMP
+                padding += len(str(_MAX_TIMESTAMP)) - len(str(at))
+    while True:
+        available = _MAX_STATE_FILE_BYTES - padding - len(_encode({**state, "last_fired": cooldowns}))
+        if available >= needed or not _compact(list(state["sessions"].values()), 1):
+            return available
 
 
 class WatchTriggerEngine:
@@ -422,13 +454,9 @@ class WatchTriggerEngine:
         total = sum(len(s["done"]) for s in sessions)
         if total > _MAX_TOTAL_PROCESSED_KEYS:
             _compact(sessions, total - _MAX_TOTAL_PROCESSED_KEYS)
-        while True:
-            raw = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if len(raw) <= _MAX_STATE_FILE_BYTES:
-                break
-            # An unfinished second or pending retry may temporarily pin the entire window.
-            if not _compact(sessions, max(1, total // 10)):
-                break
+        raw = _encode(state)
+        if len(raw) > _MAX_STATE_FILE_BYTES:
+            raise ValueError("Trigger state exceeds the storage limit")
         with private_output(self.state_path, "wb", replace=True) as f:
             f.write(raw)
 
@@ -639,13 +667,25 @@ class WatchTriggerEngine:
                 continue
             display = str(chat.get("display_name") or name).strip() or name
             group = bool(chat.get("is_group")) or name.lower().endswith(("@chatroom", "@im.chatroom"))
+            new_session = name not in state["sessions"]
             session = state["sessions"].setdefault(name, _session(state["start"]))
+            room = _headroom(state)
+            if new_session and room < 0:
+                del state["sessions"][name]
+                result["deferred"] = True
+                continue
             if seeded:
                 continue
             latest = session["floor"]
             fresh = retries = 0
+            deferred_at = None
+            last_retry = 0
             for msg in self._messages(name, session):
                 ts = int(msg["create_time"])
+                if deferred_at is not None:
+                    session["safe"] = deferred_at
+                    if ts > last_retry:
+                        break
                 latest = max(latest, ts)
                 key = _message_stable_key(msg)
                 if key in session["done"]:
@@ -657,11 +697,14 @@ class WatchTriggerEngine:
                     ):
                         continue
                     retries += 1
+                elif deferred_at is not None:
+                    continue
                 elif fresh >= self.messages_per_session:
                     break
                 else:
                     fresh += 1
 
+                rules = self.rules
                 if has_policy and self.privacy_policy is not None:
                     filtered = self.privacy_policy.filter_messages(
                         [msg], session_meta_map=meta_map, name_index=meta_index.name_index
@@ -670,14 +713,13 @@ class WatchTriggerEngine:
                         str(filtered[0].get("sender_wxid") or "").strip(),
                         str(filtered[0].get("sender") or "").strip(), meta_map, meta_index.name_index,
                     ):
-                        session["pending"].pop(key, None)
-                        session["done"][key] = ts
-                        continue
-                    msg = filtered[0]
+                        rules = []
+                    else:
+                        msg = filtered[0]
 
                 sid = int(msg.get("server_id") or 0)
                 actions = {}
-                for rule in self.rules:
+                for rule in rules:
                     if pending and rule.name not in pending["rules"]:
                         continue
                     if not rule.matches(
@@ -696,6 +738,18 @@ class WatchTriggerEngine:
                     ):
                         continue
                     actions.setdefault(rule.name, rule)
+
+                if not pending:
+                    needed = _reservation(name, key, ts, actions)
+                    if needed > room:
+                        room = _headroom(state, needed)
+                    if needed > room:
+                        # Keep scanning only for already-admitted retries.
+                        deferred_at = ts
+                        last_retry = max((p["time"] for p in session["pending"].values()), default=0)
+                        result["deferred"] = True
+                        continue
+                    room -= needed
 
                 if not actions:
                     session["pending"].pop(key, None)
@@ -731,7 +785,11 @@ class WatchTriggerEngine:
                         del session["pending"][key]
                         session["done"][key] = ts
                     self._save_state(state)
+            if deferred_at is not None:
+                session["safe"] = deferred_at
             _advance(session, latest - self.lookback_seconds)
 
+        if result.get("deferred"):
+            logger.warning("Trigger state full. Deferring new messages until space is available.")
         self._save_state(state)
         return result

@@ -1420,11 +1420,14 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
         # All earlier backlog keys (< far_future - 300) were pruned
         assert list(saved["sessions"]["wxid_alice"]["done"].keys()) == ["s:9001"]
 
-        monkeypatch.setattr(triggers_mod, "_MAX_STATE_FILE_BYTES", 512)
         for j in range(1, 30):
             _insert_alice_msg(500 + j, 9100 + j, backlog_start + 2001, f"ALERT cap-{j}")
-        eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
-        assert state_backlog.stat().st_size <= 512
-        assert eng_bl.evaluate_once(changed_sessions=["wxid_alice"])["fired"] == 0
+        with monkeypatch.context() as pressure:
+            pressure.setattr(triggers_mod, "_MAX_STATE_FILE_BYTES", 512)
+            first = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+            assert first["deferred"] and state_backlog.stat().st_size <= 512
+            assert eng_bl.evaluate_once(changed_sessions=["wxid_alice"])["fired"] == 0
+        resumed = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in first["events"] + resumed["events"]] == list(range(9101, 9130))
     finally:
         reader.close()
