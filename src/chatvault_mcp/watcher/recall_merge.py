@@ -305,18 +305,12 @@ def _format_recalled_content(
     return fmt["text"], extras
 
 
-def _matches_sender_filter(rec: RecalledRecord, sender: Optional[str]) -> bool:
-    if sender is None:
-        return True
-    s_raw = sender.strip()
+def _sender_matches(wxid: str, name: str, sender: Optional[str]) -> bool:
+    s_raw = (sender or "").strip()
     if not s_raw:
         return True
     s_low = s_raw.lower()
-    return (
-        rec.sender_wxid == s_raw
-        or s_low in rec.sender_wxid.lower()
-        or s_low in rec.sender.lower()
-    )
+    return wxid == s_raw or s_low in wxid.lower() or s_low in name.lower()
 
 
 def _matches_session(rec: RecalledRecord, session: Optional[str]) -> bool:
@@ -329,11 +323,6 @@ def _is_group_session(session_id: str, chatroom_id: Optional[str] = None) -> boo
     if chatroom_id:
         return True
     return (session_id or "").strip().lower().endswith(("@chatroom", "@im.chatroom"))
-
-
-def _is_synthetic_sender(val: Any) -> bool:
-    s = str(val or "").strip()
-    return (not s) or s.isdigit()
 
 
 def collect_known_usernames(
@@ -360,21 +349,55 @@ def collect_known_usernames(
     return known
 
 
-def _is_reliable_archive_id(
+def _is_db_sender_reliable(
+    db_row: Mapping[str, Any], known_usernames: Collection[str]
+) -> bool:
+    """True only when DB sender came from Name2Id/contacts (never a fallback rowid)."""
+    raw = db_row.get("sender_wxid")
+    verified = getattr(raw, "verified", None)
+    if verified is not None:
+        return bool(verified)
+    wxid = str(raw or "").strip()
+    return bool(wxid) and (wxid in known_usernames)
+
+
+def _is_archive_sender_reliable(
     arc_wxid: str,
     arc_name: str,
     known_usernames: Collection[str],
     *,
+    db_wxid: str = "",
     db_name: str = "",
 ) -> bool:
-    """True only when arc_wxid is a reliable account ID, not a backfilled display nickname."""
-    if _is_synthetic_sender(arc_wxid):
+    """True only when archive sender_wxid is a verified account ID, not a backfilled nickname."""
+    if not arc_wxid or arc_wxid not in known_usernames:
         return False
-    if arc_wxid == arc_name:
-        if db_name and arc_wxid == db_name:
-            return False
-        return arc_wxid.startswith("wxid_") or (arc_wxid in known_usernames)
+    # Legacy on-disk archives backfilled sender_wxid = sender when sender_wxid was empty.
+    if db_name and arc_wxid == arc_name == db_name and arc_wxid != db_wxid:
+        return False
     return True
+
+
+def sanitize_anonymous_group_revoke(
+    msg: Dict[str, Any], *, session: str, known_usernames: Collection[str],
+) -> Dict[str, Any]:
+    """Strip nickname and XML from a group revoke row whose DB sender lacks verified identity."""
+    if not _is_group_session(session or str(msg.get("session") or "")):
+        return msg
+    msg_type = _safe_int(msg.get("type"), 0)
+    if msg_type not in (TYPE_SYSMSG, TYPE_REVOKE) or _is_db_sender_reliable(msg, known_usernames):
+        return msg
+    if (
+        msg_type != TYPE_REVOKE
+        and msg.get("content_kind") != "revoke"
+        and not RecallArchive._parse_revoke_tip(str(msg.get("content") or ""))["is_revoke"]
+    ):
+        return msg
+    out = dict(msg, content="撤回了一条消息", sender="", sender_wxid="")
+    out.pop("recall_notice", None)
+    if out.get("is_compact_summary") or out.get("content_kind"):
+        out.update(content_kind="revoke", is_compact_summary=True)
+    return out
 
 
 def _evaluate_recall_for_row(
@@ -393,18 +416,20 @@ def _evaluate_recall_for_row(
     arc_wxid = str(rec.sender_wxid or "").strip()
     arc_name = str(rec.sender or "").strip()
 
-    db_reliable = not _is_synthetic_sender(db_wxid)
-    arc_reliable = _is_reliable_archive_id(arc_wxid, arc_name, known_usernames, db_name=db_name)
+    db_reliable = _is_db_sender_reliable(db_row, known_usernames)
+    arc_reliable = _is_archive_sender_reliable(
+        arc_wxid, arc_name, known_usernames, db_wxid=db_wxid, db_name=db_name
+    )
 
     eff_wxid = db_wxid if db_reliable else (arc_wxid if arc_reliable else (arc_wxid or db_wxid))
     eff_name = (
-        db_name
-        if (db_reliable and not _is_synthetic_sender(db_name))
+        (db_name or db_wxid)
+        if db_reliable
         else (arc_name or eff_wxid or db_name)
     )
 
     if filter_message_fn is not None:
-        if db_reliable or not _is_synthetic_sender(db_name):
+        if db_reliable:
             if filter_message_fn({**dict(db_row), "session": session}) is None:
                 return "drop", eff_wxid, eff_name
         elif filter_message_fn({"session": session, "sender_wxid": "", "sender": "", "content": ""}) is None:
@@ -468,7 +493,7 @@ def _evaluate_archive_recall(
     }
     if filter_message_fn(arc_probe) is None:
         return False, "", ""
-    if is_group and not _is_reliable_archive_id(arc_wxid, arc_name, known_usernames):
+    if is_group and not _is_archive_sender_reliable(arc_wxid, arc_name, known_usernames):
         return False, "", ""
     return True, arc_wxid, (arc_name or arc_wxid)
 
@@ -540,6 +565,7 @@ def _apply_recall_to_db_msg(
 ) -> Tuple[bool, bool]:
     """Apply recall restoration or annotation to msg in place. Returns (keep_row, already_compacted)."""
     eff_sess = session or str(msg.get("session") or "") or rec.session
+    db_reliable = _is_db_sender_reliable(msg, known_usernames)
     if (msg_type in (TYPE_SYSMSG, TYPE_REVOKE) or is_revoke_tip) and rec.content and rec.content.strip():
         inferred_type = infer_message_type(rec.content, sender_wxid=(rec.sender_wxid or msg.get("sender_wxid") or None))
         action, eff_wxid, eff_name = _evaluate_recall_for_row(
@@ -563,10 +589,11 @@ def _apply_recall_to_db_msg(
             )
             if compact_extras:
                 msg.update(compact_extras)
-            if _is_synthetic_sender(msg.get("sender")) and eff_name:
-                msg["sender"] = eff_name
-            if _is_synthetic_sender(msg.get("sender_wxid")) and eff_wxid:
-                msg["sender_wxid"] = eff_wxid
+            if not db_reliable:
+                if eff_name:
+                    msg["sender"] = eff_name
+                if eff_wxid:
+                    msg["sender_wxid"] = eff_wxid
             if rec.media_path and not msg.get("media_path"):
                 msg["media_path"] = rec.media_path
             return True, True
@@ -574,8 +601,8 @@ def _apply_recall_to_db_msg(
     db_wxid, db_name = str(msg.get("sender_wxid") or "").strip(), str(msg.get("sender") or "").strip()
     arc_wxid, arc_name = str(rec.sender_wxid or "").strip(), str(rec.sender or "").strip()
     if not (
-        not _is_synthetic_sender(db_wxid)
-        and _is_reliable_archive_id(arc_wxid, arc_name, known_usernames, db_name=db_name)
+        db_reliable
+        and _is_archive_sender_reliable(arc_wxid, arc_name, known_usernames, db_wxid=db_wxid, db_name=db_name)
         and db_wxid != arc_wxid
     ):
         msg.update(recalled=True, recalled_at=rec.recalled_at, recall_source=rec.source)
@@ -715,7 +742,6 @@ def _build_recall_plan(
     seen_archive_sids: Set[int] = set()
     q_fold = (query or "").strip().casefold()
     s_raw = (sender or "").strip()
-    s_low = s_raw.lower()
 
     for idx, rec in enumerate(scoped):
         if not rec.content or not rec.content.strip():
@@ -741,7 +767,13 @@ def _build_recall_plan(
         if raw_db_rows:
             has_normal_db = any(_safe_int(r.get("type"), 0) not in (TYPE_SYSMSG, TYPE_REVOKE) for r in raw_db_rows)
             if page_rows_by_sid is None:
-                db_owns = has_normal_db or (type_ is None or type_ in (TYPE_SYSMSG, TYPE_REVOKE))
+                # Rule D4: only mark DB-owned if SQL with (type_, sender) will actually fetch the raw DB row.
+                db_fetches_row = any(
+                    (type_ is None or _safe_int(r.get("type"), 0) == type_)
+                    and _sender_matches(str(r.get("sender_wxid") or ""), str(r.get("sender") or ""), sender)
+                    for r in raw_db_rows
+                )
+                db_owns = has_normal_db or db_fetches_row
                 if db_owns:
                     if any(
                         _db_row_represents_recall(
@@ -774,9 +806,7 @@ def _build_recall_plan(
             continue
         if window_bounds is not None and not window_bounds.contains(orig_ts):
             continue
-        if s_raw and not (
-            eff_wxid == s_raw or s_low in eff_wxid.lower() or s_low in eff_name.lower() or _matches_sender_filter(rec, sender)
-        ):
+        if s_raw and not _sender_matches(eff_wxid, eff_name, s_raw):
             continue
         if type_ is not None and inferred_type != type_:
             continue
@@ -788,9 +818,9 @@ def _build_recall_plan(
         arc_msg = _archive_record_to_message(
             rec, inferred_type=inferred_type, formatted_text=formatted_text, compact_extras=compact_extras
         )
-        if eff_wxid and _is_synthetic_sender(arc_msg.get("sender_wxid")):
+        if eff_wxid and not _is_archive_sender_reliable(str(arc_msg.get("sender_wxid") or ""), str(arc_msg.get("sender") or ""), known_usernames):
             arc_msg["sender_wxid"] = eff_wxid
-        if eff_name and _is_synthetic_sender(arc_msg.get("sender")):
+        if eff_name and not str(arc_msg.get("sender") or "").strip():
             arc_msg["sender"] = eff_name
         if filter_message_fn is not None:
             arc_msg_filtered = filter_message_fn(arc_msg)
@@ -901,18 +931,23 @@ def merge_recalls_inline(
         sid = _safe_int(msg.get("server_id"), 0)
         msg_type = _safe_int(msg.get("type"), 0)
         raw_content = str(msg.get("content") or "")
+        msess = session or str(msg.get("session") or "")
+        rkey = _tip_row_key(msg, msess)
         if sid > 0 and sid in recalls_by_id:
             merged_server_ids.add(sid)
             tip_info = RecallArchive._parse_revoke_tip(raw_content)
             keep_row, _ = _apply_recall_to_db_msg(
-                msg, recalls_by_id[sid], session=session or str(msg.get("session") or ""),
+                msg, recalls_by_id[sid], session=msess,
                 msg_type=msg_type, raw_content=raw_content, is_revoke_tip=bool(tip_info["is_revoke"]),
                 compact=compact, filter_message_fn=filter_message_fn, known_usernames=known,
             )
             if keep_row:
+                if sender and msg.get("restored_from_recall") and not _sender_matches(
+                    str(msg.get("sender_wxid") or ""), str(msg.get("sender") or ""), sender
+                ):
+                    continue
                 result.append(msg)
             continue
-        rkey = _tip_row_key(msg, session or "")
         if rkey in suppressed_tips:
             if msg.get("is_anchor") is True:
                 transferred_anchor_sids.add(suppressed_tips[rkey])
@@ -1174,7 +1209,7 @@ def _archive_record_to_message(
         "timestamp": orig_ts,
         "time": fmt_time(orig_ts),
         "sender": rec.sender or rec.sender_wxid,
-        "sender_wxid": rec.sender_wxid or rec.sender,
+        "sender_wxid": rec.sender_wxid,
         "content": formatted_text,
         "status": 0,
         "shard": "recall_archive",
@@ -1209,17 +1244,15 @@ def _db_row_represents_recall(
     if type_ is not None and raw_type != type_:
         return False
     swxid, sname = str(row_info.get("sender_wxid") or ""), str(row_info.get("sender") or "")
-    if sender and sender.strip():
-        s_raw = sender.strip()
-        if not (swxid == s_raw or s_raw.lower() in swxid.lower() or s_raw.lower() in sname.lower()):
-            return False
     if raw_type in (TYPE_SYSMSG, TYPE_REVOKE):
-        action, _, _ = _evaluate_recall_for_row(
+        action, eff_wxid, eff_name = _evaluate_recall_for_row(
             row_info, rec, session=session, is_group=_is_group_session(session, rec.chatroom_id),
             inferred_type=infer_message_type(rec.content, sender_wxid=(rec.sender_wxid or swxid or None)),
             filter_message_fn=filter_message_fn, known_usernames=known_usernames,
         )
-        return action == "restore"
+        return action == "restore" and _sender_matches(eff_wxid, eff_name, sender)
+    if not _sender_matches(swxid, sname, sender):
+        return False
     if filter_message_fn is not None:
         return filter_message_fn({"session": session, "sender_wxid": swxid, "sender": sname, "content": "", "type": raw_type}) is not None
     return True
@@ -1235,10 +1268,12 @@ def _transform_db_message(
     compact_after_merge: bool,
     filter_message_fn: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]],
     known_usernames: Collection[str],
+    sender: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Apply recall annotation/in-place restore/tip-suppression, optional compacting, and privacy filter."""
     msg = dict(raw_msg)
     sid, msg_type, raw_content = _safe_int(msg.get("server_id"), 0), _safe_int(msg.get("type"), 0), str(msg.get("content") or "")
+    rkey = _tip_row_key(msg, session)
     already_compacted = False
     if recalls_by_id:
         if sid > 0 and sid in recalls_by_id:
@@ -1250,11 +1285,17 @@ def _transform_db_message(
             )
             if not keep_row:
                 return None
-        elif allow_tip_suppression and _tip_row_key(msg, session) in suppressed_tips:
+            if sender and msg.get("restored_from_recall") and not _sender_matches(
+                str(msg.get("sender_wxid") or ""), str(msg.get("sender") or ""), sender
+            ):
+                return None
+        elif allow_tip_suppression and rkey in suppressed_tips:
             return None
     if compact_after_merge and not already_compacted:
         _apply_compact_formatting(msg, raw_content, msg_type, _safe_int(msg.get("sub_type"), 0), str(msg.get("sender_wxid") or ""))
-    return filter_message_fn(msg) if filter_message_fn is not None else msg
+    if filter_message_fn is not None:
+        return filter_message_fn(msg)
+    return msg
 
 
 def paginate_unified_messages(
@@ -1432,6 +1473,7 @@ def paginate_unified_messages(
                 compact_after_merge=compact_after_merge,
                 filter_message_fn=filter_message_fn,
                 known_usernames=known_usernames,
+                sender=sender,
             )
             if transformed is None:
                 continue
@@ -1494,6 +1536,7 @@ def paginate_unified_messages(
                     compact_after_merge=compact_after_merge,
                     filter_message_fn=filter_message_fn,
                     known_usernames=known_usernames,
+                    sender=sender,
                 )
                 if tr is None or (exclude_noise and is_noise_message(tr)):
                     continue

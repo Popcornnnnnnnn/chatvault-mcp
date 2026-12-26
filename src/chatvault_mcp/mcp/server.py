@@ -113,6 +113,7 @@ from chatvault_mcp.privacy_scope import (
     filter_transform_paged_items,
     query_visible_favorites,
     filter_session,
+    recent_visible_messages,
     resolve_visible_session,
     scoped_history_stats,
     scoped_recall_stats,
@@ -1903,43 +1904,18 @@ def create_mcp_server(
                         recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
                         item["recent_messages"] = recent
                     else:
-                        visible_desc: List[Dict[str, Any]] = []
-                        scanned_preview = 0
-                        preview_capped = False
-                        p_seek: Optional[StreamKey] = None
-                        p_batch_sz = min(200, max(eff_preview * 4, 20))
-                        while len(visible_desc) < eff_preview and scanned_preview < unread_preview_scan_cap:
-                            take_n = min(p_batch_sz, unread_preview_scan_cap - scanned_preview)
-                            pairs, more_rows = reader.fetch_message_keyset_batch(
-                                uname,
-                                limit=take_n,
-                                desc=True,
-                                after_key=p_seek,
-                                compact=compact,
-                            )
-                            if not pairs:
-                                break
-                            scanned_preview += len(pairs)
-                            p_seek = pairs[-1][0]
-                            for _, raw_m in pairs:
-                                fm = policy.filter_message(
-                                    raw_m,
-                                    session=uname, session_meta_map=meta_index.meta_map,
-                                    _name_index=meta_index.name_index,
-                                )
-                                if fm is not None:
-                                    visible_desc.append(fm)
-                                    if len(visible_desc) >= eff_preview:
-                                        break
-                            if not more_rows:
-                                break
-                            if len(visible_desc) < eff_preview and scanned_preview >= unread_preview_scan_cap:
-                                preview_capped = True
-                                break
-                            p_batch_sz = min(200, p_batch_sz * 2)
-                        recent = list(reversed(visible_desc))
-                        item["recent_messages"] = recent
-                        if preview_capped:
+                        scan_info: Dict[str, bool] = {}
+                        item["recent_messages"] = recent_visible_messages(
+                            reader,
+                            policy,
+                            uname,
+                            meta_index,
+                            eff_preview,
+                            compact=compact,
+                            max_scan=unread_preview_scan_cap,
+                            scan_info=scan_info,
+                        )
+                        if scan_info.get("scan_limit_reached"):
                             any_preview_capped = True
                             item["preview_truncated"] = True
                             item["preview_scan_limit_reached"] = True
