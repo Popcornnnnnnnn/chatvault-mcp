@@ -3830,7 +3830,7 @@ def find_cmd(
                 if excluded_sessions:
                     search_kw["excluded_sessions"] = excluded_sessions
             if policy.is_empty:
-                chat_hits = reader.search_messages(query, limit=limit, **search_kw)
+                chat_hits = reader.search_messages(query, limit=limit, **search_kw)[:max(0, limit)]
             else:
                 chat_hits = filter_transform_paged_items(
                     lambda lim, off: reader.search_messages(query, limit=lim, offset=off, **search_kw),

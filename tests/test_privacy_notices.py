@@ -82,6 +82,16 @@ def _joined(uid: str, name: str) -> tuple[int, int, str]:
         (_pat("wxid_twin", "wxid_unknown", '"Same Name" 拍了拍 "Bob"'), True),
         ((49, 0, _pat("wxid_hidden", "wxid_alice", "")[2]), False),
         ((10000, 0, "收到红包，请在手机上查看"), True),
+        (_pat("wxid_twin", "wxid_unknown", '"Same Name" 拍了拍 "Same Name"'), False),
+        (_pat("wxid_alice", "wxid_unknown", "Alice 拍了拍 Same Name"), False),
+        ((10000, 0, "Alice tickled Same Name"), False),
+        ((10000, 0, 'Alice invited <_wc_custom_link_ href="x">Same Name</_wc_custom_link_> to join'), False),
+        ((10000, 0, '"Alice"邀请"Bob、Same Name"加入了群聊'), False),
+        ((10000, 0, "Alice tickled Same Namesake"), True),
+        ((49, 0, '<msg><appmsg><type>62</type><des>"Same Name" 拍了拍 "Alice"</des></appmsg></msg>'), False),
+        ((10000, 0, '"Alice"修改了群名为“Same Name”'), True),
+        ((10000, 0, 'Alice changed group name to "Same Name"'), True),
+        ((1, 0, 'The log has <patinfo> and "Same Name"'), True),
     ],
 )
 def test_group_notice_follows_its_participants(notice, visible: bool, compact: bool):
@@ -92,6 +102,21 @@ def test_group_notice_follows_its_participants(notice, visible: bool, compact: b
 
     assert (PrivacyPolicy(excluded_contacts=("wxid_hidden",)).filter_message(row, META) is not None) is visible
     assert PrivacyPolicy().filter_message(row, META) == row
+
+
+@pytest.mark.parametrize(
+    ("text", "visible"),
+    [
+        ("云支付了Alice发起的群收款", False),
+        ("Alice 拍了拍 云", False),
+        ("你邀请云加入了群聊", False),
+        ('"Alice"邀请"Bob、云"加入了群聊', False),
+        ("你邀请白云加入了群聊", True),
+    ],
+)
+def test_one_character_name_must_stand_alone(text: str, visible: bool):
+    row = {"session": ROOM, "type": 10000, "sender_wxid": "", "content": text}
+    assert (PrivacyPolicy(excluded_contacts=("云",)).filter_message(row, META) is not None) is visible
 
 
 def test_notice_stays_hidden_in_index_search_context_and_cli_find(tmp_path, monkeypatch):

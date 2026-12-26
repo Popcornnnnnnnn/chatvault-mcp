@@ -67,13 +67,11 @@ _INVALID_XML = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f]|&#(?:0*(?:[0-8]|1[124-9]|2\d|3[01])|x0*(?:[0-8bce-f]|1[\da-f]));"
     r"|<\?xml\s[^?]*\?>", re.I,
 )
-_NOTICE_NAME_RE = re.compile(
-    r'"([^"\n]{1,80})"|「([^」\n]{1,80})」|“([^”\n]{1,80})”|^\s*([^"「“\n]{1,80}?)\s*(?:拍了拍|tickled |patted )'
-)
-_NOTICE_JOINED_RE = re.compile(r"^\s*(.{1,80}?)\s*(?:支付|参与|参加)了\s*(.{1,80}?)\s*发起的")
+_PAT_RE = re.compile(r"<patinfo\b|<type>\s*(?:<!\[CDATA\[)?62(?:\]\]>)?\s*<", re.I)
+_NOTICE_QUOTED_RE = re.compile('"([^"]*)"|「([^」]*)」|“([^”]*)”')
+_NOTICE_LIST_RE = re.compile("[、,]")
 _NOTICE_TAG_RE = re.compile(r"</?\w[^>]*>")
-_NOTICE_RENAME_RE = re.compile(r"修改群名为|changed the group name to")
-_NOTICE_MEMBERS_RE = re.compile(r"(?:群聊参与人还有|members)[:：](.+)", re.S)
+_NOTICE_RENAME_RE = re.compile(r"修改了?群(?:聊)?名(?:称)?为|changed (?:the )?group name to")
 _BARE_AMP = re.compile(r"&(?!#(?:\d+|x[\da-fA-F]+);|(?:amp|gt|lt|apos|quot);)")
 _FORWARD_ID_TAGS = {
     "realchatname", "sourcechatname", "chatroom", "chatroomid", "tousr",
@@ -148,25 +146,86 @@ def _parse_envelope(raw: str) -> Element:
         return safe_xml_fromstring(repaired)
 
 
-def _notice_people(source: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """Return a notice's (ID, name) participants and the names shown in its text."""
+def _plain_text(value: Any) -> str:
+    return _normalize_text(strip_invisible_controls(str(value or "")))
+
+
+def _notice_parts(source: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Return a notice's (ID, name) participants and its normalized text parts."""
     people = []
     try:
         root = _parse_envelope(source)
     except (ParseError, ExpatError, ValueError, RecursionError):
-        text = _unescape_bounded(source)
+        raw = [_unescape_bounded(source)]
     else:
-        text = " ".join(root.itertext())
+        raw = [text for text in root.itertext() if not text.strip().isdecimal()]
         for parent in root.iter():
             name = parent.findtext("nickname", "").strip()
             uids = [(child.text or "").strip() for child in parent if child.tag.endswith("username")]
             people.extend((uid, name) for uid in uids or [""] if (uid or name) and not _is_group_session_id(uid))
-    # The text after a rename is the new group name, not a person.
-    text = _NOTICE_RENAME_RE.split(_NOTICE_TAG_RE.sub("", text))[0]
-    names = [name for groups in (*_NOTICE_NAME_RE.findall(text), *_NOTICE_JOINED_RE.findall(text)) for name in groups if name]
-    if members := _NOTICE_MEMBERS_RE.search(text):
-        names.extend(re.split("[、,，]", members.group(1)))
-    return people, [strip_invisible_controls(name).strip() for name in names]
+    texts = []
+    for text in raw:
+        # The text after a rename is the new group name, not a person.
+        head, *renamed = _NOTICE_RENAME_RE.split(_plain_text(_NOTICE_TAG_RE.sub("", text)), maxsplit=1)
+        texts.append(head)
+        if renamed:
+            break
+    return people, texts
+
+
+def _person_names(row: Mapping[str, Any]) -> list[str]:
+    """Return a contact's normalized names; group nicknames are prefixed with their group."""
+    names = [row.get(key) for key in (
+        "username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname",
+    )]
+    for pair in row.get("group_aliases") or ():
+        if isinstance(pair, (tuple, list)):
+            names.extend((f"{pair[0]}\0{pair[1]}", f"\0{pair[1]}"))
+        else:
+            names.append(pair)
+    return [name for name in map(_normalize_text, names) if name]
+
+
+def _names_in_room(keys: Iterable[str], room: str) -> set[str]:
+    """Drop nicknames used only in other groups; an unknown group accepts any of them."""
+    parts = (key.rpartition("\0") for key in keys)
+    names = {_plain_text(name) for prefix, sep, name in parts if not sep or prefix == _normalize_text(room)}
+    return names - {""}
+
+
+def _name_pattern(name: str) -> str:
+    """Match a name in running text, but not inside a longer Latin word."""
+    if len(name) == 1:
+        # A single character is common inside other words, so it must stand between separators or verbs.
+        return r"(?<![^\s\"、,:拍请了])" + re.escape(name) + r"(?![^\s\"、,:拍支参邀加发的])"
+    before = r"(?<![0-9a-z_])" if re.match("[0-9a-z_]", name) else ""
+    after = r"(?![0-9a-z_])" if re.search("[0-9a-z_]$", name) else ""
+    return before + re.escape(name) + after
+
+
+def _names_hidden_person(text: str, hidden: Iterable[str], visible: Iterable[set[str]]) -> bool:
+    """Look for hidden names after each visible participant has accounted for one mention."""
+    quoted = []
+    for groups in _NOTICE_QUOTED_RE.findall(text):
+        name = "".join(groups).strip()
+        known = name in hidden or any(name in names for names in visible)
+        quoted.extend([name] if known else (part.strip() for part in _NOTICE_LIST_RE.split(name)))
+    rest = _NOTICE_QUOTED_RE.sub('"', text)
+    for names in visible:
+        if match := next((name for name in quoted if name in names), None):
+            quoted.remove(match)
+            continue
+        for name in sorted(names, key=len, reverse=True):
+            if name in rest and (found := re.search(_name_pattern(name), rest)):
+                rest = rest[:found.start()] + '"' + rest[found.end():]
+                break
+    return any(
+        name in quoted
+        or name in rest and re.search(_name_pattern(name), rest)
+        # Quotes or separators inside a name make splitting unreliable.
+        or name in text and re.search('["“”「」、,]', name)
+        for name in hidden
+    )
 
 
 def _has_record_items(scope: Element) -> bool:
@@ -685,18 +744,7 @@ class PrivacyPolicy:
             if meta_val.get("is_group") or _is_group_session_id(uname):
                 continue
             dedup_id = uname or str(id(meta_val))
-            names = [meta_val.get(key) for key in (
-                "username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname",
-            )]
-            for pair in meta_val.get("group_aliases") or ():
-                if isinstance(pair, (tuple, list)):
-                    names.extend((f"{pair[0]}\0{pair[1]}", f"\0{pair[1]}"))
-                else:
-                    names.append(pair)
-            for candidate in names:
-                val = _normalize_text(candidate)
-                if not val:
-                    continue
+            for val in _person_names(meta_val):
                 seen = seen_by_key.setdefault(val, set())
                 if dedup_id in seen:
                     continue
@@ -764,16 +812,20 @@ class PrivacyPolicy:
 
     def _notice_hidden(self, source: str, meta, index, room: str) -> bool:
         """System notices have no author, so any hidden participant hides the whole notice."""
-        people, names = _notice_people(source)
+        people, texts = _notice_parts(source)
         if any(self._is_person_excluded(uid, name, meta, index, room) for uid, name in people):
             return True
-        known = {uid for uid, _ in people if uid in meta}
-
-        def explained(name: str) -> bool:
-            keys = (_normalize_text(name), _normalize_text(f"{room}\0{name}"))
-            return any(row.get("username") in known for key in keys for row in index.get(key, ()))
-
-        return any(self._is_person_excluded("", name, meta, index, room) and not explained(name) for name in names)
+        cached = getattr(self, "_hidden_keys", None)
+        if cached is None or cached[0] is not index:
+            keys = {key for key in index if self._is_person_excluded("", key, meta, index)}
+            cached = index, keys | getattr(self, "_contacts_norm")
+            object.__setattr__(self, "_hidden_keys", cached)
+        hidden = _names_in_room(cached[1], room)
+        visible: Dict[str, set[str]] = {}
+        for uid, name in people:
+            if uid in meta:
+                visible.setdefault(uid, _names_in_room(_person_names(meta[uid]), room)).add(_plain_text(name) or uid)
+        return any(_names_hidden_person(text, hidden, visible.values()) for text in texts)
 
     def filter_record_xml(self, text: str, meta, index) -> Optional[Element]:
         return _clean_record_xml(text, lambda node: self.record_author_hidden(*_forward_sources(node), meta, index))[0]
@@ -988,8 +1040,8 @@ class PrivacyPolicy:
             compact = isinstance(content, NoticePreview)
             source = content.source if compact else str(content or "")
             if (
-                compact or out.get("type") in (10000, 10002)
-                or out.get("sub_type") in (62, "62") or "<patinfo" in source
+                compact or out.get("type") in (10000, 10002) or out.get("sub_type") in (62, "62")
+                or str(out.get("type")) != "1" and _PAT_RE.search(source)
             ) and self._notice_hidden(source, meta_lookup, name_index, sid):
                 return None
 
