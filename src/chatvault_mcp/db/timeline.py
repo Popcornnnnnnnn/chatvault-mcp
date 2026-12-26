@@ -32,6 +32,7 @@ from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 
 logger = logging.getLogger("chatvault_mcp.db.timeline")
 
@@ -120,7 +121,7 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, 
 
 def load_contact_tags(contact_db: Optional[Path]) -> Dict[str, List[str]]:
     """Read optional contact tags/labels if contact.db exposes them."""
-    if not isinstance(contact_db, Path) or not contact_db.is_file():
+    if not isinstance(contact_db, Path) or contact_db.is_symlink() or not contact_db.is_file():
         return {}
 
     tags_by_user: Dict[str, List[str]] = {}
@@ -237,6 +238,8 @@ class TimelineReader:
                 continue
             if uname.startswith("Msg_") and uname in reverse_table_map:
                 uname = reverse_table_map[uname]
+            elif not uname.startswith("Msg_"):
+                reverse_table_map.setdefault(md5_table(uname), uname)
             _append_session(uname, chat)
 
         # Include any Msg_<hash> tables present in shards (attached + overflow) that were absent from session.db
@@ -612,6 +615,22 @@ class TimelineReader:
         sender_norm = _norm(sender_only) if (sender_only and str(sender_only).strip()) else None
         query_norm = str(query).strip().casefold() if (query is not None and str(query).strip()) else None
 
+        active_policy = (
+            self.privacy_policy
+            if (
+                self.privacy_policy is not None
+                and not include_hidden
+                and not self.privacy_policy.is_empty
+            )
+            else None
+        )
+        # Fail closed before reading messages if privacy metadata cannot be loaded.
+        privacy_meta_index = (
+            SessionMetaIndex.build(self.reader, include_chats=True, policy=active_policy)
+            if active_policy is not None
+            else SessionMetaIndex.empty()
+        )
+
         all_sessions = self._collect_session_metadata()
         session_filter = str(session).strip() if session is not None and str(session).strip() else None
         if session_filter is not None:
@@ -647,14 +666,20 @@ class TimelineReader:
         sessions_excluded = 0
         included_sessions: List[Dict[str, Any]] = []
         for sess in typed_sessions:
-            if self.privacy_policy is not None and not include_hidden:
-                if self.privacy_policy.is_excluded(
+            if active_policy is not None:
+                if is_session_excluded(
+                    active_policy,
                     sess["username"],
-                    display_name=sess["display_name"],
-                    remark=sess["remark"],
-                    tags=sess["tags"],
-                    nick_name=sess["nick_name"],
-                    alias=sess["alias"],
+                    privacy_meta_index,
+                    extra_display=sess["display_name"],
+                    extra_remark=sess["remark"],
+                    extra_nick=sess["nick_name"],
+                    extra_alias=sess["alias"],
+                    extra_tags=(
+                        None
+                        if sess["username"] in privacy_meta_index.meta_map
+                        else sess["tags"]
+                    ),
                     is_group=sess["is_group"],
                 ):
                     sessions_excluded += 1
@@ -753,51 +778,15 @@ class TimelineReader:
                                 if sender is not None
                                 else {}
                             )
-                            active_policy = (
-                                self.privacy_policy
-                                if (
-                                    self.privacy_policy is not None
-                                    and not include_hidden
-                                    and not self.privacy_policy.is_empty
-                                )
-                                else None
-                            )
                             session_meta_map: Dict[str, Dict[str, Any]] = {}
                             name_index: Dict[str, List[Mapping[str, Any]]] = {}
                             if active_policy is not None:
-                                tags_by_user = self._load_contact_tags()
+                                session_meta_map = dict(privacy_meta_index.meta_map)
                                 for s_meta in all_sessions:
                                     s_uname = str(s_meta.get("username") or "").strip()
-                                    if s_uname:
+                                    if s_uname and s_uname not in session_meta_map:
                                         session_meta_map[s_uname] = dict(s_meta)
-                                for c_uname, c_info in contact_cache.items():
-                                    if (
-                                        not c_uname
-                                        or c_uname in session_meta_map
-                                        or not isinstance(c_info, Mapping)
-                                    ):
-                                        continue
-                                    c_remark = str(c_info.get("remark") or "")
-                                    c_nick = str(c_info.get("nick_name") or "")
-                                    c_alias = str(c_info.get("alias") or "")
-                                    c_disp = str(
-                                        c_info.get("display_name")
-                                        or c_remark
-                                        or c_nick
-                                        or c_alias
-                                        or c_uname
-                                    )
-                                    session_meta_map[c_uname] = {
-                                        "username": c_uname,
-                                        "display_name": c_disp,
-                                        "remark": c_remark,
-                                        "nick_name": c_nick,
-                                        "alias": c_alias,
-                                        "tags": tags_by_user.get(c_uname, []),
-                                        "is_group": c_uname.lower().endswith(
-                                            ("@chatroom", "@im.chatroom")
-                                        ),
-                                    }
+                                name_index = privacy_meta_index.name_index
                                 name_index = active_policy.build_name_meta_index(session_meta_map)
                             need_count = clamped_limit + 1
                             for sess in included_sessions:

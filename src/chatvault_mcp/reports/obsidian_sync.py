@@ -33,6 +33,7 @@ from chatvault_mcp.db.message_format import (
     strip_group_sender_prefix,
 )
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
+from chatvault_mcp.privacy_scope import filter_favorite
 from chatvault_mcp.private_files import (
     _make_private_directory,
     _reject_path_symlinks,
@@ -1049,7 +1050,10 @@ def _sync_favorites_into_vault(
         ),
     )
 
-    for fav in ordered:
+    for raw_fav in ordered:
+        fav = filter_favorite(policy, raw_fav, session_meta_map)
+        if fav is None:
+            continue
         if _is_favorite_excluded(fav, policy, session_meta_map, name_index):
             continue
 

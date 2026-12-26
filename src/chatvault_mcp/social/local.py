@@ -9,10 +9,12 @@ from __future__ import annotations
 import re
 import sqlite3
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
@@ -275,8 +277,8 @@ def _favorites(data: Data, view: View) -> None:
                     content = content.decode(errors="replace")
                 if isinstance(content, str) and "<" in content:
                     try:
-                        tree = ET.fromstring(content[content.index("<") :])
-                    except (ET.ParseError, ValueError, LookupError):
+                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=512 * 1024)
+                    except (ET.ParseError, expat.ExpatError, ValueError, LookupError):
                         data.gaps.append("incomplete_favorites")
                         continue
                     attachments = [
@@ -297,7 +299,7 @@ def _favorites(data: Data, view: View) -> None:
 
 
 def _location(node: ET.Element) -> str | None:
-    if name := _text(node.get("name")):
+    if name := _text(node.get("name") or node.get("poiName")):
         return name
     lat, lon = node.get("latitude"), node.get("longitude")
     if lat is None and lon is None:
@@ -317,10 +319,44 @@ def _comments(node: ET.Element) -> list[Comment]:
     return items
 
 
+def _local_comments(node: ET.Element) -> list[Comment]:
+    items: list[Comment] = []
+    for c in node.findall("user_comment"):
+        if (c.findtext("b_deleted") or "0").strip() != "0":
+            continue
+        cid64 = (c.findtext("comment_64id") or "").strip()
+        cid = cid64 if cid64 and cid64 != "0" else (c.findtext("comment_id") or "").strip()
+        author = _id(c.findtext("username"))
+        ref64 = (c.findtext("ref_comment_64id") or "").strip()
+        ref = ref64 if ref64 and ref64 != "0" else (c.findtext("ref_comment_id") or "").strip()
+        parent = _id(ref) if ref and ref != "0" else None
+        if not cid or not author:
+            raise ValueError("Invalid local comment")
+        items.append(Comment(id=cid, author=author, text=_text(c.findtext("content")), parent=parent))
+    if len(items) != len({c.id for c in items}):
+        raise ValueError("Ambiguous comment ID")
+    return items
+
+
 def _likes(node: ET.Element) -> list[str]:
     authors = [_id(like.get("author")) for like in node.findall("like")]
     if not all(authors) or len(authors) != len(set(authors)):
         raise ValueError("Invalid like")
+    return authors
+
+
+def _local_likes(node: ET.Element) -> list[str]:
+    authors: list[str] = []
+    seen: set[str] = set()
+    for like in node.findall("user_comment"):
+        if (like.findtext("b_deleted") or "0").strip() != "0":
+            continue
+        author = _id(like.findtext("username"))
+        if not author:
+            raise ValueError("Invalid local like")
+        if author not in seen:
+            seen.add(author)
+            authors.append(author)
     return authors
 
 
@@ -334,7 +370,7 @@ def _moments(data: Data, view: View) -> int:
             if user not in view.rooms:
                 continue
             try:
-                root = ET.fromstring(content)
+                root = safe_xml_fromstring(content, max_bytes=512 * 1024)
                 obj = root.find("TimelineObject")
                 if obj is None:
                     raise ValueError
@@ -355,6 +391,17 @@ def _moments(data: Data, view: View) -> int:
                             fields[key] = parser(node)
                         except (ValueError, TypeError, OverflowError):
                             data.gaps.append("incomplete_timeline")
+                local = root.find("LocalExtraInfo")
+                if local is not None:
+                    for key, tag, parser in (
+                        ("comments", "comment_user_list", _local_comments),
+                        ("likes", "like_user_list", _local_likes),
+                    ):
+                        if key not in fields and (node := local.find(tag)) is not None:
+                            try:
+                                fields[key] = parser(node)
+                            except (ValueError, TypeError, OverflowError):
+                                data.gaps.append("incomplete_timeline")
                 post = Post(
                     id=ident,
                     author=author,
@@ -365,7 +412,7 @@ def _moments(data: Data, view: View) -> int:
                         _attachment(node, i, note=False) for i, node in enumerate(obj.findall(".//mediaList/media"))
                     ],
                 )
-            except (ET.ParseError, TypeError, ValueError, OverflowError, LookupError):
+            except (ET.ParseError, expat.ExpatError, TypeError, ValueError, OverflowError, LookupError):
                 data.gaps.append("incomplete_timeline")
                 continue
             if post.id in data.posts:
@@ -387,7 +434,7 @@ def snapshot(view: View, section: Section) -> Data:
             data = data.model_copy(update={"observed": _moments(data, view)})
         elif section == "favorites":
             _favorites(data, view)
-    except (sqlite3.Error, ValueError, TypeError, LookupError, ET.ParseError, OSError, OverflowError):
+    except (sqlite3.Error, ValueError, TypeError, LookupError, ET.ParseError, expat.ExpatError, OSError, OverflowError):
         data.posts.clear()
         data.favorites.clear()
         data.gaps.append(section + "_unavailable")

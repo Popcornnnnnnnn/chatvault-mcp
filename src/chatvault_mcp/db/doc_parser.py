@@ -34,6 +34,10 @@ MAX_DOC_BYTES = 50 * 1024 * 1024  # 50 MiB hard file-size cap
 MAX_ZIP_FILES = 2000
 MAX_ZIP_UNCOMPRESSED = 100 * 1024 * 1024  # 100 MiB OOXML uncompressed cap
 MAX_COMPRESSION_RATIO = 100
+MAX_ZIP_PATH_DEPTH = 32
+MAX_ZIP_PATH_LEN = 512
+MAX_XML_BYTES = 5 * 1024 * 1024  # 5 MiB per XML document
+MAX_XML_DEPTH = 128
 
 TEXT_EXTENSIONS = frozenset({"txt", "md", "csv", "json", "log"})
 OOXML_EXTENSIONS = frozenset({"docx", "xlsx", "pptx"})
@@ -90,14 +94,22 @@ def _natural_sort_key(text: str) -> Tuple[Any, ...]:
     return tuple(int(p) if p.isdigit() else p.lower() for p in parts)
 
 
-def safe_xml_fromstring(data: bytes | str) -> ET.Element:
-    """Parse XML safely while forbidding DTD, ENTITY, and external entity expansion."""
+def safe_xml_fromstring(
+    data: bytes | str,
+    *,
+    max_bytes: int = MAX_XML_BYTES,
+    max_depth: int = MAX_XML_DEPTH,
+) -> ET.Element:
+    """Parse XML safely while forbidding DTD/ENTITY expansion and bounding size & depth."""
     if isinstance(data, str):
         raw = data.encode("utf-8")
         parser = expat.ParserCreate("utf-8", " ")
     else:
         raw = bytes(data)
         parser = expat.ParserCreate(namespace_separator=" ")
+
+    if len(raw) > max_bytes:
+        raise ValueError(f"XML payload exceeds maximum allowed size ({len(raw)} > {max_bytes} bytes)")
 
     def _reject_dtd(*_args: Any, **_kwargs: Any) -> None:
         raise ValueError("DTD and ENTITY declarations are forbidden in untrusted XML")
@@ -111,6 +123,8 @@ def safe_xml_fromstring(data: bytes | str) -> ET.Element:
     parser.UnparsedEntityDeclHandler = _reject_dtd
     parser.ExternalEntityRefHandler = _reject_ext
 
+    depth = 0
+
     def _norm_qname(qname: str) -> str:
         if " " in qname:
             uri, local = qname.rsplit(" ", 1)
@@ -118,10 +132,16 @@ def safe_xml_fromstring(data: bytes | str) -> ET.Element:
         return qname
 
     def _start(tag: str, attrs: Dict[str, str]) -> None:
+        nonlocal depth
+        depth += 1
+        if depth > max_depth:
+            raise ValueError(f"XML nesting depth exceeds maximum allowed limit ({max_depth})")
         norm_attrs = {_norm_qname(k): v for k, v in attrs.items()}
         builder.start(_norm_qname(tag), norm_attrs)
 
     def _end(tag: str) -> None:
+        nonlocal depth
+        depth -= 1
         builder.end(_norm_qname(tag))
 
     parser.StartElementHandler = _start
@@ -132,9 +152,11 @@ def safe_xml_fromstring(data: bytes | str) -> ET.Element:
 
 
 def validate_zip_entry_name(name: str) -> str:
-    """Validate an archive member path against traversal, absolute paths, drives, and dot-only paths."""
+    """Validate an archive member path against traversal, absolute paths, drives, depth, and dot-only paths."""
     if not name or "\x00" in name:
         raise ZipSafetyError("Invalid empty or NUL-containing archive entry name")
+    if len(name) > MAX_ZIP_PATH_LEN:
+        raise ZipSafetyError(f"Archive entry path exceeds maximum length ({len(name)} > {MAX_ZIP_PATH_LEN})")
     if name.startswith(("/", "\\")):
         raise ZipSafetyError(f"Absolute path forbidden in archive entry: {name}")
     if len(name) >= 2 and name[0].isalpha() and name[1] == ":":
@@ -145,6 +167,12 @@ def validate_zip_entry_name(name: str) -> str:
     parts = [p for p in raw_parts if p != "."]
     if not parts:
         raise ZipSafetyError(f"Empty or dot-only archive entry path forbidden: {name}")
+    if len(parts) > MAX_ZIP_PATH_DEPTH:
+        raise ZipSafetyError(
+            f"Archive entry nesting depth exceeds limit ({len(parts)} > {MAX_ZIP_PATH_DEPTH})"
+        )
+    if any(len(part) > 255 for part in parts):
+        raise ZipSafetyError("Archive entry path segment exceeds 255 characters")
     return "/".join(parts)
 
 
@@ -473,7 +501,7 @@ def _extract_ooxml_pages(fh: BinaryIO, fmt: str) -> List[str]:
                 return _extract_xlsx_pages(zf, member_map)
             if fmt == "pptx":
                 return _extract_pptx_pages(zf, member_map)
-    except (zipfile.BadZipFile, ET.ParseError, expat.ExpatError, ZipSafetyError, DocumentParseError):
+    except (zipfile.BadZipFile, ET.ParseError, expat.ExpatError, ZipSafetyError, DocumentParseError, RecursionError):
         raise
     except Exception as exc:
         raise DocumentParseError(f"Failed parsing .{fmt} archive: {exc}") from exc
@@ -505,6 +533,8 @@ def _extract_pdf_via_pdftotext(path: Path) -> Optional[Tuple[str, List[str]]]:
     pdftotext_bin = shutil.which("pdftotext")
     if not pdftotext_bin:
         return None
+    fh, _ = _open_regular_nofollow(path)
+    fh.close()
     try:
         proc = subprocess.run(
             [pdftotext_bin, "-enc", "UTF-8", "--", str(path), "-"],
@@ -534,6 +564,8 @@ def _extract_pdf_via_swift(path: Path) -> Optional[Tuple[str, List[str]]]:
     swift_bin = "/usr/bin/swift" if Path("/usr/bin/swift").is_file() else shutil.which("swift")
     if not swift_bin:
         return None
+    fh, _ = _open_regular_nofollow(path)
+    fh.close()
     try:
         proc = subprocess.run(
             [swift_bin, "-", str(path)],
@@ -671,7 +703,7 @@ def extract_document_text(
         if ext in OOXML_EXTENSIONS:
             try:
                 pages = _extract_ooxml_pages(fh, ext)
-            except (ZipSafetyError, DocumentParseError, zipfile.BadZipFile, ET.ParseError, expat.ExpatError, ValueError) as exc:
+            except (ZipSafetyError, DocumentParseError, zipfile.BadZipFile, ET.ParseError, expat.ExpatError, ValueError, RecursionError) as exc:
                 return _fail("error", str(exc))
             return _paginate_and_truncate(
                 pages,

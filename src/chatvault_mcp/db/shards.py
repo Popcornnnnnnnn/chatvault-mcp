@@ -27,6 +27,7 @@ import threading
 from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from chatvault_mcp.platform.fs import register_replace_suspender
+from chatvault_mcp.privacy import redact_sensitive
 
 logger = logging.getLogger("chatvault_mcp.db.shards")
 
@@ -105,7 +106,7 @@ class ShardManager:
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
             return conn
         except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
-            logger.warning("Skipping unreadable shard %s: %s", shard_path, e)
+            logger.warning("Skipping unreadable shard %s: %s", shard_path.name, redact_sensitive(str(e)))
             if conn is not None:
                 try:
                     conn.close()
@@ -185,7 +186,7 @@ class ShardManager:
                     self._overflow_shards = list(shards[idx:])
                     break
                 if "file is not a database" in err_msg or "malformed" in err_msg or "corrupt" in err_msg:
-                    logger.warning("Skipping corrupted non-SQLite shard %s: %s", shard_path, e)
+                    logger.warning("Skipping corrupted non-SQLite shard %s: %s", shard_path.name, redact_sensitive(str(e)))
                     continue
                 raise
 

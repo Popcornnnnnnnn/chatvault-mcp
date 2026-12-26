@@ -27,9 +27,16 @@ word big-endian.
 
 from __future__ import annotations
 
+import hashlib
 import struct
+from typing import Optional, Tuple, Union
+
+from Crypto.Cipher import AES
+
+from . import media_crypto
 
 _MASK = (1 << 64) - 1
+_WECHAT_JPEG_TRAILER = b"\xff\xd9\x5c\x8a\xa9\xc0\x00\x00\x00\x00"
 
 # a..h pre-mixed with the golden-ratio constant, from the reference ISAAC-64.
 _PREMIX = (
@@ -173,3 +180,130 @@ def sniff_image(data: bytes) -> str | None:
             return "heic"
         return "mp4"
     return None
+
+
+def _detect_wechat_jpeg_trailer_xor(
+    encrypted_tail: bytes,
+    plain_head: bytes,
+    raw_middle: bytes,
+) -> Optional[int]:
+    """Detect the 1-byte XOR key from WeChat's 24-byte JPEG MD5 trailer.
+
+    WeChat 4.x frequently appends ``5c 8a a9 c0 00 00 00 00 <16-byte MD5>``
+    immediately after JPEG EOI (``ff d9``) inside ``cache/<YYYY-MM>/Sns/Img``
+    V2 DAT payloads. Verifying both the 10-byte prefix and the MD5 eliminates
+    the 1-in-256 false positive from 2-byte EOI tail matching.
+    """
+    if len(encrypted_tail) < 26:
+        return None
+    xors = {
+        encrypted_tail[-26 + i] ^ _WECHAT_JPEG_TRAILER[i]
+        for i in range(len(_WECHAT_JPEG_TRAILER))
+    }
+    if len(xors) != 1:
+        return None
+    cand = next(iter(xors))
+    plain_tail = media_crypto._xor_bytes(encrypted_tail, cand)
+    body = plain_head + raw_middle + plain_tail[:-24]
+    if hashlib.md5(body).digest() == plain_tail[-16:]:
+        return cand
+    return None
+
+
+def _plain_ext(data: bytes) -> Optional[str]:
+    fmt = sniff_image(data)
+    if fmt is not None:
+        return fmt
+    if data.startswith(b"BM"):
+        return "bmp"
+    return None
+
+
+def decode_sns_cache_image(
+    data: bytes,
+    *,
+    aes_key: Optional[Union[str, bytes]] = None,
+    xor_key: Optional[int] = None,
+) -> Tuple[bytes, str]:
+    """Decode a locally cached Moments image (plain, V1 DAT, or V2 DAT).
+
+    Returns ``(decoded_bytes, extension)`` where ``extension`` is lowercase
+    (e.g. ``"jpg"``, ``"png"``). Raises ``MediaDecodeError`` /
+    ``ImageKeyRequiredError`` if the payload cannot be decoded safely.
+    """
+    if not data:
+        raise media_crypto.MediaDecodeError("Empty Moments cache image payload")
+    if len(data) > media_crypto.MAX_MEDIA_BYTES:
+        raise media_crypto.MediaDecodeError("Moments cache image exceeds maximum decode size")
+
+    container = media_crypto.detect_dat_container(data)
+    if container == "plain":
+        ext = _plain_ext(data)
+        if ext is None:
+            raise media_crypto.MediaDecodeError("Unrecognized plain Moments cache image format")
+        return data, ext
+
+    if container in ("dat_v1", "dat_v2"):
+        if len(data) < 15:
+            raise media_crypto.MediaDecodeError("Truncated V1/V2 DAT header")
+        aes_size, xor_size = struct.unpack("<II", data[6:14])
+        aes_enc_len = aes_size + (16 - (aes_size % 16)) if aes_size > 0 else 0
+        if 15 + aes_enc_len + xor_size > len(data):
+            raise media_crypto.MediaDecodeError("Invalid V1/V2 DAT section bounds")
+
+        if container == "dat_v1":
+            key_bytes = media_crypto.V1_AES_KEY
+        else:
+            key_bytes = media_crypto.parse_aes_key(aes_key)
+            if key_bytes is None:
+                raise media_crypto.ImageKeyRequiredError(
+                    "V2 DAT Moments image requires a configured AES key"
+                )
+
+        if aes_enc_len > 0:
+            cipher = AES.new(key_bytes, AES.MODE_ECB)
+            decrypted_block = cipher.decrypt(data[15 : 15 + aes_enc_len])
+            plain_head = media_crypto._unpad_pkcs7(decrypted_block, aes_size)
+        else:
+            plain_head = b""
+
+        mid_start = 15 + aes_enc_len
+        mid_end = len(data) - xor_size if xor_size > 0 else len(data)
+        raw_middle = data[mid_start:mid_end]
+
+        if xor_size > 0:
+            encrypted_tail = data[mid_end:]
+            # Prefer MD5-verified WeChat 24-byte JPEG trailer detection first so
+            # coincidental 2-byte EOI collisions cannot pick the wrong XOR key.
+            xk = _detect_wechat_jpeg_trailer_xor(encrypted_tail, plain_head, raw_middle)
+            if xk is None and xor_key is not None:
+                cand_tail = media_crypto._xor_bytes(encrypted_tail, xor_key)
+                if (
+                    cand_tail.endswith(b"\xff\xd9")
+                    or cand_tail.endswith(b"\x00\x3b")
+                    or media_crypto._PNG_IEND in cand_tail[-16:]
+                ):
+                    xk = xor_key
+            if xk is None:
+                xk = media_crypto.detect_tail_xor_key(encrypted_tail, plain_head)
+            if xk is None:
+                xk = xor_key
+            if xk is None:
+                raise media_crypto.ImageKeyRequiredError(
+                    "Unable to auto-detect DAT XOR tail key for Moments cache image"
+                )
+            plain_tail = media_crypto._xor_bytes(encrypted_tail, xk)
+        else:
+            plain_tail = b""
+
+        decoded = plain_head + raw_middle + plain_tail
+        ext = _plain_ext(decoded)
+        if ext is None:
+            raise media_crypto.MediaDecodeError("Decoded Moments cache DAT output is not a recognized image")
+        return decoded, ext
+
+    decoded, _ = media_crypto.decode_dat_bytes(data, aes_key=aes_key, xor_key=xor_key)
+    ext = _plain_ext(decoded)
+    if ext is None:
+        raise media_crypto.MediaDecodeError("Decoded Moments cache image is not a recognized format")
+    return decoded, ext

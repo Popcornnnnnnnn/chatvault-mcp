@@ -19,6 +19,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from typing import Optional
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -91,8 +94,8 @@ def _extract_xml_fields(body: str) -> tuple[str, str]:
     degraded XML never leaks secondary content into a call summary.
     """
     try:
-        root = ET.fromstring(body)
-    except ET.ParseError:
+        root = safe_xml_fromstring(body, max_bytes=256 * 1024)
+    except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         return "", ""
     status = ""
     room_type = ""

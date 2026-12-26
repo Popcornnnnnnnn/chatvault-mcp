@@ -184,6 +184,11 @@ class VisionOCRBackend:
         ):
             logger.debug("Rejecting unsafe Vision OCR cache dir: %s", cache_dir)
             return None
+        if stat.S_IMODE(st_dir.st_mode) & 0o077:
+            try:
+                os.chmod(cache_dir, 0o700)
+            except OSError:
+                pass
 
         # Verify existing target binary is a regular owner-owned executable (never a symlink)
         try:
@@ -229,7 +234,7 @@ class VisionOCRBackend:
                         self.swift_bin,
                     )
                     return None
-                os.chmod(bin_path, 0o755)
+                os.chmod(bin_path, 0o700)
                 if self._cache_dir is None:
                     from chatvault_mcp.maintenance.cache import install_vision
                     from chatvault_mcp.maintenance.common import MaintenanceError

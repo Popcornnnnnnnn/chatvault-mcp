@@ -23,7 +23,9 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.private_files import _make_private_directory, private_output
 from chatvault_mcp.reports.html_reports import (
     _esc,
@@ -132,8 +134,8 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
         return result
 
     try:
-        root = ET.fromstring(raw)
-    except (ET.ParseError, ValueError):
+        root = safe_xml_fromstring(raw, max_bytes=512 * 1024)
+    except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         return result
 
     appmsg = root.find(".//appmsg")
@@ -165,9 +167,9 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
     dataitems = appmsg.findall(".//datalist/dataitem")
     if not dataitems and record_xml.startswith("<"):
         try:
-            rec_root = ET.fromstring(record_xml)
+            rec_root = safe_xml_fromstring(record_xml, max_bytes=512 * 1024)
             dataitems = rec_root.findall(".//datalist/dataitem")
-        except (ET.ParseError, ValueError):
+        except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
             dataitems = []
 
     if app_type == "19" or dataitems:

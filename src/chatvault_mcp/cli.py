@@ -2164,9 +2164,13 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
     bind_host = _loopback_api_host(bind_host)
-    app = create_api_app(cfg)
+    api_authority = f"[{bind_host}]:{bind_port}" if ":" in bind_host else f"{bind_host}:{bind_port}"
+    allowed_hosts = [api_authority]
+    if bind_host == "127.0.0.1":
+        allowed_hosts.append(f"localhost:{bind_port}")
+    app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
-    uvicorn.run(app, host=bind_host, port=bind_port)
+    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
 
 
 @main.command()
@@ -2407,7 +2411,10 @@ def serve(
             if insecure_no_auth:
                 _emit_insecure_no_auth_warning()
 
-        api_app = create_api_app(cfg)
+        api_allowed_hosts = [api_authority]
+        if bind_host == "127.0.0.1":
+            api_allowed_hosts.append(f"localhost:{api_p}")
+        api_app = create_api_app(cfg, allowed_hosts=api_allowed_hosts)
         mcp_srv = create_mcp_server(
             cfg,
             core_only=core_only,
@@ -2418,7 +2425,14 @@ def serve(
         )
 
         api_thread = threading.Thread(
-            target=lambda: uvicorn.run(api_app, host=bind_host, port=api_p, log_level="warning"),
+            target=lambda: uvicorn.run(
+                api_app,
+                host=bind_host,
+                port=api_p,
+                log_level="warning",
+                proxy_headers=False,
+                ws="none",
+            ),
             daemon=True,
         )
         api_thread.start()
@@ -4647,7 +4661,17 @@ def _resolve_cli_session_target(
     include_hidden: bool,
 ) -> tuple[Optional[str], Optional[str], Optional[bool], dict[str, dict[str, Any]]]:
     """Resolve an optional --session argument and fail closed if excluded by PrivacyPolicy."""
+    from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+    if not include_hidden and not policy.is_empty:
+        # Fail closed before reading sessions if contact/tag metadata cannot be loaded.
+        privacy_meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+    else:
+        privacy_meta = None
     all_sessions, meta_map = _build_cli_meta_map(reader, tl)
+    if privacy_meta is not None:
+        for k, v in privacy_meta.meta_map.items():
+            meta_map[k] = dict(v)
     if session_arg is None or not str(session_arg).strip():
         return None, None, None, meta_map
 
@@ -5832,12 +5856,22 @@ def _run_obsidian_incremental_cmd(
             if target_uname:
                 session_targets.append((target_uname, str(target_display or target_uname)))
         else:
+            from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+            privacy_meta = (
+                SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
+                if not effective_policy.is_empty
+                else None
+            )
             all_sessions = tl._collect_session_metadata()
             meta_map = {
                 str(s.get("username") or ""): s
                 for s in all_sessions
                 if s.get("username")
             }
+            if privacy_meta is not None:
+                for k, v in privacy_meta.meta_map.items():
+                    meta_map[k] = dict(v)
             visible_sessions = (
                 all_sessions
                 if include_hidden
@@ -6555,6 +6589,7 @@ def triggers_check_cmd(
 ) -> None:
     """Evaluate read-only watch triggers once against decrypted messages."""
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError
     from chatvault_mcp.watcher.triggers import WatchTriggerEngine, load_trigger_rules
 
     cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
@@ -6577,8 +6612,8 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, PrivacyMetadataError) as exc:
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
