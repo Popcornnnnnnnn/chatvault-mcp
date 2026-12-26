@@ -961,3 +961,47 @@ def test_windows_suspends_readers_before_sidecar_cleanup(wal_pair, monkeypatch):
     monkeypatch.setattr(os, "replace", checked_replace)
     assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
     assert events == ["release", "unlink", "replace", "replace", "resume"]
+
+
+def test_sync_after_clock_rollback(tmp_path: Path):
+    key, salt = os.urandom(32), os.urandom(SALT_SZ)
+    base, frames = _make_plain_wal_pages(
+        tmp_path, ["CREATE TABLE t(n INTEGER);", "INSERT INTO t VALUES(1);"]
+    )
+    plain = tmp_path / "base"
+    plain.write_bytes(base)
+    src = tmp_path / "source.db"
+    dst = tmp_path / "out" / src.name
+    encrypt_database(plain, src, key, salt=salt)
+
+    def sync():
+        return sync_one_database(src.name, tmp_path, dst.parent, key.hex())
+
+    assert sync() == "synced"
+    past = dst.stat().st_mtime_ns - 3_600_000_000_000
+    mac = derive_mac_key(key, salt)
+    wal = Path(str(src) + "-wal")
+    wal.write_bytes(_build_wal_bytes([
+        (pg, size, encrypt_page(key, mac, data, pg, salt=salt if pg == 1 else None))
+        for pg, data, size in frames
+    ]))
+    os.utime(wal, ns=(past, past))
+    assert is_stale(src, dst)
+    assert sync() == "synced"
+    assert sync() == "up-to-date"
+    with contextlib.closing(sqlite3.connect(dst)) as db:
+        assert db.execute("SELECT n FROM t").fetchall() == [(1,)]
+
+    future = dst.stat().st_mtime_ns + 3_600_000_000_000
+    os.utime(wal, ns=(future, future))
+    assert sync() == "synced"
+    assert sync() == "up-to-date"
+
+    wal.unlink()
+    assert sync() == "synced"
+    generate_synthetic_encrypted_db(key, sql_script="CREATE TABLE t(n); INSERT INTO t VALUES(2);", output_path=src)
+    os.utime(src, ns=(past, past))
+    assert sync() == "synced"
+    assert sync() == "up-to-date"
+    with contextlib.closing(sqlite3.connect(dst)) as db:
+        assert db.execute("SELECT n FROM t").fetchall() == [(2,)]
