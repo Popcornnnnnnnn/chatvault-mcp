@@ -1402,7 +1402,7 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
         },
     )
 
-    # 1. Default server (48 tools)
+    # 1. Default server (50 tools)
     async with _open_mcp_stdio(
         cli_bin, ["mcp", "--transport", "stdio", "--config", state["config_file"]], base_env
     ) as sess:
@@ -1458,7 +1458,7 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
         p_recall = await sess.get_prompt("search_multimodal_recall", {"query": "Launch"})
         p_digest = await sess.get_prompt("group_digest", {"group": "demo_team@chatroom", "limit": "10"})
 
-    # 2. Core-only profile (38 tools)
+    # 2. Core-only profile (40 tools)
     async with _open_mcp_stdio(
         cli_bin,
         ["mcp", "--transport", "stdio", "--core-only", "--config", state["config_file"]],
@@ -1487,8 +1487,8 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
         and isinstance(health.get("send_policy"), dict)
     )
     passed = (
-        len(full_tool_names) == 48
-        and len(core_tool_names) == 38
+        len(full_tool_names) == 50
+        and len(core_tool_names) == 40
         and all(t.startswith("wechat_core_") for t in core_tool_names)
         and len(res_list.resources) == 5
         and len(tmpl_list.resourceTemplates) == 3
@@ -2419,7 +2419,7 @@ def cmd_live_audit(args: argparse.Namespace) -> int:
     mcp_live = asyncio.run(_live_mcp_readonly_probe(cli_bin))
     report["checks"]["live_mcp"] = {
         "passed": (
-            mcp_live["core_only_tool_count"] == 38
+            mcp_live["core_only_tool_count"] == 40
             and mcp_live["health_schema"] == "wechat.core.v1"
             and mcp_live["resource_health_ok"]
             and mcp_live["resource_index_stats_ok"]

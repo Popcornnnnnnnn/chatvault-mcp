@@ -798,3 +798,139 @@ def test_mcp_rest_and_cli_threads_end_to_end(tmp_path: Path) -> None:
     tl_parsed = json.loads(tl_cli.output)
     assert tl_parsed["count"] == 3
     assert tl_parsed["filtered_noise_count"] == 2
+
+
+def test_nested_refermsg_zero_leak_across_raw_xml_and_compact_formatting() -> None:
+    """3-level nested <refermsg> (C -> B -> excluded A) must never leak A in raw XML or compact mode."""
+    import html as _html
+
+    from chatvault_mcp.db.message_format import format_message_for_agent
+    from chatvault_mcp.privacy import PrivacyPolicy
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_hidden_a",))
+    meta_map = {
+        "wxid_hidden_a": {"username": "wxid_hidden_a", "display_name": "SecretAlice", "nick_name": "SecretAlice"},
+        "wxid_visible_b": {"username": "wxid_visible_b", "display_name": "Bob", "nick_name": "Bob"},
+        "wxid_visible_c": {"username": "wxid_visible_c", "display_name": "Carol", "nick_name": "Carol"},
+    }
+    name_index = policy.build_name_meta_index(meta_map)
+
+    # Inner quote: B quoting excluded A
+    inner_b_xml = (
+        "<msg><appmsg><type>57</type><title>Bob reply</title>"
+        "<refermsg><type>1</type><svrid>9001</svrid>"
+        "<fromusr>1001@chatroom</fromusr><chatusr>wxid_hidden_a</chatusr>"
+        "<displayname>SecretAlice</displayname>"
+        "<content>TOP_SECRET_A_PAYLOAD</content></refermsg></appmsg></msg>"
+    )
+    # Outer quote: C quoting B (WeChat HTML-escapes inner XML inside outer <refermsg><content>)
+    outer_c_escaped = (
+        "<msg><appmsg><type>57</type><title>Carol followup</title>"
+        "<refermsg><type>57</type><svrid>9002</svrid>"
+        "<fromusr>1001@chatroom</fromusr><chatusr>wxid_visible_b</chatusr>"
+        "<displayname>Bob</displayname>"
+        f"<content>{_html.escape(inner_b_xml)}</content></refermsg></appmsg></msg>"
+    )
+
+    # 1. Raw XML (compact=False) must scrub the entire <refermsg> block and reply_to_server_id
+    scrubbed_raw = policy.filter_message(
+        {
+            "session": "1001@chatroom",
+            "sender": "wxid_visible_c",
+            "content": outer_c_escaped,
+            "reply_to_server_id": "9002",
+        },
+        session_meta_map=meta_map,
+        _name_index=name_index,
+    )
+    assert scrubbed_raw is not None
+    assert "<refermsg/>" in scrubbed_raw["content"]
+    assert "TOP_SECRET_A_PAYLOAD" not in scrubbed_raw["content"]
+    assert "SecretAlice" not in scrubbed_raw["content"]
+    assert "wxid_hidden_a" not in scrubbed_raw["content"]
+    assert "reply_to_server_id" not in scrubbed_raw
+    assert "Carol followup" in scrubbed_raw["content"]
+
+    # 2. Double-escaped 3-level nested <refermsg> (&amp;lt;refermsg&amp;gt;) also scrubbed
+    double_escaped = (
+        "<msg><appmsg><type>57</type><title>Dave followup</title>"
+        "<refermsg><type>57</type><svrid>9003</svrid>"
+        "<fromusr>1001@chatroom</fromusr><chatusr>wxid_visible_c</chatusr>"
+        "<displayname>Carol</displayname>"
+        f"<content>{_html.escape(_html.escape(inner_b_xml))}</content></refermsg></appmsg></msg>"
+    )
+    scrubbed_double = policy.filter_message(
+        {"session": "1001@chatroom", "sender": "wxid_visible_c", "content": double_escaped},
+        session_meta_map=meta_map,
+        _name_index=name_index,
+    )
+    assert scrubbed_double is not None
+    assert "<refermsg/>" in scrubbed_double["content"]
+    assert "TOP_SECRET_A_PAYLOAD" not in scrubbed_double["content"]
+    assert "wxid_hidden_a" not in scrubbed_double["content"]
+
+    # 3. Literal (unescaped) nested <refermsg> blocks are matched completely via balanced tags
+    literal_nested = (
+        "<msg><appmsg><type>57</type><title>Literal followup</title>"
+        "<refermsg><chatusr>wxid_visible_b</chatusr><displayname>Bob</displayname>"
+        "<content><refermsg><chatusr>wxid_hidden_a</chatusr><displayname>SecretAlice</displayname>"
+        "<content>TOP_SECRET_A_PAYLOAD</content></refermsg>Bob text</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    scrubbed_literal = policy.filter_message(
+        {"session": "1001@chatroom", "sender": "wxid_visible_c", "content": literal_nested},
+        session_meta_map=meta_map,
+        _name_index=name_index,
+    )
+    assert scrubbed_literal is not None
+    assert scrubbed_literal["content"].count("<refermsg/>") == 1
+    assert "</refermsg>" not in scrubbed_literal["content"]
+    assert "TOP_SECRET_A_PAYLOAD" not in scrubbed_literal["content"]
+    assert "SecretAlice" not in scrubbed_literal["content"]
+
+    # 4. Compact formatting (depth >= 1) never re-inlines grand-quoted A's text into C's summary
+    fmt = format_message_for_agent(outer_c_escaped, 49, 57)
+    assert "TOP_SECRET_A_PAYLOAD" not in fmt["text"]
+    assert "SecretAlice" not in fmt["text"]
+    assert "Bob reply" in fmt["text"]
+    assert "Carol followup" in fmt["text"]
+    assert "TOP_SECRET_A_PAYLOAD" not in fmt["quoted"]["content"]
+
+    # 5. Pre-formatted compact string containing nested [回复 SecretAlice: ...] is also scrubbed
+    scrubbed_pre = policy.filter_message(
+        {
+            "session": "1001@chatroom",
+            "sender": "wxid_visible_c",
+            "content": "[回复 Bob: [回复 SecretAlice: TOP_SECRET_A_PAYLOAD] Bob reply] Carol followup",
+            "quoted": {
+                "sender": "Bob",
+                "sender_wxid": "wxid_visible_b",
+                "content": "[回复 SecretAlice: TOP_SECRET_A_PAYLOAD] Bob reply",
+            },
+        },
+        session_meta_map=meta_map,
+        _name_index=name_index,
+    )
+    assert scrubbed_pre is not None
+    assert "quoted" not in scrubbed_pre
+    assert "TOP_SECRET_A_PAYLOAD" not in scrubbed_pre["content"]
+    assert "SecretAlice" not in scrubbed_pre["content"]
+    assert "Carol followup" in scrubbed_pre["content"]
+
+    # 6. Non-excluded 3-level nested quote remains intact
+    inner_safe = inner_b_xml.replace("wxid_hidden_a", "wxid_visible_c").replace("SecretAlice", "Carol")
+    outer_safe = (
+        "<msg><appmsg><type>57</type><title>Safe followup</title>"
+        "<refermsg><type>57</type><svrid>9005</svrid>"
+        "<fromusr>1001@chatroom</fromusr><chatusr>wxid_visible_b</chatusr>"
+        "<displayname>Bob</displayname>"
+        f"<content>{_html.escape(inner_safe)}</content></refermsg></appmsg></msg>"
+    )
+    kept_safe = policy.filter_message(
+        {"session": "1001@chatroom", "sender": "wxid_visible_c", "content": outer_safe},
+        session_meta_map=meta_map,
+        _name_index=name_index,
+    )
+    assert kept_safe is not None
+    assert "<refermsg/>" not in kept_safe["content"]
+    assert "Safe followup" in kept_safe["content"]

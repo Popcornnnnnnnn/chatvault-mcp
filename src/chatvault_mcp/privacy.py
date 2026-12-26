@@ -19,14 +19,15 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 import hashlib
+import html
 import os
 from chatvault_mcp.env import get_env_raw
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 import unicodedata
 
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
-_REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>.*?</refermsg>", re.DOTALL | re.IGNORECASE)
+_REFERMSG_OPEN_CLOSE_RE = re.compile(r"<(/?)refermsg\b([^>]*)>", re.IGNORECASE)
 _REFERMSG_FROM_RE = re.compile(
     r"<fromusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</fromusr>", re.DOTALL | re.IGNORECASE
 )
@@ -36,7 +37,66 @@ _REFERMSG_CHATUSR_RE = re.compile(
 _REFERMSG_DISP_RE = re.compile(
     r"<displayname>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</displayname>", re.DOTALL | re.IGNORECASE
 )
+_QUOTED_REPLY_SPEAKER_RE = re.compile(r"\[回复\s+([^:\[\]：]{1,80})(?:\s*[:：]|\])")
 _SESSION_SUMMARY_SPEAKER_RE = re.compile(r"^([^:\n：]{1,80})[:：]\s*")
+
+
+def _unescape_bounded(text: str, *, max_rounds: int = 6) -> str:
+    """Iteratively decode nested HTML-escaped XML payloads with a strict round cap."""
+    cur = text
+    for _ in range(max_rounds):
+        nxt = html.unescape(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _scrub_refermsg_blocks(
+    text: str,
+    is_excluded_block: Callable[[str], bool],
+) -> Tuple[str, bool]:
+    """Replace top-level ``<refermsg>...</refermsg>`` blocks (including literal nested tags) that match *is_excluded_block*."""
+    out: List[str] = []
+    pos = 0
+    redacted = False
+    depth = 0
+    block_start = -1
+
+    for m in _REFERMSG_OPEN_CLOSE_RE.finditer(text):
+        is_close = m.group(1) == "/"
+        attrs = m.group(2) or ""
+        is_self_closing = (not is_close) and attrs.rstrip().endswith("/")
+        if is_self_closing:
+            continue
+        if not is_close:
+            if depth == 0:
+                block_start = m.start()
+            depth += 1
+        else:
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and block_start >= 0:
+                    block = text[block_start : m.end()]
+                    if is_excluded_block(block):
+                        out.append(text[pos:block_start])
+                        out.append("<refermsg/>")
+                        pos = m.end()
+                        redacted = True
+                    block_start = -1
+
+    if depth > 0 and block_start >= 0:
+        tail_block = text[block_start:]
+        if is_excluded_block(tail_block):
+            out.append(text[pos:block_start])
+            out.append("<refermsg/>")
+            pos = len(text)
+            redacted = True
+
+    if not redacted:
+        return text, False
+    out.append(text[pos:])
+    return "".join(out), True
 
 
 def _strip_quoted_reply_prefix(text: str, *, replacement: str = "[回复 已隐藏]") -> str:
@@ -560,33 +620,57 @@ class PrivacyPolicy:
         if isinstance(quoted_obj, Mapping):
             q_wxid = str(quoted_obj.get("sender_wxid") or "").strip()
             q_name = str(quoted_obj.get("sender") or "").strip()
-            if (q_wxid or q_name) and self._is_person_excluded(
-                q_wxid, q_name, meta_lookup, name_index
+            q_content = str(quoted_obj.get("content") or "")
+            nested_quoted_excluded = False
+            if q_content and "[回复" in q_content:
+                for sp_m in _QUOTED_REPLY_SPEAKER_RE.finditer(q_content):
+                    sp_name = sp_m.group(1).strip()
+                    if sp_name and self._is_person_excluded("", sp_name, meta_lookup, name_index):
+                        nested_quoted_excluded = True
+                        break
+            if (
+                ((q_wxid or q_name) and self._is_person_excluded(q_wxid, q_name, meta_lookup, name_index))
+                or nested_quoted_excluded
             ):
                 out.pop("quoted", None)
                 quote_redacted = True
 
         content_val = out.get("content")
         if isinstance(content_val, str) and "<refermsg" in content_val.lower():
-            def _scrub_refermsg(match: re.Match[str]) -> str:
-                nonlocal quote_redacted
-                block = match.group(0)
-                from_m = _REFERMSG_FROM_RE.search(block)
-                chatusr_m = _REFERMSG_CHATUSR_RE.search(block)
-                disp_m = _REFERMSG_DISP_RE.search(block)
-                q_from = from_m.group(1).strip() if from_m else ""
-                q_chatusr = chatusr_m.group(1).strip() if chatusr_m else ""
-                q_disp = disp_m.group(1).strip() if disp_m else ""
-                if (
-                    ((q_from or q_disp) and self._is_person_excluded(q_from, q_disp, meta_lookup, name_index))
-                    or (q_chatusr and self._is_person_excluded(q_chatusr, q_disp, meta_lookup, name_index))
-                ):
-                    quote_redacted = True
-                    return "<refermsg/>"
-                return block
+            def _block_references_excluded(block: str) -> bool:
+                decoded = _unescape_bounded(block)
+                for from_m in _REFERMSG_FROM_RE.finditer(decoded):
+                    q_from = from_m.group(1).strip()
+                    if q_from and self._is_person_excluded(q_from, "", meta_lookup, name_index):
+                        return True
+                for chatusr_m in _REFERMSG_CHATUSR_RE.finditer(decoded):
+                    q_chatusr = chatusr_m.group(1).strip()
+                    if q_chatusr and self._is_person_excluded(q_chatusr, "", meta_lookup, name_index):
+                        return True
+                for disp_m in _REFERMSG_DISP_RE.finditer(decoded):
+                    q_disp = disp_m.group(1).strip()
+                    if q_disp and self._is_person_excluded("", q_disp, meta_lookup, name_index):
+                        return True
+                return False
 
-            content_val = _REFERMSG_BLOCK_RE.sub(_scrub_refermsg, content_val)
+            content_val, xml_redacted = _scrub_refermsg_blocks(
+                content_val, _block_references_excluded
+            )
+            if xml_redacted:
+                quote_redacted = True
             out["content"] = content_val
+
+        if (
+            not quote_redacted
+            and isinstance(out.get("content"), str)
+            and "[回复" in out["content"]
+        ):
+            for sp_m in _QUOTED_REPLY_SPEAKER_RE.finditer(out["content"]):
+                sp_name = sp_m.group(1).strip()
+                if sp_name and self._is_person_excluded("", sp_name, meta_lookup, name_index):
+                    out.pop("quoted", None)
+                    quote_redacted = True
+                    break
 
         if quote_redacted:
             out.pop("reply_to_server_id", None)

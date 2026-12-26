@@ -270,6 +270,15 @@ def _format_appmsg(
 
     # 1. Quoted reply (never expose raw fromusr/chatusr wxid when displayname is absent)
     if app_type == 57 or refermsg is not None:
+        # When already inside a quoted message (depth >= 1), return only that message's
+        # own reply text instead of re-inlining a 3rd-party grand-quoted <refermsg>.
+        if depth >= 1:
+            body_title = _truncate_text(title, max_chars) if title else "[引用消息]"
+            return {
+                "text": body_title,
+                "kind": "quote_reply",
+                "is_compact_summary": True,
+            }
         q_fromusr = _findtext_any(refermsg, "fromusr") if refermsg is not None else ""
         q_chatusr = _findtext_any(refermsg, "chatusr") if refermsg is not None else ""
         q_sender_wxid = q_chatusr or q_fromusr
