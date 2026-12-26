@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import zlib
 
+from click.testing import CliRunner
 import pytest
 
 try:
@@ -30,6 +33,8 @@ try:
 except ImportError:
     zstandard = None
 
+from chatvault_mcp.api.server import create_api_app
+from chatvault_mcp.cli import main
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
     WCDB_CT_PLAIN,
@@ -39,6 +44,8 @@ from chatvault_mcp.db.decompress import (
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.mcp.server import create_mcp_server
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
 
 @pytest.fixture
@@ -407,3 +414,291 @@ def test_connection_closing_and_no_fd_leakage(multi_shard_environment: Path):
     assert abs(current_fds - baseline_fds) <= 1, (
         f"File descriptors leaked: baseline={baseline_fds}, current={current_fds}"
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+def test_search_survives_shard_republished_mid_scan(multi_shard_environment: Path, monkeypatch):
+    """A sync in another process may swap shard files while a global search is running."""
+    msg_dir = multi_shard_environment / "message"
+    reader = HistoryReader(multi_shard_environment)
+    try:
+        expected = [(hit["table"], hit["local_id"]) for hit in reader.search_messages("Msg", limit=100)]
+        assert expected
+        ensure = reader.shards.ensure_table_view
+        published = []
+
+        def republish_then_ensure(table: str) -> bool:
+            for shard in sorted(msg_dir.glob("message_*.db")):
+                staged = shard.with_name(f"staged_{shard.name}")
+                shutil.copyfile(shard, staged)
+                os.replace(staged, shard)
+            published.append(table)
+            return ensure(table)
+
+        monkeypatch.setattr(reader.shards, "ensure_table_view", republish_then_ensure)
+        monkeypatch.setattr(reader._reading, "active", True, raising=False)  # Test the pin without reruns.
+        actual = [(hit["table"], hit["local_id"]) for hit in reader.search_messages("Msg", limit=100)]
+        assert published and actual == expected
+
+        stale = reader.shards._connection
+        assert reader.shards.get_connection() is not stale
+    finally:
+        reader.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["messages", "recall_lookup", "relationships"])
+def test_reads_keep_one_snapshot_when_shards_are_republished(tmp_path: Path, monkeypatch, read: str):
+    """Swapping shard files between lookups must not silently return an empty result."""
+    from chatvault_mcp.db.relationships import RelationshipAnalyzer
+    from tests.test_relationships import _build_crm_fixture
+
+    now = 1_760_000_000
+    root = _build_crm_fixture(tmp_path, now)
+    msg_dir = root / "message"
+    for i in range(2, 13):
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{i}.db")) as db, db:
+            db.execute("CREATE TABLE Name2Id(user_name TEXT)")
+    # Enough tables that views are created on demand and lost with their connection.
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        for i in range(33):
+            db.execute(f"CREATE TABLE {md5_table(str(i))} (local_id INT)")
+    with HistoryReader(root) as reader:
+        username = "wxid_alice"
+        server_id = reader.get_messages(username, limit=1)["messages"][0]["server_id"]
+
+        def run():
+            if read == "messages":
+                rows, _ = reader.fetch_message_keyset_batch(username)
+                return [key for key, _ in rows]
+            if read == "recall_lookup":
+                return len(reader.find_recall_db_rows(username, [server_id])[0])
+            contacts = RelationshipAnalyzer(reader, self_wxid="wxid_self").analyze(now_ts=now)["contacts"]
+            return sum(contact["total_messages"] for contact in contacts)
+
+        expected = run()
+        assert expected
+        lookup = reader.shards.get_overflow_tables
+        swaps = []
+
+        def republish_then_lookup():
+            staged = msg_dir / "staged"
+            shutil.copyfile(msg_dir / "message_0.db", staged)
+            os.replace(staged, msg_dir / "message_0.db")
+            swaps.append(1)
+            return lookup()
+
+        monkeypatch.setattr(reader.shards, "get_overflow_tables", republish_then_lookup)
+        monkeypatch.setattr(reader._reading, "active", True, raising=False)  # Test the pin without reruns.
+        assert run() == expected
+        assert swaps
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["messages", "search"])
+def test_reads_never_pair_old_rows_with_new_sender_ids(multi_shard_environment: Path, monkeypatch, read: str):
+    """A rebuilt shard may renumber senders, so one read must not mix both versions."""
+    shard = multi_shard_environment / "message" / "message_0.db"
+    with HistoryReader(multi_shard_environment) as reader:
+        first = reader.search_messages("Msg", limit=1)[0]
+        session, sender = first["session"], first["sender_wxid"]
+
+        def run():
+            if read == "messages":
+                return [m["sender_wxid"] for m in reader.get_messages(session, limit=100)["messages"]]
+            return len(reader.search_messages("Msg", sender=sender, limit=100))
+
+        expected = run()
+        assert expected
+        staged = shard.with_name("staged")
+        shutil.copyfile(shard, staged)
+        with contextlib.closing(sqlite3.connect(staged)) as db, db:
+            db.execute("UPDATE Name2Id SET rowid = -rowid - 1000")
+            db.execute("UPDATE Name2Id SET rowid = -rowid")
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'Msg_%' AND type = 'table'").fetchall():
+                db.execute(f'UPDATE "{table}" SET real_sender_id = real_sender_id + 1000')
+        connect = reader.shards.get_connection
+
+        def republish_after_connect():
+            conn = connect()
+            if staged.exists():
+                os.replace(staged, shard)
+                reader.sender.reload()
+            return conn
+
+        monkeypatch.setattr(reader.shards, "get_connection", republish_after_connect)
+        assert run() == expected
+        assert not staged.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["timeline", "relationships"])
+def test_multi_step_reads_return_one_complete_version(tmp_path: Path, monkeypatch, read: str):
+    """Swap shards before every step in turn. The result must match all-old or all-new data."""
+    from chatvault_mcp.db.relationships import RelationshipAnalyzer
+    from chatvault_mcp.db.timeline import TimelineReader
+    from tests.test_relationships import _build_crm_fixture
+
+    now = 1_760_000_000
+    root = _build_crm_fixture(tmp_path / "live", now)
+    msg_dir = root / "message"
+    old, new = tmp_path / "old", tmp_path / "new"
+    shutil.copytree(msg_dir, old)
+    shutil.copytree(msg_dir, new)
+    # The new version adds a conversation and empties every existing one.
+    for path in new.glob("message_*.db"):
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            tables = [t for (t,) in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'Msg_%' AND type = 'table'")]
+            if path.name == "message_0.db":
+                db.execute(f'CREATE TABLE {md5_table("wxid_new")} AS SELECT * FROM {md5_table("wxid_alice")}')
+            for table in tables:
+                db.execute(f'DELETE FROM "{table}"')
+
+    def publish(source: Path) -> None:
+        for path in sorted(source.glob("message_*.db")):
+            staged = msg_dir / "staged"
+            shutil.copyfile(path, staged)
+            os.replace(staged, msg_dir / path.name)
+
+    def run(reader):
+        if read == "timeline":
+            return [m["server_id"] for m in TimelineReader(reader).query_timeline(limit=200)["messages"]]
+        pair = ["wxid_alice", "wxid_bob"]
+        result = RelationshipAnalyzer(reader, self_wxid="wxid_self").analyze(between=pair, now_ts=now)
+        return {key: value for key, value in result.items() if key != "freshness"}
+
+    versions = []
+    for source in (new, old):
+        publish(source)
+        with HistoryReader(root) as reader:
+            versions.append(run(reader))
+    assert versions[0] != versions[1]
+
+    for step in range(1, 100):
+        publish(old)
+        with HistoryReader(root) as reader:
+            run(reader)
+            pinned, calls = reader.shards.pinned, []
+
+            def publish_at_step():
+                calls.append(1)
+                if len(calls) == step:
+                    publish(new)
+                return pinned()
+
+            monkeypatch.setattr(reader.shards, "pinned", publish_at_step)
+            assert run(reader) in versions, f"mixed versions at step {step}"
+            if len(calls) < step:
+                break
+    assert step > 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+def test_reruns_keep_arguments_and_give_up_when_files_never_settle(multi_shard_environment: Path, monkeypatch):
+    shard = multi_shard_environment / "message" / "message_0.db"
+    with HistoryReader(multi_shard_environment) as reader:
+        hit = reader.search_messages("Msg", limit=1)[0]
+        expected = len(reader.search_messages("Msg", limit=100, excluded_sessions=[hit["session"]]))
+        connect, swaps = reader.shards.get_connection, [1]
+
+        def republish_after_connect():
+            conn = connect()
+            if swaps:
+                swaps.pop()
+                staged = shard.with_name("staged")
+                shutil.copyfile(shard, staged)
+                os.replace(staged, shard)
+            return conn
+
+        monkeypatch.setattr(reader.shards, "get_connection", republish_after_connect)
+        assert len(reader.search_messages("Msg", limit=100, excluded_sessions=iter([hit["session"]]))) == expected
+        swaps.append(1)
+        assert len(reader.find_recall_db_rows(hit["session"], iter([hit["server_id"]]))[0]) == 1
+
+        with reader.shards.pinned():
+            swaps.append(1)
+            with pytest.raises(sqlite3.OperationalError, match="kept changing"):
+                reader.get_messages(hit["session"])
+        swaps.extend([1] * 100)
+        with pytest.raises(sqlite3.OperationalError, match="kept changing"):
+            reader.get_messages(hit["session"])
+        swaps.clear()
+        assert reader.get_messages(hit["session"])["messages"]
+
+
+def test_every_interface_asks_to_retry_when_files_never_settle(synthetic_wechat_environment: Path, monkeypatch):
+    """Unstable files must not look like an empty archive or an internal error."""
+    versions = itertools.count()
+    with HistoryReader(synthetic_wechat_environment) as reader:
+        app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+        mcp = create_mcp_server(reader=reader)
+        with authenticated_api_client(app) as client:
+            assert client.get("/api/unread").json()["sessions"]
+            reads = HistoryReader.get_messages
+            monkeypatch.setattr(SenderResolver, "_compute_source_state", lambda self: (next(versions),))
+            for path in ("/api/stats", "/api/chats", "/api/search?q=a"):
+                response = client.get(path)
+                assert (response.status_code, response.headers.get("Retry-After")) == (503, "1"), path
+                assert "Try again" in response.json()["detail"]
+
+            # Only the message preview is unstable here, not the session list.
+            monkeypatch.undo()
+
+            def unstable(self, *args, **kwargs):
+                monkeypatch.setattr(SenderResolver, "_compute_source_state", lambda self: (next(versions),))
+                return reads(self, *args, **kwargs)
+
+            monkeypatch.setattr(HistoryReader, "get_messages", unstable)
+            assert client.get("/api/unread").status_code == 503
+
+        error = mcp.call_tool_sync("wechat_core_stats", {})
+        assert (error["error_type"], error["code"], error["retryable"]) == (
+            "OperationalError", "snapshot_unstable", True,
+        )
+        result = CliRunner().invoke(main, ["crm", "--db-dir", str(synthetic_wechat_environment)])
+        assert result.exit_code == 1 and "Error: Databases kept changing" in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+def test_index_build_resolves_senders_from_the_same_shard_version(tmp_path: Path, monkeypatch):
+    """A sender added while indexing must not be stored forever as a bare row number."""
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from tests.test_relationships import _build_crm_fixture
+
+    root = _build_crm_fixture(tmp_path, 1_760_000_000)
+    shard = root / "message" / "message_0.db"
+    table = md5_table("group_public@chatroom")
+    index = MultimodalIndex(root)
+    with HistoryReader(root) as reader:
+        advance = index._advance_cursor_monotonic
+        published = []
+
+        def append_after_first_chunk(*args):
+            advance(*args)
+            if not published:
+                published.append(1)
+                staged = shard.with_name("staged")
+                shutil.copyfile(shard, staged)
+                with contextlib.closing(sqlite3.connect(staged)) as db, db:
+                    db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(900, 'wxid_newcomer', 0)")
+                    db.execute(
+                        f"INSERT INTO {table} VALUES(900, 90001, 1, 900, 900, 1760000001, 3, '', 'freshly appended', NULL, 0, 0)"
+                    )
+                os.replace(staged, shard)
+
+        monkeypatch.setattr(index, "_advance_cursor_monotonic", append_after_first_chunk)
+        index.index_chats(reader, batch_size=1)
+        hits = index.search("freshly appended")["results"]
+        assert [hit["metadata"]["sender_wxid"] for hit in hits] == ["wxid_newcomer"]
+
+
+def test_direct_reads_refresh_contacts_first(multi_shard_environment: Path):
+    with HistoryReader(multi_shard_environment) as reader:
+        username = reader.list_contacts(limit=1)[0]["username"]
+        reader.sender.resolve_display_name(username)
+        staged = reader.contact_db.with_name("staged")
+        shutil.copyfile(reader.contact_db, staged)
+        with contextlib.closing(sqlite3.connect(staged)) as db, db:
+            db.execute("UPDATE contact SET remark = 'Renamed' WHERE username = ?", (username,))
+        os.replace(staged, reader.contact_db)
+        assert reader.read_consistently(lambda: reader.sender.resolve_display_name(username)) == "Renamed"

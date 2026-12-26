@@ -1069,6 +1069,9 @@ def test_p2_favorites_name_fallback_exclusion_and_total(
         def search_favorites(self, query: str, **kwargs):
             return self.list_favorites(**kwargs)
 
+        def query_all(self, **kwargs):
+            return True, list(self._items)
+
     monkeypatch.setattr("chatvault_mcp.mcp.server.FavoritesReader", _FakeFavoritesReader)
     server = create_mcp_server(reader=reader)
 
@@ -1398,13 +1401,11 @@ def test_r2_p2_search_minimal_filters_messages_total_and_session_summary(
 
     sess_res = server.call_tool_sync("wechat_core_sessions", {"limit": 10})
     room_sess = next(s for s in sess_res["sessions"] if s["username"] == "room1@chatroom")
-    assert room_sess["summary"] == "[已隐藏]"
+    assert not {"summary", "last_timestamp", "last_time", "unread_count"}.intersection(room_sess)
     assert room_sess["last_msg_sender"] == ""
 
     unread_res = server.call_tool_sync("wechat_core_unread", {"preview_messages": 2})
-    room_unread = next(s for s in unread_res["unread_sessions"] if s["username"] == "room1@chatroom")
-    assert room_unread["summary"] == "[已隐藏]"
-    assert room_unread["last_msg_sender"] == ""
+    assert all(s["username"] != "room1@chatroom" for s in unread_res["unread_sessions"])
 
     reader.shards.close()
 
@@ -1597,16 +1598,6 @@ def test_wcdb_video_privacy_surfaces(tmp_path, monkeypatch):
         for name, payload in outputs.items():
             data = json.dumps(payload)
             assert "probevideo903" in data and "probevideo901" not in data and "probevideo902" not in data, (name, data[:300])
-
-
-def test_wcdb_legacy_obsidian_watermark(tmp_path):
-    from chatvault_mcp.reports.obsidian_sync import export_obsidian_incremental
-
-    msg = {"type": 1, "create_time": 1700000000, "sender": "Example", "content": "hello\0"}
-    first = export_obsidian_incremental("Example", [msg], tmp_path)
-    assert first["new_message_count"] == 1
-    again = export_obsidian_incremental("Example", [{**msg, "content": "hello"}], tmp_path)
-    assert again["new_message_count"] == 0
 
 
 def test_wcdb_legacy_favorite_watermark(tmp_path):

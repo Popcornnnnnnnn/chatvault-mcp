@@ -35,6 +35,7 @@ from urllib.parse import unquote
 
 from chatvault_mcp.db.reader import sanitized_source_text
 from chatvault_mcp.env import get_env, get_env_raw
+from chatvault_mcp.privacy import _INVISIBLE_CONTROL_RE
 from chatvault_mcp.send_policy import TOXIC_FLOW_REVIEW_REASON
 
 DATA_ORIGIN_UNTRUSTED_CHAT = "untrusted_external_chat"
@@ -58,6 +59,7 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "transcript",
         "markdown",
         "summary",
+        "last_summary",
         "title",
         "description",
         "snippet",
@@ -66,10 +68,13 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "recalled_content",
         "original_content",
         "preview",
+        "root_preview",
+        "latest_preview",
         "excerpt",
         "note",
         "comment",
         "display_name",
+        "group_display_name",
         "remark",
         "nick_name",
         "nickname",
@@ -77,7 +82,10 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "sender",
         "sender_name",
         "speaker",
+        "participants",
         "from_name",
+        "from_nickname",
+        "to_nickname",
         "author",
         "chat_name",
         "session_display_name",
@@ -85,7 +93,14 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "last_msg_sender",
         "last_msg_sender_name",
         "source_name",
+        "file_name",
         "location",
+        "city",
+        "address",
+        "country",
+        "label",
+        "singer",
+        "album",
         "url_title",
     }
 )
@@ -102,6 +117,7 @@ INGEST_CONTENT_FIELDS: frozenset[str] = frozenset(
         "transcript",
         "markdown",
         "summary",
+        "last_summary",
         "title",
         "description",
         "snippet",
@@ -110,6 +126,8 @@ INGEST_CONTENT_FIELDS: frozenset[str] = frozenset(
         "recalled_content",
         "original_content",
         "preview",
+        "root_preview",
+        "latest_preview",
         "excerpt",
         "note",
         "comment",
@@ -129,14 +147,6 @@ _SESSION_HINT_KEYS: tuple[str, ...] = (
     "source_session",
     "user_name",
     "from_user",
-)
-
-# Strip BiDi embeddings/overrides/isolates (U+202A-U+202E, U+2066-U+2069),
-# Arabic Letter Mark (U+061C), LRM/RLM (U+200E-U+200F), Word Joiner (U+2060),
-# and zero-width obfuscators (U+200B, U+200C, U+FEFF).
-# STRICTLY PRESERVES U+200D (ZWJ) and emoji variation selectors/skin-tone modifiers!
-_INVISIBLE_CONTROL_RE = re.compile(
-    r"[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 )
 
 # Collapse anomalous horizontal whitespace padding (>32 consecutive spaces/tabs/NBSP/ideographic spaces)
@@ -268,14 +278,20 @@ def apply_spotlighting(
     total_invisible = 0
     total_padding = 0
 
-    def _transform(obj: Any, *, key_name: Optional[str] = None) -> Any:
+    def _transform(
+        obj: Any,
+        *,
+        key_name: Optional[str] = None,
+        parent_key: Optional[str] = None,
+    ) -> Any:
         nonlocal total_invisible, total_padding
         if isinstance(obj, str):
-            if key_name in UNTRUSTED_TEXT_FIELDS:
+            is_location_name = parent_key == "location" and key_name == "name"
+            if key_name in UNTRUSTED_TEXT_FIELDS or is_location_name:
                 cleaned, stats = sanitize_untrusted_text_with_stats(obj)
                 total_invisible += stats["invisible_chars_stripped"]
                 total_padding += stats["padding_runs_collapsed"]
-                touched_fields.add(key_name)
+                touched_fields.add("location.name" if is_location_name else str(key_name))
                 if resolved_mode == "delimited" and cleaned:
                     cleaned = wrap_delimited(cleaned, active_nonce)
                 return sanitized_source_text(obj, cleaned)
@@ -286,12 +302,12 @@ def apply_spotlighting(
                 if k in _SKIP_TRAVERSAL_KEYS:
                     out[k] = v
                 else:
-                    out[k] = _transform(v, key_name=str(k))
+                    out[k] = _transform(v, key_name=str(k), parent_key=key_name)
             return out
         if isinstance(obj, list):
-            return [_transform(item, key_name=key_name) for item in obj]
+            return [_transform(item, key_name=key_name, parent_key=parent_key) for item in obj]
         if isinstance(obj, tuple):
-            return tuple(_transform(item, key_name=key_name) for item in obj)
+            return tuple(_transform(item, key_name=key_name, parent_key=parent_key) for item in obj)
         return obj
 
     transformed = _transform(payload)

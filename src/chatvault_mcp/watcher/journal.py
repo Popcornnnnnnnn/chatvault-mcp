@@ -172,6 +172,7 @@ class EventJournal:
         limit: int = 100,
         chatroom_id: Optional[str] = None,
         cursor: Optional[Union[int, str]] = None,
+        *, before: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Drain events with seq > cursor (or since_seq), optionally filtered by chatroom.
@@ -197,7 +198,11 @@ class EventJournal:
         if chatroom_id:
             query += " AND chatroom_id = ?"
             params.append(chatroom_id)
-        query += " ORDER BY seq ASC LIMIT ?"
+        if before is not None:
+            query += " AND seq < ? ORDER BY seq DESC LIMIT ?"
+            params.append(before)
+        else:
+            query += " ORDER BY seq ASC LIMIT ?"
         params.append(eff_limit)
 
         with contextlib.closing(self._get_connection()) as conn:

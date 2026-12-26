@@ -281,7 +281,8 @@ def test_reader_shard_manager_and_sender_auto_invalidate_on_replace(tmp_path: Pa
     m2 = reader.get_messages(session_id, limit=50)
     assert len(m2["messages"]) == 20
     assert m2["messages"][-1]["content"] == "hello v2 #19"
-    assert stat_calls <= 2, f"Expected O(1) stat checks per query, got {stat_calls}"
+    # A freshness check plus one fingerprint on each side of the reload and of the whole read.
+    assert stat_calls <= 5, f"Expected O(1) stat checks per query, got {stat_calls}"
     assert reader.list_contacts(query="Alice v2")[0]["nick_name"] == "Alice v2"
     assert reader.list_chats(limit=10)[0]["last_timestamp"] == 1730000290
 
@@ -380,8 +381,9 @@ def test_sync_core_if_stale_fast_path_and_key_mismatch_backoff(tmp_path: Path, m
         assert calls == []
 
 
+@pytest.mark.parametrize("read_only", [False, True])
 def test_mcp_server_pre_query_auto_sync_and_explicit_sync_summary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
 ):
     key = b"\x55" * 32
     salt = b"\x24" * SALT_SZ
@@ -469,7 +471,7 @@ def test_mcp_server_pre_query_auto_sync_and_explicit_sync_summary(
 
     monkeypatch.setenv("WECHAT_MCP_AUTO_SYNC", "1")
     monkeypatch.setenv("WECHAT_MCP_AUTO_SYNC_INTERVAL", "0")
-    server = create_mcp_server(config=cfg, core_only=True)
+    server = create_mcp_server(config=cfg, core_only=True, read_only=read_only)
 
     # First read automatically syncs from encrypted db_dir -> sees msg-1 without manual refresh=True
     r1 = server.call_tool_sync("wechat_core_messages", {"session": session_id, "latest": True})
@@ -492,6 +494,10 @@ def test_mcp_server_pre_query_auto_sync_and_explicit_sync_summary(
     # Next read without refresh=True automatically increments from WAL and returns msg-2!
     r2 = server.call_tool_sync("wechat_core_messages", {"session": session_id, "latest": True})
     assert [m["content"] for m in r2["messages"]] == ["msg-1", "msg-2-from-wal"]
+
+    if read_only:
+        assert "wechat_core_sync_history" not in server.allowed_tools
+        return
 
     # Explicit wechat_core_sync_history runs real sync and reports aggregate sync_summary
     sync_res = server.call_tool_sync("wechat_core_sync_history", {})
@@ -768,7 +774,8 @@ def test_is_stale_ns_and_float_fallback_and_status_file_hardening(tmp_path: Path
     assert "wxid_" not in payload
 
 
-def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("read_only", [False, True])
+def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool):
     key = b"\x88" * 32
     db_dir = tmp_path / "db_storage"
     dec_dir = tmp_path / "decrypted"
@@ -814,7 +821,7 @@ def test_mcp_server_auto_sync_disabled_env(tmp_path: Path, monkeypatch: pytest.M
     SyncManager(cfg).sync_all()
 
     monkeypatch.setenv("WECHAT_MCP_AUTO_SYNC", "0")
-    server = create_mcp_server(config=cfg, core_only=True)
+    server = create_mcp_server(config=cfg, core_only=True, read_only=read_only)
 
     time.sleep(0.02)
     generate_synthetic_encrypted_db(key, sql_script=msg_sql_v2, output_path=db_dir / "message" / "message_0.db")

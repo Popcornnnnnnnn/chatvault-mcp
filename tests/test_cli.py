@@ -244,6 +244,15 @@ def test_cli_mcp_demo_envvar_and_blank_config_file(
         mock_server.run.assert_called_once_with(transport="stdio")
 
 
+@pytest.mark.parametrize("command", ["mcp", "serve", "setup"])
+def test_read_only_help_names_local_history_writes(cli_runner, command):
+    result = cli_runner.invoke(main, [command, "--help"])
+    assert result.exit_code == 0
+    help_text = " ".join(result.output.split())
+    for phrase in ("decrypted snapshot", "sync state", "recall archive", "read-only demo"):
+        assert phrase in help_text
+
+
 def test_cli_mcp_and_serve_toolsets_read_only_forwarding_and_validation(
     cli_runner: CliRunner,
 ) -> None:
@@ -347,8 +356,11 @@ def test_cli_mcp_sse_dispatch(cli_runner: CliRunner, tmp_path: Path, monkeypatch
         assert result.exit_code == 0, result.output
         assert (mock_server.settings.host, mock_server.settings.port) == ("127.0.0.1", 8355)
         assert mock_server.settings.transport_security.enable_dns_rebinding_protection is True
-        assert mock_server.settings.transport_security.allowed_hosts == ["127.0.0.1:8355"]
-        assert mock_server.settings.transport_security.allowed_origins == ["http://127.0.0.1:8355"]
+        assert mock_server.settings.transport_security.allowed_hosts == ["127.0.0.1:8355", "localhost:8355"]
+        assert mock_server.settings.transport_security.allowed_origins == [
+            "http://127.0.0.1:8355",
+            "http://localhost:8355",
+        ]
         mock_server.sse_app.assert_called_once_with()
         app = run.call_args.args[0]
         assert isinstance(app, LocalSSE)

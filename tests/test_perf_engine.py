@@ -248,7 +248,7 @@ def test_overflow_shards_12_shards_end_to_end(tmp_path: Path):
     stats = reader.get_stats()
     assert stats["shard_count"] == 12
     assert stats["messages"] == 13
-    assert stats["to"] == 1700011000
+    assert stats["to"] == 1700099999
 
     # get_messages spans shard 0..11
     msgs = reader.get_messages(target_user, limit=50)

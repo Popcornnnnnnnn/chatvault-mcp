@@ -270,7 +270,7 @@ async def test_legacy_sse_enforces_host_origin_routes_and_bearer_auth(tmp_path: 
             async with ClientSession(*streams) as sdk:
                 await sdk.initialize()
                 tools = await sdk.list_tools()
-                assert len(tools.tools) == 51
+                assert len(tools.tools) == 50
                 res = await sdk.call_tool("wechat_core_health", {})
                 assert not res.isError
                 payload = json.loads(res.content[0].text)
@@ -339,7 +339,7 @@ async def test_legacy_sse_insecure_no_auth_warns_and_keeps_host_origin_checks(tm
         # Unauthenticated SSE client succeeds
         async with sse_client(base_url + "/sse") as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
-            assert len((await sdk.list_tools()).tools) == 51
+            assert len((await sdk.list_tools()).tools) == 50
             res = await sdk.call_tool("wechat_core_health", {})
             assert not res.isError
 
@@ -395,7 +395,7 @@ async def test_single_account_streamable_http_end_to_end_and_security(tmp_path: 
                     await sdk.initialize()
                     assert get_sid()
                     tools = await sdk.list_tools()
-                    assert len(tools.tools) == 51
+                    assert len(tools.tools) == 50
                     res = await sdk.call_tool("wechat_core_stats", {})
                     assert not res.isError
                     stats = json.loads(res.content[0].text)
@@ -502,7 +502,8 @@ def test_serve_all_validates_flags_and_wires_secured_transports(
 
 
 @pytest.mark.asyncio
-async def test_serve_all_live_wires_rest_and_secured_sse(tmp_path: Path) -> None:
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_serve_all_live_wires_rest_and_secured_sse(tmp_path: Path, read_only: bool) -> None:
     if os.name != "posix":
         pytest.skip("POSIX process fixture")
 
@@ -515,6 +516,7 @@ async def test_serve_all_live_wires_rest_and_secured_sse(tmp_path: Path) -> None
             "serve",
             "--mode",
             "all",
+            *(["--read-only"] if read_only else []),
             "--config",
             str(cfg_file),
             "--host",
@@ -547,7 +549,19 @@ async def test_serve_all_live_wires_rest_and_secured_sse(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {mcp_token}"},
         ) as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
-            assert len((await sdk.list_tools()).tools) == 51
+            tools = (await sdk.list_tools()).tools
+            assert len(tools) == (34 if read_only else 50)
+            if read_only:
+                assert all(tool.annotations.readOnlyHint for tool in tools)
+                assert not (await sdk.call_tool("wechat_core_sessions", {})).isError
+                api_token = (runtime_dir / "api-token").read_text().strip()
+                async with httpx.AsyncClient(trust_env=False, timeout=8) as client:
+                    stats = await client.get(
+                        f"http://127.0.0.1:{api_port}/api/stats", headers={"Authorization": f"Bearer {api_token}"}
+                    )
+                    assert stats.status_code == 200 and stats.json()["chats"] > 0
+                error = await sdk.call_tool("wechat_search", {"q": "test", "cursor": "bad"})
+                assert error.isError and json.loads(error.content[0].text)["code"] == "invalid_cursor"
 
     log_text = log.read_text(errors="replace")
     assert "deprecated" in log_text.lower()

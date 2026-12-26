@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+from ipaddress import ip_address
 import logging
 import os
 from pathlib import Path
@@ -24,11 +25,13 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.datastructures import Headers
+from starlette.responses import Response
 
 from chatvault_mcp import __version__
 from chatvault_mcp.config import Config, get_user_home, load_config
@@ -36,12 +39,17 @@ from chatvault_mcp.env import get_env
 from chatvault_mcp.crypto.sync import SyncManager
 from chatvault_mcp.db.dossier import DossierBuilder
 from chatvault_mcp.db.embeddings import build_embedding_client
-from chatvault_mcp.db.favorites import FavoritesReader
+from chatvault_mcp.db.favorites import (
+    FavoritesReader,
+    normalize_favorites_pagination,
+    strip_internal_favorite_fields,
+)
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.relationships import RelationshipAnalyzer
+from chatvault_mcp.db.shards import SnapshotUnstable
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
 from chatvault_mcp.privacy_scope import (
@@ -53,15 +61,23 @@ from chatvault_mcp.privacy_scope import (
     filter_favorite,
     filter_paged_items,
     filter_recall,
+    filter_session,
+    resolve_visible_session,
+    recent_visible_messages,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    query_visible_favorites,
+    scoped_history_stats,
+    scoped_index_stats,
+    search_scoped_index,
     is_session_excluded,
     is_target_excluded,
 )
 from chatvault_mcp.private_files import open_private_input, private_output
 from chatvault_mcp.watcher.recall import RecallArchive, _safe_int
 from chatvault_mcp.watcher.recall_merge import (
+    collect_known_usernames,
     compute_page_window_bounds,
+    filter_recall_dict,
     load_recalls_readonly,
     merge_recalls_inline,
 )
@@ -69,6 +85,160 @@ from chatvault_mcp.watcher.recall_merge import (
 logger = logging.getLogger("chatvault_mcp.api.server")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+
+
+def _parse_loopback_authority(host: str) -> Optional[Tuple[str, int]]:
+    """Parse a loopback HTTP Host authority into canonical (host_part, port), defaulting port to 80."""
+    val = str(host or "").strip()
+    if not val or any(ch in val for ch in ("/", "?", "#", "@", " ", "\t", "\r", "\n")):
+        return None
+    low = val.lower()
+    if low.startswith("["):
+        close = low.find("]")
+        if close < 0:
+            return None
+        ip_text = low[1:close]
+        rest = low[close + 1 :]
+        try:
+            ip_obj = ip_address(ip_text)
+        except ValueError:
+            return None
+        if ip_obj.version != 6 or not ip_obj.is_loopback:
+            return None
+        host_part = f"[{ip_obj.compressed}]"
+    else:
+        if ":" in low:
+            host_part, port_str = low.rsplit(":", 1)
+            rest = f":{port_str}"
+        else:
+            host_part, rest = low, ""
+        if host_part != "localhost":
+            try:
+                ip_obj = ip_address(host_part)
+            except ValueError:
+                return None
+            if ip_obj.version != 4 or not ip_obj.is_loopback:
+                return None
+            host_part = ip_obj.compressed
+
+    if not rest:
+        return host_part, 80
+    if not rest.startswith(":"):
+        return None
+    port_text = rest[1:]
+    if not re.fullmatch(r"[1-9]\d{0,4}", port_text):
+        return None
+    port_num = int(port_text)
+    if not (1 <= port_num <= 65535):
+        return None
+    return host_part, port_num
+
+
+def expand_loopback_hosts(hosts: Sequence[str]) -> frozenset[str]:
+    """Expand loopback authorities with default port (:80) and localhost aliases; ignore non-loopback."""
+    expanded: set[str] = set()
+    for raw in hosts:
+        parsed = _parse_loopback_authority(raw)
+        if parsed is None:
+            continue
+        host_part, port_num = parsed
+        bases = [host_part]
+        if host_part in ("127.0.0.1", "[::1]"):
+            bases.append("localhost")
+        for base in bases:
+            expanded.add(f"{base}:{port_num}")
+            if port_num == 80:
+                expanded.add(base)
+    return frozenset(expanded)
+
+
+def loopback_allowed_hosts(bind_host: str, port: int) -> Tuple[str, ...]:
+    """Return allowed Host header values for a bound loopback host and HTTP port."""
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"Invalid HTTP port: {port}")
+    host_str = str(bind_host or "").strip()
+    authority = f"[{host_str}]:{int(port)}" if ":" in host_str and not host_str.startswith("[") else f"{host_str}:{int(port)}"
+    allowed = expand_loopback_hosts([authority])
+    if not allowed:
+        raise ValueError(f"Non-loopback HTTP host rejected: {bind_host!r}")
+    return tuple(sorted(allowed))
+
+
+def _is_loopback_authority(host: str) -> bool:
+    return _parse_loopback_authority(host) is not None
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    low = origin.lower()
+    if not low.startswith("http://"):
+        return False
+    authority = origin[7:]
+    return _is_loopback_authority(authority)
+
+
+class _LoopbackGuardMiddleware:
+    """Enforce Host/Origin DNS-rebinding guards and Cache-Control: no-store on all HTTP responses."""
+
+    def __init__(self, app: Any, *, allowed_hosts: Optional[Sequence[str]] = None) -> None:
+        self.app = app
+        self._allowed_hosts: Optional[frozenset[str]] = (
+            expand_loopback_hosts(allowed_hosts)
+            if allowed_hosts is not None
+            else None
+        )
+        self._allowed_origins: Optional[frozenset[str]] = (
+            frozenset(f"http://{h}" for h in self._allowed_hosts)
+            if self._allowed_hosts is not None
+            else None
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+        if len(hosts) != 1:
+            await Response(status_code=421, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return
+        host_val = hosts[0].strip()
+        host_low = host_val.lower()
+        if self._allowed_hosts is not None:
+            host_ok = host_low in self._allowed_hosts
+        else:
+            host_ok = _is_loopback_authority(host_val) or (
+                host_low == "testserver" and client_host == "testclient"
+            )
+        if not host_ok:
+            await Response(status_code=421, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return
+
+        origins = headers.getlist("origin")
+        if origins:
+            if len(origins) != 1:
+                await Response(status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+            origin_val = origins[0].strip()
+            if self._allowed_origins is not None:
+                origin_ok = origin_val.lower() in self._allowed_origins
+            else:
+                origin_ok = _is_loopback_origin(origin_val)
+            if not origin_ok:
+                await Response(status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+
+        async def _send_with_no_store(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                hdrs = list(message.get("headers", []))
+                if not any(k.lower() == b"cache-control" for k, _ in hdrs):
+                    hdrs.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": hdrs}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_no_store)
 
 
 def load_api_token(path: Path) -> str:
@@ -95,6 +265,7 @@ def create_api_app(
     reader: Optional[HistoryReader] = None,
     *,
     api_token: str | None = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
 ) -> FastAPI:
     """Create the authenticated REST query service."""
 
@@ -104,7 +275,7 @@ def create_api_app(
                 config = load_config()
                 reader = HistoryReader(config.decrypted_dir)
             except Exception as e:
-                logger.warning("Could not load config for HistoryReader: %s", e)
+                logger.warning("Could not load config for HistoryReader: %s", redact_sensitive(str(e)))
                 reader = HistoryReader(Path("decrypted"))
         else:
             reader = HistoryReader(config.decrypted_dir)
@@ -150,7 +321,11 @@ def create_api_app(
         version=__version__,
         dependencies=[Depends(require_token)],
         lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+    app.add_middleware(_LoopbackGuardMiddleware, allowed_hosts=allowed_hosts)
 
     base_data_dir = Path(
         getattr(reader, "db_dir", None) or (config.decrypted_dir if config else "decrypted")
@@ -159,7 +334,12 @@ def create_api_app(
     multimodal_index = MultimodalIndex(base_data_dir)
     try:
         moments_reader = MomentsReader(
-            base_data_dir, container_dir=config.wechat_base_dir if config else None
+            base_data_dir,
+            container_dir=config.wechat_base_dir if config else None,
+            account_id=config.wxid if config else None,
+            image_aes_key=config.image_aes_key if config else None,
+            image_xor_key=config.image_xor_key if config else None,
+            keys_file=config.keys_file if config else None,
         )
     except Exception:
         moments_reader = None
@@ -191,6 +371,22 @@ def create_api_app(
             content={"detail": "Privacy metadata unavailable; request blocked fail-closed."},
         )
 
+    @app.exception_handler(SnapshotUnstable)
+    async def _handle_unstable_snapshot(_request: Request, exc: SnapshotUnstable) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        logger.warning(
+            "Unhandled REST API error (%s): %s",
+            type(exc).__name__,
+            redact_sensitive(str(exc)),
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"},
+        )
+
     def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
         return DossierBuilder(
             reader,
@@ -204,8 +400,13 @@ def create_api_app(
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
         """Aggregate statistics across chats, messages, and contacts."""
+        policy = policy_provider.get()
+        if not policy.is_empty:
+            return scoped_history_stats(policy, reader)
         try:
             return reader.get_stats()
+        except SnapshotUnstable:
+            raise
         except (FileNotFoundError, Exception) as e:
             logger.debug("Stats fallback on empty storage: %s", e)
             return {
@@ -229,7 +430,7 @@ def create_api_app(
         """List active chat sessions sorted by last_timestamp descending."""
         policy = policy_provider.get()
         chat_kw: Dict[str, Any] = {}
-        if q:
+        if q and policy.is_empty:
             chat_kw["query"] = q
         if is_group is not None:
             chat_kw["is_group"] = is_group
@@ -243,26 +444,8 @@ def create_api_app(
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         paged = filter_transform_paged_items(
             lambda lim, off: reader.list_chats(limit=lim, offset=off, **chat_kw),
-            lambda sess: (
-                policy.sanitize_session(
-                    sess,
-                    session_meta_map=meta_index.meta_map,
-                    _name_index=meta_index.name_index,
-                )
-                if not is_session_excluded(
-                    policy,
-                    str(sess.get("username") or ""),
-                    meta_index,
-                    extra_display=str(sess.get("display_name") or ""),
-                    extra_remark=str(sess.get("remark") or ""),
-                    extra_nick=str(sess.get("nick_name") or ""),
-                    extra_alias=str(sess.get("alias") or ""),
-                    extra_tags=sess.get("tags"),
-                    is_group=sess.get("is_group")
-                    if isinstance(sess.get("is_group"), bool)
-                    else None,
-                )
-                else None
+            lambda sess: filter_session(
+                policy, sess, meta_index, q, require_visible_preview=unread_only or since_time is not None
             ),
             limit=limit,
             offset=offset,
@@ -277,34 +460,7 @@ def create_api_app(
     ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
         policy = policy_provider.get()
-        res = reader.resolve_session(q, limit=min(100, limit * 3 if not policy.is_empty else limit))
-        if policy.is_empty or not isinstance(res, dict):
-            return res
-        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        cands = [
-            dict(c)
-            for c in (res.get("candidates") or [])
-            if isinstance(c, Mapping)
-            and not is_session_excluded(
-                policy,
-                str(c.get("username") or c.get("session") or ""),
-                meta_index,
-                extra_display=str(c.get("display_name") or ""),
-                extra_remark=str(c.get("remark") or ""),
-                extra_nick=str(c.get("nick_name") or ""),
-                extra_alias=str(c.get("alias") or ""),
-                extra_tags=c.get("tags"),
-                is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
-            )
-        ][:limit]
-        out = dict(res)
-        out["candidates"] = cands
-        out["found"] = bool(cands)
-        out["ambiguous"] = len(cands) > 1
-        out["session"] = cands[0].get("username") if cands else None
-        out["display_name"] = cands[0].get("display_name") if cands else None
-        out["is_group"] = bool(cands[0].get("is_group")) if cands else False
-        return out
+        return resolve_visible_session(reader, policy, q, limit)
 
     @app.get("/api/chats/{username}/messages")
     def get_chat_messages(
@@ -385,7 +541,7 @@ def create_api_app(
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
-                        session_meta_map=meta_index.meta_map,
+                        session=username, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
                     if fm is None:
@@ -406,7 +562,7 @@ def create_api_app(
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
-                        session_meta_map=meta_index.meta_map,
+                        session=username, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
                     if fm is None:
@@ -532,10 +688,19 @@ def create_api_app(
                     window_bounds=window_bounds,
                     sender=sender,
                     type_=type_,
+                    filter_message_fn=(
+                        None
+                        if policy.is_empty
+                        else lambda m: policy.filter_message(
+                            m, session=username, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                        )
+                    ),
+                    reader=reader,
+                    known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                 )
                 if not policy.is_empty:
                     messages = policy.filter_messages(
-                        messages, session_meta_map=meta_index.meta_map
+                        messages, session=username, session_meta_map=meta_index.meta_map
                     )
                 changed = True
 
@@ -608,7 +773,7 @@ def create_api_app(
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
-                        session_meta_map=meta_index.meta_map,
+                        session=username, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
                     if fm is None:
@@ -700,11 +865,20 @@ def create_api_app(
                         order="asc",
                         compact=compact,
                         window_bounds=ctx_bounds,
+                        filter_message_fn=(
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(
+                                m, session=username, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                            )
+                        ),
+                        reader=reader,
+                        known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                     )
                     changed = True
 
         if not policy.is_empty:
-            messages = policy.filter_messages(messages, session_meta_map=meta_index.meta_map)
+            messages = policy.filter_messages(messages, session=username, session_meta_map=meta_index.meta_map)
             changed = True
 
         if changed:
@@ -731,8 +905,8 @@ def create_api_app(
             elif not policy.is_empty:
                 out["before_count"] = 0
                 out["after_count"] = 0
-                if server_id is not None:
-                    out["found"] = False
+                out["anchor_server_id"] = server_id
+                out["found"] = server_id is None and bool(messages)
             return out
         return res
 
@@ -890,7 +1064,7 @@ def create_api_app(
                 redact=redact,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=redact_sensitive(str(exc))) from exc
 
     @app.get("/api/favorites")
     def favorites_endpoint(
@@ -901,59 +1075,62 @@ def create_api_app(
         tag: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
         """List or search parsed WeChat Favorites from decrypted favorite.db."""
+        eff_limit, eff_offset = normalize_favorites_pagination(limit, offset, max_limit=500)
         policy = policy_provider.get()
         if policy.is_empty:
             if q and q.strip():
-                return favorites_reader.search_favorites(
-                    q, limit=limit, offset=offset, type_filter=fav_type, tag=tag
-                )
-            return favorites_reader.list_favorites(
-                limit=limit, offset=offset, type_filter=fav_type, tag=tag
-            )
-
-        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        envelope_box: Dict[str, Any] = {}
-
-        def _fetch_favs(lim: int, off: int) -> List[Dict[str, Any]]:
-            if q and q.strip():
-                raw = favorites_reader.search_favorites(
-                    q, limit=lim, offset=off, type_filter=fav_type, tag=tag
+                res = favorites_reader.search_favorites(
+                    q, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             else:
-                raw = favorites_reader.list_favorites(
-                    limit=lim, offset=off, type_filter=fav_type, tag=tag
+                res = favorites_reader.list_favorites(
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
-            if isinstance(raw, Mapping):
-                if not envelope_box:
-                    envelope_box.update(raw)
-                favs = raw.get("favorites")
-                return list(favs) if isinstance(favs, list) else []
-            return []
+            if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                res = dict(res)
+                res["favorites"] = [
+                    strip_internal_favorite_fields(dict(fav))
+                    if isinstance(fav, Mapping)
+                    else fav
+                    for fav in res["favorites"]
+                ]
+            return res
 
-        paged = filter_transform_paged_items(
-            _fetch_favs,
-            lambda fav: filter_favorite(policy, fav, meta_index),
-            limit=limit,
-            offset=offset,
-            max_batch=500,
-            count_total=True,
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        available, visible = query_visible_favorites(
+            policy,
+            favorites_reader,
+            meta_index,
+            query=(q or ""),
+            type_filter=fav_type,
+            tag=tag,
         )
-        out = dict(envelope_box) if envelope_box else {
+        total_visible = len(visible)
+        page = visible[eff_offset : eff_offset + eff_limit]
+        out: Dict[str, Any] = {
             "schema": "wechat.core.v1",
-            "available": favorites_reader.available(),
+            "available": available,
+            "favorites": page,
+            "total": total_visible,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < total_visible,
             "freshness": int(time.time()),
         }
-        out["favorites"] = paged.items
-        out["total"] = paged.total
-        out["offset"] = offset
-        out["limit"] = limit
-        out["has_more"] = paged.has_more
+        if q and q.strip():
+            out["query"] = q
         return out
 
     @app.get("/api/index/stats")
     def index_stats_endpoint() -> Dict[str, Any]:
         """Return status and counts of the private FTS5 multimodal index."""
-        return multimodal_index.stats()
+        policy = policy_provider.get()
+        return scoped_index_stats(
+            policy,
+            multimodal_index,
+            SessionMetaIndex.build(reader, policy=policy),
+            reader,
+        )
 
     @app.get("/api/index/search")
     def index_search_endpoint(
@@ -983,63 +1160,20 @@ def create_api_app(
             )
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        if session and is_target_excluded(policy, session, meta_index):
-            return {
-                "schema": "wechat.core.v1",
-                "available": multimodal_index.exists(),
-                "mode": mode,
-                "query": q,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "excluded": True,
-            }
-
-        envelope_box: Dict[str, Any] = {}
-
-        def _fetch_idx(lim: int, off: int) -> List[Dict[str, Any]]:
-            if mode == "lexical":
-                raw = multimodal_index.search(
-                    q, kind=kind, session=session, limit=lim, offset=off
-                )
-            else:
-                raw = multimodal_index.search_hybrid(
-                    q,
-                    client=embed_client,
-                    mode=mode,
-                    kind=kind,
-                    session=session,
-                    limit=lim,
-                    offset=off,
-                )
-            if isinstance(raw, Mapping):
-                if not envelope_box:
-                    envelope_box.update(raw)
-                return list(raw.get("results") or [])
-            return []
-
-        paged = filter_paged_items(
-            _fetch_idx,
-            lambda hit: is_index_hit_visible(policy, hit, meta_index),
+        return search_scoped_index(
+            policy,
+            multimodal_index,
+            favorites_reader,
+            meta_index,
+            q,
+            reader=reader,
+            mode=mode,
+            kind=kind,
+            session=session,
             limit=limit,
             offset=offset,
-            max_batch=200,
-            count_total=True,
+            embed_client=embed_client,
         )
-        out = dict(envelope_box) if envelope_box else {
-            "schema": "wechat.core.v1",
-            "available": multimodal_index.exists(),
-            "mode": mode,
-            "query": q,
-        }
-        out["results"] = paged.items
-        out["total"] = paged.total
-        out["offset"] = offset
-        out["limit"] = limit
-        out["has_more"] = paged.has_more
-        return out
 
     @app.get("/api/open-loops")
     def open_loops_endpoint(
@@ -1068,31 +1202,14 @@ def create_api_app(
         """List unread authorized sessions with bounded recent message previews."""
         policy = policy_provider.get()
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        raw_unread = reader.list_chats(limit=500, unread_only=True)
         if policy.is_empty:
-            visible_unread = list(raw_unread)
+            visible_unread = reader.list_chats(limit=500, unread_only=True)
         else:
-            visible_unread = [
-                policy.sanitize_session(
-                    sess,
-                    session_meta_map=meta_index.meta_map,
-                    _name_index=meta_index.name_index,
-                )
-                for sess in raw_unread
-                if not is_session_excluded(
-                    policy,
-                    str(sess.get("username") or ""),
-                    meta_index,
-                    extra_display=str(sess.get("display_name") or ""),
-                    extra_remark=str(sess.get("remark") or ""),
-                    extra_nick=str(sess.get("nick_name") or ""),
-                    extra_alias=str(sess.get("alias") or ""),
-                    extra_tags=sess.get("tags"),
-                    is_group=sess.get("is_group")
-                    if isinstance(sess.get("is_group"), bool)
-                    else None,
-                )
-            ]
+            visible_unread = filter_transform_paged_items(
+                lambda lim, off: reader.list_chats(limit=lim, offset=off, unread_only=True),
+                lambda sess: filter_session(policy, sess, meta_index, require_visible_preview=True),
+                limit=500, offset=0,
+            ).items
         sessions_out: List[Dict[str, Any]] = []
         for sess in visible_unread[:limit]:
             entry = dict(sess)
@@ -1100,18 +1217,15 @@ def create_api_app(
             recent: List[Dict[str, Any]] = []
             if preview_messages > 0 and uname:
                 try:
-                    msg_res = reader.get_messages(
-                        uname,
-                        limit=preview_messages,
-                        latest=True,
-                        compact=compact,
-                    )
-                    raw_msgs = list(msg_res.get("messages", []) or [])
-                    recent = (
-                        policy.filter_messages(raw_msgs, session_meta_map=meta_index.meta_map)
-                        if not policy.is_empty
-                        else raw_msgs
-                    )
+                    if policy.is_empty:
+                        msg_res = reader.get_messages(uname, limit=preview_messages, latest=True, compact=compact)
+                        recent = list(msg_res.get("messages", []) or [])
+                    else:
+                        recent = recent_visible_messages(
+                            reader, policy, uname, meta_index, preview_messages, compact=compact,
+                        )
+                except SnapshotUnstable:
+                    raise
                 except Exception:
                     recent = []
             entry["recent_messages"] = recent
@@ -1179,6 +1293,8 @@ def create_api_app(
                 "offset": offset,
             }
 
+        known_u = collect_known_usernames(reader, meta_index.meta_map)
+        db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
         paged = filter_transform_paged_items(
             lambda lim, off: arch.list_recalls(
                 limit=lim,
@@ -1187,7 +1303,14 @@ def create_api_app(
                 offset=off,
                 compact=True,
             ),
-            lambda rec: filter_recall(policy, rec, meta_index),
+            lambda rec: filter_recall_dict(
+                rec,
+                reader=reader,
+                policy=policy,
+                meta_index=meta_index,
+                known_usernames=known_u,
+                db_cache=db_cache,
+            ),
             limit=limit,
             offset=offset,
             max_batch=1000,

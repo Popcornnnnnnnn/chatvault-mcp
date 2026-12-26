@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Mapping, Optional
 
 from chatvault_mcp.db.reader import fmt_time
 from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 from chatvault_mcp.voice.calls import CallRecord, parse_call_record
 
 
@@ -51,27 +52,48 @@ def list_call_records(
     per_chat_limit = max(1, min(int(per_chat_limit), 1000))
     self_wxid = str(getattr(reader, "wxid", "") or "")
 
+    has_policy = privacy_policy is not None and not privacy_policy.is_empty
+    meta_index = (
+        SessionMetaIndex.build(reader, include_chats=True, policy=privacy_policy)
+        if has_policy
+        else SessionMetaIndex.empty()
+    )
+
     raw_chats = [
         dict(c)
         for c in (reader.list_chats(limit=1000, since_time=since_time) or [])
         if isinstance(c, Mapping)
     ]
-    meta_map = {
-        str(c.get("username") or "").strip(): c
-        for c in raw_chats
-        if c.get("username")
-    }
+    meta_map: Dict[str, Mapping[str, Any]] = dict(meta_index.meta_map) if has_policy else {}
+    for c in raw_chats:
+        u = str(c.get("username") or "").strip()
+        if u and u not in meta_map:
+            meta_map[u] = c
     chats = raw_chats
-    if privacy_policy is not None and not privacy_policy.is_empty:
-        chats = privacy_policy.filter_sessions(chats, meta_map)
+    if has_policy and privacy_policy is not None:
+        chats = [
+            c
+            for c in chats
+            if not is_session_excluded(
+                privacy_policy,
+                str(c.get("username") or "").strip(),
+                meta_index,
+                extra_display=str(c.get("display_name") or ""),
+                extra_remark=str(c.get("remark") or ""),
+                extra_nick=str(c.get("nick_name") or c.get("nickname") or ""),
+                extra_alias=str(c.get("alias") or ""),
+                extra_tags=(
+                    None
+                    if str(c.get("username") or "").strip() in meta_index.meta_map
+                    else c.get("tags")
+                ),
+                is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
+            )
+        ]
     if session:
         wanted = str(session).strip()
         chats = [c for c in chats if str(c.get("username") or "").strip() == wanted]
-    name_index = (
-        privacy_policy.build_name_meta_index(meta_map)
-        if privacy_policy is not None and not privacy_policy.is_empty
-        else {}
-    )
+    name_index = meta_index.name_index if has_policy else {}
 
     records: List[Dict[str, Any]] = []
     for chat in chats:

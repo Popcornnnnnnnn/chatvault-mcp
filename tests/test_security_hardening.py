@@ -892,7 +892,7 @@ def test_favorites_and_dossier_bytes_recursion_symlinks_and_malformed(tmp_path: 
     by_id = {i["local_id"]: i for i in items}
     assert by_id[1]["title"] == "Group Fav"
 
-    with patch("chatvault_mcp.db.favorites.ET.fromstring", side_effect=RecursionError("deep xml")):
+    with patch("chatvault_mcp.db.favorites.safe_xml_fromstring", side_effect=RecursionError("deep xml")):
         rec_items = fav_reader.list_favorites()["favorites"]
     assert all(i["parse_error"] is True for i in rec_items)
 

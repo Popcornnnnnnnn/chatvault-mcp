@@ -38,6 +38,8 @@ Select one private profile with `mcp --connection-profile DIR`. The [operator gu
 
 Subscribe to `wechat-core://events/{group}` using a percent-encoded identifier. A resource notification signals that the head changed. Re-read `wechat_core_events` with the last processed cursor. Persist `next_cursor` after processing. Cancel idle requests with MCP cancellation or end a subscription with `resources/unsubscribe`. Resubscribe after reconnecting or changing permissions.
 
+Legacy journal cursors use global sequence numbers, so gaps are normal and the head only identifies the last visible event.
+
 The profile's opaque event cursors are separate from legacy numeric journal cursors and from message page cursors. A gap returns no events, a null `next_cursor`, a reason and `resume_cursor` for explicit recovery at the earliest retained position. Silent rewind and automatic account switching are disabled.
 
 With `--message-tools`, the scoped server also offers `wechat_core_sessions` and `wechat_core_message_count`. The [offline action guide](MESSAGE_ACTIONS.md) describes these reads and the five extra `wechat_sandbox_*` tools on an explicitly configured synthetic stdio server. A standard server has no action sandbox.
@@ -48,7 +50,9 @@ The [social tool reference](SOCIAL.md#tool-reference) lists the optional `wechat
 
 See the [desktop catalog](DESKTOP.md#read-only-stdio-tools) for the eight optional `wechat_desktop_*` reads. A connection profile with `--desktop-tools` alone lists 17 tools. Add this count independently of other optional catalogs. The flag requires stdio, an initialized workspace and a trusted companion. No tool here changes rules, reveals amounts or advances a rehearsal.
 
-## Core FastMCP Tools (41 Tools)
+## Core FastMCP Tools (40 Tools)
+
+`wechat_core_moments_interactions` is an extra opt-in tool and is not part of the 40.
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
 
@@ -77,9 +81,9 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 | `wechat_core_search_all` | `query: str` (req), `since: int = 0`, `until: int?`, `limit: int = 20`, `cursor: str?`, `refresh: bool = False`, `include_index: bool = False`, `offset: int = 0`, `type_: int?`, `sender: str?`, `compact: bool = False`, `semantic: bool = False` | Searches decoded messages across all authorized chat history (ordered by session recency), and optionally Favorites + multimodal FTS5/vector index (`include_index=True` or `semantic=True`). | `results: list[dict]`, `scanned`, `matches`, `offset`, `has_more`, `next_cursor`, optional index/favorite hits |
 | `wechat_core_import_zip` | `zip_path: str` (req), `session_name: str?` | Imports a Desktop Chat 4.1.13+ merge-forward ZIP archive safely into the configured private SQLite archive (`imported_archive_path` or `<runtime_dir>/imported/imported.sqlite`). | `status`, `archive_db_path`, `media_dir`, `sessions`, `imported`, `deduplicated`, `attachments_extracted` |
 | `wechat_core_imported_search` | `query: str` (req), `session: str?`, `limit: int = 50`, `redact: bool = False` | Searches imported forward-ZIP archives (read-only) with `PrivacyPolicy` filtering and optional PII/secret redaction. | `results: list[dict]`, `count`, `total`, `archive_present`, `redacted` |
-| `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads paged Moments posts from decrypted snapshot. | `posts: list[dict]`, `total`, `has_more` |
-| `wechat_core_moments_search` | `query: str` (req), `limit: int = 20`, `offset: int = 0`, `user: str?`, `refresh: bool = False` | Searches Moments posts by text or author. | `posts: list[dict]`, `matches`, `has_more` |
-| `wechat_core_moments_interactions` | `limit: int = 50`, `offset: int = 0`, `feed_id: int?`, `interaction_type: str = "all"`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads Moments likes and comments from `SnsMessage_tmp3`. | `interactions: list[dict]`, `total`, `has_more` |
+| `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False`, `redact: bool = False` | Reads posts with sanitized HTTP(S) links and optional Finder object IDs and feed types. Redaction removes locations and masks personal data in shared links. | `posts: list[dict]`, `total`, `has_more` |
+| `wechat_core_moments_search` | `query: str` (req), `limit: int = 20`, `offset: int = 0`, `user: str?`, `refresh: bool = False`, `redact: bool = False` | Searches visible text, authors, shares, sanitized links and places after privacy filtering and optional redaction. | `posts: list[dict]`, `matches`, `has_more` |
+| `wechat_core_moments_interactions` | `limit: int = 50`, `offset: int = 0`, `feed_id: int or decimal string?`, `interaction_type: str = "all"`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False`, `redact: bool = False` | Opt in with `--toolsets moments`, `social`, `core` or `all`. Lists up to 200 non-deleted notifications (`all`, `like` or `comment`). Filter by actor or recipient and use `feed_id_str` for exact IDs. Totals exclude hidden posts and participants. Older snapshots without `SnsMessage_tmp3` return an empty page. | `interactions: list[dict]`, `total`, `has_more` |
 | `wechat_core_moments_image_export` | `tid: int` (req), `media_id: str?`, `quality: str = "full"`, `refresh: bool = False` | Exports or ISAAC-64 decrypts a Moments photo/video to a private (`0600`) file. | `wechat.core.v1` (`status`, `path`, `format`) |
 | `wechat_core_moments_cache_export` | `limit: int = 10`, `refresh: bool = False` | Exports recent photos/videos from the selected account's local cache. | `exported: list[dict]`, `count`. Missing source gives `status=unavailable`. Publication failures include `failed_count` and `partial` or `unavailable`. |
 | `wechat_core_refresh` | None | Refreshes group history and discovery journal without sending. | `refreshed: True`, `new_events`, `status: "synced"` |
@@ -98,9 +102,16 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 | `wechat_core_reconcile` | `idempotency_key: str` (req), `refresh: bool = False`, `confirm: bool = False` | Optionally corroborates the outbound server ID in local history. A text candidate never establishes delivery. See [receipts](REPLY.md#operation-receipts). | `status`, `reconciliation.observation`, `state_confirmed_from_local_proof`, `confirmed_at`, safe record without body or metadata |
 | `wechat_core_queue_control` | `paused: bool` (req) | Persists paused/resumed state in the outbound SQLite ledger. | `paused: bool`, `counts` |
 
-> **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
+> **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass `next_cursor` unchanged as `cursor` with the same filters and direction. Omit `offset` when using a cursor. Invalid or stale page tokens return `code="invalid_cursor"`. In `wechat_core_messages`, cursors are opaque process-local encrypted tokens bound to the active session, filters, recall ownership state, and privacy hide list: they expire on server restart, become invalid if the hide list changes, and are not portable across worker processes (multi-process deployments must pin pagination requests to the same worker process, or omit `cursor` to restart). Cross-request pagination on `wechat_core_messages` and `wechat_core_sessions` follows live snapshot order, so new messages or session reordering between separate requests may shift items across pages. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
-Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 26 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
+Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 27 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
+
+`--read-only` disables sending, exports, media derivation (`enrich_media="auto"` uses cached results), and changes to configuration or the delivery ledger. Pre-query sync, `refresh=True` and `wechat_core_recalls` may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`) to preserve withdrawn messages. Read-only demo tools write nothing.
+
+- In read-only mode, `health.queue` and `operation_get` report expired `sending` leases as `unknown` with `inference_reason="lease_expired"` and `inference_persisted=false`. The queue also reports `inferred_unknown`. No attempts are recorded. If SQLite cannot safely read the WAL, `health.queue` returns `available=false` and a recovery hint instead of counts.
+- `messages`, `threads`, `context` and session-scoped `search` return `session_found=false` and a recovery `hint` for missing or hidden sessions. Existing `excluded=true` flags remain visible. A known conversation can have an empty page.
+- Without an event journal, `wechat_core_events` preserves the cursor and returns `available=false`, `reason="journal_not_configured"` and a `hint`.
+- MCP marks top-level `wechat.core.error.v1` responses with `isError=true`. Drafts and pending approval remain normal results.
 
 ## Legacy Alias Tools (10 Tools)
 
@@ -195,3 +206,60 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `chatvault-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mcp-transport sse|streamable-http] [--http-token-file FILE] [--insecure-no-auth] [--mode all|mcp|api] [--db-dir DIR] [--core-only] [--toolsets LIST] [--read-only] [--spotlighting/--no-spotlighting] [--spotlighting-mode envelope|delimited] [-c FILE]` — unified service runner (`--mode all` runs REST on `:8300` and secured FastMCP SSE on `:8301` or Streamable HTTP on `:8302/mcp`).
   - `chatvault-mcp recall [-i 2.0] [-a DIR] [--db-dir DIR] [-s ID] [--once] [-c FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
+
+### Watch trigger delivery
+
+With a new state file, the first check records the engine startup second and returns
+`seeded: true`. Subsequent checks include that second. With `--backfill-seconds N`,
+the first check starts immediately at the startup second minus N, inclusive.
+The initial cutoff applies to newly discovered chats. The state file retains
+each chat's cutoff across restarts, even when the chat is idle.
+
+Each check scans oldest first, normally handling up to 40 new messages per chat
+plus up to 40 due retries. It remembers completed messages over the latest 300
+seconds to catch out-of-order arrivals. This window never extends the initial
+backfill. Future timestamps are delivered normally but cannot advance the
+window past the current clock. Invalid timestamps are skipped and counted in
+`skipped_invalid`. If the clock moves backwards, future cooldowns expire and
+each retry waits at most its current backoff interval from the new time.
+
+Under storage pressure the engine closes the oldest complete seconds first, so very
+late arrivals can be skipped. The engine reserves space for retries before
+dispatch. When pending retries or an unfinished second prevent compaction
+within 8 MiB, checks log a warning and return `deferred: true`. New rows
+stay in the source for a later check while outstanding retries continue. If a
+single second alone exceeds the limit, it cannot drain without more space.
+A non-match or a message suppressed by cooldown is final, as in 0.9.0.
+
+Delivery is **at least once** with bounded retries. Each successful action is
+checkpointed atomically. If the process dies between delivery and the checkpoint,
+one action can replay. Deduplicate webhook requests by `event_id`, which is stable
+for the rule, chat and message. Each action gets up to eight attempts, including
+the first. Subsequent checks retry after delays of 5, 10, 20, 40, 80, 160 and
+320 seconds, even across restarts. The final attempt is due no sooner than
+10 minutes and 35 seconds after the first. The eighth failure logs a warning and
+appears in the JSON result as `outcome: "abandoned"` and an `abandoned` count.
+Retries recheck privacy and matching rules. They do not repeat successful actions
+or compete with new messages for the same batch limit. A deleted message,
+hidden conversation or removed rule abandons its pending actions.
+
+The engine remembers both server identity and shard-local identity (shard,
+local ID and timestamp). A server acknowledgement does not retrigger a local
+message. Pending actions follow the merged identity. Before acknowledgement,
+copies in distinct shards with no server ID can trigger separately because local
+IDs are not unique across shards.
+
+Checks sharing a state file hold its lock through dispatch and checkpointing.
+A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
+operation and other processes wait up to 15 seconds for the lock. There is no
+wall-clock deadline for an entire batch.
+
+When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
+old cursor second as completed because old and new rows within it cannot be
+distinguished. Later seconds are scanned normally.
+
+Corrupt or unknown state is renamed with a `.corrupt-<timestamp>` suffix.
+Removing state while a watcher is running also resets its cutoff to the
+current second. The engine logs a warning,
+returns it in `warning` and restarts at the current second without backfill.
+A dry run leaves the original file in place and sends nothing.

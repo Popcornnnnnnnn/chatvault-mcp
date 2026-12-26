@@ -93,7 +93,7 @@ enum Value: Equatable, Sendable, Codable, ExpressibleByStringLiteral, Expressibl
 }
 
 enum DeskBuild {
-    static let version = "0.9.0"
+    static let version = "0.9.1"
     static let wire = "1"
     static let info: Value = ["product": "wechat-desk", "version": .text(version), "protocol": .text(wire)]
 }

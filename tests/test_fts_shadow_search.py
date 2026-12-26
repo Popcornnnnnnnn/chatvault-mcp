@@ -26,7 +26,9 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pytest
@@ -34,6 +36,7 @@ import pytest
 from tests.fixtures.wechat_generator import TYPE_TEXT, SyntheticWeChatFixture
 from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.privacy_scope import SessionMetaIndex
 
@@ -455,3 +458,46 @@ def test_warm_unicode_paging_and_wal_updates(tmp_path: Path) -> None:
         writer.commit()
         assert [h["local_id"] for h in reader.search_messages("corrected")] == [1]
         assert reader.search_messages(KEYWORD, offset=2**63-1) == []
+
+
+def _republish_with(path: Path, sql: str) -> None:
+    """Atomically replace a database with an edited copy of the same size and mtime."""
+    staged = path.with_suffix(".staged")
+    shutil.copyfile(path, staged)
+    with contextlib.closing(sqlite3.connect(staged)) as db, db:
+        db.execute(sql)
+    st = path.stat()
+    os.utime(staged, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(staged, path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+def test_index_is_not_verified_against_a_replaced_shard(tmp_path: Path) -> None:
+    _build_environment(tmp_path)
+    shard = tmp_path / "message" / "message_0.db"
+    with HistoryReader(tmp_path) as reader:
+        with reader.shards.pinned():
+            reader.shards.get_connection()
+            _republish_with(
+                shard,
+                f"UPDATE {md5_table(ALICE)} SET message_content = replace(message_content, '{ALICE_MARK}', 'freshnote')",
+            )
+            assert HistoryReader.search_messages.__wrapped__(reader, ALICE_MARK, limit=50)
+        for _ in range(2):
+            assert len(reader.search_messages("freshnote", limit=50)) == ALICE_COUNT
+
+
+def test_contacts_replaced_during_load_are_not_cached_as_current(tmp_path: Path, monkeypatch) -> None:
+    _build_environment(tmp_path)
+    with HistoryReader(tmp_path) as reader:
+        read = reader.sender._read_contacts
+
+        def replace_after_read():
+            monkeypatch.setattr(reader.sender, "_read_contacts", read)
+            contacts = read()
+            _republish_with(reader.contact_db, f"UPDATE contact SET alias = 'fresh_alias' WHERE username = '{ALICE}'")
+            return contacts
+
+        monkeypatch.setattr(reader.sender, "_read_contacts", replace_after_read)
+        reader.sender.reload()
+        assert reader.sender.snapshot_contacts()[ALICE]["alias"] == "fresh_alias"

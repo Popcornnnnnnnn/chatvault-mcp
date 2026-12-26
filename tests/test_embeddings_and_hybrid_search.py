@@ -403,7 +403,8 @@ def test_privacy_enforced_across_cli_rest_and_mcp_semantic_search(
             ],
         )
         assert res_idx.exit_code == 0, res_idx.output
-        assert json.loads(res_idx.output)["embeddings"]["embedded"] == 3
+        report = json.loads(res_idx.output)
+        assert "embeddings" not in report and "omitted" in report["note"]
 
         res_find = runner.invoke(
             cli_main,
@@ -443,8 +444,8 @@ def test_privacy_enforced_across_cli_rest_and_mcp_semantic_search(
         # 3. MCP `wechat_core_search_all(semantic=True)` enforces PrivacyPolicy & preserves tool count
         mcp_default = create_mcp_server(reader=reader)
         mcp_core = create_mcp_server(reader=reader, core_only=True)
-        assert len(mcp_default.TOOL_REQUIRED) == 51
-        assert len(mcp_core.TOOL_REQUIRED) == 41
+        assert len(mcp_default.TOOL_REQUIRED) == 50
+        assert len(mcp_core.TOOL_REQUIRED) == 40
 
         mcp_res = mcp_core.call_tool_sync(
             "wechat_core_search_all",

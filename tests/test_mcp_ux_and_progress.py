@@ -175,15 +175,15 @@ def _build_multi_session_reader(tmp_path: Path) -> tuple[Config, HistoryReader]:
 
 
 def test_core_server_annotations_instructions_and_schema_hygiene(tmp_path: Path) -> None:
-    """All 50 (and 40 core_only) tools carry exact ToolAnnotations, instructions, and clean schemas."""
+    """All explicitly selected tools carry exact ToolAnnotations, instructions, and clean schemas."""
     cfg, reader = _build_multi_session_reader(tmp_path)
     try:
         assert set(TOOL_REQUIRED.keys()).issubset(TOOL_ANNOTATIONS.keys())
         with pytest.raises(KeyError):
             tool_annotation_for("wechat_nonexistent_tool")
 
-        full_server = create_mcp_server(config=cfg, reader=reader, core_only=False)
-        core_server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+        full_server = create_mcp_server(config=cfg, reader=reader, core_only=False, toolsets="all")
+        core_server = create_mcp_server(config=cfg, reader=reader, core_only=True, toolsets="all")
 
         assert full_server.instructions == CORE_SERVER_INSTRUCTIONS
         assert core_server.instructions == CORE_SERVER_INSTRUCTIONS
@@ -484,7 +484,7 @@ async def test_progress_emission_with_fake_context_and_real_mcp_session(tmp_path
 
                 listed = await client.list_tools()
                 listed_map = {t.name: t for t in listed.tools}
-                assert len(listed_map) == 51
+                assert len(listed_map) == 50
                 assert listed_map["wechat_core_relationships"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_search_all"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_send_text"].annotations == EXTERNAL_ACTION
@@ -586,7 +586,7 @@ async def test_cooperative_cancellation_stops_worker_and_search_all(
 
 
 def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
-    """Every one of the 50 main tools maps to exactly one atomic toolset; presets stay in sync."""
+    """Every registered tool maps to exactly one atomic toolset; presets stay in sync."""
     all_main_tools = set(TOOL_REQUIRED.keys())
     assert len(all_main_tools) == 51
 
@@ -635,6 +635,13 @@ def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
     assert TOOLSET_PRESETS["all"] == all_main_tools
     assert all(name.startswith("wechat_core_") for name in TOOLSET_PRESETS["core"])
     assert VALID_TOOLSET_NAMES == (set(TOOLSETS) | set(TOOLSET_PRESETS))
+
+    interactions = "wechat_core_moments_interactions"
+    for core_only in (False, True):
+        assert interactions not in resolve_allowed_tools(core_only=core_only)
+        assert interactions not in resolve_allowed_tools(core_only=core_only, read_only=True)
+    for preset in ("moments", "social", "core", "all"):
+        assert interactions in resolve_allowed_tools(preset, read_only=True)
 
     # Fail-closed read-only check
     assert is_read_only_tool("wechat_core_health") is True
@@ -690,8 +697,8 @@ def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) ->
         admin_ro_tools = asyncio.run(admin_ro_server.list_tools())
         media_ro_tools = asyncio.run(media_ro_server.list_tools())
 
-        assert len(full_tools) == 51
-        assert len(core_tools) == 41
+        assert len(full_tools) == 50
+        assert len(core_tools) == 40
 
         # minimal + read-only: <= 10 tools and >= 75% serialized payload reduction vs --core-only
         assert len(minimal_tools) == 7
@@ -794,7 +801,7 @@ def test_mcp_read_only_env_fallback_and_validation(tmp_path: Path, monkeypatch: 
 
         srv = create_mcp_server(config=cfg, reader=reader)
         tools = asyncio.run(srv.list_tools())
-        assert len(tools) == 35
+        assert len(tools) == 34
         assert all(t.annotations is not None and t.annotations.readOnlyHint is True for t in tools)
 
         monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "garbage")

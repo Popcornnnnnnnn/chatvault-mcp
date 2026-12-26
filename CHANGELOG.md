@@ -7,7 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Moments interactions:** The opt-in tool `wechat_core_moments_interactions` lists the likes and comments in your Moments notifications. Enable it with `--toolsets moments`, `social`, `core` or `all`. The default catalog stays at 50 tools. Interactions are left out when the author, the actor or the person replied to is hidden. Thanks to @lidongjun2004 (#98).
+- **Richer Moments posts:** Posts and search now include shared link titles, descriptions and cleaned links, Channels cards and place names (#98).
+
 ### Fixed
+- **Timeline search finds every match:** It no longer skips matches in other chats after a long run of filtered messages in one chat, and pages no longer stop at a scan cap.
+
+### Changed
+- **Faster search, timeline and statistics on large archives:** On an archive of 2.4 million messages, joint search dropped from 2.7–10.5 to 0.2–1.6 seconds and the first timeline page from 2.5 to 0.9 seconds, with identical results. A timeline search without any match still reads the whole range, which takes about 11 seconds on that archive. Use `since` to narrow it.
+
+## [0.9.1] - 2026-12-26
+
+This release fixes privacy leaks in the hide list. Upgrade if you use one.
+
+### Upgrading
+- Stop background sync and quit MCP clients first, then upgrade and restart them.
+- The first sync rebuilds each database once. An archive of 1.85 GiB took 9 to 15 seconds. Keep about 3 GiB of disk space free.
+- Some media jobs that were in progress need to be started again.
+- Getting the database key on a new WeChat 4.2.2 installation has not been verified. Existing keys keep working.
+
+### Security
+- **The hide list now covers every read path:** 0.9.0 could still show content from hidden people in merged forwards, CLI favorites, Moments likes and comments, recalled messages, search hits, events, media listings, statistics and group notices such as pats, joins and invites. MCP, REST, CLI, exports, triggers and indexes now apply the same rules. A merged forward that includes a hidden person is replaced by a placeholder. With a hide list set, visible forwards lose their original title and summary, and a session preview is omitted when its last sender cannot be identified. Counts that could reveal hidden activity are omitted. A regression suite fails when a new output is added without a privacy check.
+- **Hide list changes apply without a restart.** If the configuration cannot be read or is invalid, reads are refused until it is fixed.
+- `--read-only` no longer writes to the delivery ledger or configuration, exports files or derives media. It may update the local decrypted copy, sync state and recall archive.
+
+### Fixed
+- **Message paging, order and totals:** Pages no longer skip or repeat messages when recalls, hidden people, noise filtering or `max_chars` are involved. Session search covers all sessions instead of the first 5,000. Statistics and unread counts match the visible messages.
+- **Joint search with a hide list ranks and pages only what is visible:** Hidden items no longer shift ranks, repeat across pages or cut results short. A favorite saved from a group is found by its group or its speaker. If one index is unusable, the other still answers and the response says why.
+- **Timeline search can page on after a bounded scan** instead of ending there. `meta.truncated` stays true when a long chat may still hold unread matches.
+- **Searches no longer fail while a sync replaces a database.** If the database keeps changing, MCP returns the retryable error `snapshot_unstable` and REST returns 503 with `Retry-After`.
+- **Triggers deliver reliably:** Messages that arrive up to 300 seconds late are no longer missed, failed actions retry up to eight times over about ten minutes, and progress survives restarts. A crash can repeat one action, so deduplicate webhooks by `event_id`. Old messages are not sent again after upgrading.
+- **Moments and favorites:** More posts, cached images, comments, notes and nested chat records parse correctly. Private tokens are removed from shared links. Favorites totals and pages are exact, and `from_user` and `chat` no longer swap the speaker and the group.
+- MCP tool errors are reported as errors, missing sessions return a recovery hint, and invalid cursors return `invalid_cursor`.
 - **Sync no longer misses or mixes writes while WeChat is running:** Each snapshot now comes from one consistent database state, including during WAL resets, checkpoints and rolled-back transactions. Changes are detected by comparing with the last snapshot, so clock changes no longer hide them. Interrupted syncs recover, a full disk leaves the previous copy intact, and a busy database keeps the previous copy and reports `source_busy`. The first sync after upgrading rebuilds each database once.
 - Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the same message variant.
 - **Full-size WXGF images:** With a local `ffmpeg` that supports HEVC, WXGF still images decode at their original size, as JPEG or as PNG when transparent. Without it, the local thumbnail is used. Animated WXGF is not supported. OCR retries old empty results once a better local image or decoder is available.
@@ -20,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux data discovery** finds localized Documents folders, home-folder and Flatpak data directories.
 
 ### Changed
+- `wechat_core_messages` cursors are now opaque and stop working when the server restarts or the filters change. Omit the cursor to start again. `offset` still works.
 - READMEs, docs and bundled skills match the current CLI, MCP, REST and configuration behavior, with a test that guards against drift. Windows and Linux still require you to bring your own key and have not been verified with a real client.
 - CI uses one macOS runner per run instead of two and Node.js 24 actions.
 
@@ -214,7 +247,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.7.0...v0.8.0
