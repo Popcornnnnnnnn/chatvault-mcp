@@ -6759,6 +6759,8 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
+    except TimeoutError as exc:
+        raise click.ClickException("Timed out waiting for the trigger state lock. Try again later.") from exc
     except PrivacyMetadataError as exc:
         raise _privacy_metadata_click_exception(exc) from exc
     except ValueError as exc:
@@ -6770,9 +6772,12 @@ def triggers_check_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if res.get("warning"):
+        click.echo(f"Warning: {res['warning']}", err=True)
     click.echo(
         f"Triggers (rules={res['rules_loaded']}, seeded={res['seeded']}, "
-        f"scanned={res['scanned_sessions']}, matched={res['matched']}, fired={res['fired']})"
+        f"scanned={res['scanned_sessions']}, matched={res['matched']}, fired={res['fired']}, "
+        f"abandoned={res['abandoned']}, skipped_invalid={res['skipped_invalid']})"
     )
     for ev in res.get("events", []):
         click.echo(

@@ -458,6 +458,23 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         reader.shards.close()
 
 
+def test_trigger_cli_warns_and_handles_lock_timeout(tmp_path, monkeypatch):
+    db_dir, _ = _seed_synthetic_workspace(tmp_path)
+    path = tmp_path / "state"
+    path.write_bytes(b"{")
+    args = ["triggers", "check", "--db-dir", str(db_dir), "--state-file", str(path)]
+    runner = CliRunner()
+    result = runner.invoke(cli_main, args)
+    assert result.exit_code == 0 and "Warning:" in result.output and "abandoned=0" in result.output
+
+    def timeout(self):
+        raise TimeoutError
+
+    monkeypatch.setattr(WatchTriggerEngine, "evaluate_once", timeout)
+    failed = runner.invoke(cli_main, args)
+    assert failed.exit_code != 0 and "trigger state lock" in failed.output and "Traceback" not in failed.output
+
+
 def test_cli_open_loops_triggers_check_and_sync_watch_wiring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

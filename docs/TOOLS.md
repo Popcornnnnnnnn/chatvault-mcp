@@ -212,7 +212,12 @@ The cutoff persists across restarts and applies to newly discovered chats.
 Each check scans oldest first, normally handling up to 40 new messages per chat
 plus up to 40 due retries. It remembers completed messages over the latest 300
 seconds to catch out-of-order arrivals. This window never extends the initial
-backfill. Under storage pressure the engine closes whole seconds early, so very
+backfill. Future timestamps are delivered normally but cannot advance the
+window past the current clock. Invalid timestamps are skipped and counted in
+`skipped_invalid`. If the clock moves backwards, future cooldowns expire and
+retry deadlines more than 320 seconds ahead are rescheduled.
+
+Under storage pressure the engine closes the oldest complete seconds first, so very
 late arrivals can be skipped. The engine reserves space for retries before
 dispatch. When pending retries or an unfinished second prevent compaction
 within 512 KiB, checks log a warning and return `deferred: true`. New rows
@@ -229,7 +234,13 @@ the first. Subsequent checks retry after delays of 5, 10, 20, 40, 80, 160 and
 10 minutes and 35 seconds after the first. The eighth failure logs a warning and
 appears in the JSON result as `outcome: "abandoned"` and an `abandoned` count.
 Retries recheck privacy and matching rules. They do not repeat successful actions
-or compete with new messages for the same batch limit.
+or compete with new messages for the same batch limit. A deleted message,
+hidden conversation or removed rule abandons its pending actions.
+
+The engine remembers both server identity and shard-local identity (shard,
+local ID and timestamp). A server acknowledgement does not retrigger a local
+message. Before acknowledgement, copies in distinct shards with no server ID
+can trigger separately because local IDs are not unique across shards.
 
 Checks sharing a state file hold its lock through dispatch and checkpointing.
 A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
@@ -239,6 +250,7 @@ wall-clock deadline for an entire batch.
 When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
 old cursor second as completed because old and new rows within it cannot be
 distinguished. Later seconds are scanned normally. Corrupt or unknown state
-is renamed with a `.corrupt-<timestamp>` suffix. The engine logs a warning,
+is renamed with a `.corrupt-<timestamp>` suffix. Removing state while a watcher
+is running also resets its cutoff to the current second. The engine logs a warning,
 returns it in `warning` and restarts at the current second without backfill.
 A dry run leaves the original file in place and sends nothing.

@@ -85,6 +85,7 @@ def test_start_boundary_and_late_arrivals(tmp_path, clock):
     clock.now += 2  # The first sync may finish after the engine started.
     check_delivery(ids(engine.evaluate_once()), [3, 4])
     reader.add(5, START - 20)
+    clock.now = START + 500
     reader.add(10, START + 500)
     check_delivery(ids(engine.evaluate_once()), [10])
     reader.add(9, START + 500)
@@ -93,6 +94,7 @@ def test_start_boundary_and_late_arrivals(tmp_path, clock):
     check_delivery(ids(engine.evaluate_once()), [8, 9])
     assert not ids(engine.evaluate_once())
 
+    clock.now = START + 2
     reader.add(6, clock.now)
     cold = WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "cold")
     assert cold.evaluate_once()["seeded"]
@@ -344,34 +346,223 @@ def test_kill_after_third_send_then_concurrent_restart(tmp_path):
     assert len({e["event_id"] for e in events}) == 7
 
 
+def test_future_times_and_invalid_rows_do_not_poison_scans(tmp_path, clock):
+    reader = Reader("a", "b")
+    path = tmp_path / "state"
+    reader.add(1, START + 3600)
+    reader.add(2, 2**63 - 1)
+    reader.add(3, session="b")
+    read = reader.get_messages
+
+    def with_invalid(session, **kwargs):
+        page = read(session, **kwargs)
+        if session == "a" and not kwargs["offset"]:
+            page["messages"].extend([{}, *({"create_time": t} for t in (None, "", "bad", 2**63))])
+        return page
+
+    reader.get_messages = with_invalid
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=600)
+    result = engine.evaluate_once()
+    check_delivery(ids(result), [1, 2, 3])
+    assert result["skipped_invalid"] == 5
+    assert json.loads(path.read_text())["sessions"]["a"]["floor"] == START - 300
+    reader.add(4, START - 299)
+    check_delivery(ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()), [4])
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+
+def test_rollback_expires_cooldown_and_rebounds_retry(tmp_path, clock, monkeypatch):
+    reader = Reader("a", "b")
+    reader.add(1)
+    reader.add(2, session="b")
+    rule = TriggerRule(name="one", keywords=("hit",), cooldown_seconds=60)
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [rule], state_path=path, backfill_seconds=5)
+
+    def dispatch(rule, event):
+        if event["server_id"] == 2:
+            raise OSError
+        return "ok"
+
+    monkeypatch.setattr(engine, "_dispatch_action", dispatch)
+    assert engine.evaluate_once()["fired"] == 1
+    clock.now -= 3600
+    reader.add(3, START + 1)
+    restarted = WatchTriggerEngine(reader, [rule], state_path=path)
+    check_delivery(ids(restarted.evaluate_once()), [3])
+    clock.now += 5
+    check_delivery(ids(restarted.evaluate_once()), [2])
+
+
+def test_trim_obsolete_legacy_state_before_compacting(tmp_path, clock):
+    path = tmp_path / "state"
+    path.write_text(
+        json.dumps(
+            {
+                "cursors": {"a": [START - 10, 1]},
+                "seen_keys": [f"one|a|{i}|{START - 1000}" for i in range(25000)],
+                "last_fired": {**{f"removed|{i}": START for i in range(25000)}, "one|a": START - 60},
+            }
+        )
+    )
+    reader = Reader()
+    reader.add(1)
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path)
+    assert ids(engine.evaluate_once()) == [1]
+    state = json.loads(path.read_text())
+    assert state["seen_keys"] == [] and state["last_fired"] == {}
+    assert state["sessions"]["a"]["floor"] == START - 9
+    reader.add(2)
+    assert ids(engine.evaluate_once()) == [2]
+
+
+def test_compaction_preserves_more_recent_sessions(tmp_path, clock, monkeypatch):
+    path = tmp_path / "state"
+    reader = Reader("a", "b")
+    for i in range(1, 31):
+        reader.add(i, START - 20)
+        reader.add(i + 30, START - 10, "b")
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=60)
+    assert engine.evaluate_once()["fired"] == 60
+    monkeypatch.setattr(triggers, "_MAX_STATE_FILE_BYTES", path.stat().st_size - 50)
+    reader.add(61, START - 10, "b")
+    assert ids(engine.evaluate_once()) == [61]
+    sessions = json.loads(path.read_text())["sessions"]
+    assert sessions["a"]["floor"] == START - 19
+    assert sessions["b"]["floor"] == START - 60 and len(sessions["b"]["done"]) == 31
+
+
+def test_seen_only_state_is_valid(tmp_path, clock):
+    path = tmp_path / "state"
+    path.write_text(json.dumps({"seen_keys": [f"one|a|10|{START}"]}))
+    reader = Reader()
+    reader.add(10)
+    reader.add(11)
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path)
+    check_delivery(ids(engine.evaluate_once()) + ids(engine.evaluate_once()), [11])
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+
+def test_ack_preserves_completed_and_retry_identity(tmp_path, clock, monkeypatch):
+    reader = Reader()
+    for local in (1, 2):
+        reader.add(0)
+        reader.rows["a"][-1].update(local_id=local, shard="m0")
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1)
+    outcomes = iter(("ok", None))
+
+    def dispatch(*args):
+        if not next(outcomes):
+            raise OSError
+        return "ok"
+
+    monkeypatch.setattr(engine, "_dispatch_action", dispatch)
+    initial = engine.evaluate_once()
+    assert initial["fired"] == 1
+    for row in reader.rows["a"]:
+        row["server_id"] = 100 + row["local_id"]
+    restarted = WatchTriggerEngine(reader, [RULE], state_path=path)
+    assert not ids(restarted.evaluate_once())
+    for row in reader.rows["a"]:
+        row["shard"] = "m1"
+    assert not ids(restarted.evaluate_once())
+    clock.now += 5
+    retried = restarted.evaluate_once()
+    assert ids(retried) == [102]
+    assert retried["events"][0]["event_id"] == initial["events"][1]["event_id"]
+    assert not ids(restarted.evaluate_once())
+
+
+@pytest.mark.parametrize("reason", ["missing", "hidden", "removed"])
+def test_orphan_retry_is_abandoned(tmp_path, clock, monkeypatch, reason):
+    reader = Reader()
+    reader.add(1)
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1)
+
+    def fail(*args, **kwargs):
+        raise OSError
+
+    monkeypatch.setattr(engine, "_dispatch_action", fail)
+    assert engine.evaluate_once()["events"][0]["outcome"] == "error"
+    if reason == "missing":
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(reader, "get_messages", fail)
+            assert engine.evaluate_once()["abandoned"] == 0
+        reader.rows["a"].clear()
+    elif reason == "hidden":
+        engine.privacy_policy = triggers.PrivacyPolicy(excluded_contacts=("a",))
+    else:
+        engine.rules = []
+    result = engine.evaluate_once()
+    assert result["abandoned"] == 1 and not result["events"]
+    assert not json.loads(path.read_text())["sessions"]["a"]["pending"]
+    reader.rows["a"].clear()
+    reader.add(1)
+    clock.now += 1000
+    reader.add(2, clock.now)
+    assert ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()) == [2]
+    assert json.loads(path.read_text())["sessions"]["a"]["floor"] == clock.now - 300
+
+
+def test_deleted_state_does_not_reuse_startup_backfill(tmp_path, clock):
+    reader = Reader()
+    path = tmp_path / "state"
+    reader.add(1)
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=600)
+    assert ids(engine.evaluate_once()) == [1]
+    clock.now += 50
+    path.unlink()
+    result = engine.evaluate_once()
+    assert result["warning"] and not ids(result)
+    reader.add(2, clock.now)
+    assert ids(engine.evaluate_once()) == [2]
+
+
+def test_quarantine_immediately_checkpoints_current_time(tmp_path, clock):
+    path = tmp_path / "state"
+    path.write_bytes(b"{")
+    engine = WatchTriggerEngine(Reader(), [RULE], state_path=path, backfill_seconds=600)
+    engine._load_state(clock.now)
+    assert json.loads(path.read_text())["start"] == clock.now
+
+
 def test_randomized_against_unbounded_ledger(tmp_path, clock):
     rng = random.Random(404)
     reader = Reader("a", "b")
     path = tmp_path / "state"
     done = set()
     floors = dict.fromkeys(reader.rows, START - 10)
-    for cycle in range(1000):
-        clock.now += rng.randrange(20)
-        for i in range(rng.randrange(6)):
-            reader.add(
-                1 + cycle * 6 + i,
-                clock.now - rng.choice([0, 0, 1, 299, 300, 310]),
-                rng.choice("ab"),
-                rng.random() < 0.7,
-            )
-        limit = rng.randrange(1, 5)
+    WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=10).evaluate_once()
+    awaiting_ack = []
+    for cycle in range(1001):
+        clock.now += rng.choice([-30, 1, 10, 15, 20, 25])
+        if awaiting_ack and rng.random() < 0.8:
+            ack = awaiting_ack.pop(0)
+            ack["server_id"] = ack["local_id"]
+        for i in range(rng.randrange(6) if cycle < 1000 else 0):
+            session = rng.choice("ab")
+            local = 1 + cycle * 6 + i
+            reader.add(local, clock.now - rng.choice([-3600, 0, 0, 1, 299, 300, 310]), session, rng.random() < 0.7)
+            row = reader.rows[session][-1]
+            row.update(local_id=local, sender=str(local))
+            if rng.random() < 0.3:
+                row["server_id"] = 0
+                awaiting_ack.append(row)
+        limit = rng.randrange(1, 5) if cycle < 1000 else 200
         expected = []
         for session, rows in reader.rows.items():
             available = sorted((m for m in rows if m["create_time"] >= floors[session]), key=lambda m: m["create_time"])
-            fresh = [m for m in available if m["server_id"] not in done]
+            fresh = [m for m in available if m["local_id"] not in done]
             for msg in fresh[:limit]:
-                done.add(msg["server_id"])
+                done.add(msg["local_id"])
                 if msg["content"]:
-                    expected.append(msg["server_id"])
+                    expected.append(msg["local_id"])
             if available:
                 last = fresh[limit] if len(fresh) > limit else available[-1]
-                floors[session] = max(floors[session], last["create_time"] - 300)
+                floors[session] = max(floors[session], min(clock.now, last["create_time"]) - 300)
         result = WatchTriggerEngine(
             reader, [RULE], state_path=path, messages_per_session=limit, backfill_seconds=10
         ).evaluate_once()
-        check_delivery(ids(result), expected)
+        check_delivery([int(e["sender"]) for e in result["events"]], expected)

@@ -1413,12 +1413,13 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
         assert sids_b1 + sids_b2 == expected_sids
 
         # --- Part D: Window pruning & state file size cap ---
+        monkeypatch.setattr(triggers_mod.time, "time", lambda: backlog_start + 2001)
         _insert_alice_msg(400, 9001, backlog_start + 2000, "ALERT far-future")
         r_prune = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
         assert [e["server_id"] for e in r_prune["events"]] == [9001]
         saved = json.loads(state_backlog.read_text(encoding="utf-8"))
         # All earlier backlog keys (< far_future - 300) were pruned
-        assert list(saved["sessions"]["wxid_alice"]["done"].keys()) == ["s:9001"]
+        assert set(saved["sessions"]["wxid_alice"]["done"]) == {"s:9001", f"l:main:400:{backlog_start + 2000}"}
 
         for j in range(1, 30):
             _insert_alice_msg(500 + j, 9100 + j, backlog_start + 2001, f"ALERT cap-{j}")
