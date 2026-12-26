@@ -483,7 +483,7 @@ def test_probe_window_sharing_non_macos(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_check_window_sharing maps non-macOS, not-running, hidden, minimized, untrusted, blocked, and sharable states."""
+    """_check_window_sharing maps non-macOS, not-running, hidden, blocked, and sharable states."""
     from chatvault_mcp.doctor import _check_window_sharing
     from chatvault_mcp.platform.window_sharing import WindowSharingObservation
 
@@ -498,7 +498,6 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     chk_not_running = _check_window_sharing(None)
     assert chk_not_running["status"] == "info"
     assert "not running" in chk_not_running["summary"]
-    assert chk_not_running["details"] == {"running": False}
 
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
@@ -514,7 +513,6 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     assert "unavailable" in chk_unavail["summary"]
     assert "wxid_test_secret99" not in chk_unavail["summary"]
 
-    # Legacy/minimal observation (ax_checked=False) stays backward-compatible.
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
         lambda _pid: WindowSharingObservation(
@@ -525,252 +523,10 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     )
     chk_none_visible = _check_window_sharing(4242)
     assert chk_none_visible["status"] == "info"
-    assert "No visible on-screen WeChat standard window" in chk_none_visible["summary"]
-    assert chk_none_visible["details"] == {"checked_windows": 0, "unsharable_windows": 0}
+    assert "cannot be checked" in chk_none_visible["summary"]
+    assert "hidden from capture by WeChat" in chk_none_visible["summary"]
+    assert "local chats are unaffected" in (chk_none_visible.get("hint") or "")
 
-    # Screen locked -> indeterminate info (never concludes no visible window or hidden).
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            screen_locked=True,
-            gui_session_available=True,
-        ),
-    )
-    chk_locked = _check_window_sharing(4242)
-    assert chk_locked["status"] == "info"
-    assert "locked" in chk_locked["summary"].lower()
-    assert "database reading" in (chk_locked.get("hint") or "").lower()
-    assert chk_locked["details"] == {
-        "checked_windows": 0,
-        "unsharable_windows": 0,
-        "sharing_disabled": None,
-        "hidden_from_window_list": None,
-        "indeterminate": True,
-        "screen_locked": True,
-        "gui_session_available": True,
-    }
-
-    # No active graphical session -> indeterminate info.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            screen_locked=False,
-            gui_session_available=False,
-        ),
-    )
-    chk_no_gui = _check_window_sharing(4242)
-    assert chk_no_gui["status"] == "info"
-    assert "graphical session" in chk_no_gui["summary"].lower()
-    assert chk_no_gui["details"]["indeterminate"] is True
-    assert chk_no_gui["details"]["gui_session_available"] is False
-
-    # AXWindows returned non-window entries (e.g. AXApplication) -> indeterminate info.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_indeterminate=True,
-        ),
-    )
-    chk_ax_indet = _check_window_sharing(4242)
-    assert chk_ax_indet["status"] == "info"
-    assert "Cannot determine" in chk_ax_indet["summary"]
-    assert chk_ax_indet["details"] == {
-        "checked_windows": 0,
-        "unsharable_windows": 0,
-        "sharing_disabled": None,
-        "hidden_from_window_list": None,
-        "indeterminate": True,
-        "ax_checked": True,
-        "ax_trusted": True,
-        "ax_indeterminate": True,
-    }
-
-    # Window on another Space (sharable) -> info with sharing_disabled=False.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=1,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_visible_windows=1,
-            hidden_from_window_list=False,
-            window_on_other_space=True,
-        ),
-    )
-    chk_other_space_ok = _check_window_sharing(4242)
-    assert chk_other_space_ok["status"] == "info"
-    assert "another Space" in chk_other_space_ok["summary"]
-    assert chk_other_space_ok["details"] == {
-        "checked_windows": 1,
-        "unsharable_windows": 0,
-        "sharing_disabled": False,
-        "hidden_from_window_list": False,
-        "window_on_other_space": True,
-        "ax_checked": True,
-        "ax_trusted": True,
-        "ax_visible_windows": 1,
-        "ax_minimized_windows": 0,
-    }
-
-    # Window on another Space with kCGWindowSharingState=0 -> warn with sharing_disabled=True.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=1,
-            unsharable_windows=1,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_visible_windows=1,
-            hidden_from_window_list=False,
-            window_on_other_space=True,
-        ),
-    )
-    chk_other_space_blocked = _check_window_sharing(4242)
-    assert chk_other_space_blocked["status"] == "warn"
-    assert "another Space" in chk_other_space_blocked["summary"]
-    assert "NSWindowSharingNone" in chk_other_space_blocked["summary"]
-    assert chk_other_space_blocked["details"]["sharing_disabled"] is True
-    assert chk_other_space_blocked["details"]["window_on_other_space"] is True
-    assert chk_other_space_blocked["details"]["hidden_from_window_list"] is False
-
-    # Hidden from CGWindowList (including OptionAll) but visible via Accessibility.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_visible_windows=1,
-            ax_minimized_windows=0,
-            hidden_from_window_list=True,
-        ),
-    )
-    chk_hidden = _check_window_sharing(4242)
-    assert chk_hidden["status"] == "warn"
-    assert "screenshots are unavailable" in chk_hidden["summary"]
-    assert "database reading is unaffected" in chk_hidden["summary"]
-    assert "database reading" in (chk_hidden.get("hint") or "").lower()
-    assert "screenshot" in (chk_hidden.get("hint") or "").lower()
-    assert chk_hidden["details"] == {
-        "checked_windows": 0,
-        "unsharable_windows": 0,
-        "sharing_disabled": True,
-        "hidden_from_window_list": True,
-        "window_on_other_space": False,
-        "ax_checked": True,
-        "ax_trusted": True,
-        "ax_visible_windows": 1,
-        "ax_minimized_windows": 0,
-    }
-
-    # No Accessibility permission: report indeterminate honestly as info (not warn/fail).
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=False,
-        ),
-    )
-    chk_no_ax = _check_window_sharing(4242)
-    assert chk_no_ax["status"] == "info"
-    assert "Cannot determine" in chk_no_ax["summary"]
-    assert "Accessibility permission" in chk_no_ax["summary"]
-    assert "database reading" in (chk_no_ax.get("hint") or "").lower()
-    assert chk_no_ax["details"] == {
-        "checked_windows": 0,
-        "unsharable_windows": 0,
-        "sharing_disabled": None,
-        "hidden_from_window_list": None,
-        "indeterminate": True,
-        "ax_checked": True,
-        "ax_trusted": False,
-    }
-
-    # Accessibility error: report indeterminate honestly as info and redact sensitive strings.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_error="AXWindows query failed for wxid_test_secret99",
-        ),
-    )
-    chk_ax_err = _check_window_sharing(4242)
-    assert chk_ax_err["status"] == "info"
-    assert "Cannot determine" in chk_ax_err["summary"]
-    assert "wxid_test_secret99" not in chk_ax_err["summary"]
-    assert chk_ax_err["details"]["indeterminate"] is True
-
-    # Minimized standard window confirmed via Accessibility.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_visible_windows=0,
-            ax_minimized_windows=1,
-            hidden_from_window_list=False,
-        ),
-    )
-    chk_minimized = _check_window_sharing(4242)
-    assert chk_minimized["status"] == "info"
-    assert "minimized" in chk_minimized["summary"].lower()
-    assert chk_minimized["details"] == {
-        "checked_windows": 0,
-        "unsharable_windows": 0,
-        "hidden_from_window_list": False,
-        "ax_checked": True,
-        "ax_trusted": True,
-        "ax_visible_windows": 0,
-        "ax_minimized_windows": 1,
-        "ax_app_hidden": False,
-    }
-
-    # App hidden via Cmd+H confirmed via Accessibility.
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_app_hidden=True,
-            hidden_from_window_list=False,
-        ),
-    )
-    chk_app_hidden = _check_window_sharing(4242)
-    assert chk_app_hidden["status"] == "info"
-    assert "Cmd+H" in chk_app_hidden["summary"]
-    assert chk_app_hidden["details"]["ax_app_hidden"] is True
-    assert chk_app_hidden["details"]["hidden_from_window_list"] is False
-
-    # Marked unsharable (kCGWindowSharingState=0).
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
         lambda _pid: WindowSharingObservation(
@@ -783,16 +539,13 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     assert chk_blocked["status"] == "warn"
     assert "1/2" in chk_blocked["summary"]
     assert "NSWindowSharingNone" in chk_blocked["summary"]
-    assert "database reading is unaffected" in chk_blocked["summary"]
     assert "截图时隐藏当前窗口" in (chk_blocked.get("hint") or "")
     assert chk_blocked["details"] == {
         "checked_windows": 2,
         "unsharable_windows": 1,
         "sharing_disabled": True,
-        "hidden_from_window_list": False,
     }
 
-    # Sharable.
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
         lambda _pid: WindowSharingObservation(
@@ -807,7 +560,6 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
         "checked_windows": 2,
         "unsharable_windows": 0,
         "sharing_disabled": False,
-        "hidden_from_window_list": False,
     }
 
 
@@ -852,26 +604,6 @@ def test_doctor_run_wires_window_sharing_after_wechat_app(
     assert ws_warn["details"]["sharing_disabled"] is True
     assert rep_warn["counts"]["fail"] == 0
     assert rep_warn["overall"] == "warn"
-
-    monkeypatch.setattr(
-        "chatvault_mcp.doctor.probe_window_sharing",
-        lambda _pid: WindowSharingObservation(
-            available=True,
-            checked_windows=0,
-            unsharable_windows=0,
-            ax_checked=True,
-            ax_trusted=True,
-            ax_visible_windows=1,
-            hidden_from_window_list=True,
-        ),
-    )
-    rep_hidden = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
-    ws_hidden = {c["id"]: c for c in rep_hidden["checks"]}["window_sharing"]
-    assert ws_hidden["status"] == "warn"
-    assert ws_hidden["details"]["sharing_disabled"] is True
-    assert ws_hidden["details"]["hidden_from_window_list"] is True
-    assert rep_hidden["counts"]["fail"] == 0
-    assert rep_hidden["overall"] == "warn"
 
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
