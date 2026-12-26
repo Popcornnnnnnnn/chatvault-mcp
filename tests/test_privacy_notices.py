@@ -95,6 +95,10 @@ def _joined(uid: str, name: str) -> tuple[int, int, str]:
         (_pat("wxid_unknown", "wxid_twin", '"Same Name" 拍了拍 "Twin"'), False),
         (_pat("wxid_unknown", "wxid_short", "Same Name 拍了拍 Name"), False),
         (_pat("wxid_short", "wxid_unknown", "Name 拍了拍 Same Name"), False),
+        (_pat("wxid_unknown", "wxid_twin", '"Same Name" 拍了拍你'), False),
+        (_pat("wxid_twin", "wxid_unknown", '你拍了拍"Same Name"'), False),
+        (_pat("wxid_unknown", "wxid_twin", '"Same Name" tickled you'), False),
+        (_pat("wxid_alice", "wxid_twin", '"Alice" 拍了拍你'), True),
         ((1, 0, 'The log has <patinfo> and "Same Name"'), True),
     ],
 )

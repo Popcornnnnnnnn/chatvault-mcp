@@ -225,7 +225,11 @@ def _names_hidden_person(text: str, hidden: set[str], visible: Iterable[set[str]
         while found := _find_name(name, rest):
             mentions.append(name)
             rest = rest[:found.start()] + '"' + rest[found.end():]
+    # "You" stands for the account owner, who may share the hidden name, so nobody can account for it.
+    has_pronoun = re.search(r"[你我]|\byou\b", rest)
     for names in visible:
+        if has_pronoun:
+            names = names - hidden
         # A name nobody hidden shares identifies this person best.
         if mine := min(names.intersection(mentions), key=lambda name: (name in hidden, -len(name)), default=None):
             mentions.remove(mine)
