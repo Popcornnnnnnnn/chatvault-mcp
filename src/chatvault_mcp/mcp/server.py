@@ -1256,7 +1256,7 @@ def create_mcp_server(
                 )
 
             reader.sender.reload_if_changed()
-            with reader.shards._lock:
+            with reader.shards.pinned():
                 discovered_shards = reader.shards.discover_shards()
                 shard_count = len(discovered_shards)
                 if not discovered_shards:

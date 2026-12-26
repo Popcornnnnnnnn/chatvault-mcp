@@ -2183,7 +2183,7 @@ class HistoryReader:
             op = "<=" if desc else ">"
             return f"(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) {op} (?, ?)", [c_ct, c_ss]
 
-        with self.shards._lock:
+        with self.shards.pinned():
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
@@ -2354,7 +2354,7 @@ class HistoryReader:
         found: Dict[int, List[Dict[str, Any]]] = {}
         tip_rows: List[Dict[str, Any]] = []
 
-        with self.shards._lock:
+        with self.shards.pinned():
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
