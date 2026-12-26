@@ -1901,3 +1901,47 @@ def test_slow_disconnected_probes_do_not_override_hangup(live_call, monkeypatch)
     result = _live_cli("--route", "speaker", "--max-seconds", "2")
     assert json.loads(result.stdout)["outcome"]["reason"] == "ended_by_caller"
     assert not live_call.attempts and not live_call.messages
+
+
+def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, monkeypatch):
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main
+
+    monkeypatch.setattr("chatvault_mcp.cli.maybe_notify_update", lambda *a, **kw: pytest.fail("Unexpected update check"))
+    monkeypatch.setattr(audio, "recover_audio_route", lambda *a: pytest.fail("Unexpected recovery"))
+    monkeypatch.setattr(live, "_client", lambda: pytest.fail("Unexpected Live connection"))
+    devices = [macos_audio.CoreAudioDevice(78, "BlackHole 2ch"),
+               macos_audio.CoreAudioDevice(42, "ChatVault Mic"),
+               macos_audio.CoreAudioDevice(100, "ChatVault Mic Feed")]
+    monkeypatch.setattr(macos_audio, "list_devices", lambda: devices)
+    monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (dev != 100, dev != 42))
+    route.process = macos_audio.WeChatAudio()
+    runner = CliRunner()
+    args = ["call-assistant", "--check-audio", "--engine", "openai-live", "--json"]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["route"] == "silent" and report["monitoring"] is True
+    assert report["mic"] == "ChatVault Mic" and report["playback"] == "ChatVault Mic Feed"
+    assert report["capture"] == "BlackHole 2ch"
+    with monkeypatch.context() as patch:
+        patch.setattr(macos_audio, "wechat_audio", lambda: None)
+        assert "monitoring" in runner.invoke(main, args).output
+        devices.append(macos_audio.CoreAudioDevice(100, "MacBook Pro Speakers"))
+        result = runner.invoke(main, ["call-assistant", "--check-audio", "--route", "speaker"])
+        assert result.exit_code == 0 and "No automatic hang-up detection" in result.output
+        devices.pop()
+    route.journal.write_text("existing")
+    assert runner.invoke(main, args).exit_code == 1
+    assert route.journal.read_text() == "existing"
+    route.journal.unlink()
+    devices.append(macos_audio.CoreAudioDevice(300, "ChatVault Mic"))
+    assert runner.invoke(main, args).exit_code == 1
+    devices.pop()
+    monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (True, False))
+    assert runner.invoke(main, args).exit_code == 1
+    monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (True, True))
+    monkeypatch.setattr(macos_audio, "is_silent_pair", lambda *a: False)
+    assert runner.invoke(main, args).exit_code == 1
+    assert not route.events
+    _assert_restored(route)
