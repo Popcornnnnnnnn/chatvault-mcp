@@ -115,7 +115,7 @@ def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
 
 
 @contextlib.contextmanager
-def _safe_media_file(path: Path, max_bytes: int):
+def _safe_media_file(path: Path, max_bytes: int | None):
     if path.is_symlink():
         raise MediaDecodeError("Symlinked media file is not permitted")
     fd = os.open(
@@ -134,7 +134,7 @@ def _safe_media_file(path: Path, max_bytes: int):
         info = os.fstat(fh.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise MediaDecodeError("Media path is not a regular file")
-        if info.st_size > max_bytes:
+        if max_bytes is not None and info.st_size > max_bytes:
             raise MediaDecodeError("Media file exceeds maximum allowed size")
         yield fh, info.st_size
         after = os.fstat(fh.fileno())
@@ -274,6 +274,69 @@ def _format_extension(fmt: str) -> str:
         "WXGF": ".wxgf",
     }
     return mapping.get(fmt.upper(), ".bin")
+
+
+_LIST_HASH_BYTES = 64 * 1024 * 1024
+
+
+def _stamp(st: os.stat_result) -> tuple:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class _AttachmentScan:
+    """One request only. Never share cached identities between accounts or calls."""
+
+    def __init__(self, budget: int | None = None):
+        self.remaining = budget
+        self.digests: dict[tuple, str] = {}
+        self.files: dict[int, list[Path]] | None = None
+        self.deferred = False
+
+    def candidates(self, root: Path, size: int, month: str) -> list[Path]:
+        if self.files is None:
+            self.files = {}
+            try:
+                folders = sorted(root.iterdir())
+            except OSError:
+                return []
+            for folder in folders:
+                if not re.fullmatch(r"\d{4}-\d{2}", folder.name):
+                    continue
+                try:
+                    if not stat.S_ISDIR(folder.lstat().st_mode):
+                        continue
+                    for path in sorted(folder.iterdir()):
+                        try:
+                            info = path.lstat()
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(info.st_mode):
+                            self.files.setdefault(info.st_size, []).append(path)
+                except OSError:
+                    continue
+        return sorted(self.files.get(size, []), key=lambda p: p.parent.name != month)
+
+    def digest(self, path: Path, info: os.stat_result) -> str | None:
+        key = _stamp(info)
+        if key in self.digests:
+            return self.digests[key]
+        if self.remaining is not None:
+            if info.st_size > self.remaining:
+                self.deferred = True
+                return None
+            self.remaining -= info.st_size
+        with _safe_media_file(path, None) as (fh, remaining):
+            if _stamp(os.fstat(fh.fileno())) != key:
+                return None
+            checksum = hashlib.md5()
+            while remaining:
+                chunk = fh.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    return None
+                checksum.update(chunk)
+                remaining -= len(chunk)
+        self.digests[key] = checksum.hexdigest()
+        return self.digests[key]
 
 
 class MediaManager:
@@ -449,13 +512,14 @@ class MediaManager:
             md5 = ((vid.get("md5") if vid is not None else "") or "").strip()
             cands = []
             for m in (rawmd5, md5):
-                if m and m not in cands:
+                if re.fullmatch(r"[a-fA-F0-9]{32}", m) and m not in cands:
                     cands.append(m)
             expected = _int_attr(vid, "rawlength") or _int_attr(vid, "length")
             return {
                 "is_media": True,
                 "media_type": "video",
                 "md5_candidates": cands,
+                "has_video_digest": bool(rawmd5 or md5),
                 "video_pairs": [(rawmd5.lower(), _int_attr(vid, "rawlength")),
                                 (md5.lower(), _int_attr(vid, "length"))],
                 "expected_size": expected,
@@ -480,14 +544,17 @@ class MediaManager:
 
         return {"is_media": False, "media_type": "other", "md5_candidates": [], "expected_size": 0, "title": ""}
 
-    def _attachment_candidates(self, session: str, msg: dict, ref: dict) -> List[Dict[str, Any]]:
+    def _attachment_candidates(
+        self, session: str, msg: dict, ref: dict, scan: _AttachmentScan | None = None,
+    ) -> List[Dict[str, Any]]:
+        scan = scan or _AttachmentScan()
         kind = ref["media_type"]
         created = _safe_int(msg.get("create_time"))
         resources = self._query_hardlink_candidates(
             kind, ref["md5_candidates"], session, created, str(ref.get("title") or ""),
         )
         if kind in ("file", "video"):
-            resources = self._verified_attachments(resources, ref)
+            resources = self._verified_attachments(resources, ref, scan, created)
         read_info = getattr(self.reader, "media_packed_info", None)
         base = self.wechat_base_dir
         if (kind not in ("image", "video") or not read_info or not base or not session or created <= 0
@@ -516,14 +583,14 @@ class MediaManager:
                     if not path:
                         continue
                     pairs = ref["video_pairs"]
-                    indexed_only = not ref["md5_candidates"]
+                    indexed_only = not ref["has_video_digest"]
                     if indexed_only:
                         # Resource type 131074 stores the standard video, not the raw original.
                         length = pairs[1][1]
                         if month != months[0] or not self._indexed_video(session, msg, packed, length):
                             continue
                         pairs = [("", length)]
-                    video = self._checked_attachment(path, "video", pairs, indexed_only=indexed_only)
+                    video = self._checked_attachment(path, "video", pairs, scan, indexed_only=indexed_only)
                     if video:
                         resources.insert(0, video)
                         break
@@ -591,34 +658,29 @@ class MediaManager:
 
     @staticmethod
     def _checked_attachment(
-        path: Path, kind: str, pairs: list[tuple[str, int]], *, indexed_only: bool = False,
+        path: Path, kind: str, pairs: list[tuple[str, int]], scan: _AttachmentScan, *, indexed_only: bool = False,
     ) -> dict | None:
         try:
-            with _safe_media_file(path, MAX_MEDIA_BYTES) as (fh, size):
-                if not size or not any(length == size for _, length in pairs):
-                    return None
-                checksum = hashlib.md5()
-                remaining = size
-                while remaining:
-                    chunk = fh.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        return None
-                    checksum.update(chunk)
-                    remaining -= len(chunk)
+            info = path.lstat()
+            size = info.st_size
+            if not stat.S_ISREG(info.st_mode) or not size or not any(length == size for _, length in pairs):
+                return None
+            digest = "" if indexed_only else scan.digest(path, info)
+            if not indexed_only and (not digest or (digest, size) not in pairs):
+                return None
         except (OSError, MediaDecodeError):
-            return None
-        digest = checksum.hexdigest()
-        if not indexed_only and (digest, size) not in pairs:
             return None
         return {
             "resource_id": f"{kind}:local", "kind": kind, "variant": kind,
             "file_name": "video.mp4" if kind == "video" else path.name,
             "md5": digest, "exists_locally": True, "size": size,
             "encrypted_container": None, "_rank": 1,
-            "_indexed_size": size, "_path": path, "_verify_md5": True,
+            "_indexed_size": size, "_path": path, "_stamp": _stamp(info), "_verify_md5": not indexed_only,
         }
 
-    def _verified_attachments(self, resources: list[dict], ref: dict) -> list[dict]:
+    def _verified_attachments(
+        self, resources: list[dict], ref: dict, scan: _AttachmentScan, created: int,
+    ) -> list[dict]:
         kind = ref["media_type"]
         size = ref["expected_size"]
         missing = [r for r in resources if not r["exists_locally"]]
@@ -630,55 +692,43 @@ class MediaManager:
             item = resources[0]
             if item["file_name"] != ref["title"] or item["size"] != size:
                 return missing
-            item["_indexed_size"] = size
+            item.pop("_path", None)
+            item["possible_local_file"] = True
+            item["exists_locally"] = False
             return resources
         digest = next(iter(ref["md5_candidates"]), "").lower()
         if not re.fullmatch("[a-f0-9]{32}", digest):
             return missing
         pairs = ref.get("video_pairs", [(digest, size)])
-        for item in resources:
+        # Prefer a readable rendition when both raw and standard videos exist.
+        for item in sorted(resources, key=lambda r: r["size"] > MAX_MEDIA_BYTES):
             if not item["exists_locally"]:
                 continue
             indexed_pairs = [(md5, length or item["size"]) for md5, length in pairs if md5]
-            checked = self._checked_attachment(item["_path"], kind, indexed_pairs)
+            checked = self._checked_attachment(item["_path"], kind, indexed_pairs, scan)
             if checked:
-                item.update(_verify_md5=True, _indexed_size=checked["size"], md5=checked["md5"])
+                item.update(_verify_md5=True, _stamp=checked["_stamp"], _indexed_size=checked["size"], md5=checked["md5"])
                 return [item, *missing]
 
-        # A renamed download may have no hardlink entry. Probe sizes first, then
-        # verify content. Bound both directory traversal and checksum work.
+        # Renamed downloads may have no hardlink entry.
         base = self.wechat_base_dir
-        if (kind != "file" or not base or not 0 < size <= MAX_MEDIA_BYTES
+        if (kind != "file" or not base or size <= 0
                 or base.is_symlink() or (base / "msg").is_symlink()):
             return missing
         root = base / "msg" / "file"
         if root.is_symlink() or not root.is_dir():
             return missing
-        budget = 10000
-        hashes = 16
-        try:
-            for folder in root.iterdir():
-                budget -= 1
-                if budget <= 0:
-                    break
-                if not re.fullmatch(r"\d{4}-\d{2}", folder.name) or folder.is_symlink() or not folder.is_dir():
-                    continue
-                for path in folder.iterdir():
-                    budget -= 1
-                    if budget <= 0 or not hashes:
-                        return missing
-                    if path.is_symlink() or path.stat().st_size != size:
-                        continue
-                    candidate = _safe_subpath(root, folder.name, path.name)
-                    if candidate:
-                        hashes -= 1
-                        checked = self._checked_attachment(candidate, kind, pairs)
-                        if checked:
-                            title = ref["title"]
-                            checked["file_name"] = title if title and not re.search(r"[/\\]", title) else "attachment"
-                            return [checked, *missing]
-        except OSError:
-            pass
+        months = _cache_months(created)
+        for path in scan.candidates(root, size, months[0] if months else ""):
+            candidate = _safe_subpath(root, path.parent.name, path.name)
+            if candidate:
+                checked = self._checked_attachment(candidate, kind, pairs, scan)
+                if checked:
+                    title = ref["title"]
+                    if not title or title in (".", "..") or re.search(r"[/\\\x00]", title):
+                        title = "attachment"
+                    checked["file_name"] = title
+                    return [checked, *missing]
         return missing
 
     def _query_hardlink_candidates(
@@ -748,7 +798,7 @@ class MediaManager:
                             fname = r["file_name"] or ""
                             if isinstance(fname, bytes):
                                 fname = fname.decode("utf-8", errors="replace")
-                            if not fname:
+                            if not fname or fname in (".", "..") or "\x00" in fname:
                                 continue
                             d1 = dir2id.get(r["dir1"], "")
                             d2 = dir2id.get(r["dir2"], "")
@@ -911,24 +961,10 @@ class MediaManager:
 
                 if not file_root.is_symlink() and file_root.is_dir():
                     for cname in cand_names:
-                        if ym_val:
-                            probe_specs.append((file_root, (ym_val, cname)))
-                        probe_specs.append((file_root, (cname,)))
-                    try:
-                        sub_dirs = sorted(
-                            d.name
-                            for d in file_root.iterdir()
-                            if not d.is_symlink() and d.is_dir() and d.name != ym_val
-                        )
-                    except OSError:
-                        if not md5_list:
-                            return []
-                        sub_dirs = []
-                    if not md5_list and len(sub_dirs) > 120:
-                        return []  # A partial scan cannot establish uniqueness.
-                    for sub_name in sub_dirs[:120]:
-                        for cname in cand_names:
-                            probe_specs.append((file_root, (sub_name, cname)))
+                        for month in _cache_months(create_time):
+                            probe_specs.append((file_root, (month, cname)))
+                        if md5_list:
+                            probe_specs.append((file_root, (cname,)))
 
                 if session and ym_val:
                     attach_root = msg_root / "attach"
@@ -1134,10 +1170,13 @@ class MediaManager:
                 if not path.resolve().is_relative_to(base_resolved):
                     raise MediaDecodeError("Media file path escapes WeChat base directory")
             try:
-                data = _read_file_safe(path, max_bytes)
+                with _safe_media_file(path, max_bytes) as (fh, size):
+                    if "_stamp" in res and _stamp(os.fstat(fh.fileno())) != res["_stamp"]:
+                        raise MediaDecodeError("Attachment checksum invalidated by file change")
+                    data = fh.read(size + 1)
             except OSError:
                 raise MediaDecodeError("Local media could not be read") from None
-            if res.get("_verify_md5") and hashlib.md5(data).hexdigest() != res["md5"]:
+            if res.get("_verify_md5") and "_stamp" not in res and hashlib.md5(data).hexdigest() != res["md5"]:
                 raise MediaDecodeError("Attachment checksum mismatch")
             if len(data) != res["size"]:
                 raise MediaDecodeError("Media changed after selection")
@@ -1198,7 +1237,7 @@ class MediaManager:
         expected_size = ref["expected_size"]
         if kind == "video":
             matching_sizes = {size for digest, size in ref["video_pairs"] if digest == chosen["md5"].lower() and size}
-            if not ref["md5_candidates"] and chosen.get("_verify_md5"):
+            if not ref["md5_candidates"] and chosen.get("_indexed_size"):
                 expected_size = ref["video_pairs"][1][1]
             if matching_sizes:
                 if chosen["size"] not in matching_sizes:
@@ -1211,7 +1250,7 @@ class MediaManager:
         data = self._read_resource_bytes(chosen, MAX_AUDIO_BYTES if kind == "audio" else MAX_MEDIA_BYTES)
         if not data:
             raise MediaDecodeError("Empty local asset")
-        if kind in ("file", "video") and ref["md5_candidates"]:
+        if kind in ("file", "video") and ref["md5_candidates"] and not chosen.get("_verify_md5"):
             expected = chosen["md5"].lower()
             if not re.fullmatch("[a-f0-9]{32}", expected) or hashlib.md5(data).hexdigest() != expected:
                 raise MediaDecodeError("Attachment checksum mismatch")
@@ -1251,9 +1290,12 @@ class MediaManager:
         available = [r for r in resources if r["exists_locally"]]
         available_flag = bool(available)
         primary_container = available[0]["encrypted_container"] if available else None
-        verification = self._file_verification(available[0]) if available else {}
+        possible = any(r.get("possible_local_file") for r in resources)
+        verification = self._file_verification(resources[0]) if resources else {}
         if not ref["is_media"]:
             plan_type = "not_media"
+        elif possible:
+            plan_type = "possible_local_file"
         elif available_flag:
             plan_type = "local_db" if ref["media_type"] == "audio" else "local_cache"
         else:
@@ -1284,13 +1326,15 @@ class MediaManager:
         since: int = 0,
         until: Optional[int] = None,
         limit: int = 50,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict]:
         limit = max(1, min(_safe_int(limit, 50), 200))
         candidates = self.reader.iter_media_messages(
             session=session, since=since, until=until, limit=limit
         )
-        missing: List[Dict[str, Any]] = []
+        items: list[dict] = []
+        scan = _AttachmentScan(_LIST_HASH_BYTES)
         for msg in candidates:
+            scan.deferred = False
             ref = self.parse_media_reference(msg)
             if not ref["is_media"]:
                 continue
@@ -1303,7 +1347,7 @@ class MediaManager:
                     create_time=_safe_int(msg.get("create_time"), 0),
                 )
             else:
-                resources = self._attachment_candidates(msg["session"], msg, ref)
+                resources = self._attachment_candidates(msg["session"], msg, ref, scan)
             present = [r for r in resources if r["exists_locally"] and r["size"] > 0]
             if ref["media_type"] == "image":
                 # A thumbnail is always a fallback. An explicit HD size cannot
@@ -1313,8 +1357,10 @@ class MediaManager:
                     present = [r for r in present if r["variant"] == "hd" and r["size"] == ref["hd_size"]]
             if present:
                 continue
-            missing.append(
+            deferred = scan.deferred or any(r.get("possible_local_file") for r in resources)
+            items.append(
                 {
+                    "verification_status": "unverified" if deferred else "missing",
                     "session": msg["session"],
                     "server_id": sid,
                     "local_id": msg["local_id"],
@@ -1324,9 +1370,9 @@ class MediaManager:
                     "md5": ref["md5_candidates"][0] if ref["md5_candidates"] else "",
                 }
             )
-            if len(missing) >= limit:
+            if len(items) >= limit:
                 break
-        return missing
+        return items
 
     def media_inbox(
         self,
@@ -1335,7 +1381,7 @@ class MediaManager:
         until: Optional[int] = None,
         limit: int = 50,
     ) -> Dict[str, Any]:
-        """List media messages whose local original bytes are missing locally."""
+        """List missing originals and flag candidates awaiting verification."""
         items = self._collect_missing_originals(
             session=session, since=since, until=until, limit=limit
         )
@@ -1355,7 +1401,7 @@ class MediaManager:
         limit: int = 50,
         retention_seconds: int = 604800,
     ) -> Dict[str, Any]:
-        """Annotate missing local media originals with age and server-retention risk hints."""
+        """Only assign retention risk to confirmed missing originals."""
         now = int(time.time())
         window = max(1, _safe_int(retention_seconds, 604800))
         items = self._collect_missing_originals(
@@ -1363,6 +1409,9 @@ class MediaManager:
         )
         expired_count = 0
         for item in items:
+            if item["verification_status"] == "unverified":
+                item["risk_hint"] = "unverified"
+                continue
             ctime = _safe_int(item.get("create_time"), 0)
             age = max(0, now - ctime) if ctime > 0 else 0
             if ctime > 0 and age >= window:
