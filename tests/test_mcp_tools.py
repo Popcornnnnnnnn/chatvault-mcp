@@ -125,6 +125,38 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     return HistoryReader(db_storage)
 
 
+def test_read_only_refresh_does_not_run_reader_sync(test_reader: HistoryReader):
+    calls = []
+    test_reader.syncer = lambda: calls.append(True)
+    server = create_mcp_server(reader=test_reader, read_only=True)
+    for name in ("sessions", "favorites", "moments", "moments_search"):
+        args = {"refresh": True}
+        if name == "moments_search":
+            args["query"] = "test"
+        result = server.call_tool_sync("wechat_core_" + name, args)
+        assert result.get("schema") != ERROR_SCHEMA
+    assert not calls
+
+
+def test_read_only_recalls_does_not_initialize_archive(test_reader: HistoryReader):
+    server = create_mcp_server(reader=test_reader, read_only=True)
+    archive = server.recall_archive.archive_path
+    assert not archive.exists()
+    result = server.call_tool_sync("wechat_core_recalls", {"session": "synthetic"})
+    assert result["recalls"] == []
+    assert not archive.exists()
+
+
+def test_filtered_instructions_match_advertised_tools(test_reader: HistoryReader):
+    search = create_mcp_server(reader=test_reader, toolsets="search")
+    assert "wechat_core_search_all" in search.instructions
+    assert "wechat_core_unread" not in search.instructions
+    assert "draft_only" not in search.instructions
+    outbound = create_mcp_server(reader=test_reader, toolsets="outbound", read_only=True)
+    assert "Read-only" in outbound.instructions
+    assert "wechat_core_reconcile" not in outbound.instructions
+
+
 def test_all_50_tools_registered(test_reader: HistoryReader):
     """Test FastMCP server advertises exactly 50 tools (40 Core + 10 legacy aliases)."""
     server = create_mcp_server(reader=test_reader)
@@ -1055,6 +1087,44 @@ def test_toolsets_and_read_only_env_var_precedence(
     monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "1")
     srv_ro_primary = create_mcp_server(reader=test_reader, toolsets="all")
     assert len(asyncio.run(srv_ro_primary.list_tools())) == 34
+
+
+@pytest.mark.asyncio
+async def test_stdio_read_only_snapshot_and_cursors(tmp_path: Path) -> None:
+    from chatvault_mcp.demo import create_demo_workspace
+
+    workspace = create_demo_workspace(tmp_path / "demo")
+    session = workspace.sample_ids["image_session"]
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "chatvault_mcp.cli", "mcp", "--demo", "--demo-dir", str(workspace.root_dir), "--read-only"],
+        env={"HOME": str(tmp_path), "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+    )
+    async with stdio_client(params) as streams, ClientSession(*streams, read_timeout_seconds=timedelta(seconds=15)) as client:
+        init = await client.initialize()
+
+        async def call(name, **arguments):
+            response = await client.call_tool(name, arguments)
+            assert not response.isError
+            return json.loads(response.content[0].text)
+
+        first = await call("wechat_core_messages", session=session)
+        assert any(row.get("restored_from_recall") for row in first["messages"])
+        for name, field in (("wechat_core_messages", "session"), ("wechat_messages", "username")):
+            past_end = await call(name, **{field: session}, cursor="cursor_99")
+            assert not past_end["messages"]
+            assert not past_end["has_more"] and past_end["next_cursor"] is None
+
+        bad_cursor = "测试🙂" * 1000
+        for name, field in (("wechat_core_messages", "session"), ("wechat_core_events", "group")):
+            error = await call(name, **{field: session}, cursor=bad_cursor)
+            assert error["schema"] == ERROR_SCHEMA
+            assert "cursor" in error["message"].lower()
+            assert bad_cursor not in str(error)
+
+        page = await call("wechat_core_messages", session=session, enrich_media="auto")
+        assert page["media_enrichment"]["mode"] == "cached"
+        assert "draft_only" not in init.instructions
 
 
 @pytest.mark.asyncio

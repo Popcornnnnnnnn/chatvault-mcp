@@ -1189,7 +1189,8 @@ def mcp(
             reader=HistoryReader(ws.decrypted_dir),
             core_only=core_only,
             toolsets=toolsets,
-            read_only=read_only,
+            # The HTTP demo allowlist also needs read-only behavior inside tools.
+            read_only=True if transport == "streamable-http" else read_only,
             demo_mode=True,
             spotlighting=spotlighting,
             spotlighting_mode=spotlighting_mode,

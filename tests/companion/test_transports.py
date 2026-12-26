@@ -410,6 +410,9 @@ async def test_streamable_demo_only_exposes_reads(tmp_path, profile):
                 }
             )
             assert (await call(sdk, "health"))["demo_mode"]
+            sessions = (await call(sdk, "sessions"))["sessions"]
+            page = await call(sdk, "messages", session=sessions[0]["username"], enrich_media="auto")
+            assert page["media_enrichment"]["mode"] == "cached"
 
 
 @pytest.mark.parametrize("kind", ["public", "empty", "invalid", "alias", "absent", "too_big"])

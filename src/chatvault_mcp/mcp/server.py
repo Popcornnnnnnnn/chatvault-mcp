@@ -72,9 +72,8 @@ from chatvault_mcp.mcp.media_enrichment import (
     summarize_enrichment,
 )
 from chatvault_mcp.mcp.metadata import (
-    CORE_SERVER_INSTRUCTIONS,
-    READ_ONLY_SERVER_INSTRUCTIONS,
     TOOLSETS,
+    main_server_instructions,
     resolve_allowed_tools,
     tool_annotation_for,
 )
@@ -242,9 +241,7 @@ def create_mcp_server(
     resolved_spotlighting = resolve_spotlighting_enabled(spotlighting)
     resolved_spotlighting_mode = resolve_spotlighting_mode(spotlighting_mode)
 
-    instructions = (
-        READ_ONLY_SERVER_INSTRUCTIONS if resolved_read_only else CORE_SERVER_INSTRUCTIONS
-    )
+    instructions = main_server_instructions(allowed_tools, read_only=resolved_read_only, demo=demo_mode)
     server = FastMCP("wechat", instructions=instructions)
     sync_handlers: Dict[str, Callable[..., Any]] = {}
 
@@ -284,6 +281,7 @@ def create_mcp_server(
     explicit_syncer: Optional[Callable[[], Any]] = None
     if (
         reader_was_auto_created
+        and not resolved_read_only
         and not demo_mode
         and config is not None
         and getattr(config, "db_dir", None) is not None
@@ -498,6 +496,17 @@ def create_mcp_server(
             ingest_toxic_flow=ingest_toxic_flow,
         )
 
+    def _refresh_reader() -> None:
+        # Even an injected reader may have a sync callback that writes snapshots.
+        if not resolved_read_only:
+            reader.refresh()
+        elif hasattr(reader, "invalidate_caches"):
+            reader.invalidate_caches()
+
+    def _media_mode(value: EnrichMediaMode) -> EnrichMediaMode:
+        mode = normalize_enrich_media(value)
+        return "cached" if resolved_read_only and mode == "auto" else mode
+
     def _ensure_fresh(refresh: bool = False) -> None:
         """Keep core DBs fresh automatically or via explicit refresh without failing reads."""
         if reader is None:
@@ -508,7 +517,7 @@ def create_mcp_server(
                 if hasattr(reader, "invalidate_caches"):
                     reader.invalidate_caches()
                     return
-            reader.refresh()
+            _refresh_reader()
             return
         if auto_sync_core is not None:
             try:
@@ -600,7 +609,7 @@ def create_mcp_server(
                 try:
                     parsed_offset = int(c_str)
                 except ValueError as exc:
-                    raise ValueError(f"Invalid cursor format: {cursor}") from exc
+                    raise ValueError("Invalid cursor format; use next_cursor from the previous page") from exc
             else:
                 raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
             if parsed_offset < 0:
@@ -1327,11 +1336,11 @@ def create_mcp_server(
         max_enrich: int = DEFAULT_MAX_ENRICH,
         exclude_noise: bool = False,
     ) -> dict:
-        """Page one session's bounded snapshot (use latest=True, compact=True, exclude_noise=True for concise reads; enrich_media='cached'|'auto' attaches inline OCR/STT)."""
+        """Read one session. Use latest=True for a recent window, or latest=False with next_cursor for paging. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
@@ -1525,7 +1534,9 @@ def create_mcp_server(
                     total_is_exact = not has_more
                     next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
 
-            if include_recalls:
+            # An empty first page can have recall-only history. Past the last DB
+            # page there is no new window: unbounded merging would replay it.
+            if include_recalls and (messages or parsed_offset == 0 or latest):
                 arch_path = _get_recall_archive_path()
                 if arch_path is not None:
                     recalls = load_recalls_readonly(
@@ -1851,7 +1862,7 @@ def create_mcp_server(
         def _impl() -> dict:
             if server_id is None and around_time is None:
                 raise ValueError("Provide either server_id or around_time")
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             eff_before = max(0, min(int(before), 100))
             eff_after = max(0, min(int(after), 100))
@@ -1971,7 +1982,7 @@ def create_mcp_server(
     ) -> dict:
         """Summarize unread sessions with optional compact previews of the latest messages in one call."""
         def _impl() -> dict:
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
@@ -2208,7 +2219,7 @@ def create_mcp_server(
         """List or search parsed WeChat Favorites (links, files, notes, images, locations) with privacy filtering."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
             if not favorites_reader.available():
@@ -2294,7 +2305,7 @@ def create_mcp_server(
     ) -> dict:
         """Query unified chronological messages across decrypted sessions with privacy filtering."""
         def _impl() -> dict:
-            norm_enrich = normalize_enrich_media(enrich_media)
+            norm_enrich = _media_mode(enrich_media)
             eff_max_enrich = clamp_max_enrich(max_enrich)
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
@@ -2444,7 +2455,7 @@ def create_mcp_server(
         refresh: bool = True,
         compact: bool = True,
     ) -> dict:
-        """List withdrawn messages with the body kept; refresh syncs first (60 s cache)."""
+        """List preserved withdrawn messages. With a session, refresh=True scans for recalls unless read-only."""
         def _impl() -> dict:
             recalls_list: List[Dict[str, Any]] = []
             policy = _get_privacy_policy()
@@ -2471,7 +2482,7 @@ def create_mcp_server(
                         "excluded": True,
                         "freshness": {"refreshed_at": int(time.time())},
                     }
-                if refresh and session:
+                if refresh and session and not resolved_read_only:
                     try:
                         recall_archive.scan(session)
                     except Exception as e:
@@ -3148,7 +3159,7 @@ def create_mcp_server(
         """Read paged Moments (朋友圈) posts from the local decrypted snapshot."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return moments_reader.posts(
@@ -3218,7 +3229,7 @@ def create_mcp_server(
         """Search Moments (朋友圈) posts by text, shared title/description, or author name."""
         def _impl() -> dict:
             if refresh:
-                reader.refresh()
+                _refresh_reader()
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return moments_reader.search(query, limit=limit, offset=offset, user=user)
@@ -3522,8 +3533,10 @@ def create_mcp_server(
         limit: int = 100,
         refresh: bool = False,
     ) -> dict:
-        """Resumable discovery poll. Persist cursor after processing; duplicates are possible."""
+        """Poll a configured event journal. Persist the decimal next_cursor after processing; duplicates are possible."""
         def _impl() -> dict:
+            if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
+                raise ValueError("Invalid event cursor; use the decimal next_cursor from the previous poll")
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if not policy.is_empty:
