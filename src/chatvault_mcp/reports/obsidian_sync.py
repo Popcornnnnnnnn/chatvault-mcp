@@ -786,6 +786,8 @@ def _render_incremental_messages(
     multimodal_index: Optional[Any],
     redact: bool,
     last_existing_date: Optional[str] = None,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Render newly arrived messages into Markdown lines and handle media/clippings side effects."""
     pending_images: list[int] = []
@@ -832,7 +834,12 @@ def _render_incremental_messages(
                     parse_input["content"],
                     sender_wxid=str(msg.get("sender_wxid") or "").strip() or None,
                 )
-            parsed = _parse_rich_content(parse_input)
+            parsed = _parse_rich_content(
+                parse_input,
+                redact=redact,
+                privacy_policy=privacy_policy,
+                session_meta_map=session_meta_map,
+            )
             body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
             if redact:
                 body_text = redact_text(body_text)[0]
@@ -1519,6 +1526,8 @@ def sync_obsidian_vault(
             multimodal_index=multimodal_index,
             redact=redact,
             last_existing_date=last_existing_date,
+            privacy_policy=policy,
+            session_meta_map=meta_index.meta_map,
         )
 
         prev_synced = _safe_int(stored_entry.get("synced_count"), 0) if stored_entry else 0

@@ -2180,7 +2180,7 @@ def _loopback_api_host(host: str) -> str:
 def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | None, config: str | None) -> None:
     """Run the FastAPI REST query service on port 8300."""
     import uvicorn
-    from chatvault_mcp.api import create_api_app
+    from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
 
     config_file = _resolve_config_path(ctx, config)
     cfg = None
@@ -2188,8 +2188,6 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
         cfg = load_config(config_file=config_file, db_dir=db_dir)
     except Exception as e:
         logger.debug("Config load note: %s", e)
-
-    from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
@@ -2372,7 +2370,7 @@ def serve(
     else:
         # mode == "all": run FastAPI on port 8300 and FastMCP on SSE (:8301) or Streamable HTTP (:8302)
         import uvicorn
-        from chatvault_mcp.api import create_api_app
+        from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
         from chatvault_mcp.companion.profile import ConnectionProblem
         from chatvault_mcp.mcp import create_mcp_server
         from chatvault_mcp.mcp.http import (
@@ -2437,8 +2435,6 @@ def serve(
             _emit_sse_deprecation_warning()
             if insecure_no_auth:
                 _emit_insecure_no_auth_warning()
-
-        from chatvault_mcp.api.server import loopback_allowed_hosts
 
         api_allowed_hosts = loopback_allowed_hosts(bind_host, api_p)
         api_app = create_api_app(cfg, allowed_hosts=api_allowed_hosts)
@@ -2824,6 +2820,7 @@ def crm_cmd(
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results to return")
 @click.option("--offset", type=int, default=0, show_default=True, help="Pagination offset")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def favorites_cmd(
@@ -2834,21 +2831,71 @@ def favorites_cmd(
     limit: int,
     offset: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
     from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
 
-    _, data_dir, reader = _load_reader_context(ctx, db_dir)
-    fav_reader = FavoritesReader(data_dir, reader=reader)
-    if query.strip():
-        res = fav_reader.search_favorites(
-            query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        meta_index = (
+            SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+            if not policy.is_empty
+            else SessionMetaIndex.empty()
         )
-    else:
-        res = fav_reader.list_favorites(
-            limit=limit, offset=offset, type_filter=fav_type, tag=tag
-        )
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        if policy.is_empty:
+            if query.strip():
+                res = fav_reader.search_favorites(
+                    query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+            else:
+                res = fav_reader.list_favorites(
+                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+        else:
+            available = fav_reader.available()
+            visible: list[dict[str, Any]] = []
+            if available:
+                scan_offset = 0
+                batch_size = min(500, max(limit * 4, 100))
+                for _ in range(25):
+                    batch_res = (
+                        fav_reader.search_favorites(
+                            query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                        )
+                        if query.strip()
+                        else fav_reader.list_favorites(
+                            limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                        )
+                    )
+                    rows = list(batch_res.get("favorites") or [])
+                    if not rows:
+                        break
+                    for fav in rows:
+                        cleaned = filter_favorite(policy, fav, meta_index)
+                        if cleaned is not None:
+                            visible.append(cleaned)
+                    if len(rows) < batch_size:
+                        break
+                    scan_offset += len(rows)
+            page = visible[offset : offset + limit]
+            res = {
+                "available": available,
+                "favorites": page,
+                "count": len(page),
+                "total": len(visible),
+                "offset": offset,
+                "limit": limit,
+                "has_more": (offset + len(page)) < len(visible),
+            }
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
@@ -3846,8 +3893,8 @@ def resolve_cmd(
     as_json: bool,
 ) -> None:
     """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
-    from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 
     cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
@@ -3855,21 +3902,20 @@ def resolve_cmd(
         if policy.is_empty:
             res = reader.resolve_session(query, limit=limit)
         else:
-            tl = TimelineReader(reader, privacy_policy=policy)
-            _, meta_map = _build_cli_meta_map(reader, tl)
+            meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
             fetch_lim = min(100, max(limit * 4, 20))
             raw_res = reader.resolve_session(query, limit=fetch_lim)
             visible_cands = []
             for cand in raw_res.get("candidates") or []:
                 uname = str(cand.get("username") or "")
-                meta = meta_map.get(uname) or {}
-                if policy.is_excluded(
+                if is_session_excluded(
+                    policy,
                     uname,
-                    display_name=str(cand.get("display_name") or meta.get("display_name") or ""),
-                    remark=str(cand.get("remark") or meta.get("remark") or ""),
-                    tags=meta.get("tags"),
-                    nick_name=str(cand.get("nick_name") or meta.get("nick_name") or ""),
-                    alias=str(cand.get("alias") or meta.get("alias") or ""),
+                    meta_index,
+                    extra_display=str(cand.get("display_name") or ""),
+                    extra_remark=str(cand.get("remark") or ""),
+                    extra_nick=str(cand.get("nick_name") or ""),
+                    extra_alias=str(cand.get("alias") or ""),
                     is_group=cand.get("is_group") if isinstance(cand.get("is_group"), bool) else None,
                 ):
                     continue
@@ -4787,6 +4833,7 @@ def _fetch_cli_messages(
 
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+    from chatvault_mcp.privacy_scope import PolicyProvider
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
 
     if limit < 1:
@@ -4798,8 +4845,10 @@ def _fetch_cli_messages(
     eff_since = since_ts if since_ts is not None else (int(time.time()) - days * 86400 if days > 0 else 0)
     order = "asc" if (since_ts is not None and days == 0) else "desc"
 
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
 
     try:
@@ -4825,6 +4874,9 @@ def _fetch_cli_messages(
         has_more = False
         while len(collected) < eff_limit:
             batch_limit = min(1000, eff_limit - len(collected))
+            if not include_hidden:
+                policy = policy_provider.get()
+                tl.privacy_policy = policy
             res = tl.query_timeline(
                 since=max(0, eff_since),
                 until=until_ts,
@@ -4884,8 +4936,10 @@ def _fetch_cli_messages(
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
 
-    if not include_hidden and not policy.is_empty:
-        collected = policy.filter_messages(collected, session_meta_map=meta_map)
+    if not include_hidden:
+        policy = policy_provider.get()
+        if not policy.is_empty:
+            collected = policy.filter_messages(collected, session_meta_map=meta_map)
 
     if defer_redact:
         collected = [redact_message(m)[0] for m in collected]
@@ -5328,7 +5382,8 @@ def report_favorites_cmd(
 
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import PrivacyPolicy, redact_message, redact_text
+    from chatvault_mcp.privacy import redact_message, redact_text
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
     from chatvault_mcp.reports.html_reports import render_favorites_html
 
     if limit < 1:
@@ -5338,14 +5393,21 @@ def report_favorites_cmd(
 
     eff_limit = min(int(limit), 2000)
     cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
 
     try:
         tl = TimelineReader(reader, privacy_policy=policy)
         target_uname, _, _, meta_map = _resolve_cli_session_target(
             reader, tl, session, policy, include_hidden
+        )
+        cached_meta_index: Optional[SessionMetaIndex] = (
+            SessionMetaIndex(meta_map, name_index=policy.build_name_meta_index(meta_map))
+            if (not include_hidden and not policy.is_empty)
+            else None
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         available = fav_reader.available()
@@ -5367,36 +5429,18 @@ def report_favorites_cmd(
                 if not rows:
                     break
                 for fav in rows:
-                    if not include_hidden and not policy.is_empty:
-                        chat_id = str(fav.get("chat") or "")
-                        from_user = str(fav.get("from_user") or "")
-                        chat_meta = meta_map.get(chat_id) or {}
-                        from_meta = meta_map.get(from_user) or {}
-                        if chat_id and policy.is_excluded(
-                            chat_id,
-                            display_name=str(fav.get("chat_name") or chat_meta.get("display_name") or ""),
-                            remark=str(chat_meta.get("remark") or ""),
-                            tags=chat_meta.get("tags"),
-                            nick_name=str(chat_meta.get("nick_name") or ""),
-                            alias=str(chat_meta.get("alias") or ""),
-                            is_group=chat_meta.get("is_group") if isinstance(chat_meta.get("is_group"), bool) else None,
-                        ):
-                            continue
-                        if from_user and policy.is_excluded(
-                            from_user,
-                            display_name=str(fav.get("from_name") or from_meta.get("display_name") or ""),
-                            remark=str(from_meta.get("remark") or ""),
-                            tags=from_meta.get("tags"),
-                            nick_name=str(from_meta.get("nick_name") or ""),
-                            alias=str(from_meta.get("alias") or ""),
-                            is_group=False,
-                        ):
-                            continue
-                        if not from_user and fav.get("from_name"):
-                            if policy.is_excluded(
-                                "", display_name=str(fav.get("from_name") or ""), is_group=False
-                            ):
+                    if not include_hidden:
+                        cur_policy = policy_provider.get()
+                        if not cur_policy.is_empty:
+                            if cached_meta_index is None:
+                                cached_meta_index = SessionMetaIndex(
+                                    meta_map,
+                                    name_index=cur_policy.build_name_meta_index(meta_map),
+                                )
+                            filtered_fav = filter_favorite(cur_policy, fav, cached_meta_index)
+                            if filtered_fav is None:
                                 continue
+                            fav = filtered_fav
                     if target_uname and target_uname not in (
                         str(fav.get("chat") or ""),
                         str(fav.get("from_user") or ""),
@@ -5737,7 +5781,7 @@ def export_obsidian_cmd(
     eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
-    _, _, messages, meta, _, _ = _fetch_cli_messages(
+    _, _, messages, meta, policy, meta_map = _fetch_cli_messages(
         ctx,
         db_dir=db_dir,
         config=config,
@@ -5750,6 +5794,7 @@ def export_obsidian_cmd(
         include_hidden=include_hidden,
         include_recalls=include_recalls,
     )
+    active_policy = None if include_hidden else policy
 
     out_dir = Path(output).expanduser()
     tags_list = list(tags_opt) if tags_opt else None
@@ -5764,6 +5809,9 @@ def export_obsidian_cmd(
                 tags=tags_list,
                 copy_media=eff_copy_media,
                 session_id=str(meta["session"]),
+                redact=redact,
+                privacy_policy=active_policy,
+                session_meta_map=meta_map,
             )
             exported_files.append(res)
         else:
@@ -5771,7 +5819,16 @@ def export_obsidian_cmd(
             for m in messages:
                 grouped.setdefault(str(m.get("session") or "wechat-export"), []).append(m)
             if not grouped:
-                res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=eff_copy_media)
+                res = export_obsidian_markdown(
+                    "wechat-export",
+                    [],
+                    out_dir,
+                    tags=tags_list,
+                    copy_media=eff_copy_media,
+                    redact=redact,
+                    privacy_policy=active_policy,
+                    session_meta_map=meta_map,
+                )
                 exported_files.append(res)
             else:
                 used_stems: set[str] = set()
@@ -5795,6 +5852,9 @@ def export_obsidian_cmd(
                         copy_media=eff_copy_media,
                         session_id=sid,
                         filename_stem=stem,
+                        redact=redact,
+                        privacy_policy=active_policy,
+                        session_meta_map=meta_map,
                     )
                     exported_files.append(res)
     except (OSError, ValueError) as exc:
@@ -5852,6 +5912,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
@@ -5885,10 +5946,14 @@ def _run_obsidian_incremental_cmd(
     except (OSError, ValueError) as exc:
         raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
 
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
-    effective_policy = PrivacyPolicy() if include_hidden else policy
+    effective_policy: PrivacyPolicy | PolicyProvider = (
+        PrivacyPolicy() if include_hidden else policy_provider
+    )
 
     try:
         tl = TimelineReader(reader, privacy_policy=policy)
@@ -5905,19 +5970,12 @@ def _run_obsidian_incremental_cmd(
             if target_uname:
                 session_targets.append((target_uname, str(target_display or target_uname)))
         else:
-            from chatvault_mcp.privacy_scope import SessionMetaIndex
-
             privacy_meta = (
-                SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
-                if not effective_policy.is_empty
+                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                if (not include_hidden and not policy.is_empty)
                 else None
             )
-            all_sessions = tl._collect_session_metadata()
-            meta_map = {
-                str(s.get("username") or ""): s
-                for s in all_sessions
-                if s.get("username")
-            }
+            all_sessions, meta_map = _build_cli_meta_map(reader, tl)
             if privacy_meta is not None:
                 for k, v in privacy_meta.meta_map.items():
                     meta_map[k] = dict(v)
@@ -5942,6 +6000,9 @@ def _run_obsidian_incremental_cmd(
         truncated = False
 
         for sid, sdisplay in session_targets:
+            if not include_hidden:
+                cur_policy = policy_provider.get()
+                tl.privacy_policy = cur_policy
             stored_wm = state.get("sessions", {}).get(sid)
             wm_since = (
                 int(stored_wm.get("last_create_time") or 0)
@@ -6144,7 +6205,7 @@ def _run_file_export_cmd(
 
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
-    _, _, messages, meta, _, _ = _fetch_cli_messages(
+    _, _, messages, meta, policy, meta_map = _fetch_cli_messages(
         ctx,
         db_dir=db_dir,
         config=config,
@@ -6157,12 +6218,21 @@ def _run_file_export_cmd(
         include_hidden=include_hidden,
         include_recalls=include_recalls,
     )
+    active_policy = None if include_hidden else policy
 
     out_path = Path(output).expanduser()
     try:
         if fmt == "html":
             sess_title = str(meta.get("session_display_name") or meta.get("session") or "WeChat Transcript")
-            export_offline_html_transcript(sess_title, messages, out_path, self_label="Me")
+            export_offline_html_transcript(
+                sess_title,
+                messages,
+                out_path,
+                self_label="Me",
+                redact=redact,
+                privacy_policy=active_policy,
+                session_meta_map=meta_map,
+            )
         elif fmt == "csv":
             export_safe_csv(messages, out_path)
         elif fmt == "jsonl":

@@ -35,7 +35,7 @@ from urllib.parse import unquote
 
 from chatvault_mcp.db.reader import sanitized_source_text
 from chatvault_mcp.env import get_env, get_env_raw
-from chatvault_mcp.privacy import _INVISIBLE_CONTROL_RE, strip_invisible_controls
+from chatvault_mcp.privacy import _INVISIBLE_CONTROL_RE
 from chatvault_mcp.send_policy import TOXIC_FLOW_REVIEW_REASON
 
 DATA_ORIGIN_UNTRUSTED_CHAT = "untrusted_external_chat"
