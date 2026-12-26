@@ -370,7 +370,8 @@ def _is_archive_sender_reliable(
     db_name: str = "",
 ) -> bool:
     """True only when archive sender_wxid is a verified account ID, not a backfilled nickname."""
-    if not arc_wxid or arc_wxid not in known_usernames:
+    # 0.9.0 archives stored an unmapped sender as its bare row number.
+    if not arc_wxid or arc_wxid.isdecimal() or arc_wxid not in known_usernames:
         return False
     # Legacy on-disk archives backfilled sender_wxid = sender when sender_wxid was empty.
     if db_name and arc_wxid == arc_name == db_name and arc_wxid != db_wxid:

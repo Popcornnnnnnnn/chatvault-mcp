@@ -805,10 +805,9 @@ class HistoryReader:
             if query and query not in resolved_uname.lower() and query not in resolved_disp.lower():
                 continue
             count, last_ts = 0, 0
-            table_sources = [
-                *((conn, f'"v_{tname}"') for _ in (0,) if tname in attached_tables and self.shards.ensure_table_view(tname)),
-                *((oconn, f'"{tname}"') for _, oconn in overflow_tables.get(tname, ())),
-            ]
+            table_sources = [(oconn, f'"{tname}"') for _, oconn in overflow_tables.get(tname, ())]
+            if tname in attached_tables and self.shards.ensure_table_view(tname):
+                table_sources.insert(0, (conn, f'"v_{tname}"'))
             for sconn, expr in table_sources:
                 try:
                     r = sconn.execute(f"SELECT COUNT(*) as n, MAX(create_time) as last_time FROM {expr};").fetchone()

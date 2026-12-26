@@ -1627,10 +1627,12 @@ def test_d1_numeric_real_account_provenance(
             grp: [
                 # Hidden numeric account '12345' in Name2Id + archive claiming visible 'wxid_vis' -> MUST hide!
                 (1, 1001, 10002, 1, 1, 1760000010, "rev-hid-num"),
-                # DB real_sender_id=0 (unverified) + archive visible numeric account '67890' -> MUST restore!
+                # DB real_sender_id=0 + archived number: may be a 0.9.0 row number that matches an account -> MUST hide!
                 (2, 1002, 10002, 2, 0, 1760000020, "rev-vis-num"),
                 # Unmapped real_sender_id=67890 (not in Name2Id, numerically collides with contact '67890') -> MUST sanitize!
                 (3, 1003, 10002, 3, 67890, 1760000030, '"CollidingNick" 撤回了一条消息'),
+                # A verified DB sender wins over the archived row number -> MUST restore!
+                (4, 1004, 10002, 4, 3, 1760000040, "rev-vis"),
             ]
         },
     )
@@ -1645,17 +1647,28 @@ def test_d1_numeric_real_account_provenance(
     arch._persist_recall(
         {
             "server_id": 1002, "session": grp, "sender": "VisNum", "sender_wxid": "67890",
-            "content": "VIS_NUM_MUST_RESTORE", "recalled_at": 1760000021, "source": "tip",
+            "content": "AMBIGUOUS_NUM_MUST_HIDE", "recalled_at": 1760000021, "source": "tip",
             "seq": 2, "created_at": 1760000020, "detected_at": 1760000022,
         }
     )
-    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "12345")
+    arch._persist_recall(
+        {
+            "server_id": 1004, "session": grp, "sender": "Alice", "sender_wxid": "67890",
+            "content": "VERIFIED_DB_MUST_RESTORE", "recalled_at": 1760000041, "source": "tip",
+            "seq": 4, "created_at": 1760000040, "detected_at": 1760000042,
+        }
+    )
     reader = HistoryReader(db_dir)
     try:
         srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
         blob = json.dumps(_call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True), ensure_ascii=False)
+        assert "VERIFIED_DB_MUST_RESTORE" in blob
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "12345")
+        srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
+        blob = json.dumps(_call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True), ensure_ascii=False)
         assert "HID_NUM_MUST_NOT_LEAK" not in blob
-        assert "VIS_NUM_MUST_RESTORE" in blob
+        assert "AMBIGUOUS_NUM_MUST_HIDE" not in blob
+        assert "VERIFIED_DB_MUST_RESTORE" in blob
         assert "CollidingNick" not in blob
     finally:
         reader.close()
