@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "popcornnn-wechat-mcp"
-version = "0.9.0"
+version = "0.9.1"
 description = "Deprecated compatibility package for ChatVault MCP. Install popcornnn-chatvault-mcp directly for new setups."
 readme = "README.md"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
-dependencies = ["popcornnn-chatvault-mcp>=0.9.0"]
+dependencies = ["popcornnn-chatvault-mcp>=0.9.1"]
 
 [project.scripts]
 wechat-mcp = "chatvault_mcp.cli:main"
