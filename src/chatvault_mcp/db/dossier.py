@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.db.decompress import clean_content
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import SessionMetaIndex
@@ -83,7 +83,7 @@ def _extract_media_title(content: Any, msg_type: int) -> str:
     idx = raw.find("<")
     if idx >= 0:
         try:
-            root = safe_xml_fromstring(raw[idx:], max_bytes=512 * 1024)
+            root = safe_xml_fromstring(raw[idx:], max_bytes=MAX_MESSAGE_XML_BYTES)
             title = (
                 root.findtext(".//appmsg/title")
                 or root.findtext(".//title")

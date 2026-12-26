@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+from ipaddress import ip_address
 import logging
 import os
 from pathlib import Path
@@ -71,20 +72,87 @@ from chatvault_mcp.watcher.recall_merge import (
 logger = logging.getLogger("chatvault_mcp.api.server")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
-_LOOPBACK_HOST_RE = re.compile(
-    r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$",
-    re.IGNORECASE,
-)
+
+
+def _parse_loopback_authority(host: str) -> Optional[Tuple[str, int]]:
+    """Parse a loopback HTTP Host authority into canonical (host_part, port), defaulting port to 80."""
+    val = str(host or "").strip()
+    if not val or any(ch in val for ch in ("/", "?", "#", "@", " ", "\t", "\r", "\n")):
+        return None
+    low = val.lower()
+    if low.startswith("["):
+        close = low.find("]")
+        if close < 0:
+            return None
+        ip_text = low[1:close]
+        rest = low[close + 1 :]
+        try:
+            ip_obj = ip_address(ip_text)
+        except ValueError:
+            return None
+        if ip_obj.version != 6 or not ip_obj.is_loopback:
+            return None
+        host_part = f"[{ip_obj.compressed}]"
+    else:
+        if ":" in low:
+            host_part, port_str = low.rsplit(":", 1)
+            rest = f":{port_str}"
+        else:
+            host_part, rest = low, ""
+        if host_part != "localhost":
+            try:
+                ip_obj = ip_address(host_part)
+            except ValueError:
+                return None
+            if ip_obj.version != 4 or not ip_obj.is_loopback:
+                return None
+            host_part = ip_obj.compressed
+
+    if not rest:
+        return host_part, 80
+    if not rest.startswith(":"):
+        return None
+    port_text = rest[1:]
+    if not re.fullmatch(r"[1-9]\d{0,4}", port_text):
+        return None
+    port_num = int(port_text)
+    if not (1 <= port_num <= 65535):
+        return None
+    return host_part, port_num
+
+
+def expand_loopback_hosts(hosts: Sequence[str]) -> frozenset[str]:
+    """Expand loopback authorities with default port (:80) and localhost aliases; ignore non-loopback."""
+    expanded: set[str] = set()
+    for raw in hosts:
+        parsed = _parse_loopback_authority(raw)
+        if parsed is None:
+            continue
+        host_part, port_num = parsed
+        bases = [host_part]
+        if host_part in ("127.0.0.1", "[::1]"):
+            bases.append("localhost")
+        for base in bases:
+            expanded.add(f"{base}:{port_num}")
+            if port_num == 80:
+                expanded.add(base)
+    return frozenset(expanded)
+
+
+def loopback_allowed_hosts(bind_host: str, port: int) -> Tuple[str, ...]:
+    """Return allowed Host header values for a bound loopback host and HTTP port."""
+    if not (1 <= int(port) <= 65535):
+        raise ValueError(f"Invalid HTTP port: {port}")
+    host_str = str(bind_host or "").strip()
+    authority = f"[{host_str}]:{int(port)}" if ":" in host_str and not host_str.startswith("[") else f"{host_str}:{int(port)}"
+    allowed = expand_loopback_hosts([authority])
+    if not allowed:
+        raise ValueError(f"Non-loopback HTTP host rejected: {bind_host!r}")
+    return tuple(sorted(allowed))
 
 
 def _is_loopback_authority(host: str) -> bool:
-    m = _LOOPBACK_HOST_RE.fullmatch(host)
-    if not m:
-        return False
-    port_s = m.group(1)
-    if port_s is None:
-        return True
-    return 1 <= int(port_s) <= 65535
+    return _parse_loopback_authority(host) is not None
 
 
 def _is_loopback_origin(origin: str) -> bool:
@@ -92,8 +160,6 @@ def _is_loopback_origin(origin: str) -> bool:
     if not low.startswith("http://"):
         return False
     authority = origin[7:]
-    if "/" in authority or "?" in authority or "#" in authority or "@" in authority:
-        return False
     return _is_loopback_authority(authority)
 
 
@@ -103,7 +169,7 @@ class _LoopbackGuardMiddleware:
     def __init__(self, app: Any, *, allowed_hosts: Optional[Sequence[str]] = None) -> None:
         self.app = app
         self._allowed_hosts: Optional[frozenset[str]] = (
-            frozenset(h.strip().lower() for h in allowed_hosts if h and h.strip())
+            expand_loopback_hosts(allowed_hosts)
             if allowed_hosts is not None
             else None
         )

@@ -21,7 +21,7 @@ import re
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from typing import Optional
 
 from chatvault_mcp.db.decompress import clean_content
@@ -96,7 +96,7 @@ def _extract_xml_fields(body: str) -> tuple[str, str]:
     degraded XML never leaks secondary content into a call summary.
     """
     try:
-        root = safe_xml_fromstring(body, max_bytes=256 * 1024)
+        root = safe_xml_fromstring(body, max_bytes=MAX_MESSAGE_XML_BYTES)
     except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         return "", ""
     status = ""

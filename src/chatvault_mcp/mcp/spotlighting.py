@@ -35,6 +35,7 @@ from urllib.parse import unquote
 
 from chatvault_mcp.db.reader import sanitized_source_text
 from chatvault_mcp.env import get_env, get_env_raw
+from chatvault_mcp.privacy import _INVISIBLE_CONTROL_RE, strip_invisible_controls
 from chatvault_mcp.send_policy import TOXIC_FLOW_REVIEW_REASON
 
 DATA_ORIGIN_UNTRUSTED_CHAT = "untrusted_external_chat"
@@ -138,14 +139,6 @@ _SESSION_HINT_KEYS: tuple[str, ...] = (
     "source_session",
     "user_name",
     "from_user",
-)
-
-# Strip BiDi embeddings/overrides/isolates (U+202A-U+202E, U+2066-U+2069),
-# Arabic Letter Mark (U+061C), LRM/RLM (U+200E-U+200F), Word Joiner (U+2060),
-# and zero-width obfuscators (U+200B, U+200C, U+FEFF).
-# STRICTLY PRESERVES U+200D (ZWJ) and emoji variation selectors/skin-tone modifiers!
-_INVISIBLE_CONTROL_RE = re.compile(
-    r"[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
 )
 
 # Collapse anomalous horizontal whitespace padding (>32 consecutive spaces/tabs/NBSP/ideographic spaces)

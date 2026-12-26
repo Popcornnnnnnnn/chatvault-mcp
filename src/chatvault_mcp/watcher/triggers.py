@@ -47,6 +47,25 @@ logger = logging.getLogger("chatvault_mcp.watcher.triggers")
 VALID_TRIGGER_ACTIONS = ("notify", "webhook", "archive_file", "log")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _MAX_SEEN_KEYS = 500
+_DEFAULT_LOOKBACK_SECONDS = 300
+_MAX_PROCESSED_KEYS_PER_SESSION = 2000
+_MAX_TOTAL_PROCESSED_KEYS = 8000
+_MAX_STATE_FILE_BYTES = 512 * 1024
+_MAX_SCAN_PAGES_PER_SESSION = 50
+
+
+def _message_stable_key(msg: Mapping[str, Any]) -> str:
+    """Return a parser-independent stable dedupe key (never uses content or sender name)."""
+    sid = int(msg.get("server_id") or 0)
+    if sid != 0:
+        return f"s:{sid}"
+    lid = int(msg.get("local_id") or 0)
+    ct = int(msg.get("create_time") or 0)
+    if lid != 0:
+        shard = str(msg.get("shard") or "")
+        return f"l:{shard}:{lid}:{ct}"
+    mtype = int(msg.get("type") or 0)
+    return f"t:{ct}:{mtype}"
 
 
 def _coerce_str_tuple(raw: Any) -> Tuple[str, ...]:
@@ -262,6 +281,7 @@ class WatchTriggerEngine:
         backfill_seconds: int = 0,
         session_limit: int = 30,
         messages_per_session: int = 40,
+        lookback_seconds: int = _DEFAULT_LOOKBACK_SECONDS,
     ) -> None:
         self.reader = reader
         self.rules = [r for r in rules if r.enabled]
@@ -272,6 +292,7 @@ class WatchTriggerEngine:
         self.backfill_seconds = max(0, int(backfill_seconds))
         self.session_limit = max(1, min(int(session_limit), 200))
         self.messages_per_session = max(1, min(int(messages_per_session), 200))
+        self.lookback_seconds = max(0, int(lookback_seconds))
 
         raw_state = (
             Path(state_path).expanduser()
@@ -297,9 +318,115 @@ class WatchTriggerEngine:
             return {}
 
     def _save_state(self, state: Mapping[str, Any]) -> None:
-        with private_output(self.state_path, "w", replace=True) as f:
-            json.dump(dict(state), f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        payload: Dict[str, Any] = {
+            "version": 2,
+            "cursors": dict(state.get("cursors") or {}),
+            "processed_keys": {
+                str(u): {str(k): int(ts) for k, ts in kv.items()}
+                for u, kv in (state.get("processed_keys") or {}).items()
+                if isinstance(kv, Mapping)
+            },
+            "legacy_floors": {
+                str(u): [int(pair[0]), int(pair[1])]
+                for u, pair in (state.get("legacy_floors") or {}).items()
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2
+            },
+            "pruned_floors": {
+                str(u): int(ts)
+                for u, ts in (state.get("pruned_floors") or {}).items()
+                if int(ts) > 0
+            },
+            "last_fired": dict(state.get("last_fired") or {}),
+            "seen_keys": list(state.get("seen_keys") or [])[-_MAX_SEEN_KEYS:],
+            "updated_at": int(state.get("updated_at") or int(time.time())),
+        }
+
+        # Enforce global entry cap across processed_keys
+        total_keys = sum(len(kv) for kv in payload["processed_keys"].values())
+        if total_keys > _MAX_TOTAL_PROCESSED_KEYS:
+            ranked = sorted(
+                (ts, u, k)
+                for u, kv in payload["processed_keys"].items()
+                for k, ts in kv.items()
+            )
+            drop_count = total_keys - _MAX_TOTAL_PROCESSED_KEYS
+            for ts, u, k in ranked[:drop_count]:
+                payload["processed_keys"][u].pop(k, None)
+                if ts > 0:
+                    payload["pruned_floors"][u] = max(payload["pruned_floors"].get(u, 0), ts)
+
+        # Enforce hard file-size cap on serialized trigger-state.json
+        def _dump_bytes() -> bytes:
+            return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+        raw_bytes = _dump_bytes()
+        while len(raw_bytes) > _MAX_STATE_FILE_BYTES:
+            ranked = sorted(
+                (ts, u, k)
+                for u, kv in payload["processed_keys"].items()
+                for k, ts in kv.items()
+            )
+            if ranked:
+                drop_n = max(1, len(ranked) // 4)
+                for ts, u, k in ranked[:drop_n]:
+                    payload["processed_keys"][u].pop(k, None)
+                    if ts > 0:
+                        payload["pruned_floors"][u] = max(payload["pruned_floors"].get(u, 0), ts)
+            elif payload["seen_keys"]:
+                payload["seen_keys"] = payload["seen_keys"][max(1, len(payload["seen_keys"]) // 2) :]
+            elif payload["last_fired"]:
+                oldest = sorted(payload["last_fired"].items(), key=lambda kv: kv[1])
+                for k, _ in oldest[: max(1, len(oldest) // 2)]:
+                    payload["last_fired"].pop(k, None)
+            else:
+                break
+            raw_bytes = _dump_bytes()
+
+        with private_output(self.state_path, "wb", replace=True) as f:
+            f.write(raw_bytes)
+
+    def _seed_session_window(
+        self,
+        uname: str,
+        latest_ct: int,
+    ) -> Dict[str, int]:
+        """Record existing messages within the lookback window on cold start so they never re-fire."""
+        seeded_keys: Dict[str, int] = {}
+        if latest_ct <= 0 or self.lookback_seconds <= 0:
+            return seeded_keys
+        window_start = max(0, latest_ct - self.lookback_seconds)
+        page_size = 200
+        scan_offset = 0
+        for _ in range(_MAX_SCAN_PAGES_PER_SESSION):
+            try:
+                resp = self.reader.get_messages(
+                    uname,
+                    limit=page_size,
+                    offset=scan_offset,
+                    since_time=window_start,
+                    order="asc",
+                    latest=False,
+                    compact=True,
+                )
+            except Exception:
+                break
+            batch = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
+            if not batch:
+                break
+            for m in batch:
+                ct = int(m.get("create_time") or 0)
+                if ct > latest_ct:
+                    continue
+                seeded_keys[_message_stable_key(m)] = ct
+            if len(batch) < page_size or len(seeded_keys) >= _MAX_PROCESSED_KEYS_PER_SESSION:
+                break
+            scan_offset += len(batch)
+        if len(seeded_keys) > _MAX_PROCESSED_KEYS_PER_SESSION:
+            keep = sorted(seeded_keys.items(), key=lambda kv: (kv[1], kv[0]))[
+                -_MAX_PROCESSED_KEYS_PER_SESSION:
+            ]
+            seeded_keys = dict(keep)
+        return seeded_keys
 
     def _dispatch_action(self, rule: TriggerRule, event: Mapping[str, Any]) -> str:
         """Execute a strictly read-only side effect for a matched trigger event."""
@@ -390,6 +517,37 @@ class WatchTriggerEngine:
         state = self._load_state()
         initialized = isinstance(state.get("cursors"), dict)
         cursors: Dict[str, List[int]] = dict(state.get("cursors") or {})
+        raw_processed = state.get("processed_keys")
+        has_v2_processed = isinstance(raw_processed, dict)
+        processed_keys: Dict[str, Dict[str, int]] = (
+            {
+                str(u): {str(k): int(ts) for k, ts in kv.items()}
+                for u, kv in raw_processed.items()
+                if isinstance(kv, Mapping)
+            }
+            if has_v2_processed
+            else {}
+        )
+        legacy_floors: Dict[str, List[int]] = {
+            str(u): [int(pair[0]), int(pair[1])]
+            for u, pair in (state.get("legacy_floors") or {}).items()
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2
+        }
+        pruned_floors: Dict[str, int] = {
+            str(u): int(ts)
+            for u, ts in (state.get("pruned_floors") or {}).items()
+            if int(ts) > 0
+        }
+        # Upgrade any v1 cursor without processed_keys into a legacy_floor so old messages never re-fire
+        for u, pair in cursors.items():
+            if (
+                u not in processed_keys
+                and u not in legacy_floors
+                and isinstance(pair, list)
+                and len(pair) >= 2
+            ):
+                legacy_floors[u] = [int(pair[0]), int(pair[1])]
+                processed_keys[u] = {}
         last_fired: Dict[str, int] = {
             str(k): int(v) for k, v in (state.get("last_fired") or {}).items()
         }
@@ -469,17 +627,23 @@ class WatchTriggerEngine:
                 msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
                 if msgs:
                     latest = msgs[-1]
+                    latest_ct = int(latest.get("create_time") or now_ts)
                     cursors[uname] = [
-                        int(latest.get("create_time") or now_ts),
+                        latest_ct,
                         int(latest.get("server_id") or 0),
                     ]
+                    processed_keys[uname] = self._seed_session_window(uname, latest_ct)
                 else:
                     cursors[uname] = [int(chat.get("last_timestamp") or now_ts), 0]
+                    processed_keys[uname] = {}
 
             if not self.dry_run:
                 self._save_state(
                     {
                         "cursors": cursors,
+                        "processed_keys": processed_keys,
+                        "legacy_floors": legacy_floors,
+                        "pruned_floors": pruned_floors,
                         "last_fired": last_fired,
                         "seen_keys": seen_keys[-_MAX_SEEN_KEYS:],
                         "updated_at": now_ts,
@@ -519,12 +683,15 @@ class WatchTriggerEngine:
                 seed_msgs = list(seed_resp.get("messages", []) if isinstance(seed_resp, Mapping) else [])
                 if seed_msgs:
                     latest_m = seed_msgs[-1]
+                    latest_ct = int(latest_m.get("create_time") or now_ts)
                     cursors[uname] = [
-                        int(latest_m.get("create_time") or now_ts),
+                        latest_ct,
                         int(latest_m.get("server_id") or 0),
                     ]
+                    processed_keys[uname] = self._seed_session_window(uname, latest_ct)
                 else:
                     cursors[uname] = [int(chat.get("last_timestamp") or now_ts), 0]
+                    processed_keys[uname] = {}
                 continue
 
             prev_tuple = (
@@ -532,95 +699,167 @@ class WatchTriggerEngine:
                 if isinstance(prev_pair, list) and len(prev_pair) >= 2
                 else (backfill_cutoff - 1, -1)
             )
-            since_q = prev_tuple[0] if prev_tuple[0] > 0 else (backfill_cutoff or None)
-
-            try:
-                resp = self.reader.get_messages(
-                    uname,
-                    limit=self.messages_per_session,
-                    since_time=since_q,
-                    latest=True,
-                    compact=True,
-                )
-            except Exception:
-                continue
-
-            raw_msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
-            if has_policy and self.privacy_policy is not None:
-                raw_msgs = self.privacy_policy.filter_messages(
-                    raw_msgs,
-                    session_meta_map=meta_map,
-                    name_index=name_index,
-                )
+            session_processed = processed_keys.setdefault(uname, {})
+            raw_legacy = legacy_floors.get(uname)
+            legacy_floor: Optional[Tuple[int, int]] = (
+                (int(raw_legacy[0]), int(raw_legacy[1]))
+                if isinstance(raw_legacy, list) and len(raw_legacy) >= 2
+                else None
+            )
+            pruned_floor = int(pruned_floors.get(uname, 0))
+            if prev_tuple[0] > 0:
+                window_start = max(0, prev_tuple[0] - self.lookback_seconds, pruned_floor)
+            else:
+                window_start = max(backfill_cutoff, pruned_floor)
+            since_q: Optional[int] = window_start if window_start > 0 else None
 
             high_ct, high_sid = prev_tuple
-            for msg in raw_msgs:
-                ct = int(msg.get("create_time") or 0)
-                sid = int(msg.get("server_id") or 0)
-                if (ct, sid) > (high_ct, high_sid):
-                    high_ct, high_sid = ct, sid
-                if (ct, sid) <= prev_tuple:
-                    continue
-                if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-                    suid = str(msg.get("sender_wxid") or "").strip()
-                    sname = str(msg.get("sender") or "").strip()
-                    if self.privacy_policy._is_person_excluded(
-                        suid, sname, meta_map, name_index
-                    ):
-                        continue
+            unprocessed_handled = 0
+            backlog_remaining = False
+            page_size = min(1000, max(self.messages_per_session * 2, 100))
+            scan_offset = 0
 
-                for rule in self.rules:
-                    if not rule.matches(
-                        msg,
-                        session=uname,
-                        session_display_name=disp,
-                        is_group=is_group,
-                        self_wxid=self.self_wxid,
-                        self_names=self.self_names,
-                    ):
-                        continue
+            for _ in range(_MAX_SCAN_PAGES_PER_SESSION):
+                try:
+                    resp = self.reader.get_messages(
+                        uname,
+                        limit=page_size,
+                        offset=scan_offset,
+                        since_time=since_q,
+                        order="asc",
+                        latest=False,
+                        compact=True,
+                    )
+                except Exception:
+                    break
 
-                    matched += 1
-                    dedupe_key = f"{rule.name}|{uname}|{sid}|{ct}"
-                    if dedupe_key in seen_set:
-                        continue
-                    cd_key = f"{rule.name}|{uname}"
-                    last_ts = last_fired.get(cd_key, 0)
-                    if rule.cooldown_seconds > 0 and (now_ts - last_ts) < rule.cooldown_seconds:
-                        continue
+                page_msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
+                if not page_msgs:
+                    break
 
-                    ev = {
-                        "rule": rule.name,
-                        "action": rule.action,
-                        "session": uname,
-                        "session_display_name": disp,
-                        "sender": _clean_text(msg.get("sender") or msg.get("sender_wxid") or "", max_len=60),
-                        "sender_wxid": str(msg.get("sender_wxid") or ""),
-                        "server_id": sid,
-                        "timestamp": ct,
-                        "preview": _clean_text(
-                            redact_sensitive(str(msg.get("content") or "")), max_len=200
-                        ),
-                    }
-                    try:
-                        outcome = self._dispatch_action(rule, ev)
-                        ev["outcome"] = outcome
-                        fired += 1
-                        last_fired[cd_key] = now_ts
-                        seen_set.add(dedupe_key)
-                        seen_keys.append(dedupe_key)
-                    except Exception as exc:
-                        ev["outcome"] = "error"
-                        ev["error"] = redact_sensitive(str(exc))
-                    events.append(ev)
+                for msg in page_msgs:
+                    ct = int(msg.get("create_time") or 0)
+                    sid = int(msg.get("server_id") or 0)
+                    msg_key = _message_stable_key(msg)
+
+                    if msg_key in session_processed:
+                        continue
+                    if legacy_floor is not None and (ct, sid) <= legacy_floor:
+                        session_processed[msg_key] = ct
+                        continue
+                    if unprocessed_handled >= self.messages_per_session:
+                        backlog_remaining = True
+                        break
+
+                    unprocessed_handled += 1
+                    if (ct, sid) > (high_ct, high_sid):
+                        high_ct, high_sid = ct, sid
+                    session_processed[msg_key] = ct
+
+                    eval_msg: Optional[Mapping[str, Any]] = msg
+                    if has_policy and self.privacy_policy is not None:
+                        filtered_list = self.privacy_policy.filter_messages(
+                            [msg],
+                            session_meta_map=meta_map,
+                            name_index=name_index,
+                        )
+                        if not filtered_list:
+                            continue
+                        eval_msg = filtered_list[0]
+                        suid = str(eval_msg.get("sender_wxid") or "").strip()
+                        sname = str(eval_msg.get("sender") or "").strip()
+                        if self.privacy_policy._is_person_excluded(
+                            suid, sname, meta_map, name_index
+                        ):
+                            continue
+
+                    for rule in self.rules:
+                        if not rule.matches(
+                            eval_msg,
+                            session=uname,
+                            session_display_name=disp,
+                            is_group=is_group,
+                            self_wxid=self.self_wxid,
+                            self_names=self.self_names,
+                        ):
+                            continue
+
+                        matched += 1
+                        dedupe_key = f"{rule.name}|{uname}|{msg_key}"
+                        legacy_dedupe_key = f"{rule.name}|{uname}|{sid}|{ct}"
+                        if dedupe_key in seen_set or legacy_dedupe_key in seen_set:
+                            continue
+                        cd_key = f"{rule.name}|{uname}"
+                        last_ts = last_fired.get(cd_key, 0)
+                        if rule.cooldown_seconds > 0 and (now_ts - last_ts) < rule.cooldown_seconds:
+                            continue
+
+                        ev = {
+                            "rule": rule.name,
+                            "action": rule.action,
+                            "session": uname,
+                            "session_display_name": disp,
+                            "sender": _clean_text(
+                                eval_msg.get("sender") or eval_msg.get("sender_wxid") or "",
+                                max_len=60,
+                            ),
+                            "sender_wxid": str(eval_msg.get("sender_wxid") or ""),
+                            "server_id": sid,
+                            "timestamp": ct,
+                            "preview": _clean_text(
+                                redact_sensitive(str(eval_msg.get("content") or "")), max_len=200
+                            ),
+                        }
+                        try:
+                            outcome = self._dispatch_action(rule, ev)
+                            ev["outcome"] = outcome
+                            fired += 1
+                            last_fired[cd_key] = now_ts
+                            seen_set.add(dedupe_key)
+                            seen_keys.append(dedupe_key)
+                        except Exception as exc:
+                            ev["outcome"] = "error"
+                            ev["error"] = redact_sensitive(str(exc))
+                        events.append(ev)
+
+                if backlog_remaining or len(page_msgs) < page_size:
+                    break
+                scan_offset += len(page_msgs)
 
             if (high_ct, high_sid) > prev_tuple:
                 cursors[uname] = [high_ct, high_sid]
+            elif uname not in cursors and high_ct >= 0:
+                cursors[uname] = [high_ct, max(0, high_sid)]
+
+            if legacy_floor is not None and (not backlog_remaining or high_ct > legacy_floor[0]):
+                legacy_floors.pop(uname, None)
+
+            # Prune processed keys outside the lookback window and enforce per-session cap
+            if high_ct > 0:
+                prune_cutoff = max(0, high_ct - self.lookback_seconds)
+                if pruned_floor > 0 and prune_cutoff >= pruned_floor:
+                    pruned_floors.pop(uname, None)
+                stale = [k for k, ts in session_processed.items() if ts < prune_cutoff]
+                for k in stale:
+                    session_processed.pop(k, None)
+            if len(session_processed) > _MAX_PROCESSED_KEYS_PER_SESSION:
+                ordered_keys = sorted(session_processed.items(), key=lambda kv: (kv[1], kv[0]))
+                drop_n = len(ordered_keys) - _MAX_PROCESSED_KEYS_PER_SESSION
+                max_evicted_ts = 0
+                for k, ts in ordered_keys[:drop_n]:
+                    session_processed.pop(k, None)
+                    if ts > max_evicted_ts:
+                        max_evicted_ts = ts
+                if max_evicted_ts > 0:
+                    pruned_floors[uname] = max(pruned_floors.get(uname, 0), max_evicted_ts)
 
         if not self.dry_run:
             self._save_state(
                 {
                     "cursors": cursors,
+                    "processed_keys": processed_keys,
+                    "legacy_floors": legacy_floors,
+                    "pruned_floors": pruned_floors,
                     "last_fired": last_fired,
                     "seen_keys": seen_keys[-_MAX_SEEN_KEYS:],
                     "updated_at": now_ts,

@@ -71,7 +71,29 @@ def _notify_update_safe(subcommand: str | None) -> None:
         pass
 
 
-@click.group()
+def _privacy_metadata_click_exception(exc: Exception) -> click.ClickException:
+    from chatvault_mcp.privacy import redact_sensitive
+
+    detail = redact_sensitive(str(exc) or type(exc).__name__)
+    return click.ClickException(
+        f"Privacy metadata unavailable ({detail}). "
+        "Re-sync your local WeChat databases (`chatvault-mcp sync`) and retry."
+    )
+
+
+class _ChatVaultGroup(click.Group):
+    """Root CLI group that converts PrivacyMetadataError into a redacted ClickException."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        try:
+            return super().invoke(ctx)
+        except PrivacyMetadataError as exc:
+            raise _privacy_metadata_click_exception(exc) from exc
+
+
+@click.group(cls=_ChatVaultGroup)
 @click.version_option(version=__version__, prog_name="chatvault-mcp")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--verbose", "-v", is_flag=True, default=False, help="Enable debug logging output")
@@ -2167,13 +2189,12 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     except Exception as e:
         logger.debug("Config load note: %s", e)
 
+    from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
+
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
     bind_host = _loopback_api_host(bind_host)
-    api_authority = f"[{bind_host}]:{bind_port}" if ":" in bind_host else f"{bind_host}:{bind_port}"
-    allowed_hosts = [api_authority]
-    if bind_host == "127.0.0.1":
-        allowed_hosts.append(f"localhost:{bind_port}")
+    allowed_hosts = loopback_allowed_hosts(bind_host, bind_port)
     app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
     uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
@@ -2417,9 +2438,9 @@ def serve(
             if insecure_no_auth:
                 _emit_insecure_no_auth_warning()
 
-        api_allowed_hosts = [api_authority]
-        if bind_host == "127.0.0.1":
-            api_allowed_hosts.append(f"localhost:{api_p}")
+        from chatvault_mcp.api.server import loopback_allowed_hosts
+
+        api_allowed_hosts = loopback_allowed_hosts(bind_host, api_p)
         api_app = create_api_app(cfg, allowed_hosts=api_allowed_hosts)
         mcp_srv = create_mcp_server(
             cfg,
@@ -2783,7 +2804,7 @@ def crm_cmd(
                 redact=redact,
             )
         except PrivacyMetadataError as exc:
-            raise click.ClickException(f"Privacy metadata unavailable (fail-closed): {exc}") from exc
+            raise _privacy_metadata_click_exception(exc) from exc
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
     finally:
@@ -3071,7 +3092,11 @@ def timeline_cmd(
             res["messages"] = merged
             res["count"] = len(merged)
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         reader.shards.close()
 
@@ -3173,7 +3198,11 @@ def calls_cmd(
             privacy_policy=policy,
         )
     except (OSError, ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         reader.shards.close()
 
@@ -3664,7 +3693,7 @@ def find_cmd(
                     reader, include_chats=True, policy=policy
                 )
             except PrivacyMetadataError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _privacy_metadata_click_exception(exc) from exc
             if session:
                 sess_arg = str(session).strip()
                 matched_entries = resolve_meta_matches_by_name(sess_arg, meta_index)
@@ -4844,6 +4873,10 @@ def _fetch_cli_messages(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         from chatvault_mcp.mcp.errors import redact_sensitive
 
         raise click.ClickException(redact_sensitive(str(exc) or type(exc).__name__)) from exc
@@ -5402,6 +5435,10 @@ def report_favorites_cmd(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -6025,6 +6062,10 @@ def _run_obsidian_incremental_cmd(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -6460,7 +6501,7 @@ def threads_cmd(
             try:
                 meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
             except PrivacyMetadataError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _privacy_metadata_click_exception(exc) from exc
 
         eff_max = min(int(max_messages), 5000)
         fetch_kw: dict[str, Any] = {
@@ -6563,7 +6604,7 @@ def open_loops_cmd(
                 session_filter=session,
             )
         except PrivacyMetadataError as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise _privacy_metadata_click_exception(exc) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -6624,7 +6665,9 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
-    except (ValueError, PrivacyMetadataError) as exc:
+    except PrivacyMetadataError as exc:
+        raise _privacy_metadata_click_exception(exc) from exc
+    except ValueError as exc:
         raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):

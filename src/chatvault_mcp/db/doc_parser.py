@@ -36,7 +36,11 @@ MAX_ZIP_UNCOMPRESSED = 100 * 1024 * 1024  # 100 MiB OOXML uncompressed cap
 MAX_COMPRESSION_RATIO = 100
 MAX_ZIP_PATH_DEPTH = 32
 MAX_ZIP_PATH_LEN = 512
-MAX_XML_BYTES = 5 * 1024 * 1024  # 5 MiB per XML document
+MAX_XML_BYTES = 5 * 1024 * 1024  # 5 MiB per XML document (OOXML parts)
+# WeChat merged-forward payloads (up to 100 items, including nested forwards) and
+# fav.db notes/chat archives routinely exceed 512 KiB (~540 KiB at 60 items) and
+# can reach ~1-2 MiB; unify WeChat XML parsing at 2 MiB (<= MAX_XML_BYTES).
+MAX_MESSAGE_XML_BYTES = 2 * 1024 * 1024  # 2 MiB per WeChat message/record XML
 MAX_XML_DEPTH = 128
 
 TEXT_EXTENSIONS = frozenset({"txt", "md", "csv", "json", "log"})

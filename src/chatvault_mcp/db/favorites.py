@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 
 from chatvault_mcp.db.decompress import clean_content
 
@@ -170,7 +170,7 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         return result
 
     try:
-        root = safe_xml_fromstring(xml_body, max_bytes=512 * 1024)
+        root = safe_xml_fromstring(xml_body, max_bytes=MAX_MESSAGE_XML_BYTES)
     except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
         result["parse_error"] = True
         return result

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import html as _html
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -26,7 +27,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.db.decompress import clean_content
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.private_files import _make_private_directory, private_output
 from chatvault_mcp.reports.html_reports import (
     _esc,
@@ -47,6 +48,16 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _ALLOWED_AUDIO_EXTS = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MAX_MEDIA_COPY_BYTES = 100 * 1024 * 1024
+_WECHAT_XML_PREFIX_RE = re.compile(
+    r"^(?:<\?xml\b|<msg\b|<appmsg\b|<recordinfo\b|<sysmsg\b)",
+    re.IGNORECASE,
+)
+_XML_TITLE_SNIPPET_RE = re.compile(
+    r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_TYPE_SNIPPET_RE = re.compile(r"<type>\s*(\d+)\s*</type>", re.IGNORECASE)
+_XML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 _STANDARD_CSV_COLUMNS = (
     "local_id",
@@ -100,6 +111,61 @@ def _safe_relative_audio_path(raw_path: Any) -> str:
     return posix.as_posix()
 
 
+def _format_byte_limit(limit_bytes: int) -> str:
+    if limit_bytes >= 1024 * 1024 and limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MiB"
+    if limit_bytes >= 1024 and limit_bytes % 1024 == 0:
+        return f"{limit_bytes // 1024} KiB"
+    return f"{limit_bytes} bytes"
+
+
+def _extract_safe_xml_title(raw: str) -> str:
+    head = raw[:16384]
+    m = _XML_TITLE_SNIPPET_RE.search(head)
+    if not m:
+        return ""
+    candidate = _html.unescape(_XML_TAG_STRIP_RE.sub("", m.group(1)))
+    candidate = " ".join(candidate.split()).strip()
+    return candidate[:160]
+
+
+def _xml_fallback_summary(
+    raw: str,
+    *,
+    oversized: bool,
+    limit_bytes: int = MAX_MESSAGE_XML_BYTES,
+    title_hint: str = "",
+    force_merged: bool = False,
+) -> Tuple[str, str]:
+    """Build a readable, raw-XML-free fallback summary for oversized or rejected XML."""
+    head = raw[:16384]
+    title = title_hint.strip() or _extract_safe_xml_title(raw)
+    type_m = _XML_TYPE_SNIPPET_RE.search(head)
+    app_type = type_m.group(1) if type_m else ""
+    head_low = head.lower()
+    is_merged = (
+        force_merged
+        or app_type == "19"
+        or "<recorditem" in head_low
+        or "<recordinfo" in head_low
+    )
+    limit_label = _format_byte_limit(limit_bytes)
+    if oversized:
+        if is_merged:
+            label = title or "Merged Forward"
+            return (
+                label,
+                f"[Merged Forward truncated: {label} (exceeded {limit_label} XML limit)]",
+            )
+        suffix = f": {title}" if title else ""
+        return "", f"[XML message truncated{suffix} (exceeded {limit_label} XML limit)]"
+    if is_merged:
+        label = title or "Merged Forward"
+        return label, f"[Merged Forward unavailable: {label}]"
+    suffix = f": {title}" if title else ""
+    return "", f"[XML message unavailable{suffix}]"
+
+
 def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
     """Extract structured reply quote, merged-forward items, or link info from XML/dict."""
     raw = clean_content(_extract_msg_text(msg)).strip()
@@ -134,9 +200,24 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
     if not raw.startswith("<"):
         return result
 
+    raw_bytes = len(raw.encode("utf-8"))
+    if raw_bytes > MAX_MESSAGE_XML_BYTES:
+        m_title, summary = _xml_fallback_summary(
+            raw, oversized=True, limit_bytes=MAX_MESSAGE_XML_BYTES
+        )
+        result["merged_title"] = m_title
+        result["text"] = summary
+        return result
+
     try:
-        root = safe_xml_fromstring(raw, max_bytes=512 * 1024)
+        root = safe_xml_fromstring(raw, max_bytes=MAX_MESSAGE_XML_BYTES)
     except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
+        if _WECHAT_XML_PREFIX_RE.match(raw):
+            m_title, summary = _xml_fallback_summary(
+                raw, oversized=False, limit_bytes=MAX_MESSAGE_XML_BYTES
+            )
+            result["merged_title"] = m_title
+            result["text"] = summary
         return result
 
     appmsg = root.find(".//appmsg")
@@ -166,14 +247,29 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
 
     record_xml = (appmsg.findtext("recorditem") or "").strip()
     dataitems = appmsg.findall(".//datalist/dataitem")
+    record_truncated = False
     if not dataitems and record_xml.startswith("<"):
-        try:
-            rec_root = safe_xml_fromstring(clean_content(record_xml), max_bytes=512 * 1024)
-            dataitems = rec_root.findall(".//datalist/dataitem")
-        except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
-            dataitems = []
+        if len(record_xml.encode("utf-8")) > MAX_MESSAGE_XML_BYTES:
+            record_truncated = True
+        else:
+            try:
+                rec_root = safe_xml_fromstring(clean_content(record_xml), max_bytes=MAX_MESSAGE_XML_BYTES)
+                dataitems = rec_root.findall(".//datalist/dataitem")
+            except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
+                dataitems = []
 
-    if app_type == "19" or dataitems:
+    if app_type == "19" or dataitems or record_truncated:
+        if record_truncated:
+            m_title, summary = _xml_fallback_summary(
+                record_xml,
+                oversized=True,
+                limit_bytes=MAX_MESSAGE_XML_BYTES,
+                title_hint=title,
+                force_merged=True,
+            )
+            result["merged_title"] = m_title
+            result["text"] = summary
+            return result
         result["merged_title"] = title or "Merged Forward"
         result["text"] = title or "Merged Forward"
         for di in dataitems:
