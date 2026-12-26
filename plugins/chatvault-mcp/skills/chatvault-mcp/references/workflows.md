@@ -1,6 +1,6 @@
 # ChatVault MCP Reference Workflows
 
-Detailed operational guide for `chatvault-mcp` active CLI commands, MCP tools (`38` core / `48` total; tool names remain `wechat_core_*` for API compatibility), Python library APIs (`chatvault_mcp`), privacy hide-lists, and diagnostics.
+Detailed operational guide for `chatvault-mcp` active CLI commands, MCP tools (`40` core / `50` total; tool names remain `wechat_core_*` for API compatibility), Python library APIs (`chatvault_mcp`), privacy hide-lists, and diagnostics.
 
 ## Installation & Upgrades
 
@@ -85,7 +85,7 @@ chatvault-mcp find "invoice" --kind image_ocr --limit 20 --json
 
 ## Cross-Session Timeline (`chatvault-mcp timeline` & `wechat_core_timeline`)
 
-Active CLI & MCP usage (`38` core / `48` total tools):
+Active CLI & MCP usage (`40` core / `50` total tools):
 
 ```bash
 chatvault-mcp timeline --since 1700000000 --until 1790000000 --session-type all --order desc --limit 100 --redact --json
@@ -120,7 +120,7 @@ with LiveSQLCipherPool(db_dir, keys_map) as pool:
 
 ### ZIP Archive Import, Interactive Reports & Private Exporters
 
-Active CLI & MCP entrypoints (`38` core / `48` total tools, configured via `imported_archive_path` / `CHATVAULT_IMPORTED_ARCHIVE_PATH`):
+Active CLI & MCP entrypoints (`40` core / `50` total tools, configured via `imported_archive_path` / `CHATVAULT_IMPORTED_ARCHIVE_PATH`):
 
 ```bash
 # Import merge-forward ZIP into private SQLite + FTS5 (0600/0700)
@@ -194,7 +194,7 @@ chatvault-mcp setup --client claude-desktop --core-only --write
 # Manage local + loopback bridge approvals and quarantined iLink senders
 chatvault-mcp send-queue review
 
-# Run stdio MCP server (38 core tools with --core-only, 48 total by default)
+# Run stdio MCP server (40 core tools with --core-only, 50 total by default; add --read-only or --toolsets)
 chatvault-mcp mcp --transport stdio --core-only
 ```
 

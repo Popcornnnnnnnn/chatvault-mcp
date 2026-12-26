@@ -66,10 +66,10 @@ Pick options based on Phase 1 diagnostics (never recommend disabling SIP as the 
 - **SIP debugging relaxed + LLDB/VM ready** -> On a logged-in Desktop Chat 4.1 session, run `chatvault-mcp keys --method vm` (recovers live SQLCipher keys including XOR-masked WCDB 2.x `codec_ctx` without restarting the client) or `chatvault-mcp keys --save-passphrase`, then `chatvault-mcp sync` (and optionally `chatvault-mcp daemon install`).
 
 ### 4. MCP Client & Tool Profile
-- Show detected clients from `setup --json` (`claude-desktop`, `cursor`, `antigravity`, `claude-code`, `codex`) and highlight the user's active host client.
+- Show detected clients from `setup --json` (`claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`, `claude-code`, `codex`) and highlight the user's active host client. Note that `--write` supports JSON clients (`claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`), while `codex` and `claude-code` use `--print`.
 - Ask tool profile:
-  1. **Core 38 Tools (`--core-only`) (Recommended)** — Clean, low-token `wechat_core_*` tool schemas without legacy aliases (tool names remain unchanged for API compatibility).
-  2. **Full 48 Tools** — Includes 10 legacy compatibility aliases.
+  1. **Core 40 Tools (`--core-only`) (Recommended)** — Clean, low-token `wechat_core_*` tool schemas without legacy aliases (tool names remain unchanged for API compatibility; optionally narrow further with `--read-only` or `--toolsets`).
+  2. **Full 50 Tools** — Includes 10 legacy compatibility aliases.
 
 ### 5. Privacy Hide-List *(Optional)*
 - Ask whether the user wants to exclude specific sensitive contacts, group chats, or tags in `~/.config/chatvault-mcp/config.json` (`excluded_contacts`, `excluded_groups`, `excluded_tags`) before exposing tools to the MCP client.
@@ -79,7 +79,7 @@ Pick options based on Phase 1 diagnostics (never recommend disabling SIP as the 
 Check Desktop Chat version from Phase 1 (`recommendation.wechat_version` / `recommendation.wechat_series` in `setup --json`, or `wechat_app.details.version` in `doctor --json`):
 
 - **If Desktop Chat is `4.2+` (or unknown):**
-  Explain clearly that macOS Desktop Chat `4.2+` enables `NSWindowSharingNone` (blocking screenshot OCR and hiding Accessibility nodes) and enforces strict GUI automation checks that risk **forced re-login / logout**. Never recommend `wxsend` GUI driving or `WS_VERIFY_TARGET=off` on `4.2+`. Offer:
+  Explain clearly that macOS Desktop Chat `4.2+` (including `4.2.2`) enables `NSWindowSharingNone` on the main window (blocking screenshot OCR and hiding Accessibility nodes) and enforces strict GUI automation checks that risk **forced re-login / logout** — this blocks GUI `wxsend` only and **does not affect** local database reading, syncing, MCP, or REST. Never recommend `wxsend` GUI driving or `WS_VERIFY_TARGET=off` on `4.2+`. Offer:
   1. **Official `ilink` Bot (Recommended for 4.2+)** — Connects the official 1:1 iLink/ClawBot gateway via QR scan (in your companion send bridge repo checkout, run `python3 src/ilink.py qr-login --open`) and `BRIDGE_TRANSPORT=ilink`; never touches the desktop client UI.
   2. **Keep Read-Only** — Skip outbound bridge and configure read-only MCP now.
 

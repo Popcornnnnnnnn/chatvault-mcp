@@ -4,7 +4,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS | Windows Phase 1](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20Phase%201-lightgrey)](#platform-and-version-matrix)
-[![FastMCP: 48/38 Tools](https://img.shields.io/badge/FastMCP-48%20%2F%2038%20Tools-success)](docs/TOOLS.md)
+[![FastMCP: 50/40 Tools](https://img.shields.io/badge/FastMCP-50%20%2F%2040%20Tools-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 **English** | [简体中文](README_CN.md)
@@ -36,22 +36,22 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 
 | Area | Supported today | Requirements and limits |
 | --- | --- | --- |
-| **Chats, contacts, Moments, Favorites** | Multi-shard chats, contacts, group members, Favorites (`favorite.db`), Moments (`sns.db` + ISAAC-64 cache export), cross-session `timeline`, pre-meeting `dossier`, `open-loops` | Needs Full Disk Access on macOS and SQLCipher 4 keys in `keys.json` |
+| **Chats, contacts, Moments, Favorites** | Multi-shard chats, contacts, group members, reply `threads`, `crm` relationships, Favorites (`favorite.db`), Moments (`sns.db` + ISAAC-64 cache export), `timeline`, `dossier`, `open-loops`, read-only `calls` | Needs Full Disk Access on macOS and SQLCipher 4 keys in `keys.json` |
 | **Anti-recall** | Dual-signal archival (`chatvault-mcp recall`, recall MCP tools, `/api/recalls`) plus automatic in-place restoration at the original chronological position in message reads, context, timeline, and exports (`include_recalls=True`, `--no-include-recalls` to disable) | Requires `chatvault-mcp recall` running before messages are revoked; restores inside ChatVault MCP surfaces only, never modifies the desktop client |
 | **Key extraction (`keys`)** | 4.0/4.1 Mach VM live scan (`--method vm`), 4.2+ non-sudo LLDB RW memory scan (`-m lldb`, no restart), APFS Shadow Bootstrap (`--shadow-bootstrap`), BYOK (`--import`, `--discover-external`, `--passphrase-file`), offline V2 `.dat` image key derivation (`--image-keys-only`), Page 1 HMAC checks, Keychain salt-rotation auto-heal | File access and developer settings do not confirm debugger access. If blocked, keep macOS protections enabled. Use `import-zip` and imported-archive search for exported conversations only. |
 | **Sync, search, and exports** | Continuous `kqueue` incremental sync (`sync --watch`), macOS LaunchAgent (`daemon`), MCP pre-query auto-sync, SQLite FTS5 + loopback Ollama/OpenAI vector RRF hybrid search, read-only watch triggers, zero-SIP merge-forward ZIP import (`import-zip`), HTML reports (`report`), private Obsidian/HTML/CSV/JSONL export (`export`) | Local-only loopback embeddings; `kqueue` falls back to polling on Windows |
 | **Media, OCR, and STT** | Plain/XOR/V1/V2 `.dat` images, Apple Vision OCR, native MCP `ImageContent` (`return_image=True`), SILK v3 (`pilk`) and `OPUS_RAW_V1` (`libopus`) to WAV, local Whisper/custom STT, PDFKit/OOXML document text extraction, local `.mp4` video export | Local cached media only; no remote download from upstream servers; videos are not auto-indexed |
-| **MCP and REST** | 48 FastMCP tools (or 38 with `--core-only`), native MCP Resources and Prompts, SSE push (`:8301`), bearer-authenticated REST API (`:8300`) | Unified fail-closed `privacy_scope` (`excluded_contacts`, `excluded_groups`, `excluded_tags`, `--redact`); REST returns HTTP `503` if privacy metadata is unreadable |
-| **Multi-account (dual-client)** | Concurrent isolated sync, LaunchAgent daemons, 38-tool MCP servers (e.g. primary + secondary instances), inode-pinned `companion session-counts`, storage overlap checks (`maintenance isolation`), and dual zero-focus iLink send/receive | Live-verified on macOS Desktop Chat 4.2.1. See [Multi-account isolation](#multi-account-isolation) |
-| **Outbound send (off by default)** | 4.2+ default: official 1:1 iLink Bot (`setup --outbound --outbound-mode ilink`) + draft staging (`send --stage`) via the companion send bridge (`v0.3.0+`, see [docs/REPLY.md](docs/REPLY.md)). 4.0/4.1: desktop `wxsend`. Allowlist-only, quotas, circuit breaker, `send-queue` approval, and P1 idempotent operation receipts (`operation_get`, `reconcile`) | Disabled until configured. Groups and XML blocked. `wxsend` is blocked on 4.2 by window-sharing restrictions. Uncertain (`submitted`/`unknown`) sends never auto-replay |
+| **MCP and REST** | 50 FastMCP tools (40 with `--core-only`, 34 with `--read-only`, or composable `--toolsets`), 8 MCP Resources, 4 Prompts, Streamable HTTP (`:8302/mcp`), legacy SSE (`:8301`), bearer-authenticated REST API (`:8300`) | Unified fail-closed `privacy_scope` (`excluded_contacts`, `excluded_groups`, `excluded_tags`, `--redact`); REST returns HTTP `503` if privacy metadata is unreadable |
+| **Multi-account (dual-client)** | Concurrent isolated sync, LaunchAgent daemons, 40-tool MCP servers (e.g. primary + secondary instances), inode-pinned `companion session-counts`, storage overlap checks (`maintenance isolation`), and dual zero-focus iLink send/receive | Live-verified on macOS Desktop Chat 4.2.1. See [Multi-account isolation](#multi-account-isolation) |
+| **Outbound send (off by default)** | 4.2+ default: official 1:1 iLink Bot (`setup --outbound --outbound-mode ilink`) + draft staging (`send --stage`) via the companion send bridge (`v0.3.0+`, see [docs/REPLY.md](docs/REPLY.md)). 4.0/4.1: desktop `wxsend`. Allowlist-only, quotas, circuit breaker, `send-queue` approval, and P1 idempotent operation receipts (`operation_get`, `reconcile`) | Disabled until configured. Groups and XML blocked. On 4.2+ (including 4.2.2), main-window screenshot blocking (`NSWindowSharingNone`) blocks GUI `wxsend` without affecting local DB reads. Uncertain (`submitted`/`unknown`) sends never auto-replay |
 
 ### Platform and version matrix
 
-**Linux is experimental.** Ubuntu tests use synthetic databases. We have not verified a live account on the Linux desktop client. Signing in does not give ChatVault the database keys. Use `keys --import` only with an existing, authorized key file that matches the local databases. Without one, use `demo`.
+**Linux and Windows are not yet verified on a real desktop chat client, and neither has built-in live key extraction.** Ubuntu and Windows CI tests use synthetic databases only. Signing into the desktop client on Linux or Windows does not create a key file or give ChatVault database keys; you must supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `keys --passphrase-file` / `keys --discover-external`), or use `demo` / `import-zip`. On macOS 4.2.2, the main window blocks screenshots (`NSWindowSharingNone` / `kCGWindowSharingState=0`); this affects screenshot/GUI tooling only and does not affect local reads, sync, MCP, or REST.
 
-| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 |
+| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 (synthetic/CI only) |
 | --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported | Supported (CI-tested) |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 reads unaffected by screenshot block) | Supported (CI/synthetic only) |
 | Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | LLDB / Shadow | BYOK import only (Phase 2 planned) |
 | Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | BYOK / manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present |
@@ -63,6 +63,7 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 
 - **Swift Companion and Streamable HTTP (`:8302/mcp`)**: Per-account read-only connection profiles (9 base tools plus opt-in message, media, social, and desktop catalogs), explicit local registrations, scoped event cursors, and bearer token rotation. See [docs/COMPANION.md](docs/COMPANION.md).
 - **Swift Desktop Workspace**: Bilingual (ZH/EN) macOS app for up to 8 profiles with reply rule testing, recall/payment/roster views, local alerts, and maintenance checks. Write rehearsals use synthetic data only. See [docs/DESKTOP.md](docs/DESKTOP.md).
+- **Call assistant (`chatvault-mcp calls`, `chatvault-mcp call-assistant`)**: Read-only local call records plus human-answered virtual-audio loopback screening. **macOS-only; not yet verified on a real live call.**
 - **Maintenance CLI (`chatvault-mcp maintenance`)**: Account-free startup diagnostics, storage isolation checks, release checks, and reviewed cache cleanup. See [docs/MAINTENANCE.md](docs/MAINTENANCE.md).
 
 ### Explicitly not supported
@@ -121,7 +122,7 @@ Use `daemon task uninstall` before changing configuration paths or removing Pyth
 ```bash
 chatvault-mcp doctor                                           # check permissions, SIP/LLDB, Page 1 HMAC keys, and bridge health
 chatvault-mcp setup --interactive                              # guided onboarding + --verify + optional iLink bridge
-chatvault-mcp setup --client claude-desktop --write            # write MCP config for Claude Desktop / Cursor / Codex / Antigravity
+chatvault-mcp setup --client claude-desktop --write            # write JSON MCP config (Claude Desktop / Cursor / Antigravity / Windsurf / OpenClaw; use --print for Codex / Claude Code)
 chatvault-mcp keys -m lldb -o ~/.config/chatvault-mcp/keys.json # 4.2+ non-sudo LLDB RW scan (or -m vm on 4.1, --shadow-bootstrap, --import)
 chatvault-mcp keys --image-keys-only                           # offline V2 .dat image key derivation
 chatvault-mcp sync --watch --core-only                         # continuous kqueue incremental sync
@@ -139,7 +140,7 @@ chatvault-mcp send filehelper "Draft note" --stage             # 4.2+ default: s
 chatvault-mcp companion session-counts --config source.json    # inode-pinned read-only session totals
 chatvault-mcp maintenance diagnose                             # account-free startup and package check
 chatvault-mcp maintenance isolation a.json b.json --strict     # verify disjoint multi-account storage paths
-chatvault-mcp mcp --transport stdio --core-only                # FastMCP stdio server (38 core tools; omit --core-only for 48)
+chatvault-mcp mcp --transport stdio --core-only                # FastMCP stdio server (40 core tools; omit --core-only for 50)
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301     # REST API (:8300) + FastMCP SSE (:8301)
 ```
 
@@ -161,7 +162,7 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 | Topic | Guide |
 | --- | --- |
-| All 48/38 FastMCP tools, Resources, Prompts, SSE, REST endpoints | [docs/TOOLS.md](docs/TOOLS.md) |
+| All 50/40 FastMCP tools, Resources, Prompts, Streamable HTTP, SSE, REST endpoints | [docs/TOOLS.md](docs/TOOLS.md) |
 | Configuration, env vars, privacy scope, REST auth, client configs, FAQ | [docs/CONFIG.md](docs/CONFIG.md) |
 | Outbound send, iLink, guardrails, `send-queue`, P1 operation receipts, queue migration | [docs/REPLY.md](docs/REPLY.md) |
 | Multi-account profiles, Swift Companion, `session-counts`, Streamable HTTP | [docs/COMPANION.md](docs/COMPANION.md) |
