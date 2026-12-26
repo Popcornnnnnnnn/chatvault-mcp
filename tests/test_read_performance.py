@@ -921,3 +921,29 @@ def test_r10_search_fast_path_recovers_video_sender(tmp_path: Path) -> None:
         assert len(hits) == 1
         assert hits[0]["sender_wxid"] == "wxid_vid"
         assert hits[0]["sender"] == "VidNick"
+
+
+def test_empty_session_search_pages_like_a_global_search(tmp_path: Path) -> None:
+    """The fast path stops at 500 rows; pages across that limit must keep one order."""
+    from chatvault_mcp.api.server import create_api_app
+    from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+
+    (tmp_path / "message").mkdir()
+    with contextlib.closing(sqlite3.connect(tmp_path / "message" / "message_0.db")) as db, db:
+        for chat, name in enumerate(("wxid_a", "wxid_b")):
+            table = md5_table(name)
+            _create_indexed_msg_table(db, table)
+            db.executemany(
+                f'INSERT INTO "{table}"(server_id, local_type, sort_seq, real_sender_id, create_time, message_content)'
+                " VALUES(?, 1, ?, 1, ?, 'match')",
+                [(n, (1750000000 + n) * 1000, 1750000000 + n) for n in range(chat + 1, 601, 2)],
+            )
+    with HistoryReader(tmp_path) as reader, authenticated_api_client(
+        create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    ) as client:
+        pages = [
+            client.get("/api/search", params={"q": "match", "session": "", "limit": 100, "offset": offset}).json()
+            for offset in range(0, 600, 100)
+        ]
+    hits = [hit["server_id"] for page in pages for hit in (page["results"] if isinstance(page, dict) else page)]
+    assert len(hits) == len(set(hits)) == 600

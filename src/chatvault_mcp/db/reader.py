@@ -30,16 +30,11 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
-    WCDB_CT_ZSTD,
-    ZSTD_MAGIC,
     _decode_content,
-    _decompress_zstd_bounded,
     clean_content,
     decompress_content,
     legacy_zstd_truncated_variant,
     truncate_content_text,
-    truncate_utf8_bytes,
-    zstandard,
 )
 from chatvault_mcp.db.message_format import (
     extract_match_snippet,
@@ -71,26 +66,10 @@ def _fast_decode(
     compress_col: Optional[bytes] = None,
     max_bytes: int = MAX_CONTENT_BYTES,
 ) -> str:
-    """Fast-path WCDB decompression using single-pass bounded multi-frame ZSTD."""
-    cap = max(1, int(max_bytes))
-    if not compress_col:
-        if type(content) is str:
-            if len(content) * 4 <= cap:
-                return content
-            return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
-        if content is None or content == b"":
-            return ""
-        if type(content) is bytes and (wc_ct == WCDB_CT_ZSTD or content.startswith(ZSTD_MAGIC)):
-            if zstandard is None:
-                return "[Decompression Failed]"
-            try:
-                decomp, truncated = _decompress_zstd_bounded(content, cap)
-                if truncated:
-                    return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
-                return decomp.decode("utf-8", errors="replace")
-            except Exception:
-                return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
-    return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
+    """Return short plain text directly, and leave everything else to the shared decoder."""
+    if not compress_col and type(content) is str and len(content) * 4 <= max_bytes:
+        return content
+    return _decode_content(content, wc_ct, compress_col, max_bytes=max(1, int(max_bytes)))
 
 
 _T = TypeVar("_T")
@@ -1813,7 +1792,7 @@ class HistoryReader:
 
             top_k = offset + limit
             narrow_cold = global_order and (since_time is not None or until_time is not None) and not self.shards.has_cached_table_time_bounds()
-            can_use_fast = not candidates and not verify and not narrow_cold and max_scan_per_chat is None and top_k <= 500 and (global_order or session is not None) and bool(target_tables)
+            can_use_fast = not candidates and not verify and not narrow_cold and max_scan_per_chat is None and top_k <= 500 and (global_order or bool(session)) and bool(target_tables)
             table_bounds: Mapping[str, Tuple[Optional[int], Optional[int]]] = {}
             if can_use_fast:
                 if global_order:
