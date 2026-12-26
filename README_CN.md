@@ -113,6 +113,7 @@
    # 或免数据 30 秒体验内置沙盒：
    uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --demo
    ```
+   如果 Homebrew 6.0+ 提示该 formula 未受信任，运行 `brew trust --formula popcornnnnnnnn/tap/chatvault-mcp` 后重试。
    升级运行 `chatvault-mcp upgrade`；设置 `CHATVAULT_MCP_NO_UPDATE_CHECK=1` 可关闭每日交互式更新提示。
 
 ### 常用 CLI 命令

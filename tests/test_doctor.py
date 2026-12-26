@@ -523,7 +523,9 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     )
     chk_none_visible = _check_window_sharing(4242)
     assert chk_none_visible["status"] == "info"
-    assert "No visible on-screen WeChat standard window" in chk_none_visible["summary"]
+    assert "cannot be checked" in chk_none_visible["summary"]
+    assert "hidden from capture by WeChat" in chk_none_visible["summary"]
+    assert "local chats are unaffected" in (chk_none_visible.get("hint") or "")
 
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",

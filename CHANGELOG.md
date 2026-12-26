@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the same message variant.
 - Default image derivation can use a lower-resolution local image when WXGF is unsupported. Explicit variants remain exact. OCR and Obsidian can retry images with no supported local variant.
+- **`doctor` no longer implies WeChat is closed when it hides its window:** WeChat 4.2.2 can drop its main window from the macOS window list. `doctor` now says window capture cannot be checked, lists the possible causes, and states that reading, syncing, and searching local chats are unaffected.
 
 ## [0.9.0] - 2026-12-26
 
