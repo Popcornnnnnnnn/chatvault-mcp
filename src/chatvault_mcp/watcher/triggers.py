@@ -16,7 +16,6 @@
 """Config-driven read-only watch triggers for incremental sync cycles."""
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
@@ -53,7 +52,7 @@ _MAX_TIMESTAMP = 2**63 - 1
 _DEFAULT_LOOKBACK_SECONDS = 300
 _MAX_PROCESSED_KEYS_PER_SESSION = 2000
 _MAX_TOTAL_PROCESSED_KEYS = 8000
-_MAX_STATE_FILE_BYTES = 512 * 1024
+_MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
 
 
 def _message_keys(msg: Mapping[str, Any], ts: int) -> list[str]:
@@ -292,39 +291,91 @@ def _decode_state(data: dict, now: int) -> dict:
         for name, pair in data.get("cursors", {}).items():
             if not isinstance(pair, list) or len(pair) != 2 or type(pair[1]) is not int:
                 raise ValueError("Invalid trigger cursor")
-            state["sessions"][name] = _session(min(_MAX_TIMESTAMP, _timestamp(pair[0]) + 1))
+            state["sessions"][name] = {"floor": min(_MAX_TIMESTAMP, _timestamp(pair[0]) + 1)}
         state["seen_keys"] = data.get("seen_keys", [])
         state["last_fired"] = data.get("last_fired", {})
         data = state
     elif version != 3:
         raise ValueError("Unknown trigger state version")
 
+    _validate_state(data, now)
+    return data
+
+
+def _validate_state(data: dict, now: int) -> None:
     _timestamp(data["start"])
     seen = data["seen_keys"]
     if not isinstance(seen, list) or not all(isinstance(k, str) for k in seen):
         raise ValueError("Invalid trigger keys")
     for ts in data["last_fired"].values():
         _timestamp(ts)
-    for session in data["sessions"].values():
+    for name, session in data["sessions"].items():
         floor = _timestamp(session["floor"])
+        if len(session) == 1:
+            continue
         if _timestamp(session["safe"]) < floor or any(
             _timestamp(t) < floor for t in session["done"].values()
         ):
             raise ValueError("Invalid trigger floor")
         session["safe"] = min(session["safe"], max(floor, now + 1))
+        if session["pending"] == {}:
+            if not session["done"]:
+                data["sessions"][name] = {"floor": floor}
+            continue
+        owners = set()
         for key, pending in session["pending"].items():
-            if key in session["done"] or _timestamp(pending["time"]) < floor or not pending["rules"]:
+            if _timestamp(pending["time"]) < floor or not pending["rules"]:
                 raise ValueError("Invalid pending trigger")
             aliases = pending.get("aliases", [])
             if not isinstance(aliases, list) or not all(isinstance(k, str) for k in aliases):
                 raise ValueError("Invalid trigger aliases")
+            for alias in (key, *aliases):
+                if alias in session["done"] or alias in owners:
+                    raise ValueError("Conflicting trigger identities")
+                owners.add(alias)
             for retry in pending["rules"].values():
                 attempts, retry_at = retry
                 if not 0 <= _timestamp(attempts) < _MAX_ATTEMPTS:
                     raise ValueError("Invalid trigger attempts")
-                if _timestamp(retry_at) > now + _BACKOFF[-1]:
-                    retry[1] = now + (_BACKOFF[attempts - 1] if attempts else 0)
-    return data
+                delay = _BACKOFF[attempts - 1] if attempts else 0
+                retry[1] = min(_timestamp(retry_at), now + delay)
+
+
+def _resolve_pending(session: dict, owners: dict, missing: set, keys: list[str], room: int) -> tuple[list[str], int]:
+    """Unify ACK aliases before consulting done, retaining only unfinished actions."""
+    pending = session["pending"]
+    matches = list(dict.fromkeys(owners[k] for k in keys if k in owners))
+    if not matches:
+        return keys, room
+    missing.difference_update(matches)
+    primary = matches[0]
+    record = pending[primary]
+    known = [primary, *record.get("aliases", ())]
+    for other in matches[1:]:
+        merged = pending.pop(other)
+        known.extend([other, *merged.get("aliases", ())])
+        # An action completed under either identity must not run again.
+        record["rules"] = {
+            r: max(retry, merged["rules"][r]) for r, retry in record["rules"].items() if r in merged["rules"]
+        }
+    for alias in keys:
+        if alias in known:
+            continue
+        cost = len(_encode({"aliases": [alias]}))
+        if alias in session["done"]:
+            del session["done"][alias]
+        elif cost > room:
+            continue
+        known.append(alias)
+        room -= cost
+    if len(known) > 1:
+        record["aliases"] = known[1:]
+    owners.update(dict.fromkeys(known, primary))
+    if not record["rules"]:
+        _finish(session, primary)
+        for alias in known:
+            owners.pop(alias, None)
+    return known, room
 
 
 def _finish(session: dict, key: str) -> None:
@@ -380,14 +431,8 @@ def _compact(sessions: list[dict], excess: int) -> bool:
     eligible = []
     for index, session in enumerate(sessions):
         boundary = _boundary(session)
-        counts = Counter(t for t in session["done"].values() if t < boundary)
-        eligible.extend((t, index, count) for t, count in counts.items())
-    floors = {}
-    for t, index, count in sorted(eligible):
-        floors[index] = t + 1
-        excess -= count
-        if excess <= 0:
-            break
+        eligible.extend((t, index) for t in session["done"].values() if t < boundary)
+    floors = {index: t + 1 for t, index in sorted(eligible)[:excess]}
     for index, floor in floors.items():
         _advance(sessions[index], floor)
     return bool(floors)
@@ -414,14 +459,17 @@ def _headroom(state: dict, needed: int = 0) -> int:
     # siblings whose initial retry time is zero.
     cooldowns = state["last_fired"].copy()
     padding = 0
+    sessions = []
     for name, session in state["sessions"].items():
+        if "done" not in session:
+            continue
+        sessions.append(session)
         for field in ("safe", "floor"):
             padding += len(str(_MAX_TIMESTAMP)) - len(str(session[field]))
         for pending in session["pending"].values():
             for rule, (_, at) in pending["rules"].items():
                 cooldowns[f"{rule}|{name}"] = _MAX_TIMESTAMP
                 padding += len(str(_MAX_TIMESTAMP)) - len(str(at))
-    sessions = list(state["sessions"].values())
     while True:
         available = _MAX_STATE_FILE_BYTES - padding - len(_encode({**state, "last_fired": cooldowns}))
         if available >= needed:
@@ -431,7 +479,13 @@ def _headroom(state: dict, needed: int = 0) -> int:
             return available
         if not _compact(sessions, 1):
             return available
-        _trim_seen(state)
+        if state["seen_keys"]:
+            _trim_seen(state)
+
+
+class _StateFull(Exception):
+    def __init__(self):
+        super().__init__("Trigger state full. Checkpoint preserved and delivery deferred.")
 
 
 class WatchTriggerEngine:
@@ -502,7 +556,7 @@ class WatchTriggerEngine:
     def _save_state(self, state: dict) -> None:
         if self.dry_run:
             return
-        sessions = list(state["sessions"].values())
+        sessions = [s for s in state["sessions"].values() if "done" in s]
         for session in sessions:
             excess = len(session["done"]) - _MAX_PROCESSED_KEYS_PER_SESSION
             if excess > 0:
@@ -510,11 +564,10 @@ class WatchTriggerEngine:
         total = sum(len(s["done"]) for s in sessions)
         if total > _MAX_TOTAL_PROCESSED_KEYS:
             _compact(sessions, total - _MAX_TOTAL_PROCESSED_KEYS)
-        if state["seen_keys"]:
-            _trim_seen(state)
+        _validate_state(state, int(time.time()))
         raw = _encode(state)
         if len(raw) > _MAX_STATE_FILE_BYTES:
-            raise ValueError("Trigger state exceeds the storage limit")
+            raise _StateFull
         with private_output(self.state_path, "wb", replace=True) as f:
             f.write(raw)
 
@@ -647,15 +700,31 @@ class WatchTriggerEngine:
         changed_sessions: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Evaluate newly synced messages against enabled trigger rules."""
+        result: dict = {
+            "schema": "wechat.core.triggers.v1",
+            "seeded": False,
+            "scanned_sessions": 0,
+            "matched": 0,
+            "fired": 0,
+            "abandoned": 0,
+            "skipped_invalid": 0,
+            "events": [],
+        }
         with self._state_lock:
-            if self.dry_run:
-                return self._evaluate_once_locked(changed_sessions)
-            with cross_process_file_lock(self.state_path):
-                return self._evaluate_once_locked(changed_sessions)
+            try:
+                if self.dry_run:
+                    return self._evaluate_once_locked(result, changed_sessions)
+                with cross_process_file_lock(self.state_path):
+                    return self._evaluate_once_locked(result, changed_sessions)
+            except _StateFull as exc:
+                logger.warning(str(exc))
+                result.update(deferred=True, warning=str(exc))
+                return result
 
     def _evaluate_once_locked(
         self,
-        changed_sessions: Optional[Sequence[str]] = None,
+        result: dict,
+        changed_sessions: Optional[Sequence[str]],
     ) -> Dict[str, Any]:
         """Execute one trigger evaluation cycle while holding state locks."""
         now_ts = int(time.time())
@@ -713,16 +782,7 @@ class WatchTriggerEngine:
         chats = chats[: self.session_limit]
 
         state, seeded, warning = self._load_state(now_ts)
-        result: dict = {
-            "schema": "wechat.core.triggers.v1",
-            "seeded": seeded,
-            "scanned_sessions": len(chats),
-            "matched": 0,
-            "fired": 0,
-            "abandoned": 0,
-            "skipped_invalid": 0,
-            "events": [],
-        }
+        result.update(seeded=seeded, scanned_sessions=len(chats))
         if warning:
             logger.warning(warning)
             result["warning"] = warning
@@ -734,29 +794,37 @@ class WatchTriggerEngine:
             k: last for k, last in state["last_fired"].items()
             if 0 <= now_ts - last < cooldowns.get(k.rpartition("|")[0], 0)
         }
-        _trim_seen(state)
+        if state["seen_keys"]:
+            _trim_seen(state)
         seen = set(state["seen_keys"])
         for name, session in state["sessions"].items():
-            if not session["pending"]:
+            if not session.get("pending"):
                 continue
             hidden = has_policy and is_session_excluded(self.privacy_policy, name, meta_index)
             for key, item in list(session["pending"].items()):
                 removed = set(item["rules"]) if hidden else item["rules"].keys() - cooldowns.keys()
                 _abandon(session, key, result, removed)
 
+        sessions = state["sessions"]
+        room = _headroom(state)
         for chat in chats:
             name = str(chat.get("username") or "").strip()
             if not name:
                 continue
             display = str(chat.get("display_name") or name).strip() or name
             group = bool(chat.get("is_group")) or name.lower().endswith(("@chatroom", "@im.chatroom"))
-            new_session = name not in state["sessions"]
-            session = state["sessions"].setdefault(name, _session(state["start"]))
-            room = _headroom(state)
-            if new_session and room < 0:
-                del state["sessions"][name]
-                result["deferred"] = True
-                continue
+            session = sessions.get(name)
+            if not session or "done" not in session:
+                # Reserve the expanded session once, including both timestamp fields.
+                cost = len(_encode({name: _session(_MAX_TIMESTAMP)}))
+                if room < cost:
+                    room = _headroom(state, cost)
+                if room < cost:
+                    result["deferred"] = True
+                    continue
+                room -= cost
+                floor = session["floor"] if session else state["start"]
+                session = sessions[name] = _session(floor)
             if seeded:
                 continue
             latest = session["floor"]
@@ -765,7 +833,7 @@ class WatchTriggerEngine:
             pending_rows = session["pending"]
             missing = set(pending_rows)
             last_retry = max((p["time"] for p in pending_rows.values()), default=0)
-            aliases = {alias: k for k, p in pending_rows.items() for alias in p.get("aliases", ())}
+            owners = {alias: k for k, p in pending_rows.items() for alias in (k, *p.get("aliases", ()))}
             for msg, ts in self._messages(name, session, now_ts, result, missing):
                 if deferred_at is not None:
                     session["safe"] = deferred_at
@@ -774,6 +842,8 @@ class WatchTriggerEngine:
                 latest = max(latest, ts)
                 keys = _message_keys(msg, ts)
                 done = session["done"]
+                if owners:
+                    keys, room = _resolve_pending(session, owners, missing, keys, room)
                 if any(k in done for k in keys):
                     for alias in keys:
                         if alias not in done:
@@ -782,20 +852,9 @@ class WatchTriggerEngine:
                                 done[alias] = ts
                                 room -= cost
                     continue
-                key = next((aliases.get(k, k) for k in keys if k in pending_rows or k in aliases), keys[0])
+                key = keys[0]
                 pending = pending_rows.get(key)
                 if pending:
-                    missing.discard(key)
-                    known = [key, *pending.get("aliases", ())]
-                    for alias in keys:
-                        if alias not in known and not any(k[:2] == alias[:2] for k in known):
-                            cost = len(_encode({"aliases": [alias]}))
-                            if cost <= room:
-                                known.append(alias)
-                                aliases[alias] = key
-                                pending["aliases"] = known[1:]
-                                room -= cost
-                    keys = known
                     if retries >= self.messages_per_session or all(
                         at > now_ts for _, at in pending["rules"].values()
                     ):
@@ -857,7 +916,11 @@ class WatchTriggerEngine:
                     room -= needed
 
                 if not actions:
-                    session["done"].update(dict.fromkeys(keys, ts))
+                    if pending:
+                        for alias in keys:
+                            owners.pop(alias, None)
+                    else:
+                        session["done"].update(dict.fromkeys(keys, ts))
                     continue
 
                 # Persist only unfinished rules. Siblings already sent must not replay
@@ -867,7 +930,7 @@ class WatchTriggerEngine:
                 pending_rows[key] = {"time": ts, "rules": remaining}
                 if len(keys) > 1:
                     pending_rows[key]["aliases"] = keys[1:]
-                    aliases.update(dict.fromkeys(keys[1:], key))
+                owners.update(dict.fromkeys(keys, key))
                 for rule in actions.values():
                     if remaining[rule.name][1] > now_ts:
                         continue
@@ -891,6 +954,8 @@ class WatchTriggerEngine:
                     result["events"].append(event)
                     if not remaining:
                         _finish(session, key)
+                        for alias in keys:
+                            owners.pop(alias, None)
                     self._save_state(state)
             for key in missing:
                 _abandon(session, key, result, set(pending_rows[key]["rules"]))
