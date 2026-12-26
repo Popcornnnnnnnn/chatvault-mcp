@@ -40,7 +40,7 @@ def _create_favorite_db(base_dir: Path) -> Path:
         "<favitem type='5'>"
         "<title>Q4 Architecture Design Doc</title>"
         "<desc>System overview and rollout milestones</desc>"
-        "<link>https://example.com/design?id=42&amp;token=secret_tok&amp;key=secret_k</link>"
+        "<link>https://example.com/design?id=42&amp;token=secret_tok&amp;api_key=secret_k</link>"
         "<fromusr>wxid_alice</fromusr>"
         "<cdn_datakey>SUPER_SECRET_CDN_KEY</cdn_datakey>"
         "<cdn_thumbkey>SUPER_SECRET_THUMB_KEY</cdn_thumbkey>"
@@ -406,15 +406,16 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
     from chatvault_mcp.social.local import View, snapshot
     from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
-    # Item 6: WeChat article params preserved, camelCase private params & CDN media query stripped
+    # Item 6 / Rule 6: WeChat MP strips key/pass_ticket/uin/chksm while preserving article params;
+    # generic sites keep bare key & keyWord; camelCase & lowercase joined secrets are stripped.
     art = sanitize_public_url(
-        "https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=abc123&chksm=dropme&pass_ticket=pt"
+        "https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=abc123&key=mpk&uin=9&chksm=dropme&pass_ticket=pt"
     )
     assert art == "https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=abc123"
-    camel = sanitize_public_url(
-        "https://example.com/api?keyword=keep&accessToken=a1&authToken=a2&clientSecret=s3"
+    generic = sanitize_public_url(
+        "https://example.com/api?key=k1&keyword=keep&keyWord=k2&accessToken=a1&authToken=a2&clientSecret=s3&accesstoken=b1&authtoken=b2&clientsecret=b3"
     )
-    assert camel == "https://example.com/api?keyword=keep"
+    assert generic == "https://example.com/api?key=k1&keyword=keep&keyWord=k2"
     cdn = sanitize_public_url("https://mmbiz.qpic.cn/img.jpg?wx_fmt=jpeg&tp=wxpc&token=secret")
     assert cdn == "https://mmbiz.qpic.cn/img.jpg"
 
@@ -535,14 +536,17 @@ def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index
 
 
 def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path: Path):
-    """new_leak_2: chat_record inner items filtered by source; unattributed inner items hidden when policy active."""
+    """P1-1..P1-7: chat_record placeholder rule, nested weburlitem, live index recheck, stats & paging."""
+    import asyncio
+    import json
+
     from chatvault_mcp.api.server import create_api_app
     from chatvault_mcp.config import Config
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp.server import create_mcp_server
-    from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
+    from chatvault_mcp.privacy import _FORWARD_HIDDEN, PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite, filter_index_hit
     from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
     dec = tmp_path / "decrypted"
@@ -551,41 +555,54 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
 
     with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as cdb, cdb:
         cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
-        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'Alice');")
-        cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'SecretMember', 'SecretMember');")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'SharedNick');")
+        cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'SecretMember', 'SharedNick');")
         cdb.commit()
     with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
         mdb.commit()
 
-    chat_record_xml = (
-        "<favitem type='17'>"
-        "<title>Team Sync Record</title>"
-        "<desc>Alice: PublicAlpha\nSecretMember: SecretBeta\nUnknown: UnattributedGamma</desc>"
-        "<datalist>"
-        "<dataitem datatype='1'>"
-        "<datatitle>Alice</datatitle><datadesc>PublicAlpha</datadesc>"
-        "<sourcename>Alice</sourcename><fromusr>wxid_alice</fromusr>"
-        "</dataitem>"
-        "<dataitem datatype='1'>"
-        "<datatitle>SecretMember</datatitle><datadesc>SecretBeta</datadesc>"
-        "<sourcename>SecretMember</sourcename><fromusr>wxid_secret</fromusr>"
-        "</dataitem>"
-        "<dataitem datatype='1'>"
-        "<datatitle>NoSourceTitle</datatitle><datadesc>UnattributedGamma</datadesc>"
-        "</dataitem>"
-        "</datalist>"
-        "</favitem>"
+    # 1: mixed chat_record with hidden location/metadata -> placeholder with 0 metadata (P1-3)
+    mixed_xml = (
+        "<favitem type='17'><title>Team Sync Record</title><datalist>"
+        "<dataitem datatype='1'><dataitemsource><fromusr>wxid_alice</fromusr></dataitemsource>"
+        "<datadesc>PublicAlpha</datadesc></dataitem>"
+        "<dataitem datatype='1'><dataitemsource><sourceusername>wxid_secret</sourceusername></dataitemsource>"
+        "<locitem><poiname>SecretSpot</poiname><label>Addr</label><lat>1</lat><lng>2</lng></locitem>"
+        "<fullsize>99</fullsize><duration>12</duration><fullmd5>deadbeef</fullmd5><msgid>42</msgid><datafmt>jpg</datafmt>"
+        "<datadesc>SecretBeta</datadesc></dataitem>"
+        "</datalist></favitem>"
+    )
+    # 2: visible chat_record using sourceusername + shared nickname + top preview (P1-4, P1-7)
+    vis_xml = (
+        "<favitem type='17'><title>Clean Record</title><desc>TopPreview</desc><datalist>"
+        "<dataitem datatype='1'><sourcename>SharedNick</sourcename>"
+        "<dataitemsource><sourceusername>wxid_alice</sourceusername></dataitemsource>"
+        "<datadesc>VisibleSourceUser</datadesc></dataitem>"
+        "</datalist></favitem>"
+    )
+    # 3: nested dataitem/weburlitem (P1-5)
+    web_xml = (
+        "<favitem type='5'><datalist><dataitem datatype='5'><weburlitem>"
+        "<pagetitle>NestedPage</pagetitle><pagedesc>NestedSummary</pagedesc>"
+        "<link>https://example.org/page</link></weburlitem></dataitem></datalist></favitem>"
+    )
+    # 4: nameConflict (no ID, second sourcename matches hidden) -> placeholder (P1-4)
+    conflict_name_xml = (
+        "<favitem type='17'><title>NameConflict</title><datalist>"
+        "<dataitem datatype='1'><sourcename>Alice</sourcename>"
+        "<dataitemsource><sourcename>SecretMember</sourcename></dataitemsource>"
+        "<datadesc>ConflictBody</datadesc></dataitem></datalist></favitem>"
     )
     with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
         fdb.execute(
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
             " content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )
-        fdb.execute(
-            "INSERT INTO fav_db_item VALUES(1, 601, 17, 1710000100, ?, 's1', 'wxid_alice', 'room_team@chatroom', 0);",
-            (chat_record_xml,),
-        )
+        fdb.execute("INSERT INTO fav_db_item VALUES(1, 601, 17, 1710000100, ?, 's1', 'wxid_alice', 'room@chatroom', 0);", (mixed_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(2, 602, 17, 1710000200, ?, 's2', 'wxid_alice', 'room@chatroom', 0);", (vis_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(3, 603, 5, 1710000300, ?, 's3', 'wxid_alice', '', 0);", (web_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(4, 604, 17, 1710000400, ?, 's4', 'wxid_alice', 'room@chatroom', 0);", (conflict_name_xml,))
         fdb.commit()
 
     reader = HistoryReader(dec)
@@ -593,47 +610,64 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
     mm = MultimodalIndex(dec)
     mm.index_favorites(fav_reader)
 
-    raw_item = fav_reader.list_favorites(limit=10)["favorites"][0]
+    # P1-5: nested dataitem/weburlitem parsed completely with empty policy
+    web_item = fav_reader.get_by_local_id(3)
+    assert web_item is not None
+    assert (web_item["title"], web_item["description"], web_item["url"]) == (
+        "NestedPage", "NestedSummary", "https://example.org/page"
+    )
+
     policy = PrivacyPolicy(excluded_contacts=("wxid_secret",))
     meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
 
-    # Open mode keeps all 3 items and strips internal keys
-    open_cleaned = filter_favorite(PrivacyPolicy(), raw_item, SessionMetaIndex.empty())
-    assert open_cleaned is not None and len(open_cleaned["items"]) == 3
-    assert "_top_titles" not in open_cleaned and "_top_descs" not in open_cleaned
+    # P1-3 & P1-4: mixed & nameConflict become minimal placeholder; visible sourceusername+SharedNick kept
+    p1 = filter_favorite(policy, fav_reader.get_by_local_id(1), meta)
+    assert p1 is not None and p1.get("redacted") is True and p1["title"] == _FORWARD_HIDDEN
+    assert p1["items"] == []
+    assert all(not p1[k] for k in ("location", "msg_id", "full_md5", "data_format", "file_size", "duration"))
+    assert "SecretBeta" not in str(p1) and "SecretSpot" not in str(p1)
 
-    # Restricted mode keeps ONLY Alice's attributed item; hides both SecretBeta AND UnattributedGamma!
-    priv_cleaned = filter_favorite(policy, raw_item, meta)
-    assert priv_cleaned is not None
-    assert len(priv_cleaned["items"]) == 1
-    assert priv_cleaned["items"][0]["from_user"] == "wxid_alice"
-    assert "PublicAlpha" in priv_cleaned["description"]
-    assert "PublicAlpha" in priv_cleaned["text"]
-    for forbidden in ("SecretBeta", "SecretMember", "UnattributedGamma", "NoSourceTitle"):
-        assert forbidden not in str(priv_cleaned)
+    p2 = filter_favorite(policy, fav_reader.get_by_local_id(2), meta)
+    assert p2 is not None and not p2.get("redacted") and len(p2["items"]) == 1
 
-    # Search exits must not act as search oracle for hidden or unattributed inner items
+    p4 = filter_favorite(policy, fav_reader.get_by_local_id(4), meta)
+    assert p4 is not None and p4.get("redacted") is True and p4["items"] == []
+
+    # P1-1, P1-2, P1-6, P1-7: live index recheck, stats, resource paging, and semantic consistency
     cfg = Config(
-        db_dir=tmp_path / "raw_db",
-        wechat_base_dir=tmp_path / "container",
-        keys_file=tmp_path / "keys.json",
-        decrypted_dir=dec,
-        decoded_image_dir=tmp_path / "decoded",
-        runtime_dir=tmp_path / "runtime",
-        media_export_dir=tmp_path / "export",
-        wxid="wxid_self",
-        excluded_contacts=["wxid_secret"],
+        db_dir=tmp_path / "raw_db", wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json", decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded", runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export", wxid="wxid_self", excluded_contacts=["wxid_secret"],
     )
     server = create_mcp_server(config=cfg, reader=reader, core_only=True)
     app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
     with authenticated_api_client(app) as client:
-        for forbidden_q in ("SecretBeta", "UnattributedGamma"):
-            mcp_s = server.call_tool_sync("wechat_core_favorites", {"query": forbidden_q})
-            assert mcp_s["favorites"] == []
-            sa_s = server.call_tool_sync("wechat_core_search_all", {"query": forbidden_q, "include_index": True})
-            assert sa_s["favorite_matches"] == 0 and sa_s["index_matches"] == 0
-            api_f = client.get("/api/favorites", params={"q": forbidden_q}).json()
-            assert api_f["favorites"] == []
-            api_i = client.get("/api/index/search", params={"q": forbidden_q}).json()
-            assert api_i["results"] == []
+        # P1-7: visible chat_record with top preview hits BOTH direct and index
+        assert len(client.get("/api/favorites", params={"q": "VisibleSourceUser"}).json()["favorites"]) == 1
+        assert len(client.get("/api/index/search", params={"q": "VisibleSourceUser"}).json()["results"]) == 1
+        # P1-2: scoped stats counts visible indexed favorites (2 and 3)
+        assert client.get("/api/index/stats").json()["total"] == 2
+        # P1-1: after editing local_id=1 to visible text, stale index hit for old hidden text is rejected
+        with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+            fdb.execute(
+                "UPDATE fav_db_item SET content=? WHERE local_id=1",
+                ("<favitem type='1'><title>EditedPublic</title></favitem>",),
+            )
+            fdb.commit()
+        assert client.get("/api/index/search", params={"q": "SecretBeta"}).json()["results"] == []
+        # Semantic mode requires indexed content == current visible content
+        stale_hit = {"doc_key": "fav:1", "source_kind": "favorite", "source_id": "1",
+                     "backend": "favorite_xml", "title": "Team Sync Record", "text": "old"}
+        assert filter_index_hit(policy, stale_hit, meta, "semantic query", favorites_reader=fav_reader, semantic=True) is None
+        # P1-6: resource search computes has_more strictly from visible results (not hidden count)
+        with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+            fdb.executemany(
+                "INSERT INTO fav_db_item VALUES(?, ?, 17, 1710000500, ?, 'sx', 'wxid_alice', '', 0)",
+                [(i, 1000 + i, mixed_xml) for i in range(100, 135)],
+            )
+            fdb.commit()
+        res_hid = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/SecretBeta"))[0].content)
+        res_abs = json.loads(asyncio.run(server.read_resource("wechat-core://favorites/search/NoSuchToken99"))[0].content)
+        assert (res_hid["total"], res_hid["has_more"]) == (0, False) == (res_abs["total"], res_abs["has_more"])
     reader.shards.close()

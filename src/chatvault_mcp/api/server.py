@@ -1133,7 +1133,12 @@ def create_api_app(
     def index_stats_endpoint() -> Dict[str, Any]:
         """Return status and counts of the private FTS5 multimodal index."""
         policy = policy_provider.get()
-        return scoped_index_stats(policy, multimodal_index, SessionMetaIndex.build(reader, policy=policy))
+        return scoped_index_stats(
+            policy,
+            multimodal_index,
+            SessionMetaIndex.build(reader, policy=policy),
+            favorites_reader=favorites_reader,
+        )
 
     @app.get("/api/index/search")
     def index_search_endpoint(
@@ -1200,10 +1205,17 @@ def create_api_app(
                 return list(raw.get("results") or [])
             return []
 
+        fav_cache: Dict[str, Any] = {}
         paged = filter_transform_paged_items(
             _fetch_idx,
             lambda hit: filter_index_hit(
-                policy, hit, meta_index, q, favorites_reader=favorites_reader
+                policy,
+                hit,
+                meta_index,
+                q,
+                favorites_reader=favorites_reader,
+                favorites_cache=fav_cache,
+                semantic=(mode != "lexical"),
             ),
             limit=limit,
             offset=offset,

@@ -2851,7 +2851,6 @@ def favorites_cmd(
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
@@ -3611,7 +3610,12 @@ def index_cmd(
     idx = MultimodalIndex(data_dir)
 
     def index_stats():
-        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy))
+        return scoped_index_stats(
+            policy,
+            idx,
+            SessionMetaIndex.build(reader, policy=policy),
+            favorites_reader=FavoritesReader(data_dir, reader=reader),
+        )
 
     if stats_only:
         summary = {"stats": index_stats()}
@@ -3867,12 +3871,19 @@ def find_cmd(
             else []
         )
         if not policy.is_empty:
+            fav_cache: dict[str, Any] = {}
             idx_hits = [
                 clean
                 for hit in raw_idx
                 if (
                     clean := filter_index_hit(
-                        policy, hit, meta_index, query, favorites_reader=fav_reader
+                        policy,
+                        hit,
+                        meta_index,
+                        query,
+                        favorites_reader=fav_reader,
+                        favorites_cache=fav_cache,
+                        semantic=(eff_mode != "lexical"),
                     )
                 )
                 is not None

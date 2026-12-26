@@ -73,10 +73,14 @@ _FORWARD_RE = re.compile(
     r"(?:<|&(?:amp;)*lt;)(?:recorditem\b|recordinfo\b|dataitem\b|"
     r"type(?:>|&(?:amp;)*gt;)\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|&))", re.I
 )
-_FORWARD_AUTHOR = {
-    "sourcename", "sourceusername", "sourceusr", "fromusr", "fromusername", "chatusr",
-    "realchatname", "displayname", "sender", "username", "sourcechatname",
-}
+_FORWARD_ID_TAGS = frozenset({
+    "sourceusername", "sourceusr", "fromusr", "fromusername", "hashusername",
+    "chatusr", "realchatname", "username", "sourcechatname",
+})
+_FORWARD_NAME_TAGS = frozenset({
+    "sourcename", "srcdisplayname", "displayname", "sender",
+})
+_FORWARD_AUTHOR = _FORWARD_ID_TAGS | _FORWARD_NAME_TAGS
 _FORWARD_HIDDEN = "[聊天记录] [内容已隐藏]"
 
 
@@ -87,12 +91,20 @@ class ForwardPreview(str):
     source: str
 
 
-def _forward_needs_redaction(text: str, excluded: Callable[[str], bool]) -> bool:
+def _forward_needs_redaction(
+    text: str,
+    excluded: Callable[[str], bool],
+    *,
+    excluded_id: Optional[Callable[[str], bool]] = None,
+    is_favorite: bool = False,
+) -> bool:
     """Check all copies of a record as one unit. Summaries and counts can duplicate nested data."""
     from chatvault_mcp.db.doc_parser import safe_xml_fromstring
     from chatvault_mcp.db.message_format import strip_group_sender_prefix
 
-    def inspect(raw: str, depth: int, *, record: bool = False) -> bool:
+    check_id = excluded_id or excluded
+
+    def inspect(raw: str, depth: int, *, record: bool = False, favorite: bool = False) -> bool:
         if depth > 8:
             return True
         # Decode only the envelope at this level. Globally unescaping would corrupt
@@ -105,17 +117,40 @@ def _forward_needs_redaction(text: str, excluded: Callable[[str], bool]) -> bool
         root = safe_xml_fromstring(raw)
         if record and root.tag.lower() not in ("recordinfo", "datalist", "dataitem", "msg", "appmsg"):
             return True
+        checked_nodes: set[int] = set()
+        found_dataitem = False
         for node in root.iter():
             tag = node.tag.rsplit("}", 1)[-1].lower()
             value = (node.text or "").strip()
-            if tag in _FORWARD_AUTHOR and value and excluded(value):
-                return True
             if tag == "dataitem":
-                # A child's author cannot establish its parent's identity.
-                if not any(
-                    child.tag.lower() in _FORWARD_AUTHOR and (child.text or "").strip()
-                    for parent in (node, *node.findall("dataitemsource")) for child in parent
-                ):
+                found_dataitem = True
+                id_vals: List[str] = []
+                name_vals: List[str] = []
+                for parent in (node, *node.findall("dataitemsource")):
+                    for child in parent:
+                        ctag = child.tag.rsplit("}", 1)[-1].lower()
+                        cval = (child.text or "").strip()
+                        if ctag in _FORWARD_ID_TAGS:
+                            checked_nodes.add(id(child))
+                            if cval:
+                                id_vals.append(cval)
+                        elif ctag in _FORWARD_NAME_TAGS:
+                            checked_nodes.add(id(child))
+                            if cval:
+                                name_vals.append(cval)
+                # Explicit visible IDs take precedence over shared display names;
+                # name-only items check all names; unattributed items fail closed.
+                if not id_vals and not name_vals:
+                    return True
+                if any(check_id(v) for v in id_vals):
+                    return True
+                if not id_vals and any(excluded(v) for v in name_vals):
+                    return True
+                continue
+            if id(node) not in checked_nodes and value:
+                if tag in _FORWARD_ID_TAGS and check_id(value):
+                    return True
+                if tag in _FORWARD_NAME_TAGS and excluded(value):
                     return True
             if tag in ("des", "desc", "datadesc") and (":" in value or "：" in value):
                 for line in _unescape_bounded(value).splitlines():
@@ -132,10 +167,12 @@ def _forward_needs_redaction(text: str, excluded: Callable[[str], bool]) -> bool
             if value and (tag in ("recorditem", "recordxml") or _FORWARD_RE.search(value)):
                 if inspect(value, depth + 1, record=tag in ("recorditem", "recordxml")):
                     return True
+        if favorite and not found_dataitem:
+            return True
         return False
 
     try:
-        return inspect(text, 0)
+        return inspect(text, 0, favorite=is_favorite)
     except (ParseError, ExpatError, ValueError, RecursionError):
         return True
 
@@ -738,7 +775,20 @@ class PrivacyPolicy:
                     return True
                 return self._is_person_excluded(name, name, meta_lookup, name_index)
 
-            if _forward_needs_redaction(source, excluded):
+            def excluded_id(value: str) -> bool:
+                uid = strip_invisible_controls(_unescape_bounded(value)).strip()
+                entry = meta_lookup.get(uid) or {}
+                return self.is_excluded(
+                    uid,
+                    display_name=str(entry.get("display_name") or ""),
+                    remark=str(entry.get("remark") or ""),
+                    tags=entry.get("tags"),
+                    nick_name=str(entry.get("nick_name") or entry.get("nickname") or ""),
+                    alias=str(entry.get("alias") or ""),
+                    is_group=entry.get("is_group") if isinstance(entry.get("is_group"), bool) else None,
+                )
+
+            if _forward_needs_redaction(source, excluded, excluded_id=excluded_id):
                 if query and query.strip():
                     return None
                 for field in ("snippet", "title", "description", "summary", "quoted", "reply_to_server_id"):
