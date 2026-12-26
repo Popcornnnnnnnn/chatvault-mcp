@@ -53,7 +53,9 @@ def main_server_instructions(tools: frozenset[str], *, read_only: bool, demo: bo
     """Give clients workflow hints only for tools enabled in this catalog."""
     lines = ["ChatVault MCP: use only tools advertised by tools/list."]
     if read_only:
-        lines.append("Read-only mode: refresh rereads existing snapshots and media enrichment uses cached results only.")
+        lines.append("Read-only mode: no sends, exports or ledger changes. Media enrichment uses cached results only.")
+        if not demo:
+            lines.append("Local history sync, refresh and recall scans remain enabled when configured.")
     if "wechat_core_resolve_session" in tools:
         lines.append("Resolve ambiguous names with `wechat_core_resolve_session` first, then use the returned `session`.")
     if "wechat_core_unread" in tools:

@@ -99,7 +99,9 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 
 > **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
-Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 26 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
+Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 27 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
+
+`--read-only` disables sending, exports, media derivation (`enrich_media="auto"` uses cached results), and changes to configuration or the delivery ledger. Configured pre-query sync, `refresh=True` and recall scans still update local history; the Streamable HTTP demo only reads its synthetic snapshot.
 
 ## Legacy Alias Tools (10 Tools)
 

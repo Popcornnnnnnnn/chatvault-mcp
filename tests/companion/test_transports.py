@@ -99,8 +99,17 @@ async def session(url, profile, **client_settings):
 
 async def call(sdk, tool, **kwargs):
     result = await sdk.call_tool("wechat_core_" + tool, kwargs)
-    assert not result.isError
-    return json.loads(result.content[0].text)
+    payload = json.loads(result.content[0].text)
+    assert result.isError == (payload.get("schema") == "wechat.core.error.v1")
+    return payload
+
+
+async def check_cursor_error(sdk, name, **kwargs):
+    response = await sdk.call_tool(name, {**kwargs, "cursor": "invalid"})
+    payload = json.loads(response.content[0].text)
+    assert payload["schema"] == "wechat.core.error.v1"
+    assert "cursor" in payload["message"].lower()
+    assert response.isError and payload["code"] != "SnapshotUnavailable"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
@@ -119,6 +128,7 @@ async def test_cli_profile_config_is_executable_and_secret_free(tmp_path, profil
         assert (await call(sdk, "resolve_instance", session="wxid_alice"))["generation"] == 1
         allowed = await call(sdk, "messages", session="wxid_alice")
         assert allowed["count"] > 0 and allowed["source"] == "local_snapshot"
+        await check_cursor_error(sdk, "wechat_core_messages", session=allowed["session"])
         profile.update(enabled=False)
         assert (await call(sdk, "health"))["state"] == "disabled"
         assert (await call(sdk, "messages", session="wxid_alice"))["code"] == "disabled"
@@ -148,6 +158,7 @@ async def test_http_profile_initializes_scopes_terminates_and_reconnects(tmp_pat
             assert status["snapshot"] == "available" and status["state"] == "not_configured"
             resolved = await call(sdk, "resolve_session", query="Alice")
             assert resolved["session"] == "wxid_alice" and not resolved["ambiguous"]
+            await check_cursor_error(sdk, "wechat_core_search", session=resolved["session"], query="test")
             assert (await call(sdk, "messages", session="wxid_alice"))["count"] > 0
             assert (await call(sdk, "messages", session="private"))["code"] == "permission_denied"
             assert (await call(sdk, "events", group="wxid_alice"))["code"] == "not_configured"
@@ -411,6 +422,8 @@ async def test_streamable_demo_only_exposes_reads(tmp_path, profile):
             )
             assert (await call(sdk, "health"))["demo_mode"]
             sessions = (await call(sdk, "sessions"))["sessions"]
+            await check_cursor_error(sdk, "wechat_core_messages", session=sessions[0]["username"])
+            await check_cursor_error(sdk, "wechat_messages", username=sessions[0]["username"])
             page = await call(sdk, "messages", session=sessions[0]["username"], enrich_media="auto")
             assert page["media_enrichment"]["mode"] == "cached"
 

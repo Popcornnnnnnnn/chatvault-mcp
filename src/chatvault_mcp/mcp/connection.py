@@ -21,6 +21,7 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CONNECTION_SERVER_INSTRUCTIONS, tool_annotation_for
+from chatvault_mcp.mcp.protocol import ChatVaultMCP, parse_snapshot_cursor
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.mcp.spotlighting import (
@@ -237,6 +238,11 @@ class Snapshot:
                     args["group"] = session
                 elif name in ("messages", "context", "search", "message_count"):
                     args["session"] = session
+                    if name in ("messages", "search") and args.get("cursor"):
+                        try:
+                            parse_snapshot_cursor(args["cursor"])
+                        except ValueError as exc:
+                            return safe_error(exc, error_type="InvalidCursor", code="invalid_cursor")
                     if name in ("messages", "context"):
                         args.setdefault("include_recalls", False)
                     if name == "context" and args.get("server_id") is not None:
@@ -286,7 +292,7 @@ class Snapshot:
 
 def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, message_tools: bool = False) -> FastMCP:
     """A separate tool registry prevents prompts, aliases and global reads escaping a grant."""
-    server = FastMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
+    server = ChatVaultMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
 
     @server.tool(annotations=tool_annotation_for("wechat_core_health"))
     async def wechat_core_health() -> dict:
