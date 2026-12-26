@@ -1044,7 +1044,7 @@ def create_mcp_server(
         unread_only: bool = False,
         since: Optional[int] = None,
     ) -> dict:
-        """Read existing all-account history sessions with optional filters; freshness is explicit. Single-request scans run inside one SQLite read transaction; cross-request offset pagination follows live session order so reordering between requests may shift items across pages."""
+        """Read existing all-account history sessions with optional filters; freshness is explicit. New activity can shift items between pages."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
             filter_kw: Dict[str, Any] = {}
@@ -1426,7 +1426,7 @@ def create_mcp_server(
         max_enrich: int = DEFAULT_MAX_ENRICH,
         exclude_noise: bool = False,
     ) -> dict:
-        """Read one session. Use latest=True to start from the newest messages, and pass next_cursor to continue. Cursors are opaque, process-local, bound to session/direction/filters/privacy policy, and expire on server restart or across workers (omit cursor to restart); pagination follows live message order so newly added messages after the cursor appear on subsequent pages. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
+        """Read one session. Use latest=True to start from the newest messages, and pass next_cursor to continue. If a cursor is rejected, omit it to start again. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
