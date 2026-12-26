@@ -41,6 +41,7 @@ from chatvault_mcp.crypto.sync import (
     DatabaseCategory,
     DatabaseEntry,
     SyncManager,
+    SyncResult,
     SyncStatus,
     SyncSummary,
     is_stale,
@@ -497,6 +498,35 @@ def test_mcp_server_pre_query_auto_sync_and_explicit_sync_summary(
     assert sync_res["status"] == "synced"
     assert sync_res["sync_summary"]["total"] == 3
     assert sync_res["sync_summary"]["failed"] == 0
+
+    # Busy is a subset of failures, and reports only existing snapshots.
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.daemon import _read_status_snapshot
+    from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+
+    os.utime(src_msg0, ns=(1_000_000_000, 1_000_000_000))
+    busy = SyncResult("message/message_0.db", SyncStatus.FAILED, source_busy=True)
+
+    def busy_message(entry, *args, **kwargs):
+        return busy if entry.abs_path == src_msg0 else sync_database_file(entry, *args, **kwargs)
+
+    with patch("chatvault_mcp.crypto.sync.sync_database_file", side_effect=busy_message):
+        read = server.call_tool_sync("wechat_core_messages", {"session": session_id, "latest": True})
+        assert read["messages"] == r2["messages"]
+        assert read["sync_summary"]["using_previous_snapshot"] == 1
+        explicit = server.call_tool_sync("wechat_core_sync_history", {})
+        assert explicit["sync_summary"]["source_busy"] == 1
+
+        client = authenticated_api_client(create_api_app(config=cfg, api_token=TEST_API_TOKEN))
+        response = client.post("/api/sync").json()
+        assert response["status"] == "sync_completed"
+        assert response["source_busy"] == response["using_previous_snapshot"] == 1
+
+        summary = SyncManager(cfg).sync_all()
+        status_file = tmp_path / "busy.status"
+        write_sync_status_file(status_file, summary)
+        state = _read_status_snapshot(status_file)
+        assert state["source_busy"] == state["using_previous_snapshot"] == 1
 
 
 def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):

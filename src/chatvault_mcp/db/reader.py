@@ -259,6 +259,8 @@ class HistoryReader:
                 "skipped": int(sync_res.skipped),
                 "failed": int(sync_res.failed),
                 "failed_dbs": failed_dbs,
+                "source_busy": int(getattr(sync_res, "source_busy", 0)),
+                "using_previous_snapshot": int(getattr(sync_res, "using_previous_snapshot", 0)),
             }
         return None
 

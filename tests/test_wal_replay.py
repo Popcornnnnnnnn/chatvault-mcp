@@ -623,7 +623,14 @@ def test_failed_receipt_publication_requires_a_fresh_snapshot(wal_pair):
     entry, dst, key, wal, (first, _) = wal_pair
     assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
     wal.write_bytes(first)
-    with patch.object(sync, "_write_syncstate", side_effect=OSError("disk full")):
+    replace = sync.safe_replace
+
+    def fail_receipt(src, target):
+        if target == sync._syncstate_path(dst):
+            raise OSError("interrupted receipt publication")
+        replace(src, target)
+
+    with patch.object(sync, "safe_replace", fail_receipt):
         assert sync_database_file(entry, dst, key, force=True, max_retries=1).status == SyncStatus.FAILED
     assert _counts(dst) == (1, 0)
     wal.unlink()
@@ -658,3 +665,187 @@ def test_in_place_salt_rotation_with_preserved_file_metadata(wal_pair):
     os.utime(entry.abs_path, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
     assert _counts(dst) == (0, 0)
+
+
+@pytest.mark.parametrize("when", ["base", "wal", "incremental"])
+def test_writes_during_copy_do_not_starve_or_repeat_base(wal_pair, monkeypatch, when):
+    entry, dst, key, wal, (first, _) = wal_pair
+    if when == "incremental":
+        assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    wal.write_bytes(first)
+    copies = []
+    copy = sync._copy_regular_snapshot
+
+    def racing_copy(src, target):
+        result = copy(src, target)
+        copies.append(src)
+        if (when == "base" and src == entry.abs_path) or (
+            when != "base" and src == wal and copies.count(wal) == 1
+        ):
+            with wal.open("ab") as f:
+                f.write(b"partial")
+        return result
+
+    monkeypatch.setattr(sync, "_copy_regular_snapshot", racing_copy)
+    monkeypatch.setattr(sync.time, "sleep", lambda _: None)
+    result = sync_database_file(entry, dst, key, max_retries=2)
+    assert result.status == SyncStatus.SYNCED
+    assert copies.count(entry.abs_path) == int(when != "incremental")
+    assert _counts(dst) == (1, 0)
+
+
+def test_empty_wal_churn_does_not_rebuild(wal_pair):
+    entry, dst, key, wal, (first, _) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    for n in [0, 15, 32]:
+        wal.write_bytes(first[:n])
+        assert sync_database_file(entry, dst, key).status == SyncStatus.UP_TO_DATE
+    wal.unlink()
+    assert not is_stale(entry, dst)
+    wal.write_bytes(first)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    wal.write_bytes(b"")
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 0)
+
+
+def test_preallocated_wal_append_with_coarse_clock(wal_pair):
+    entry, dst, key, wal, (first, second) = wal_pair
+    frames = [(n, 3, data[56:]) for n, data in enumerate([first, second], 2)]
+    initial = _build_wal_bytes(frames[:1])
+    complete = _build_wal_bytes(frames)
+    wal.write_bytes(initial.ljust(len(complete) + PAGE_SZ * 10, b"\0"))
+    stamp = wal.stat().st_mtime_ns
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+    with wal.open("r+b") as f:
+        f.write(complete)
+    os.utime(wal, ns=(stamp, stamp))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 1)
+
+
+def test_full_snapshot_rollback_header_and_legacy_sidecars(wal_pair, monkeypatch):
+    entry, dst, key, wal, (first, _) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert dst.read_bytes()[18:20] == b"\1\1"
+    sides = [Path(str(dst) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    # Simulate an older installation with a real WAL that masks the main file.
+    legacy = entry.abs_path.parent / "base"
+    dst.write_bytes(legacy.read_bytes())
+    with contextlib.closing(sqlite3.connect(dst)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("INSERT INTO b VALUES(42)")
+        conn.commit()
+        stale = sides[0].read_bytes()
+    dst.write_bytes(legacy.read_bytes())
+    sides[0].write_bytes(stale)
+    assert _counts(dst) == (0, 1)
+    sides[2].write_bytes(b"stale")
+    replace = sync.safe_replace
+
+    def check_before_publish(src, target):
+        if target == dst:
+            assert not any(p.exists() for p in sides)
+            raise PermissionError("sharing violation")
+        replace(src, target)
+
+    previous = dst.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(sync, "safe_replace", check_before_publish)
+        assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.FAILED
+    assert previous == dst.read_bytes()
+    wal.write_bytes(first)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+    assert not any(p.exists() for p in sides)
+
+
+def test_reap_only_marked_staging_for_locked_destination(wal_pair):
+    entry, dst, key, _, _ = wal_pair
+    dst.parent.mkdir()
+    abandoned = sync._make_private_staging_dir(dst)
+    unrelated = sync._make_private_staging_dir(dst.with_name("other.db"))
+    unknown = dst.parent / ".wxmcp_sync_result.db.unknown"
+    unknown.mkdir()
+    (abandoned / "tmp123").write_bytes(b"unfinished")
+    (abandoned / "link").symlink_to(unrelated, target_is_directory=True)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert not abandoned.exists()
+    assert unrelated.exists() and unknown.exists()
+
+
+def test_no_repeat_decrypt_on_disk_full(wal_pair, monkeypatch):
+    import errno
+
+    entry, dst, key, _, _ = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    before = dst.read_bytes()
+    monkeypatch.setattr(sync.time, "sleep", lambda _: None)
+    with patch.object(os, "fsync", side_effect=OSError(errno.ENOSPC, "disk full")) as writes:
+        result = sync_database_file(entry, dst, key, force=True)
+    assert result.status == SyncStatus.FAILED
+    assert writes.call_count == 1
+    assert dst.read_bytes() == before
+
+
+def test_busy_backoff_and_snapshot_reporting(wal_pair, monkeypatch):
+    from types import SimpleNamespace
+    from chatvault_mcp.db.reader import HistoryReader
+
+    entry, dst, key, wal, (first, _) = wal_pair
+    dst = dst.with_name(entry.rel_path)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    wal.write_bytes(first)
+    cfg = SimpleNamespace(db_dir=entry.abs_path.parent, decrypted_dir=dst.parent)
+    manager = SyncManager(cfg)
+    clock = 0
+    monkeypatch.setattr(sync.time, "monotonic", lambda: clock)
+    busy = sync.SyncResult(entry.rel_path, SyncStatus.FAILED, source_busy=True)
+    success = sync.SyncResult(entry.rel_path, SyncStatus.SYNCED)
+    run = MagicMock(side_effect=[busy] * 4 + [success, busy])
+    monkeypatch.setattr(manager, "_sync_entry_with_heal", run)
+
+    def cycle():
+        return manager._run_entry_tasks([entry], {entry.rel_path: key.hex()}, force=False,
+                                        keys_fp=None, use_stale_fast_path=False, failure_cooldown_seconds=0)
+
+    for attempt, delay in enumerate([3, 6, 12, 30], 1):
+        assert cycle().failed == 1
+        clock += delay - 0.1
+        pending = cycle()
+        assert run.call_count == attempt
+        assert pending.results[0].source_busy
+        status = HistoryReader._serialize_sync_result(pending)
+        assert status["source_busy"] == status["using_previous_snapshot"] == 1
+        clock += 0.1
+    assert cycle().synced == 1
+    assert cycle().failed == 1
+    clock += 3
+    run.side_effect = [success]
+    assert cycle().synced == 1
+
+
+def test_reject_symlink_stage_without_touching_target(wal_pair):
+    entry, dst, key, _, _ = wal_pair
+    dst.parent.mkdir()
+    outside = dst.parent / "other"
+    outside.mkdir()
+    keep = outside / ".owner"
+    keep.write_bytes(os.fsencode(dst.name))
+    (dst.parent / f".wxmcp_sync_{dst.name}.stage").symlink_to(outside, target_is_directory=True)
+    result = sync_database_file(entry, dst, key, max_retries=1)
+    assert result.status == SyncStatus.FAILED
+    assert keep.exists() and not dst.exists()
+
+
+def test_rebuild_after_old_wal_rollback_to_shorter_prefix(wal_pair):
+    entry, dst, key, wal, (first, second) = wal_pair
+    frames = [(n, 3, data[56:]) for n, data in enumerate([first, second], 2)]
+    full = _build_wal_bytes(frames)
+    wal.write_bytes(full)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 1)
+    wal.write_bytes(_build_wal_bytes(frames[:1]).ljust(len(full), b"\0"))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)

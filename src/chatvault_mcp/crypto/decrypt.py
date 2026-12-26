@@ -16,6 +16,7 @@
 """Pure-Python SQLCipher 4 AES-256-CBC decryption and encryption engine."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac as hmac_mod
 import logging
@@ -313,6 +314,8 @@ def decrypt_database(
         return True
 
     except Exception as e:
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise
         logger.error("Error decrypting %s: %s", path, e)
         return False
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextvars import ContextVar
 import hashlib
 import inspect
 import json
@@ -461,12 +462,32 @@ def create_mcp_server(
         ledger_cache["instance"] = OutboundLedger(path)
         return ledger_cache["instance"]
 
+    busy_read: ContextVar[Optional[dict]] = ContextVar("busy_read", default=None)
+    last_core_busy: Optional[dict] = None
+
+    def _record_busy(summary: Any) -> None:
+        nonlocal last_core_busy
+        if summary is not None:
+            last_core_busy = None
+            if getattr(summary, "source_busy", 0):
+                last_core_busy = {
+                    "source_busy": summary.source_busy,
+                    "using_previous_snapshot": summary.using_previous_snapshot,
+                }
+        busy_read.set(last_core_busy)
+
     def safe(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Wrap method in safe error envelope to redact personal info and prevent crashes."""
+        token = busy_read.set(None)
         try:
-            return method(*args, **kwargs)
+            result = method(*args, **kwargs)
+            if busy_read.get() and isinstance(result, dict):
+                result.setdefault("sync_summary", busy_read.get())
+            return result
         except Exception as error:
             return safe_error(error)
+        finally:
+            busy_read.reset(token)
 
     def _wrap_untrusted(
         payload: Any,
@@ -504,7 +525,7 @@ def create_mcp_server(
             return
         if refresh:
             if core_refresh_syncer is not None:
-                core_refresh_syncer()
+                _record_busy(core_refresh_syncer())
                 if hasattr(reader, "invalidate_caches"):
                     reader.invalidate_caches()
                     return
@@ -513,6 +534,7 @@ def create_mcp_server(
         if auto_sync_core is not None:
             try:
                 summary = auto_sync_core()
+                _record_busy(summary)
                 if summary is not None and getattr(summary, "synced", 0) > 0:
                     if hasattr(reader, "invalidate_caches"):
                         reader.invalidate_caches()

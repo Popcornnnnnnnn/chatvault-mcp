@@ -121,6 +121,7 @@ def create_api_app(
     expected = api_token.encode("utf-8")
     bearer = HTTPBearer(auto_error=False)
     sync_lock = threading.Lock()
+    sync_manager = SyncManager(config) if config is not None else None
 
     def require_token(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -1207,10 +1208,10 @@ def create_api_app(
         """Trigger database sync and return execution summary."""
         with sync_lock:
             logs = []
-            if config is not None:
+            summary = None
+            if sync_manager is not None:
                 try:
-                    manager = SyncManager(config)
-                    summary = manager.sync_all()
+                    summary = sync_manager.sync_all()
                     logs = [f"Synced {summary.synced}/{summary.total} databases"]
                 except Exception as e:
                     safe_err = redact_sensitive(str(e))
@@ -1222,6 +1223,8 @@ def create_api_app(
                 "status": "sync_completed",
                 "timestamp": int(time.time()),
                 "log": logs,
+                "source_busy": getattr(summary, "source_busy", 0),
+                "using_previous_snapshot": getattr(summary, "using_previous_snapshot", 0),
             }
 
     return app
