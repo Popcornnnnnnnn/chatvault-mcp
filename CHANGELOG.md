@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-26
+
+This release makes reads faster on large archives and returns more message details. New tools and service account messages are opt-in.
+
+### Upgrading
+- Stop background sync and quit MCP clients first, then upgrade and restart them.
+- If you start the server with `--toolsets read`, `moments`, `social`, `core` or `all`, the new opt-in tools appear there. The default list of 50 tools does not change.
+
 ### Added
 - **Moments interactions:** The opt-in tool `wechat_core_moments_interactions` lists the likes and comments in your Moments notifications. Enable it with `--toolsets moments`, `social`, `core` or `all`. The default catalog stays at 50 tools. Interactions are left out when the author, the actor or the person replied to is hidden. Thanks to @lidongjun2004 (#98).
 - **Group signups and friend requests:** The opt-in tools `wechat_core_solitaires` and `wechat_core_friend_requests` read group signup lists (群接龙) and friend requests from the local archive. Enable them with `--toolsets read`, `core` or `all`. A signup is left out when any participant is hidden. Thanks to @lidongjun2004 (#99).
@@ -252,7 +260,8 @@ This release fixes privacy leaks in the hide list. Upgrade if you use one.
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.0...v0.8.1

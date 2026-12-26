@@ -44,7 +44,7 @@ def test_wechat_mcp_import_shim_aliases_chatvault_mcp() -> None:
     import wechat_mcp.mcp.server
     from wechat_mcp.config import load_config as shim_load_config
 
-    assert chatvault_mcp.__version__ == "0.9.1"
+    assert chatvault_mcp.__version__ == "0.9.2"
     assert wechat_mcp.__version__ == chatvault_mcp.__version__
     assert wechat_mcp.cli is importlib.import_module("chatvault_mcp.cli")
     assert wechat_mcp.mcp.server is importlib.import_module("chatvault_mcp.mcp.server")
@@ -55,7 +55,7 @@ def test_pyproject_and_server_json_metadata_parity() -> None:
     pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
     assert project["name"] == "popcornnn-chatvault-mcp"
-    assert project["version"] == __version__ == "0.9.1"
+    assert project["version"] == __version__ == "0.9.2"
     assert project["urls"]["Repository"] == "https://github.com/Popcornnnnnnnn/chatvault-mcp"
 
     scripts = project["scripts"]

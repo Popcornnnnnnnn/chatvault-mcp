@@ -1,6 +1,6 @@
 {
   "name": "chatvault-mcp",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "On-device Desktop Chat 4.x chat archive & retrieval MCP server (via uvx) and bundled setup/workflow skills.",
   "author": {
     "name": "ChatVault MCP Contributors",
