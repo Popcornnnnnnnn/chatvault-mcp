@@ -47,7 +47,7 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 
 ### Platform and version matrix
 
-**Linux is experimental.** Ubuntu tests use synthetic databases. We have not verified a live Linux Weixin account. Signing in does not give ChatVault the database keys. Use `keys --import` only with an existing, authorized key file that matches the local databases. Without one, use `demo`.
+**Linux is experimental.** Ubuntu tests use synthetic databases. We have not verified a live account on the Linux desktop client. Signing in does not give ChatVault the database keys. Use `keys --import` only with an existing, authorized key file that matches the local databases. Without one, use `demo`.
 
 | Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 |
 | --- | --- | --- | --- | --- |
