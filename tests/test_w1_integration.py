@@ -1452,7 +1452,20 @@ def test_p1_p2_cli_keys_timeline_redaction_and_docs(
         assert json.loads(r_img.output)["verified_samples"] == 2
 
     vm_keys = {"message/message_0.db": k_msg.hex()}
-    if sys.platform.startswith("linux"):
+    if sys.platform == "win32":
+        vm_patches = [
+            patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=4321),
+            patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value=vm_keys),
+            patch(
+                "chatvault_mcp.crypto.lldb_keys.find_wechat_pid",
+                side_effect=AssertionError("macOS PID discovery must not run on Windows"),
+            ),
+            patch(
+                "chatvault_mcp.crypto.vm_scan.scan_process_keys",
+                side_effect=AssertionError("Mach VM scan must not run on Windows"),
+            ),
+        ]
+    elif sys.platform.startswith("linux"):
         vm_patches = [
             patch("chatvault_mcp.crypto.linux_scan.discover_wechat_pid", return_value=4321),
             patch("chatvault_mcp.crypto.linux_scan.extract_linux_keys", return_value=vm_keys),
