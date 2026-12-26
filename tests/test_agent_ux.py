@@ -1411,3 +1411,69 @@ def test_r2_p2_search_minimal_filters_messages_total_and_session_summary(
 
 
 
+
+
+def test_terminated_xml_keeps_reply_and_raw_content(tmp_path):
+    raw = "<msg><appmsg><type>57</type><title>Yes</title><refermsg><svrid>123</svrid></refermsg></appmsg></msg>\0"
+    row = (1, 2, 49, 0, 1, 1000, 0, "", raw, None, 0)
+    with _setup_multi_shard_db(tmp_path) as reader:
+        original = reader._rows_to_messages([(row, "main")])[0][0]
+        compact = reader._rows_to_messages([(row, "main")], compact=True)[0][0]
+    assert original["content"] == raw
+    assert original["reply_to_server_id"] == compact["reply_to_server_id"] == "123"
+    assert compact["content_kind"] == "quote_reply"
+    assert format_message_for_agent(raw + "<extra/>", 49)["kind"] == "appmsg"
+
+
+def test_video_sender_only_fills_blank_mapping(tmp_path):
+    with _setup_multi_shard_db(tmp_path) as reader:
+        with contextlib.closing(sqlite3.connect(reader.msg_dir / "message_0.db")) as db, db:
+            db.execute("INSERT INTO Name2Id VALUES ('', 0)")
+        reader.sender.reload()
+
+        def message(sender, name):
+            xml = f'<msg><videomsg fromusername="{name}" playlength="6"/></msg>\0'
+            row = (1, 2, 43, 0, sender, 1000, 0, "", xml, None, 0)
+            return reader._rows_to_messages([(row, "main")], compact=True)[0][0]
+
+        video = message(3, "wxid_bob0002")
+        assert video["sender"] == "Bob Eng"
+        assert video["sender_wxid"] == "wxid_bob0002"
+        assert video["duration_sec"] == 6
+        assert message(1, "wxid_bob0002")["sender"] == "Alice PM"
+        assert not message(3, "invalid sender")["sender_wxid"]
+
+
+@pytest.mark.parametrize(("subtype", "payload", "kind", "summary"), [
+    (8, "<appattach><emoticonmd5>hidden</emoticonmd5></appattach>", "sticker", "[表情]"),
+    (53, "<title>Lunch</title>", "solitaire", "[接龙] Lunch"),
+    (62, "<patMsg><template>hidden</template></patMsg>", "pat", "[拍一拍]"),
+    (87, "<announcement><![CDATA[<recordinfo><datalist><dataitem datatype='1'>"
+         "<datadesc>Meeting</datadesc></dataitem></datalist></recordinfo>]]></announcement>",
+         "group_announcement", "[群公告] Meeting"),
+    (8, "<title>12345678.gif</title><des>Smile</des>", "sticker", "[表情] Smile"),
+    (53, "<des>Lunch</des>", "solitaire", "[接龙] Lunch"),
+    (62, "<title>A tickled B</title><patinfo><template>hidden</template></patinfo>", "pat", "[拍一拍] A tickled B"),
+    (62, "<des>A 拍了拍 B</des>", "pat", "[拍一拍] A 拍了拍 B"),
+    (62, "<patinfo><template>${hidden} tickled B</template></patinfo>", "pat", "[拍一拍]"),
+    (87, "<title>&lt;通知&gt; Reminder</title>", "group_announcement", "[群公告] <通知> Reminder"),
+    (87, "<title>Reminder</title>", "group_announcement", "[群公告] Reminder"),
+    (2000, "<wcpayinfo><feedesc>￥8</feedesc><receivertitle>Thanks</receivertitle></wcpayinfo>",
+           "transfer_or_red_packet", "[转账/红包] ￥8"),
+    (2000, "<wcpayinfo><pay_memo>Lunch</pay_memo><feedesc>￥8</feedesc></wcpayinfo>",
+           "transfer_or_red_packet", "[转账/红包] Lunch ￥8"),
+])
+def test_compact_app_variants(subtype, payload, kind, summary):
+    result = format_message_for_agent(f"<msg><appmsg><type>{subtype}</type>{payload}</appmsg></msg>\0", 49)
+    assert (result["kind"], result["text"]) == (kind, summary)
+    assert "hidden" not in str(result)
+
+
+@pytest.mark.parametrize(("body", "kind"), [
+    ('"Example" 撤回了一条消息', "revoke"),
+    ("<sysmsg type='revokemsg'><revokemsg><replacemsg>Removed</replacemsg></revokemsg></sysmsg>", "revoke"),
+    ('"Example" 拍了拍你', "pat"),
+    ('"Example" 修改了群名为拍了拍', "system"),
+])
+def test_system_event_kind(body, kind):
+    assert format_message_for_agent(body, 10000)["kind"] == kind
