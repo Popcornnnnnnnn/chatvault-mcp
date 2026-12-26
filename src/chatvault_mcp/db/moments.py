@@ -288,6 +288,7 @@ class MomentsReader:
         self.keys_file = Path(keys_file) if keys_file is not None else None
         self._derived_image_keys: Optional[Dict[str, Any]] = None
         self._derived_image_keys_checked = False
+        self._all_cache: Optional[Tuple[Any, List[Dict[str, Any]]]] = None
         self._output_scope = MediaScope(self.container_dir, base, account_id)
 
     def _resolve_image_keys(self) -> Tuple[Optional[str], Optional[int]]:
@@ -559,7 +560,40 @@ class MomentsReader:
             result["music"] = music
         return result
 
+    def _db_fingerprint(self) -> Optional[Tuple[Any, ...]]:
+        """Lightweight stat + SQLite change-counter fingerprint for sns.db and its WAL."""
+        if (
+            self.db_path.is_symlink()
+            or self.db_path.parent.is_symlink()
+            or not self.db_path.is_file()
+        ):
+            return None
+        try:
+            st = self.db_path.stat()
+            with self.db_path.open("rb") as fh:
+                hdr = fh.read(32)
+            change_ctr = hdr[24:28] if len(hdr) >= 28 else b""
+            wal = Path(str(self.db_path) + "-wal")
+            if wal.is_file() and not wal.is_symlink():
+                wst = wal.stat()
+                with wal.open("rb") as wfh:
+                    whdr = wfh.read(32)
+                    tail = b""
+                    if wst.st_size >= 32:
+                        wfh.seek(max(0, wst.st_size - 32))
+                        tail = wfh.read(32)
+                wal_fp: Any = (wst.st_ino, wst.st_size, wst.st_mtime_ns, whdr, tail)
+            else:
+                wal_fp = None
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, change_ctr, wal_fp)
+        except OSError:
+            return None
+
     def _all(self) -> List[Dict[str, Any]]:
+        fp = self._db_fingerprint()
+        cached = self._all_cache
+        if fp is not None and cached is not None and cached[0] == fp:
+            return list(cached[1])
         connection = self._connect()
         if connection is None:
             return []
@@ -578,7 +612,9 @@ class MomentsReader:
         finally:
             connection.close()
         posts.sort(key=lambda post: (post["create_time"], post["tid"]), reverse=True)
-        return posts
+        if fp is not None:
+            self._all_cache = (fp, posts)
+        return list(posts)
 
     @staticmethod
     def _public_post(
@@ -918,6 +954,7 @@ class MomentsReader:
         limit: int = 20,
         *,
         item_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        payload_filter: Optional[Callable[[Dict[str, Any], bytes, str], bool]] = None,
     ) -> Dict[str, Any]:
         out_raw = Path(output_dir)
         if out_raw.is_symlink():
@@ -989,6 +1026,8 @@ class MomentsReader:
                             safe_name = f"{source.parent.name.lower()}{safe_name.lower()}.{ext}"
                         else:
                             safe_name = f"{safe_name}.{ext}"
+                if payload_filter is not None and not payload_filter(item, payload, out_kind):
+                    continue
                 destination = self._output_scope.destination(
                     out, safe_name,
                     version="cache-" + hashlib.sha256(payload).hexdigest(),

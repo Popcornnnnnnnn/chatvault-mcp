@@ -182,7 +182,7 @@ def test_moments_cache_export_enforces_privacy_policy(
     assert res["privacy_filtered"] is True
     assert res["count"] == 2
     assert exported_names == {"media_alice.mp4", f"{alice_user_md5}.jpg"}
-    assert res["excluded_count"] == 2
+    assert "excluded_count" not in res
     assert res["skipped_unattributable"] == 1
 
     # Excluded and unattributable files must never be written to disk

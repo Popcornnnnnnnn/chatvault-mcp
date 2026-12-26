@@ -1078,13 +1078,11 @@ def create_api_app(
                     limit=limit, offset=offset, type_filter=fav_type, tag=tag
                 )
             if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
                 res = dict(res)
                 res["favorites"] = [
-                    {
-                        k: v
-                        for k, v in fav.items()
-                        if k not in ("_source_from_users", "_source_chats")
-                    }
+                    strip_internal_favorite_fields(dict(fav))
                     if isinstance(fav, Mapping)
                     else fav
                     for fav in res["favorites"]
@@ -1112,7 +1110,7 @@ def create_api_app(
 
         paged = filter_transform_paged_items(
             _fetch_favs,
-            lambda fav: filter_favorite(policy, fav, meta_index),
+            lambda fav: filter_favorite(policy, fav, meta_index, query=q),
             limit=limit,
             offset=offset,
             max_batch=500,
@@ -1203,7 +1201,9 @@ def create_api_app(
 
         paged = filter_transform_paged_items(
             _fetch_idx,
-            lambda hit: filter_index_hit(policy, hit, meta_index, q),
+            lambda hit: filter_index_hit(
+                policy, hit, meta_index, q, favorites_reader=favorites_reader
+            ),
             limit=limit,
             offset=offset,
             max_batch=200,

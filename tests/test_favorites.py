@@ -388,3 +388,252 @@ def test_favorites_rejects_conflicting_name2id_and_xml_excluded_sources(tmp_path
     assert [f["local_id"] for f in visible] == [4]
     assert "_source_from_users" not in visible[0]
     assert "_source_chats" not in visible[0]
+
+
+def test_favorites_round3_url_article_camelcase_internal_fields_and_legacy_index(tmp_path: Path):
+    """Items 5, 6, 7, 11: article URL params + camelCase, legacy index safety, social group display name, no _source_*."""
+    import asyncio
+    import json
+
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.favorites import sanitize_public_url
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_index_hit_visible
+    from chatvault_mcp.social.local import View, snapshot
+    from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+
+    # Item 6: WeChat article params preserved, camelCase private params & CDN media query stripped
+    art = sanitize_public_url(
+        "https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=abc123&chksm=dropme&pass_ticket=pt"
+    )
+    assert art == "https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=abc123"
+    camel = sanitize_public_url(
+        "https://example.com/api?keyword=keep&accessToken=a1&authToken=a2&clientSecret=s3"
+    )
+    assert camel == "https://example.com/api?keyword=keep"
+    cdn = sanitize_public_url("https://mmbiz.qpic.cn/img.jpg?wx_fmt=jpeg&tp=wxpc&token=secret")
+    assert cdn == "https://mmbiz.qpic.cn/img.jpg"
+
+    # Build workspace for Items 5, 7, 11
+    dec = tmp_path / "decrypted"
+    for sub in ("contact", "session", "message", "favorite"):
+        (dec / sub).mkdir(parents=True)
+
+    (dec / "binding.json").write_text("{}")
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(id INT, username TEXT, local_type INT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', 1, '', 'Alice', 'Alice');")
+        cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', 1, '', 'Secret', 'Secret');")
+        cdb.execute("INSERT INTO contact VALUES(3, 'room_ok@chatroom', 2, '', 'Product Sync', 'Product Sync');")
+        cdb.commit()
+    with contextlib.closing(sqlite3.connect(dec / "session" / "session.db")) as sdb, sdb:
+        sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, last_timestamp INT);")
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1710000100);")
+        sdb.execute("INSERT INTO SessionTable VALUES('room_ok@chatroom', 1710000100);")
+        sdb.commit()
+    with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+        mdb.commit()
+
+    conflict_xml = (
+        "<favitem type='1'><title>ConflictTokenXYZ</title>"
+        "<source><fromusr>wxid_secret</fromusr></source></favitem>"
+    )
+    group_display_xml = (
+        "<favitem type='1'><title>GroupDisplayOK</title>"
+        "<source><fromusr>wxid_alice</fromusr><realchatname>Product Sync</realchatname></source></favitem>"
+    )
+    with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+        fdb.execute("CREATE TABLE Name2Id(user_name TEXT);")
+        fdb.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(1, 'wxid_alice');")
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
+            " content TEXT, source_id TEXT, fromusr TEXT, fromusr_id INT, realchatname TEXT, realchatname_id INT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 501, 1, 1710000100, ?, 's1', '', 1, '', 0, 0);",
+            (conflict_xml,),
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(2, 502, 1, 1710000200, ?, 's2', 'wxid_alice', 0, 'room_ok@chatroom', 0, 0);",
+            (group_display_xml,),
+        )
+        fdb.commit()
+
+    reader = HistoryReader(dec)
+    fav_reader = FavoritesReader(dec, reader=reader)
+    mm = MultimodalIndex(dec)
+    mm.index_favorites(fav_reader)
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret",))
+    meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+
+    # Item 5: fresh index hides conflict, AND legacy index row (no sources_complete) also fails closed / checks live DB
+    legacy_hit = {
+        "doc_key": "fav:1",
+        "source_kind": "favorite",
+        "session": "wxid_alice",
+        "source_id": "1",
+        "backend": "favorite_xml",
+        "metadata": {"from_user": "wxid_alice", "chat": "wxid_alice"},
+    }
+    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=fav_reader) is False
+    assert is_index_hit_visible(policy, legacy_hit, meta, favorites_reader=None) is False
+
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    sa = server.call_tool_sync("wechat_core_search_all", {"query": "ConflictTokenXYZ", "include_index": True})
+    assert sa["favorite_matches"] == 0 and sa["index_matches"] == 0
+
+    app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
+    with authenticated_api_client(app) as client:
+        idx_http = client.get("/api/index/search", params={"q": "ConflictTokenXYZ"}).json()
+        assert idx_http["total"] == 0 and idx_http["results"] == []
+
+    # Item 7: social/local.py keeps legitimate group favorite when XML realchatname is matching display name
+    from types import SimpleNamespace
+
+    route = SimpleNamespace(stream="s", instance=SimpleNamespace(grants=[]))
+    soc = snapshot(
+        View(reader, policy, None, {"wxid_alice": route, "room_ok@chatroom": route}),
+        "favorites",
+    )
+    assert "502" in soc.favorites and "501" not in soc.favorites
+
+    # Item 11: no _source_* internal fields leak in open Resources or search_all
+    cfg_open = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+    )
+    server_open = create_mcp_server(config=cfg_open, reader=reader, core_only=True)
+    res_fav_raw = asyncio.run(server_open.read_resource("wechat-core://favorites"))[0].content
+    assert "_source_from_users" not in res_fav_raw and "_source_chats" not in res_fav_raw
+    sa_open = server_open.call_tool_sync("wechat_core_search_all", {"query": "GroupDisplayOK", "include_index": True})
+    assert "_source_from_users" not in json.dumps(sa_open)
+    assert "_source_chats" not in json.dumps(sa_open)
+    reader.shards.close()
+
+
+def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path: Path):
+    """new_leak_2: chat_record inner items filtered by source; unattributed inner items hidden when policy active."""
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
+    from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+
+    dec = tmp_path / "decrypted"
+    for sub in ("contact", "session", "message", "favorite"):
+        (dec / sub).mkdir(parents=True)
+
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'Alice');")
+        cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'SecretMember', 'SecretMember');")
+        cdb.commit()
+    with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+        mdb.commit()
+
+    chat_record_xml = (
+        "<favitem type='17'>"
+        "<title>Team Sync Record</title>"
+        "<desc>Alice: PublicAlpha\nSecretMember: SecretBeta\nUnknown: UnattributedGamma</desc>"
+        "<datalist>"
+        "<dataitem datatype='1'>"
+        "<datatitle>Alice</datatitle><datadesc>PublicAlpha</datadesc>"
+        "<sourcename>Alice</sourcename><fromusr>wxid_alice</fromusr>"
+        "</dataitem>"
+        "<dataitem datatype='1'>"
+        "<datatitle>SecretMember</datatitle><datadesc>SecretBeta</datadesc>"
+        "<sourcename>SecretMember</sourcename><fromusr>wxid_secret</fromusr>"
+        "</dataitem>"
+        "<dataitem datatype='1'>"
+        "<datatitle>NoSourceTitle</datatitle><datadesc>UnattributedGamma</datadesc>"
+        "</dataitem>"
+        "</datalist>"
+        "</favitem>"
+    )
+    with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
+            " content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 601, 17, 1710000100, ?, 's1', 'wxid_alice', 'room_team@chatroom', 0);",
+            (chat_record_xml,),
+        )
+        fdb.commit()
+
+    reader = HistoryReader(dec)
+    fav_reader = FavoritesReader(dec, reader=reader)
+    mm = MultimodalIndex(dec)
+    mm.index_favorites(fav_reader)
+
+    raw_item = fav_reader.list_favorites(limit=10)["favorites"][0]
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret",))
+    meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+
+    # Open mode keeps all 3 items and strips internal keys
+    open_cleaned = filter_favorite(PrivacyPolicy(), raw_item, SessionMetaIndex.empty())
+    assert open_cleaned is not None and len(open_cleaned["items"]) == 3
+    assert "_top_titles" not in open_cleaned and "_top_descs" not in open_cleaned
+
+    # Restricted mode keeps ONLY Alice's attributed item; hides both SecretBeta AND UnattributedGamma!
+    priv_cleaned = filter_favorite(policy, raw_item, meta)
+    assert priv_cleaned is not None
+    assert len(priv_cleaned["items"]) == 1
+    assert priv_cleaned["items"][0]["from_user"] == "wxid_alice"
+    assert "PublicAlpha" in priv_cleaned["description"]
+    assert "PublicAlpha" in priv_cleaned["text"]
+    for forbidden in ("SecretBeta", "SecretMember", "UnattributedGamma", "NoSourceTitle"):
+        assert forbidden not in str(priv_cleaned)
+
+    # Search exits must not act as search oracle for hidden or unattributed inner items
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
+    with authenticated_api_client(app) as client:
+        for forbidden_q in ("SecretBeta", "UnattributedGamma"):
+            mcp_s = server.call_tool_sync("wechat_core_favorites", {"query": forbidden_q})
+            assert mcp_s["favorites"] == []
+            sa_s = server.call_tool_sync("wechat_core_search_all", {"query": forbidden_q, "include_index": True})
+            assert sa_s["favorite_matches"] == 0 and sa_s["index_matches"] == 0
+            api_f = client.get("/api/favorites", params={"q": forbidden_q}).json()
+            assert api_f["favorites"] == []
+            api_i = client.get("/api/index/search", params={"q": forbidden_q}).json()
+            assert api_i["results"] == []
+    reader.shards.close()

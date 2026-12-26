@@ -1316,6 +1316,12 @@ class MultimodalIndex:
                             "url": item.get("url", ""),
                             "from_user": item.get("from_user", ""),
                             "from_name": item.get("from_name", ""),
+                            "chat": item.get("chat", ""),
+                            "chat_name": item.get("chat_name", ""),
+                            "source_from_users": list(item.get("_source_from_users") or ()),
+                            "source_chats": list(item.get("_source_chats") or ()),
+                            "has_nested_items": bool(item.get("items")),
+                            "sources_complete": True,
                         },
                     )
                     indexed += 1

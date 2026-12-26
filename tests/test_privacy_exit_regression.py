@@ -1159,14 +1159,6 @@ def test_known_leak_5_http_stats(baseline_api_client, hidden_api_client):
     assert api_hid["privacy_scoped"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #6 (朋友圈缓存图归属): "
-        "mcp/server.py:3568-3645 exposes excluded_count > 0 count oracle for hidden Moments cache files "
-        "and cannot attribute Sns/Img cache files by content MD5 when filename differs from media.md5."
-    ),
-)
 def test_known_leak_6_moments_cache_image_attribution(corpus: PrivacyCorpus, hidden_mcp):
     # Also place a visible Moments image whose Sns/Img cache filename is a URL hash (not media.md5)
     url_hash = hashlib.md5(b"https://example.invalid/media_vis_1.jpg").hexdigest()
@@ -1240,15 +1232,6 @@ def test_new_leak_1_merged_forward_inner_items(
     assert eng.evaluate_once()["matched"] == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #2 (Nested Favorites dataitems from hidden contact): "
-        "db/favorites.py:265-296 (_parse_fav_xml) drops <sourcename>/<fromusr> on nested <datalist><dataitem>, "
-        "so privacy_scope.py:722-763 (_favorite_node_excluded) cannot detect hidden authors inside visible chat_record favorites. "
-        "Leaks across MCP favorites/search_all, resources, REST /api/favorites, Social favorites, CLI report favorites, and Obsidian sync."
-    ),
-)
 def test_new_leak_2_nested_favorite_dataitem(hidden_mcp, hidden_api_client, corpus: PrivacyCorpus, tmp_path: Path):
     _, client = hidden_api_client
     mcp_favs = hidden_mcp.call_tool_sync("wechat_core_favorites", {"limit": 50})
@@ -1257,15 +1240,24 @@ def test_new_leak_2_nested_favorite_dataitem(hidden_mcp, hidden_api_client, corp
     assert CANARY_TOKENS["fav_nested"] not in serialize_result(api_favs)
 
     # Also check Obsidian incremental vault sync
+    from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.privacy_scope import SessionMetaIndex
+
     vault = tmp_path / "vault_favs"
+    policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
     with HistoryReader(corpus.decrypted_dir) as r:
+        favs = list(FavoritesReader(corpus.decrypted_dir, reader=r).iter_all())
+        meta_idx = SessionMetaIndex.build(r, include_chats=True, policy=policy)
         sync_obsidian_vault(
-            r,
+            {},
             vault,
-            privacy_policy=PrivacyPolicy.from_env_and_config(corpus.hidden_config),
+            favorites=favs,
+            privacy_policy=policy,
+            session_meta_map=meta_idx,
             all_favorites=True,
         )
     all_md = "\n".join(p.read_text(encoding="utf-8") for p in vault.rglob("*.md"))
+    assert "Visible Alice Note" in all_md
     assert CANARY_TOKENS["fav_nested"] not in all_md
 
 

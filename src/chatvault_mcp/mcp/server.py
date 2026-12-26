@@ -48,7 +48,7 @@ from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.decompress import truncate_utf8_bytes
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
-from chatvault_mcp.db.favorites import FavoritesReader
+from chatvault_mcp.db.favorites import FavoritesReader, strip_internal_favorite_fields
 from chatvault_mcp.db.media import MediaManager, media_list_counts, prepare_inline_image
 from chatvault_mcp.db.media_crypto import MediaDecodeError
 from chatvault_mcp.db.moments import MomentsReader
@@ -661,9 +661,9 @@ def create_mcp_server(
 
     def _filter_favorites_response(res: Dict[str, Any]) -> Dict[str, Any]:
         policy = _get_privacy_policy()
-        if policy.is_empty or not isinstance(res.get("favorites"), list):
+        if not isinstance(res.get("favorites"), list):
             return res
-        meta_index = _build_session_meta_index(policy)
+        meta_index = _build_session_meta_index(policy) if not policy.is_empty else SessionMetaIndex.empty()
         return filter_favorites_payload(policy, res, meta_index)
 
     def _parse_offset_cursor(cursor: Optional[str], offset: int) -> int:
@@ -2633,11 +2633,7 @@ def create_mcp_server(
                 fetched = _fetch(eff_limit + 1, eff_offset)
                 has_more = len(fetched) > eff_limit
                 favs = [
-                    {
-                        k: v
-                        for k, v in item.items()
-                        if k not in ("_source_from_users", "_source_chats")
-                    }
+                    strip_internal_favorite_fields(dict(item))
                     if isinstance(item, Mapping)
                     else item
                     for item in fetched[:eff_limit]
@@ -2651,7 +2647,7 @@ def create_mcp_server(
                 meta_index = _build_session_meta_index(policy)
                 paged = filter_transform_paged_items(
                     _fetch,
-                    lambda item: filter_favorite(policy, item, meta_index),
+                    lambda item: filter_favorite(policy, item, meta_index, query=query),
                     limit=eff_limit,
                     offset=eff_offset,
                     max_batch=500,
@@ -3194,11 +3190,14 @@ def create_mcp_server(
                         total=total_steps,
                         message="Searching Favorites...",
                     )
-                    fav_hits = (
-                        favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", [])
-                        if favorites_reader.available()
-                        else []
-                    )
+                    fav_hits = [
+                        strip_internal_favorite_fields(dict(f)) if isinstance(f, Mapping) else f
+                        for f in (
+                            favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", [])
+                            if favorites_reader.available()
+                            else []
+                        )
+                    ]
                 else:
                     idx_mode_seen: List[str] = []
 
@@ -3235,7 +3234,9 @@ def create_mcp_server(
 
                     idx_hits = filter_transform_paged_items(
                         _fetch_idx_page,
-                        lambda hit: filter_index_hit(policy, hit, meta_index, query),
+                        lambda hit: filter_index_hit(
+                            policy, hit, meta_index, query, favorites_reader=favorites_reader
+                        ),
                         limit=eff_limit,
                         offset=0,
                         max_batch=200,
@@ -3251,7 +3252,7 @@ def create_mcp_server(
                     fav_hits = (
                         filter_transform_paged_items(
                             _fetch_fav_page,
-                            lambda f: filter_favorite(policy, f, meta_index),
+                            lambda f: filter_favorite(policy, f, meta_index, query=query),
                             limit=eff_limit,
                             offset=0,
                             max_batch=500,
@@ -3743,11 +3744,7 @@ def create_mcp_server(
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
             def _transform_search_hit(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                cleaned = (
-                    filter_moment_post(policy, post, meta_index)
-                    if not policy.is_empty
-                    else dict(post)
-                )
+                cleaned = filter_moment_post(policy, post, meta_index)
                 if cleaned is None:
                     return None
                 if redact:
@@ -3797,13 +3794,38 @@ def create_mcp_server(
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
                 post = _find_moment_post_by_tid(tid)
-                if post is not None and is_moment_author_excluded(policy, post, meta_index):
-                    return {
-                        "schema": "wechat.core.v1",
-                        "status": "excluded",
-                        "tid": tid,
-                        "excluded": True,
-                    }
+                if post is not None:
+                    filtered_post = filter_moment_post(policy, post, meta_index)
+                    if filtered_post is None:
+                        return {
+                            "schema": "wechat.core.v1",
+                            "status": "excluded",
+                            "tid": tid,
+                            "excluded": True,
+                        }
+                    raw_candidates = [
+                        m for m in (post.get("media") or [])
+                        if isinstance(m, Mapping) and m.get("type") in ("image", "video")
+                    ]
+                    if media_id:
+                        raw_candidates = [
+                            m for m in raw_candidates if m.get("id") == media_id
+                        ] or raw_candidates
+                    vis_candidates = [
+                        m for m in (filtered_post.get("media") or [])
+                        if isinstance(m, Mapping) and m.get("type") in ("image", "video")
+                    ]
+                    if media_id:
+                        vis_candidates = [
+                            m for m in vis_candidates if m.get("id") == media_id
+                        ] or vis_candidates
+                    if raw_candidates and not vis_candidates:
+                        return {
+                            "schema": "wechat.core.v1",
+                            "status": "excluded",
+                            "tid": tid,
+                            "excluded": True,
+                        }
             check_cancelled()
             report_progress(1, total=2, message="Decoding and exporting Moments image...")
             out_dir = (
@@ -3910,6 +3932,15 @@ def create_mcp_server(
                     return
                 token_to_posts.setdefault(s.lower(), []).append(post_obj)
 
+            def _add_url_hashes(raw_url: Any, post_obj: Mapping[str, Any]) -> None:
+                u = str(raw_url or "").strip()
+                if not u:
+                    return
+                _add_token(hashlib.md5(u.encode("utf-8")).hexdigest(), post_obj)
+                stripped = MomentsReader._strip_url_query(u)
+                if stripped and stripped != u:
+                    _add_token(hashlib.md5(stripped.encode("utf-8")).hexdigest(), post_obj)
+
             for post in all_posts:
                 _add_token(post.get("id"), post)
                 if post.get("tid") is not None:
@@ -3919,10 +3950,13 @@ def create_mcp_server(
                         _add_token(media_item.get("id"), post)
                         _add_token(media_item.get("md5"), post)
                         _add_token(media_item.get("videomd5"), post)
+                        _add_url_hashes(media_item.get("url"), post)
+                        _add_url_hashes(media_item.get("thumb"), post)
                         lp = media_item.get("live_photo")
                         if isinstance(lp, Mapping):
                             _add_token(lp.get("id"), post)
                             _add_token(lp.get("md5"), post)
+                            _add_url_hashes(lp.get("url"), post)
 
             known_users_by_token: Dict[str, List[str]] = {}
             candidate_users = set(meta_map.keys()) | {
@@ -4050,7 +4084,19 @@ def create_mcp_server(
                     skipped_unattributable += 1
                     return False
 
-                if filename_posts:
+                if not is_bkg:
+                    fmd5 = _file_md5(p) if not item.get("encrypted") else None
+                    content_posts = list(token_to_posts.get(fmd5, ())) if fmd5 else []
+                    if filename_posts or content_posts:
+                        verdict = _evaluate_evidence_groups([filename_posts, content_posts])
+                        if verdict is True:
+                            return True
+                        if verdict is False:
+                            skipped_excluded += 1
+                            return False
+                        skipped_unattributable += 1
+                        return False
+                elif filename_posts:
                     if any(_is_post_blocked(post) for post in filename_posts):
                         skipped_excluded += 1
                         return False
@@ -4073,10 +4119,54 @@ def create_mcp_server(
                 skipped_unattributable += 1
                 return False
 
+            def _post_has_video_media(post_obj: Mapping[str, Any]) -> bool:
+                for m in post_obj.get("media") or ():
+                    if isinstance(m, Mapping):
+                        if str(m.get("type") or "").lower() == "video" or m.get("videomd5") or m.get("live_photo"):
+                            return True
+                return False
+
+            def _allow_decoded_payload(
+                item: Mapping[str, Any], decoded_bytes: bytes, actual_kind: str
+            ) -> bool:
+                nonlocal skipped_excluded, skipped_unattributable
+                check_cancelled()
+                raw_path = item.get("path")
+                if not raw_path:
+                    skipped_unattributable += 1
+                    return False
+                p = Path(str(raw_path))
+                keys = _filename_keys(p)
+                filename_posts = _posts_for_keys(keys)
+                decoded_md5 = hashlib.md5(decoded_bytes).hexdigest().lower()
+                content_posts = list(token_to_posts.get(decoded_md5, ()))
+                if content_posts or actual_kind == "video":
+                    verdict = _evaluate_evidence_groups([filename_posts, content_posts])
+                    if verdict is False:
+                        skipped_excluded += 1
+                        return False
+                    if verdict is None:
+                        skipped_unattributable += 1
+                        return False
+                    if (
+                        item.get("kind") != actual_kind
+                        and actual_kind == "video"
+                        and not content_posts
+                        and filename_posts
+                        and not any(_post_has_video_media(post) for post in filename_posts)
+                    ):
+                        skipped_unattributable += 1
+                        return False
+                    return True
+                return True
+
             report_progress(2, total=3, message="Exporting visible cached Moments media...")
             try:
                 res = moments_reader.export_cache(
-                    output, limit=limit, item_filter=_allow_cache_item
+                    output,
+                    limit=limit,
+                    item_filter=_allow_cache_item,
+                    payload_filter=_allow_decoded_payload,
                 )
             except TypeError:
                 return {
@@ -4084,14 +4174,12 @@ def create_mcp_server(
                     "exported": [],
                     "count": 0,
                     "privacy_filtered": True,
-                    "excluded_count": 0,
                     "skipped_unattributable": 0,
                 }
             check_cancelled()
             if isinstance(res, Mapping):
                 out_res = dict(res)
                 out_res["privacy_filtered"] = True
-                out_res["excluded_count"] = skipped_excluded
                 out_res["skipped_unattributable"] = skipped_unattributable
                 return out_res
             return res

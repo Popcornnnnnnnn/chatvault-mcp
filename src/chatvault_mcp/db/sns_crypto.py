@@ -219,6 +219,56 @@ def _plain_ext(data: bytes) -> Optional[str]:
     return None
 
 
+def _has_complete_jpeg_structure(data: bytes) -> bool:
+    """Walk JPEG marker segments from SOI through SOS to EOI, ignoring trailing padding."""
+    n = len(data)
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return False
+    pos = 2
+    saw_sos = False
+    while pos < n:
+        if data[pos] != 0xFF:
+            return False
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return False
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:  # EOI
+            return saw_sos
+        if marker == 0x00 or marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            continue
+        if pos + 2 > n:
+            return False
+        seg_len = (data[pos] << 8) | data[pos + 1]
+        if seg_len < 2 or pos + seg_len > n:
+            return False
+        pos += seg_len
+        if marker == 0xDA:  # SOS: scan entropy-coded data for next marker
+            saw_sos = True
+            while pos < n:
+                idx = data.find(b"\xff", pos)
+                if idx < 0 or idx + 1 >= n:
+                    return False
+                nxt = data[idx + 1]
+                if nxt == 0x00:  # byte-stuffed 0xFF
+                    pos = idx + 2
+                    continue
+                if nxt == 0xFF:  # fill byte
+                    pos = idx + 1
+                    continue
+                if 0xD0 <= nxt <= 0xD7:  # RST0..RST7
+                    pos = idx + 2
+                    continue
+                if nxt == 0xD9:  # EOI
+                    return True
+                # Another marker (e.g. progressive JPEG subsequent SOS/DHT/DQT)
+                pos = idx
+                break
+    return False
+
+
 def _is_complete_media(data: bytes, ext: str) -> bool:
     """Verify structural completeness of decoded media bytes (reject header-only payloads)."""
     if not data:
@@ -226,6 +276,8 @@ def _is_complete_media(data: bytes, ext: str) -> bool:
     if ext == "jpg":
         if len(data) < 4 or not data.startswith(b"\xff\xd8\xff"):
             return False
+        if _has_complete_jpeg_structure(data):
+            return True
         if data.endswith(b"\xff\xd9"):
             return True
         if (

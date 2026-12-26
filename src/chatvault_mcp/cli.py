@@ -2863,6 +2863,8 @@ def favorites_cmd(
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         if policy.is_empty:
+            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
             if query.strip():
                 res = fav_reader.search_favorites(
                     query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
@@ -2871,6 +2873,12 @@ def favorites_cmd(
                 res = fav_reader.list_favorites(
                     limit=limit, offset=offset, type_filter=fav_type, tag=tag
                 )
+            if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                res = dict(res)
+                res["favorites"] = [
+                    strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
+                    for fav in res["favorites"]
+                ]
         else:
             available = fav_reader.available()
             visible: list[dict[str, Any]] = []
@@ -2891,7 +2899,7 @@ def favorites_cmd(
                     if not rows:
                         break
                     for fav in rows:
-                        cleaned = filter_favorite(policy, fav, meta_index)
+                        cleaned = filter_favorite(policy, fav, meta_index, query=query)
                         if cleaned is not None:
                             visible.append(cleaned)
                     if len(rows) < batch_size:
@@ -3862,16 +3870,31 @@ def find_cmd(
         )
         if not policy.is_empty:
             idx_hits = [
-                clean for hit in raw_idx if (clean := filter_index_hit(policy, hit, meta_index, query)) is not None
+                clean
+                for hit in raw_idx
+                if (
+                    clean := filter_index_hit(
+                        policy, hit, meta_index, query, favorites_reader=fav_reader
+                    )
+                )
+                is not None
             ][:limit]
             fav_hits = [
                 cleaned
-                for cleaned in (filter_favorite(policy, fav, meta_index) for fav in raw_favs)
+                for cleaned in (
+                    filter_favorite(policy, fav, meta_index, query=query)
+                    for fav in raw_favs
+                )
                 if cleaned is not None
             ][:limit]
         else:
+            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
             idx_hits = raw_idx[:limit]
-            fav_hits = raw_favs[:limit]
+            fav_hits = [
+                strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
+                for fav in raw_favs[:limit]
+            ]
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -5461,7 +5484,9 @@ def report_favorites_cmd(
                                     meta_map,
                                     name_index=cur_policy.build_name_meta_index(meta_map),
                                 )
-                            filtered_fav = filter_favorite(cur_policy, fav, cached_meta_index)
+                            filtered_fav = filter_favorite(
+                                cur_policy, fav, cached_meta_index, query=query
+                            )
                             if filtered_fav is None:
                                 continue
                             fav = filtered_fav
@@ -5473,7 +5498,9 @@ def report_favorites_cmd(
                     item_ts = int(fav.get("update_time") or fav.get("create_time") or 0)
                     if cutoff_ts > 0 and item_ts > 0 and item_ts < cutoff_ts:
                         continue
-                    clean_fav = dict(fav)
+                    from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
+                    clean_fav = strip_internal_favorite_fields(dict(fav))
                     if redact:
                         clean_fav, _ = redact_message(clean_fav)
                         for fld in (
