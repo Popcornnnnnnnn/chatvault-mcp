@@ -34,6 +34,7 @@ from chatvault_mcp.db.decompress import clean_content
 logger = logging.getLogger("chatvault_mcp.db.favorites")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _PARAM_SPLIT_RE = re.compile(r"[_-]+")
 
 FAV_TYPE_NAMES: Dict[int, str] = {
@@ -115,17 +116,126 @@ _SENSITIVE_KEY_TOKENS = frozenset({
     "password",
     "passwd",
 })
-_CDN_MEDIA_HOST_SUFFIXES = (".qq.com", ".qpic.cn", ".qlogo.cn")
+_CDN_MEDIA_HOST_SUFFIXES = (".qpic.cn", ".qlogo.cn", ".video.qq.com", ".tc.qq.com")
 
 
 def _is_sensitive_query_key(param_name: str) -> bool:
-    low = param_name.strip().lower()
-    if not low:
+    raw = param_name.strip()
+    if not raw:
         return False
+    low = raw.lower()
     if low in _SENSITIVE_QUERY_KEYS:
         return True
-    tokens = [tok for tok in _PARAM_SPLIT_RE.split(low) if tok]
+    normalized = _CAMEL_BOUNDARY_RE.sub("_", raw).lower()
+    if normalized in _SENSITIVE_QUERY_KEYS:
+        return True
+    tokens = [tok for tok in _PARAM_SPLIT_RE.split(normalized) if tok]
     return any(tok in _SENSITIVE_KEY_TOKENS for tok in tokens)
+
+
+_INTERNAL_FAV_KEYS = frozenset({
+    "_source_from_users",
+    "_source_chats",
+    "_top_titles",
+    "_top_descs",
+    "_top_urls",
+})
+
+
+def strip_internal_favorite_fields(fav: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of a favorite dict with internal privacy-hint keys removed."""
+    out = {k: v for k, v in fav.items() if k not in _INTERNAL_FAV_KEYS}
+    items = out.get("items")
+    if isinstance(items, list):
+        out["items"] = [
+            {k: v for k, v in sub.items() if k not in _INTERNAL_FAV_KEYS}
+            if isinstance(sub, dict)
+            else sub
+            for sub in items
+        ]
+    return out
+
+
+def rebuild_favorite_summary_fields(
+    fav: Dict[str, Any],
+    *,
+    drop_top_descs: bool = False,
+) -> Dict[str, Any]:
+    """Recompute title, description, url, and text from top-level fields and kept items."""
+    out = dict(fav)
+    items = out.get("items") if isinstance(out.get("items"), list) else []
+
+    titles: List[str] = []
+    descs: List[str] = []
+    urls: List[str] = []
+
+    def _add_unique(target: List[str], val: Optional[str]) -> None:
+        text = (val or "").strip()
+        if text and text not in target:
+            target.append(text)
+
+    if "_top_titles" in fav and isinstance(fav.get("_top_titles"), list):
+        for t in fav["_top_titles"]:
+            _add_unique(titles, str(t))
+    else:
+        _add_unique(titles, str(out.get("title") or ""))
+
+    if not drop_top_descs:
+        if "_top_descs" in fav and isinstance(fav.get("_top_descs"), list):
+            for d in fav["_top_descs"]:
+                _add_unique(descs, str(d))
+        elif out.get("description"):
+            _add_unique(descs, str(out.get("description") or ""))
+
+    if "_top_urls" in fav and isinstance(fav.get("_top_urls"), list):
+        for u in fav["_top_urls"]:
+            _add_unique(urls, str(u))
+    elif not drop_top_descs and out.get("url"):
+        _add_unique(urls, str(out.get("url") or ""))
+
+    for sub in items:
+        if not isinstance(sub, dict):
+            continue
+        _add_unique(titles, str(sub.get("title") or ""))
+        _add_unique(descs, str(sub.get("description") or ""))
+        _add_unique(urls, str(sub.get("url") or ""))
+
+    title = titles[0] if titles else ""
+    desc_parts = [d for d in descs if d != title]
+    if len(titles) > 1:
+        extra_titles = [t for t in titles[1:] if t not in desc_parts]
+        desc_parts = extra_titles + desc_parts
+    description = (
+        " | ".join(desc_parts)
+        if len(desc_parts) > 1
+        else (desc_parts[0] if desc_parts else "")
+    )
+    url = urls[0] if urls else ""
+
+    tags = out.get("tags") if isinstance(out.get("tags"), list) else []
+    source_val = str(out.get("source") or "")
+    loc = out.get("location") if isinstance(out.get("location"), dict) else None
+    url_for_index = _strip_sensitive_url(url, strip_all_query=True) if url else ""
+
+    text_parts: List[str] = []
+    for piece in (
+        title,
+        description,
+        " ".join(str(t) for t in tags if str(t).strip()),
+        source_val,
+        str(loc.get("name", "")) if loc else "",
+        str(loc.get("label", "")) if loc else "",
+        url_for_index,
+    ):
+        p = piece.strip()
+        if p and p not in text_parts:
+            text_parts.append(p)
+
+    out["title"] = title
+    out["description"] = description
+    out["url"] = url
+    out["text"] = "\n".join(text_parts)
+    return out
 
 
 def sanitize_public_url(url: str, *, strip_all_query: bool = False) -> str:
@@ -191,6 +301,9 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         "location": None,
         "inline_tags": [],
         "items": [],
+        "top_titles": [],
+        "top_descs": [],
+        "top_urls": [],
         "parse_error": False,
     }
     raw = (_coerce_text(content) if legacy else clean_content(content)).strip()
@@ -207,6 +320,7 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
 
     if not xml_body:
         result["description"] = raw
+        result["top_descs"] = [raw]
         return result
 
     try:
@@ -215,6 +329,9 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         result["parse_error"] = True
         return result
 
+    top_titles: List[str] = []
+    top_descs: List[str] = []
+    top_urls: List[str] = []
     titles: List[str] = []
     descs: List[str] = []
     urls: List[str] = []
@@ -225,42 +342,61 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         if text and text not in target:
             target.append(text)
 
+    def _iter_outside_datalist(node: ET.Element) -> Iterator[ET.Element]:
+        for child in node:
+            if child.tag == "datalist":
+                continue
+            yield child
+            yield from _iter_outside_datalist(child)
+
+    outside_nodes = list(_iter_outside_datalist(root))
+
     for tag in ("title", "datatitle", "pagetitle", "poiname"):
-        for el in root.iter(tag):
-            _add_unique(titles, el.text)
+        for el in outside_nodes:
+            if el.tag == tag:
+                _add_unique(top_titles, el.text)
+                _add_unique(titles, el.text)
 
     for tag in ("desc", "datadesc", "pagedesc", "label"):
-        for el in root.iter(tag):
-            _add_unique(descs, el.text)
+        for el in outside_nodes:
+            if el.tag == tag:
+                _add_unique(top_descs, el.text)
+                _add_unique(descs, el.text)
 
     for tag in ("link", "stream_weburl"):
-        for el in root.iter(tag):
-            cleaned = _strip_sensitive_url(
-                el.text or "", strip_all_query=(tag == "stream_weburl")
-            )
-            if cleaned and cleaned not in urls:
-                urls.append(cleaned)
+        for el in outside_nodes:
+            if el.tag == tag:
+                cleaned = _strip_sensitive_url(
+                    el.text or "", strip_all_query=(tag == "stream_weburl")
+                )
+                if cleaned:
+                    _add_unique(top_urls, cleaned)
+                    _add_unique(urls, cleaned)
 
     for el in root.findall(".//taglist/tag"):
         _add_unique(inline_tags, el.text)
 
-    src_el = root.find(".//srcdisplayname")
-    if src_el is not None and (src_el.text or "").strip():
-        result["source_name"] = src_el.text.strip()
+    for el in outside_nodes:
+        val = (el.text or "").strip()
+        if not val:
+            continue
+        if el.tag == "srcdisplayname" and not result["source_name"]:
+            result["source_name"] = val
+        elif el.tag == "fromusr" and not result["from_user"]:
+            result["from_user"] = val
+        elif el.tag == "realchatname" and not result["chat"]:
+            result["chat"] = val
+        elif el.tag == "msgid" and not result["msg_id"]:
+            result["msg_id"] = val
+        elif el.tag == "fromnewmsgid" and not result["msg_id"]:
+            result["msg_id"] = val
 
-    from_el = root.find(".//fromusr")
-    if from_el is not None and (from_el.text or "").strip():
-        result["from_user"] = from_el.text.strip()
-
-    chat_el = root.find(".//realchatname")
-    if chat_el is not None and (chat_el.text or "").strip():
-        result["chat"] = chat_el.text.strip()
-
-    msg_el = root.find(".//msgid")
-    if msg_el is None or not (msg_el.text or "").strip():
-        msg_el = root.find(".//fromnewmsgid")
-    if msg_el is not None and (msg_el.text or "").strip():
-        result["msg_id"] = msg_el.text.strip()
+    if not result["msg_id"]:
+        msg_el = root.find(".//msgid")
+        if msg_el is None or not (msg_el.text or "").strip():
+            msg_el = root.find(".//fromnewmsgid")
+        if msg_el is not None and (msg_el.text or "").strip():
+            result["msg_id"] = msg_el.text.strip()
 
     fmt_el = root.find(".//datafmt")
     if fmt_el is not None and (fmt_el.text or "").strip():
@@ -313,6 +449,49 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         item_dur = _safe_int(di.findtext("duration"))
         if item_dur is not None and item_dur <= 0:
             item_dur = None
+
+        di_from_candidates: List[str] = []
+        for raw_cand in (
+            di.findtext("fromusr"),
+            di.findtext("dataitemsource/fromusr"),
+            di.findtext("dataitemsource/hashusername"),
+        ):
+            _add_unique(di_from_candidates, raw_cand)
+        item_from_user = di_from_candidates[0] if di_from_candidates else ""
+
+        di_name_candidates: List[str] = []
+        for raw_cand in (
+            di.findtext("sourcename"),
+            di.findtext("srcdisplayname"),
+            di.findtext("dataitemsource/sourcename"),
+            di.findtext("dataitemsource/srcdisplayname"),
+        ):
+            _add_unique(di_name_candidates, raw_cand)
+        item_source_name = di_name_candidates[0] if di_name_candidates else ""
+
+        di_chat_candidates: List[str] = []
+        for raw_cand in (
+            di.findtext("realchatname"),
+            di.findtext("dataitemsource/realchatname"),
+        ):
+            _add_unique(di_chat_candidates, raw_cand)
+        item_chat = di_chat_candidates[0] if di_chat_candidates else ""
+
+        item_url = ""
+        for url_tag in ("link", "stream_weburl"):
+            u_el = di.find(url_tag)
+            if u_el is not None and (u_el.text or "").strip():
+                cleaned_u = _strip_sensitive_url(
+                    u_el.text or "", strip_all_query=(url_tag == "stream_weburl")
+                )
+                if cleaned_u:
+                    if not item_url:
+                        item_url = cleaned_u
+                    _add_unique(urls, cleaned_u)
+
+        _add_unique(titles, item_title)
+        _add_unique(descs, item_desc)
+
         if (
             item_title
             or item_desc
@@ -321,6 +500,10 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
             or item_type
             or item_size is not None
             or item_dur is not None
+            or item_from_user
+            or item_source_name
+            or item_chat
+            or item_url
         ):
             entry: Dict[str, Any] = {
                 "title": item_title,
@@ -334,6 +517,18 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
                 entry["file_size"] = item_size
             if item_dur is not None:
                 entry["duration"] = item_dur
+            if item_from_user:
+                entry["from_user"] = item_from_user
+            if len(di_from_candidates) > 1:
+                entry["_source_from_users"] = di_from_candidates[1:]
+            if item_source_name:
+                entry["source_name"] = item_source_name
+            if item_chat:
+                entry["chat"] = item_chat
+            if len(di_chat_candidates) > 1:
+                entry["_source_chats"] = di_chat_candidates[1:]
+            if item_url:
+                entry["url"] = item_url
             sub_items.append(entry)
 
     result["title"] = titles[0] if titles else ""
@@ -345,6 +540,9 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
     result["url"] = urls[0] if urls else ""
     result["inline_tags"] = inline_tags
     result["items"] = sub_items
+    result["top_titles"] = top_titles
+    result["top_descs"] = top_descs
+    result["top_urls"] = top_urls
     return result
 
 
@@ -548,6 +746,10 @@ class FavoritesReader:
             out["_source_from_users"] = extra_from_users
         if extra_chats:
             out["_source_chats"] = extra_chats
+        if parsed["items"]:
+            out["_top_titles"] = list(parsed["top_titles"])
+            out["_top_descs"] = list(parsed["top_descs"])
+            out["_top_urls"] = list(parsed["top_urls"])
         return out
 
     def _load_filtered_items(
@@ -657,6 +859,24 @@ class FavoritesReader:
             "freshness": int(time.time()),
         }
 
+    @staticmethod
+    def matches_query(item: Dict[str, Any], query: str) -> bool:
+        """Return True if a (possibly privacy-filtered) favorite item matches query."""
+        needle = (query or "").strip().lower()
+        if not needle:
+            return True
+        haystack = "\n".join([
+            str(item.get("title") or ""),
+            str(item.get("description") or ""),
+            " ".join(str(t) for t in (item.get("tags") or [])),
+            str(item.get("url") or ""),
+            str(item.get("source") or ""),
+            str(item.get("from_name") or ""),
+            str(item.get("chat_name") or ""),
+            str(item.get("text") or ""),
+        ]).lower()
+        return needle in haystack
+
     def search_favorites(
         self,
         query: str,
@@ -668,26 +888,10 @@ class FavoritesReader:
         """Search parsed text, titles, descriptions, tags, URLs, and senders in favorites."""
         limit = max(1, min(_safe_int(limit, 20) or 20, 500))
         offset = max(0, _safe_int(offset, 0) or 0)
-        needle = (query or "").strip().lower()
-        if not needle:
+        if not (query or "").strip():
             return self.list_favorites(limit=limit, offset=offset, type_filter=type_filter, tag=tag)
 
-        available, items = self._load_filtered_items(type_filter=type_filter, tag=tag)
-        matched: List[Dict[str, Any]] = []
-        for item in items:
-            haystack = "\n".join([
-                item.get("title", ""),
-                item.get("description", ""),
-                " ".join(item.get("tags", [])),
-                item.get("url", ""),
-                item.get("source", ""),
-                item.get("from_name", ""),
-                item.get("chat_name", ""),
-                item.get("text", ""),
-            ]).lower()
-            if needle in haystack:
-                matched.append(item)
-
+        available, matched = self.query_all(query=query, type_filter=type_filter, tag=tag)
         total = len(matched)
         page = matched[offset : offset + limit]
         return {
@@ -701,6 +905,51 @@ class FavoritesReader:
             "has_more": (offset + len(page)) < total,
             "freshness": int(time.time()),
         }
+
+    def get_by_local_id(self, local_id: int) -> Optional[Dict[str, Any]]:
+        """Look up a single favorite row by local_id (including multi-source privacy hints)."""
+        if not self.available():
+            return None
+        lid = _safe_int(local_id)
+        if lid is None or lid < _INT64_MIN or lid > _INT64_MAX:
+            return None
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                if "fav_db_item" not in tables:
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM fav_db_item WHERE local_id = ? LIMIT 1;",
+                    (lid,),
+                ).fetchone()
+                if row is None:
+                    return None
+                tag_map = self._load_tag_map(conn, tables)
+                name_id_map = self._load_name_id_map(conn, tables)
+                return self._row_to_item(row, tag_map, name_id_map)
+        except sqlite3.Error as exc:
+            logger.debug("Error looking up favorite local_id=%s: %s", lid, exc)
+            return None
+
+    def query_all(
+        self,
+        query: str = "",
+        *,
+        type_filter: Optional[Union[int, str]] = None,
+        tag: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """Load and filter all matching favorites in one pass (for privacy filtering + exact paging)."""
+        available, items = self._load_filtered_items(
+            type_filter=type_filter, tag=tag, since=since, until=until
+        )
+        return available, [item for item in items if self.matches_query(item, query)]
 
     def iter_all(self, batch_size: int = 200, *, for_export: bool = False) -> Iterator[Dict[str, Any]]:
         """Yield all favorite items in single pass for indexing."""

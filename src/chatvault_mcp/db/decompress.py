@@ -22,8 +22,6 @@ import threading
 from typing import Any, Optional, Tuple
 import zlib
 
-from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
-
 try:
     import zstandard
 except ImportError:
@@ -36,10 +34,8 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZLIB_MAGIC = b"\x78"
 _ZSTD_READ_CHUNK = 32 * 1024
 
-# Maximum allowed size for decompressed message content, aligned with
-# MAX_MESSAGE_XML_BYTES (2 MiB) so large merged-forward XMLs are not pre-truncated
-# while still bounding zstd/zlib decompression against decompression bombs.
-MAX_CONTENT_BYTES: int = MAX_MESSAGE_XML_BYTES
+# Maximum allowed size for decompressed text (256 KiB default; export paths pass 2 MiB explicitly)
+MAX_CONTENT_BYTES: int = 256 * 1024
 
 # WCDB column type compression flags
 WCDB_CT_PLAIN: int = 0
@@ -178,16 +174,11 @@ def _decompress_zstd_stream_bounded(
 
 
 def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
-    dctx = _get_thread_zstd()
-    if dctx is None:
+    if (dctx := _get_thread_zstd()) is None:
         raise RuntimeError("zstandard unavailable")
-    # Single-pass bounded multi-frame path when frame header declares content_size <= cap.
-    remaining = payload
-    chunks: list[bytes] = []
-    total = 0
+    remaining, chunks, total = payload, [], 0
     while remaining:
-        params = zstandard.get_frame_parameters(remaining)
-        cs = params.content_size
+        cs = zstandard.get_frame_parameters(remaining).content_size
         if cs == zstandard.CONTENTSIZE_UNKNOWN or cs < 0 or cs > cap - total:
             return _decompress_zstd_stream_bounded(dctx, payload, cap)
         dobj = dctx.decompressobj()
@@ -201,9 +192,7 @@ def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
         remaining = dobj.unused_data
         if remaining and not remaining.startswith(ZSTD_MAGIC):
             raise zstandard.ZstdError("Unexpected trailing data after zstandard frame")
-    if not chunks:
-        return b"", False
-    return (chunks[0] if len(chunks) == 1 else b"".join(chunks)), False
+    return (b"" if not chunks else (chunks[0] if len(chunks) == 1 else b"".join(chunks))), False
 
 
 def clean_content(value: Any) -> str:

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-import json
 import logging
 import os
 from pathlib import Path
@@ -28,7 +27,6 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.private_files import open_private_input
 
 logger = logging.getLogger("chatvault_mcp.privacy_scope")
 
@@ -96,50 +94,29 @@ class PolicyProvider:
         raw_path = config_path if config_path is not None else getattr(config, "config_file", None)
         self._config_path: Optional[Path] = Path(raw_path).expanduser() if raw_path else None
         self._lock = threading.Lock()
+        self._initial_in_mem: Tuple[Any, ...] = tuple(
+            _freeze_policy_value(_extract_config_field(config, k)) for k in _CFG_POLICY_KEYS
+        )
+        self._seen_file: bool = False
         self._cache_key: Optional[Tuple[Any, ...]] = None
-        self._initial_file_sig: Optional[Tuple[int, int, int]] = None
-        self._file_sig_initialized: bool = False
-        self._file_cfg_snap: Optional[Tuple[Any, ...]] = None
-        self._file_cfg_sig: Optional[Tuple[int, int, int]] = None
         self._policy: PrivacyPolicy = PrivacyPolicy()
 
-    def _read_config_file_fields(self) -> Tuple[Optional[Tuple[int, int, int]], Optional[Tuple[Any, ...]]]:
+    def _file_sig(self) -> Optional[Tuple[int, int, int]]:
         if self._config_path is None:
-            return None, None
+            return None
         path = self._config_path
         try:
             if path.is_symlink():
                 raise PrivacyMetadataError("Refusing symlink config file during privacy evaluation")
             st = path.stat()
-            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            self._seen_file = True
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
         except FileNotFoundError:
-            if self._initial_file_sig is not None:
+            if self._seen_file:
                 raise PrivacyMetadataError("Config file disappeared during privacy evaluation") from None
-            return None, None
+            return None
         except OSError as exc:
             raise PrivacyMetadataError(f"Failed to stat config file: {type(exc).__name__}") from exc
-
-        if not self._file_sig_initialized:
-            self._initial_file_sig = sig
-            self._file_sig_initialized = True
-        if self._file_cfg_sig == sig and self._file_cfg_snap is not None:
-            return sig, self._file_cfg_snap
-        try:
-            with open_private_input(path, require_owner=False) as fh:
-                raw_obj = json.load(fh)
-        except Exception as exc:
-            raise PrivacyMetadataError(f"Failed to reload config file for privacy policy: {type(exc).__name__}") from exc
-        if not isinstance(raw_obj, Mapping):
-            raise PrivacyMetadataError("Invalid config file root for privacy policy")
-        priv = raw_obj.get("privacy") if isinstance(raw_obj.get("privacy"), Mapping) else {}
-        vals: list[Any] = []
-        for k in _CFG_POLICY_KEYS:
-            val = priv.get(k) if k in priv else raw_obj.get(k)
-            vals.append(_freeze_policy_value(val))
-        snap = tuple(vals)
-        self._file_cfg_sig = sig
-        self._file_cfg_snap = snap
-        return sig, snap
 
     def get(self) -> PrivacyPolicy:
         """Return a PrivacyPolicy consistent with an atomic snapshot of env + config (+ live config file)."""
@@ -150,24 +127,33 @@ class PolicyProvider:
                 _freeze_policy_value(_extract_config_field(self._config, k))
                 for k in _CFG_POLICY_KEYS
             )
-            file_sig, file_snap = self._read_config_file_fields()
-            # Use live disk config when config_path was updated on disk (or when no in-memory config was supplied)
-            if file_snap is not None and (
-                self._config is None or file_sig != self._initial_file_sig
-            ):
-                cfg_snap = file_snap
-            else:
-                cfg_snap = in_mem_snap
-            cache_key = (env_snap, cfg_snap, file_sig)
+            file_sig = self._file_sig()
+            use_disk = file_sig is not None and (
+                self._config is None or in_mem_snap == self._initial_in_mem
+            )
+            cache_key = (env_snap, file_sig if use_disk else in_mem_snap, use_disk)
             if self._cache_key != cache_key:
-                snap_env: Dict[str, str] = {}
-                for env_key, env_val in zip(_ENV_POLICY_KEYS, env_snap):
-                    if env_val is not None:
-                        snap_env[env_key] = env_val
-                snap_cfg = {
-                    cfg_key: cfg_val
-                    for cfg_key, cfg_val in zip(_CFG_POLICY_KEYS, cfg_snap)
+                snap_env: Dict[str, str] = {
+                    k: v for k, v in zip(_ENV_POLICY_KEYS, env_snap) if v is not None
                 }
+                if use_disk and self._config_path is not None:
+                    from chatvault_mcp.config import (
+                        _extract_privacy_and_live_settings,
+                        _read_config_file_strict,
+                    )
+
+                    try:
+                        _, json_cfg = _read_config_file_strict(
+                            config_file=self._config_path, require_explicit=True
+                        )
+                        parsed = _extract_privacy_and_live_settings(json_cfg, env=snap_env)
+                    except Exception as exc:
+                        raise PrivacyMetadataError(
+                            f"Invalid privacy config file: {type(exc).__name__}"
+                        ) from exc
+                    snap_cfg = {k: parsed[k] for k in _CFG_POLICY_KEYS}
+                else:
+                    snap_cfg = {k: v for k, v in zip(_CFG_POLICY_KEYS, in_mem_snap)}
                 self._policy = PrivacyPolicy.from_env_and_config(snap_cfg, env=snap_env)
                 self._cache_key = cache_key
             return self._policy
@@ -232,15 +218,16 @@ def _merge_meta_entry(
     return out
 
 
-def _load_contact_tags_strict(contact_db: Any) -> Dict[str, List[str]]:
-    """Load contact tags from contact.db, failing closed on symlink or SQLite read error."""
+def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[str, set[str]]]:
+    """Load contact tags and room aliases from contact.db, failing closed on symlink or SQLite read error."""
     if not isinstance(contact_db, Path):
-        return {}
+        return {}, {}
     if contact_db.is_symlink():
         raise PrivacyMetadataError("Refusing symlink contact.db during privacy evaluation")
     if not contact_db.is_file():
-        return {}
+        return {}, {}
 
+    aliases: Dict[str, set[str]] = {}
     tags_by_user: Dict[str, List[str]] = {}
     try:
         with contextlib.closing(
@@ -263,11 +250,28 @@ def _load_contact_tags_strict(contact_db: Any) -> Dict[str, List[str]]:
                         tags_by_user[uname] = [
                             t.strip() for t in raw_tags.split(",") if t.strip()
                         ]
+            member_cols = {r[1] for r in db.execute("PRAGMA table_info(chatroom_member)")}
+            if "member_id" in member_cols:
+                sources = []
+                if {"id", "username"} <= cols:
+                    sources.append(("contact", "id"))
+                if "username" in {r[1] for r in db.execute("PRAGMA table_info(name2id)")}:
+                    sources.append(("name2id", "rowid"))
+                # Different snapshots bind member_id to different tables. Keep both
+                # candidates on a conflict, as with colliding display names.
+                for field in member_cols & {"alias", "display_name", "nick_name", "nickname"}:
+                    for table, key in sources:
+                        for uid, alias in db.execute(
+                            f"SELECT c.username, m.{field} FROM chatroom_member m "
+                            f"JOIN {table} c ON c.{key}=m.member_id WHERE m.{field} != ''"
+                        ):
+                            if uid and alias:
+                                aliases.setdefault(str(uid), set()).add(str(alias))
     except sqlite3.Error as exc:
         raise PrivacyMetadataError(
             f"Failed to read contact tags for privacy evaluation: {type(exc).__name__}"
         ) from exc
-    return tags_by_user
+    return tags_by_user, aliases
 
 
 def _paginate_reader_items(
@@ -455,7 +459,7 @@ class SessionMetaIndex:
                         contact_cache[uname] = _merge_meta_entry(existing, row)
 
         contact_db = getattr(reader, "contact_db", None)
-        tags_by_user = _load_contact_tags_strict(contact_db)
+        tags_by_user, group_aliases = _load_contact_metadata(contact_db)
 
         chats_by_user: Dict[str, Mapping[str, Any]] = {}
         if include_chats:
@@ -472,7 +476,7 @@ class SessionMetaIndex:
                         chats_by_user[uname] = _merge_meta_entry(prev_chat, chat)
 
         all_non_msg_users = (
-            set(contact_cache) | set(tags_by_user) | set(chats_by_user) | extra_known_users
+            set(contact_cache) | set(tags_by_user) | set(group_aliases) | set(chats_by_user) | extra_known_users
         )
         reverse_md5: Dict[str, str] = {}
         for uname in all_non_msg_users:
@@ -494,6 +498,7 @@ class SessionMetaIndex:
             for u in (
                 set(contact_cache)
                 | set(tags_by_user)
+                | set(group_aliases)
                 | set(chats_by_user)
                 | set(msg_chat_by_canon)
             )
@@ -550,6 +555,9 @@ class SessionMetaIndex:
                 "tags": tags,
                 "is_group": is_group,
             }
+
+            if uname in group_aliases:
+                meta_map[uname]["group_aliases"] = sorted(group_aliases[uname])
 
         for msg_key in unmapped_msg_chats:
             chat = chats_by_user[msg_key]
@@ -657,15 +665,69 @@ def is_session_excluded(
         if is_group is not None
         else (entry["is_group"] if isinstance(entry.get("is_group"), bool) else None)
     )
-    return policy.is_excluded(
-        str(entry.get("username") or session_id),
-        display_name=extra_display or str(entry.get("display_name") or ""),
-        remark=extra_remark or str(entry.get("remark") or ""),
-        tags=extra_tags if extra_tags is not None else entry.get("tags"),
-        nick_name=extra_nick or str(entry.get("nick_name") or entry.get("nickname") or ""),
-        alias=extra_alias or str(entry.get("alias") or ""),
+    canonical_id = str(entry.get("username") or session_id)
+    # 1. Check authoritative contact/session metadata without letting snapshot extras shadow it.
+    if policy.is_excluded(
+        canonical_id,
+        display_name=str(entry.get("display_name") or ""),
+        remark=str(entry.get("remark") or ""),
+        tags=entry.get("tags"),
+        nick_name=str(entry.get("nick_name") or entry.get("nickname") or ""),
+        alias=str(entry.get("alias") or ""),
         is_group=resolved_is_group,
-    )
+    ):
+        return True
+    # 2. Also check snapshot/extra attributes independently so stale names in policy still hide.
+    if any(
+        (
+            extra_display,
+            extra_remark,
+            extra_nick,
+            extra_alias,
+            extra_tags is not None,
+        )
+    ):
+        if policy.is_excluded(
+            canonical_id,
+            display_name=extra_display,
+            remark=extra_remark,
+            tags=extra_tags,
+            nick_name=extra_nick,
+            alias=extra_alias,
+            is_group=resolved_is_group,
+        ):
+            return True
+    return False
+
+
+def filter_session(
+    policy: PrivacyPolicy, sess: Mapping[str, Any], meta: SessionMetaIndex, query: str = "",
+    *, require_visible_preview: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Match only visible session fields, before applying pagination."""
+    uid = str(sess.get("username") or "")
+    if is_session_excluded(
+        policy, uid, meta, extra_display=str(sess.get("display_name") or ""),
+        extra_remark=str(sess.get("remark") or ""), extra_nick=str(sess.get("nick_name") or ""),
+        extra_alias=str(sess.get("alias") or ""), extra_tags=sess.get("tags"), is_group=sess.get("is_group"),
+    ):
+        return None
+    clean = policy.sanitize_session(sess, meta.meta_map, _name_index=meta.name_index)
+    preview_hidden = any(clean.get(key) != sess.get(key) for key in ("summary", "last_msg_sender"))
+    if preview_hidden:
+        if require_visible_preview:
+            return None
+        for key in ("last_timestamp", "last_time", "unread_count"):
+            clean.pop(key, None)
+    needle = query.strip().casefold()
+    if needle:
+        entry = meta.meta_map.get(uid) or {}
+        fields = [clean.get(k) or entry.get(k) for k in ("username", "display_name", "remark", "nick_name", "alias")]
+        if not preview_hidden:
+            fields.append(clean.get("summary"))
+        if not any(needle in str(field).casefold() for field in fields if field):
+            return None
+    return clean
 
 
 def excluded_search_sessions(policy: PrivacyPolicy, meta: MetaSource) -> List[str]:
@@ -704,12 +766,46 @@ def is_target_excluded(
     return False
 
 
+def _is_chat_record_favorite(fav: Mapping[str, Any]) -> bool:
+    fav_type = fav.get("type")
+    type_name = str(fav.get("type_name") or "").strip().lower()
+    return fav_type in (14, 17) or type_name in ("chat_log", "chat_record")
+
+
+def _favorite_item_has_source(node: Mapping[str, Any]) -> bool:
+    for key in (
+        "from_user",
+        "from_name",
+        "sender_wxid",
+        "sender",
+        "sender_name",
+        "author",
+        "source_name",
+        "chat",
+        "chat_name",
+        "session",
+    ):
+        if str(node.get(key) or "").strip():
+            return True
+    for list_key in (
+        "_source_from_users",
+        "source_from_users",
+        "_source_chats",
+        "source_chats",
+    ):
+        vals = node.get(list_key)
+        if isinstance(vals, (list, tuple)) and any(str(v or "").strip() for v in vals):
+            return True
+    return False
+
+
 def _favorite_node_excluded(
     policy: PrivacyPolicy,
     node: Mapping[str, Any],
     meta: MetaSource,
     *,
     depth: int = 0,
+    check_nested_items: bool = True,
 ) -> bool:
     if depth > 4:
         return False
@@ -742,7 +838,10 @@ def _favorite_node_excluded(
         if val and is_target_excluded(policy, val, meta, is_group=False):
             return True
 
-    for extra_uid in node.get("_source_from_users") or ():
+    for extra_uid in (
+        list(node.get("_source_from_users") or ())
+        + list(node.get("source_from_users") or ())
+    ):
         uid = str(extra_uid or "").strip()
         if uid and (
             is_session_excluded(policy, uid, meta, is_group=False)
@@ -750,7 +849,10 @@ def _favorite_node_excluded(
         ):
             return True
 
-    for extra_chat in node.get("_source_chats") or ():
+    for extra_chat in (
+        list(node.get("_source_chats") or ())
+        + list(node.get("source_chats") or ())
+    ):
         cid = str(extra_chat or "").strip()
         if cid and (
             is_session_excluded(policy, cid, meta)
@@ -758,13 +860,16 @@ def _favorite_node_excluded(
         ):
             return True
 
-    nested_items = node.get("items")
-    if isinstance(nested_items, list):
-        for sub in nested_items:
-            if isinstance(sub, Mapping) and _favorite_node_excluded(
-                policy, sub, meta, depth=depth + 1
-            ):
-                return True
+    if check_nested_items:
+        nested_items = node.get("items")
+        if isinstance(nested_items, list):
+            for sub in nested_items:
+                if not isinstance(sub, Mapping):
+                    continue
+                if str(sub.get("data_type") or "").strip() in ("14", "17") and not _favorite_item_has_source(sub):
+                    return True
+                if _favorite_node_excluded(policy, sub, meta, depth=depth + 1):
+                    return True
     return False
 
 
@@ -776,23 +881,37 @@ def is_favorite_visible(
     """Return True when a favorite (including nested items/authors) is not excluded."""
     if policy.is_empty:
         return True
-    return not _favorite_node_excluded(policy, fav, meta)
+    return not _favorite_node_excluded(
+        policy,
+        fav,
+        meta,
+        check_nested_items=not _is_chat_record_favorite(fav),
+    )
 
 
 def filter_favorite(
     policy: PrivacyPolicy,
     fav: Mapping[str, Any],
     meta: MetaSource,
+    *,
+    query: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Filter one favorite item and scrub any nested excluded quoted replies."""
+    """Filter one favorite item, filter nested chat-record items, and scrub quoted replies."""
     if not isinstance(fav, Mapping):
         return None
+    from chatvault_mcp.db.favorites import (
+        FavoritesReader,
+        rebuild_favorite_summary_fields,
+        strip_internal_favorite_fields,
+    )
+
     if policy.is_empty:
-        out_open = dict(fav)
-        out_open.pop("_source_from_users", None)
-        out_open.pop("_source_chats", None)
-        return out_open
-    if not is_favorite_visible(policy, fav, meta):
+        return strip_internal_favorite_fields(dict(fav))
+
+    is_chat_record = _is_chat_record_favorite(fav)
+    if _favorite_node_excluded(
+        policy, fav, meta, check_nested_items=not is_chat_record
+    ):
         return None
 
     meta_map, name_index, _ = _unwrap_meta(meta)
@@ -800,8 +919,54 @@ def filter_favorite(
         name_index if name_index is not None else policy.build_name_meta_index(meta_map)
     )
     out = dict(fav)
-    out.pop("_source_from_users", None)
-    out.pop("_source_chats", None)
+    content_modified = False
+
+    if is_chat_record:
+        raw_items = fav.get("items")
+        kept_items: List[Dict[str, Any]] = []
+        if isinstance(raw_items, list):
+            for sub in raw_items:
+                if not isinstance(sub, Mapping):
+                    content_modified = True
+                    continue
+                if not _favorite_item_has_source(sub):
+                    # Unresolvable inner source with active privacy policy -> hide inner item.
+                    content_modified = True
+                    continue
+                if _favorite_node_excluded(policy, sub, meta, depth=1):
+                    content_modified = True
+                    continue
+                clean_sub = strip_internal_favorite_fields(dict(sub))
+                for fld in ("description", "title"):
+                    val = clean_sub.get(fld)
+                    if isinstance(val, str) and "<refermsg" in val.lower():
+                        cleaned_sub_msg = policy.filter_message(
+                            {"content": val},
+                            session_meta_map=meta_map,
+                            _name_index=resolved_name_index,
+                        )
+                        if cleaned_sub_msg is None:
+                            clean_sub = {}
+                            content_modified = True
+                            break
+                        new_val = cleaned_sub_msg.get("content", val)
+                        if new_val != val:
+                            content_modified = True
+                        clean_sub[fld] = new_val
+                if clean_sub:
+                    kept_items.append(clean_sub)
+        else:
+            content_modified = True
+        out["items"] = kept_items
+        # Always rebuild summary fields from top-level titles + kept items, dropping raw
+        # top-level <desc> previews which may quote hidden/unattributed inner items.
+        prev_desc = out.get("description")
+        prev_text = out.get("text")
+        out = rebuild_favorite_summary_fields(out, drop_top_descs=True)
+        if out.get("description") != prev_desc or out.get("text") != prev_text:
+            content_modified = True
+
+    out = strip_internal_favorite_fields(out)
 
     # Scrub quoted reply or embedded <refermsg> from excluded authors across text fields.
     quoted_obj = out.get("quoted")
@@ -825,7 +990,10 @@ def filter_favorite(
             )
             if cleaned is None:
                 return None
-            out[fld] = cleaned.get("content", val)
+            new_val = cleaned.get("content", val)
+            if new_val != val:
+                content_modified = True
+            out[fld] = new_val
             if isinstance(quoted_obj, Mapping) and "quoted" not in cleaned:
                 should_pop_quoted = True
         if isinstance(quoted_obj, Mapping) and not should_pop_quoted:
@@ -841,6 +1009,9 @@ def filter_favorite(
                 should_pop_quoted = True
         if should_pop_quoted:
             out.pop("quoted", None)
+            content_modified = True
+    if content_modified and query and query.strip() and not FavoritesReader.matches_query(out, query):
+        return None
     return out
 
 
@@ -848,26 +1019,27 @@ def filter_favorites_payload(
     policy: PrivacyPolicy,
     payload: Dict[str, Any],
     meta: MetaSource,
+    *,
+    query: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Filter a favorites response envelope cleanly without mutating the input."""
     if not isinstance(payload, Mapping) or not isinstance(payload.get("favorites"), list):
         return dict(payload) if isinstance(payload, Mapping) else payload
+    eff_query = query if query is not None else (
+        str(payload.get("query")) if isinstance(payload.get("query"), str) else None
+    )
     if policy.is_empty:
+        from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
         out = dict(payload)
         out["favorites"] = [
-            {
-                k: v
-                for k, v in fav.items()
-                if k not in ("_source_from_users", "_source_chats")
-            }
-            if isinstance(fav, Mapping)
-            else fav
+            strip_internal_favorite_fields(dict(fav)) if isinstance(fav, Mapping) else fav
             for fav in payload["favorites"]
         ]
         return out
     filtered: List[Dict[str, Any]] = []
     for fav in payload["favorites"]:
-        cleaned = filter_favorite(policy, fav, meta)
+        cleaned = filter_favorite(policy, fav, meta, query=eff_query)
         if cleaned is not None:
             filtered.append(cleaned)
     out = dict(payload)
@@ -876,6 +1048,94 @@ def filter_favorites_payload(
     if "count" in out:
         out["count"] = len(filtered)
     return out
+
+
+def filter_event(
+    policy: PrivacyPolicy, event: Mapping[str, Any], meta: SessionMetaIndex
+) -> Optional[Dict[str, Any]]:
+    """Require an attributable group sender even for legacy journal payloads."""
+    if policy.is_empty:
+        return dict(event)
+    group = str(event.get("chatroom_id") or "")
+    if is_target_excluded(policy, group, meta):
+        return None
+    out = dict(event)
+    actor = str(event.get("sender_id") or "")
+    if actor and is_target_excluded(policy, actor, meta):
+        return None
+    for key in ("payload", "metadata"):
+        data = event.get(key)
+        if data is None:
+            continue
+        if not isinstance(data, (Mapping, str)):
+            return None
+        msg = dict(data) if isinstance(data, Mapping) else {"content": data}
+        sender = str(msg.get("sender_id") or "")
+        if sender and is_target_excluded(policy, sender, meta):
+            return None
+        if key == "payload":
+            actor = actor or sender or str(msg.get("sender_wxid") or "")
+        clean = policy.filter_message(msg, meta.meta_map, _name_index=meta.name_index)
+        if clean is None:
+            return None
+        if isinstance(clean.get("text"), str):
+            text = policy.filter_message({"content": clean["text"]}, meta.meta_map, _name_index=meta.name_index)
+            if text is None:
+                return None
+            clean["text"] = text["content"]
+        out[key] = clean if isinstance(data, Mapping) else clean["content"]
+    if group.endswith(_GROUP_SUFFIXES) and (not actor or actor.isdecimal()):
+        return None
+    return out
+
+
+def visible_event_page(
+    policy: PrivacyPolicy, journal: Any, group: str, meta: SessionMetaIndex,
+    *, cursor: Optional[str] = None, limit: int = 0,
+) -> Dict[str, Any]:
+    """Use dense, per-group visible sequences for both replay and change hints."""
+    if not group or is_target_excluded(policy, group, meta):
+        return {"excluded": True, "head_cursor": "0"}
+    start = int(cursor or 0)
+    seq = raw_seq = 0
+    events = []
+    while journal is not None:
+        batch = journal.drain(cursor=str(raw_seq), chatroom_id=group, limit=1000)
+        for row in batch:
+            if int(row["seq"]) <= raw_seq:
+                raise PrivacyMetadataError("Event journal cursor did not advance")
+            raw_seq = int(row["seq"])
+            event = filter_event(policy, row, meta)
+            if event is not None:
+                seq += 1
+                if start < seq <= start + limit:
+                    events.append({**event, "seq": seq})
+        if len(batch) < 1000:
+            break
+    end = start + len(events)
+    return {"events": events, "head_cursor": str(seq), "next_cursor": str(end), "has_more": end < seq}
+
+
+def media_source_visible(
+    policy: PrivacyPolicy, reader: Any, session: str, server_id: str, meta: SessionMetaIndex,
+    *, item: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Check the exact author before lookup or derivation, including sender-less inbox rows."""
+    if policy.is_empty:
+        return True
+    if not session or is_target_excluded(policy, session, meta):
+        return False
+    room = session.endswith(_GROUP_SUFFIXES) or (meta.meta_map.get(session) or {}).get("is_group")
+    needs_actor = room or session.startswith("Msg_")
+    if item is None or (needs_actor and not item.get("sender_wxid")):
+        lookup = getattr(reader, "get_message_by_server_id", None)
+        item = lookup(session, server_id) if callable(lookup) else None
+    if not item:
+        return False
+    actor = str(item.get("sender_wxid") or "").strip()
+    if needs_actor and (not actor or actor.isdecimal()):
+        return False
+    return policy.filter_message(item, meta.meta_map, _name_index=meta.name_index) is not None
 
 
 def is_recall_visible(
@@ -1006,9 +1266,12 @@ def filter_moment_post(
     cleaned = dict(post)
     desc_from_finder = bool(cleaned.pop("_description_from_finder", False))
 
-    # 1. Scrub excluded Finder share source and any derived metadata/media
+    # 1. Scrub excluded Finder share source and any derived/share-level metadata/media
     finder_excluded = False
     raw_finder = cleaned.get("finder")
+    ctype = cleaned.get("content_type")
+    cname = str(cleaned.get("content_type_name") or "")
+    is_finder_share = ctype in (28, 34) or cname in ("finder_feed", "finder_live")
     if isinstance(raw_finder, Mapping) and not policy.is_empty and is_moment_finder_excluded(
         policy, raw_finder, meta
     ):
@@ -1016,11 +1279,9 @@ def filter_moment_post(
         cleaned.pop("finder", None)
         finder_desc = str(raw_finder.get("description") or "").strip()
         cur_desc = str(cleaned.get("description") or "").strip()
-        if desc_from_finder or (finder_desc and cur_desc == finder_desc):
+        if desc_from_finder or is_finder_share or (finder_desc and cur_desc == finder_desc):
             cleaned["description"] = ""
-        ctype = cleaned.get("content_type")
-        cname = str(cleaned.get("content_type_name") or "")
-        if ctype in (28, 34) or cname in ("finder_feed", "finder_live"):
+        if is_finder_share:
             cleaned["title"] = ""
             cleaned["url"] = ""
 
@@ -1029,7 +1290,7 @@ def filter_moment_post(
         clean_media: List[Any] = []
         for item in raw_media:
             if isinstance(item, Mapping):
-                if finder_excluded and item.get("_from_finder"):
+                if finder_excluded and (item.get("_from_finder") or is_finder_share):
                     continue
                 if "_from_finder" in item:
                     m_copy = {k: v for k, v in item.items() if k != "_from_finder"}
@@ -1126,40 +1387,68 @@ def filter_moment_post(
                             c_copy["reply_comment_id"] = ""
             visible_comments.append(c_copy)
 
-        total_comments = len(visible_comments)
-        if max_comments is not None and total_comments > max_comments:
+        prior_c_trunc = bool(post.get("comments_truncated"))
+        prior_c_count = post.get("comment_count")
+        dropped_c = len(classified) - len(visible_comments)
+        if (
+            prior_c_trunc
+            and isinstance(prior_c_count, int)
+            and not isinstance(prior_c_count, bool)
+            and prior_c_count > len(classified)
+        ):
+            total_comments = max(len(visible_comments), prior_c_count - dropped_c)
+            c_truncated = True
+        else:
+            total_comments = len(visible_comments)
+            c_truncated = False
+        if max_comments is not None and len(visible_comments) > max_comments:
             cleaned["comments"] = visible_comments[:max_comments]
-            cleaned["comments_truncated"] = True
+            c_truncated = True
         else:
             cleaned["comments"] = visible_comments
-            cleaned["comments_truncated"] = False
+        cleaned["comments_truncated"] = c_truncated
         cleaned["comment_count"] = total_comments
 
     # 3. Filter likes and cap with post-filter total
     raw_likes = cleaned.get("likes")
     if isinstance(raw_likes, list):
+        raw_like_mappings = [like for like in raw_likes if isinstance(like, Mapping)]
         visible_likes = [
             dict(like)
-            for like in raw_likes
-            if isinstance(like, Mapping)
-            and (policy.is_empty or not is_moment_author_excluded(policy, like, meta))
+            for like in raw_like_mappings
+            if policy.is_empty or not is_moment_author_excluded(policy, like, meta)
         ]
-        total_likes = len(visible_likes)
-        if max_likes is not None and total_likes > max_likes:
+        prior_l_trunc = bool(post.get("likes_truncated"))
+        prior_l_count = post.get("like_count")
+        dropped_l = len(raw_like_mappings) - len(visible_likes)
+        if (
+            prior_l_trunc
+            and isinstance(prior_l_count, int)
+            and not isinstance(prior_l_count, bool)
+            and prior_l_count > len(raw_like_mappings)
+        ):
+            total_likes = max(len(visible_likes), prior_l_count - dropped_l)
+            l_truncated = True
+        else:
+            total_likes = len(visible_likes)
+            l_truncated = False
+        if max_likes is not None and len(visible_likes) > max_likes:
             cleaned["likes"] = visible_likes[:max_likes]
-            cleaned["likes_truncated"] = True
+            l_truncated = True
         else:
             cleaned["likes"] = visible_likes
-            cleaned["likes_truncated"] = False
+        cleaned["likes_truncated"] = l_truncated
         cleaned["like_count"] = total_likes
 
     return cleaned
 
 
-def is_index_hit_visible(
+def _index_source_visible(
     policy: PrivacyPolicy,
     hit: Mapping[str, Any],
     meta: MetaSource,
+    *,
+    favorites_reader: Optional[Any] = None,
 ) -> bool:
     """Return True when a multimodal index search hit is permitted by policy."""
     if policy.is_empty:
@@ -1187,7 +1476,205 @@ def is_index_hit_visible(
         disp = str(hit.get(disp_key) or hit_meta.get(disp_key) or "").strip()
         if disp and is_target_excluded(policy, disp, meta):
             return False
+    if str(hit.get("source_kind") or "").strip().lower() == "favorite":
+        fav_probe: Dict[str, Any] = {
+            "chat": hit_meta.get("chat") or sess,
+            "chat_name": hit_meta.get("chat_name") or "",
+            "from_user": hit_meta.get("from_user") or "",
+            "from_name": hit_meta.get("from_name") or "",
+            "source_from_users": list(
+                hit_meta.get("source_from_users")
+                or hit_meta.get("_source_from_users")
+                or ()
+            ),
+            "source_chats": list(
+                hit_meta.get("source_chats")
+                or hit_meta.get("_source_chats")
+                or ()
+            ),
+        }
+        if not is_favorite_visible(policy, fav_probe, meta):
+            return False
+        needs_live_verify = (
+            not hit_meta.get("sources_complete")
+            or bool(hit_meta.get("has_nested_items"))
+            or str(hit_meta.get("type_name") or "").strip().lower()
+            in ("chat_log", "chat_record")
+        )
+        if needs_live_verify:
+            raw_sid = str(hit.get("source_id") or "").strip()
+            backend = str(hit.get("backend") or "").strip().lower()
+            is_live_fav_row = backend == "favorite_xml" or raw_sid.isdigit()
+            if is_live_fav_row:
+                if (
+                    favorites_reader is None
+                    or not hasattr(favorites_reader, "get_by_local_id")
+                    or not raw_sid.isdigit()
+                ):
+                    return False
+                live_fav = favorites_reader.get_by_local_id(int(raw_sid))
+                if live_fav is None:
+                    return False
+                cleaned_fav = filter_favorite(policy, live_fav, meta)
+                if cleaned_fav is None:
+                    return False
+                if _is_chat_record_favorite(live_fav) and (
+                    len(cleaned_fav.get("items") or ())
+                    < len(live_fav.get("items") or ())
+                    or cleaned_fav.get("text") != live_fav.get("text")
+                ):
+                    # Indexed FTS text/snippet still holds filtered/unattributed inner items.
+                    return False
     return True
+
+
+def filter_index_hit(
+    policy: PrivacyPolicy,
+    hit: Mapping[str, Any],
+    meta: MetaSource,
+    query: str = "",
+    *,
+    favorites_reader: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Recheck stored chat XML at read time, even for indexes built without a policy."""
+    if policy.is_empty:
+        return dict(hit)
+    if not _index_source_visible(
+        policy, hit, meta, favorites_reader=favorites_reader
+    ):
+        return None
+    out = dict(hit)
+    if hit.get("source_kind") == "chat":
+        mapping, names, _ = _unwrap_meta(meta)
+        for key in ("text", "content", "snippet"):
+            text = out.get(key)
+            if not isinstance(text, str):
+                continue
+            # This also rechecks a lexical or vector match after any redaction.
+            clean = policy.filter_message({"content": text}, mapping, _name_index=names, query=query)
+            if clean is None:
+                return None
+            if clean["content"] != text:
+                out[key] = clean["content"]
+                if key != "snippet":
+                    out.pop("snippet", None)
+    return out
+
+
+def is_index_hit_visible(
+    policy: PrivacyPolicy,
+    hit: Mapping[str, Any],
+    meta: MetaSource,
+    *,
+    favorites_reader: Optional[Any] = None,
+) -> bool:
+    """Boolean consumers may only return an unmodified, already-safe hit."""
+    return (
+        filter_index_hit(
+            policy, hit, meta, favorites_reader=favorites_reader
+        )
+        == hit
+    )
+
+
+def scoped_recall_stats(policy: PrivacyPolicy, archive: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+    if policy.is_empty:
+        return archive.get_recall_stats()
+    signals = {"tip": 0, "diff": 0}
+    total = offset = 0
+    while True:
+        rows = archive.list_recalls(limit=1000, offset=offset)
+        for row in rows:
+            if filter_recall(policy, row, meta) is not None:
+                total += 1
+                source = row.get("source")
+                if source in signals:
+                    signals[source] += 1
+        if len(rows) < 1000:
+            break
+        offset += len(rows)
+    return {
+        "total": total, "total_recalls": total, **signals, "signals": signals,
+        "privacy_scoped": True, "indexed_messages_omitted": True,
+        "note": "The in-memory recall index has no verifiable visible message count.",
+    }
+
+
+def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+    if policy.is_empty:
+        return index.stats()
+    exists = index.exists()
+    result = {"schema": "wechat.core.v1", "privacy_scoped": True, "available": exists, "exists": exists}
+    by_kind: Dict[str, int] = {}
+    last = None
+    if exists:
+        try:
+            with contextlib.closing(index._connect_ro()) as conn:
+                for row in conn.execute("SELECT * FROM index_entries"):
+                    entry = filter_index_hit(policy, index._row_to_entry(row), meta)
+                    if entry is None:
+                        continue
+                    kind = entry["source_kind"]
+                    by_kind[kind] = by_kind.get(kind, 0) + 1
+                    last = max(last or 0, entry["indexed_at"])
+        except (sqlite3.Error, TypeError, ValueError):
+            return {**result, "available": False, "totals_omitted": True,
+                    "note": "Visible index coverage could not be verified."}
+    return {
+        **result, "total": sum(by_kind.values()), "by_kind": by_kind, "last_indexed_at": last,
+        "embeddings_omitted": True, "note": "Stored vectors may include text removed by the current policy.",
+    }
+
+
+def scoped_history_stats(policy: PrivacyPolicy, reader: Any) -> Dict[str, Any]:
+    """Group by shard-local sender before accumulating counts or either time bound."""
+    meta = SessionMetaIndex.build(reader, policy=policy)
+    out: Dict[str, Any] = {"privacy_scoped": True}
+    for key in ("chats", "contacts"):
+        fetch = getattr(reader, "list_" + key, None)
+        if callable(fetch):
+            out[key] = sum(
+                not is_session_excluded(policy, str(item.get("username") or ""), meta)
+                for item in _paginate_reader_items(fetch, label=key)
+            )
+    total = visible_shards = 0
+    first = last = None
+    try:
+        shards = reader.shards
+        with shards.pinned():
+            sources = list(shards.iter_shard_connections())
+            if (sources and not shards.inventory_complete()) or len(sources) != len(shards.discover_shards()):
+                raise ValueError("Incomplete shard inventory")
+            for label, db in sources:
+                before = total
+                for (table,) in db.execute("SELECT name FROM main.sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
+                    if is_session_excluded(policy, table, meta):
+                        continue
+                    name = table.replace('"', '""')
+                    for rid, count, lo, hi in db.execute(
+                        f'SELECT real_sender_id, COUNT(*), MIN(CASE WHEN create_time>0 THEN create_time END), '
+                        f'MAX(create_time) FROM main."{name}" GROUP BY real_sender_id'
+                    ):
+                        actor, display = reader.sender.resolve(label, rid or 0)
+                        if (not actor or actor.isdecimal()) and (policy.excluded_contacts or policy.excluded_tags):
+                            raise ValueError("Unresolved sender")
+                        if policy.filter_message({"sender_wxid": actor, "sender": display},
+                                                 meta.meta_map, _name_index=meta.name_index) is None:
+                            continue
+                        total += count
+                        if lo:
+                            first = min(first or lo, lo)
+                            last = max(last or hi, hi)
+                visible_shards += int(total > before)
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        return {**out, "messages_omitted": True, "time_span_omitted": True,
+                "note": "Exact visible message count and time span could not be verified."}
+    out.update(messages=total, shard_count=visible_shards)
+    if first is not None:
+        out.update({"from": first, "to": last})
+    else:
+        out.update(time_span_omitted=True, note="No visible message timestamps.")
+    return out
 
 
 def filter_dossier_payload(

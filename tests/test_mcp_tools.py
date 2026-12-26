@@ -566,10 +566,14 @@ def test_wechat_core_messages_cursor_pagination_advances_offset(tmp_path: Path):
     assert isinstance(p2["next_cursor"], str) and p2["next_cursor"].startswith("mc1_")
     assert [m["content"] for m in p2["messages"]] == ["Message 3", "Message 4"]
 
-    # Legacy cursor_N input still works and returns the new mc1_ cursor
+    # Legacy cursor_N input is rejected on wechat_core_messages; offset remains supported
     p2_legacy = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "cursor": "cursor_2"})
-    assert [m["content"] for m in p2_legacy["messages"]] == ["Message 3", "Message 4"]
-    assert isinstance(p2_legacy["next_cursor"], str) and p2_legacy["next_cursor"].startswith("mc1_")
+    assert p2_legacy["schema"] == ERROR_SCHEMA
+    assert "Invalid cursor format" in p2_legacy["message"]
+
+    p2_off = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "offset": 2})
+    assert [m["content"] for m in p2_off["messages"]] == ["Message 3", "Message 4"]
+    assert isinstance(p2_off["next_cursor"], str) and p2_off["next_cursor"].startswith("mc1_")
 
     # Page 3: with opaque keyset cursor
     p3 = server.call_tool_sync("wechat_core_messages", {"session": "user_paged", "limit": 2, "cursor": p2["next_cursor"]})
@@ -1367,9 +1371,12 @@ async def test_stdio_read_only_snapshot_and_cursors(tmp_path: Path) -> None:
         first = await call("wechat_core_messages", session=session)
         assert any(row.get("restored_from_recall") for row in first["messages"])
         for name, field in (("wechat_core_messages", "session"), ("wechat_messages", "username")):
-            past_end = await call(name, **{field: session}, cursor="cursor_99")
+            past_end = await call(name, **{field: session}, offset=99)
             assert not past_end["messages"]
             assert not past_end["has_more"] and past_end["next_cursor"] is None
+            legacy_err = await call(name, **{field: session}, cursor="cursor_99")
+            assert legacy_err["schema"] == ERROR_SCHEMA
+            assert "cursor" in legacy_err["message"].lower()
 
         bad_cursor = "测试🙂" * 1000
         for name, args in (

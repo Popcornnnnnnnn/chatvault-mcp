@@ -25,6 +25,8 @@ from chatvault_mcp.env import get_env_raw
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 import unicodedata
+from xml.parsers.expat import ExpatError
+from xml.etree.ElementTree import ParseError
 
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
 _REFERMSG_OPEN_CLOSE_RE = re.compile(r"<(/?)refermsg\b([^>]*)>", re.IGNORECASE)
@@ -65,6 +67,77 @@ def _unescape_bounded(text: str, *, max_rounds: int = 6) -> str:
             break
         cur = nxt
     return cur
+
+
+_FORWARD_RE = re.compile(
+    r"(?:<|&(?:amp;)*lt;)(?:recorditem\b|recordinfo\b|dataitem\b|"
+    r"type(?:>|&(?:amp;)*gt;)\s*(?:<!\[CDATA\[)?19(?:\]\]>)?\s*(?:<|&))", re.I
+)
+_FORWARD_AUTHOR = {
+    "sourcename", "sourceusername", "sourceusr", "fromusr", "fromusername", "chatusr",
+    "realchatname", "displayname", "sender", "username", "sourcechatname",
+}
+_FORWARD_HIDDEN = "[聊天记录] [内容已隐藏]"
+
+
+class ForwardPreview(str):
+    """Keep the original author evidence until filtering, outside serialized compact fields."""
+
+    __slots__ = ("source",)
+    source: str
+
+
+def _forward_needs_redaction(text: str, excluded: Callable[[str], bool]) -> bool:
+    """Check all copies of a record as one unit. Summaries and counts can duplicate nested data."""
+    from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+    from chatvault_mcp.db.message_format import strip_group_sender_prefix
+
+    def inspect(raw: str, depth: int, *, record: bool = False) -> bool:
+        if depth > 8:
+            return True
+        # Decode only the envelope at this level. Globally unescaping would corrupt
+        # valid XML text such as a literal '&amp;' in a forwarded message.
+        for _ in range(7):
+            raw = strip_group_sender_prefix(raw.strip().rstrip("\0"))
+            if raw.startswith("<"):
+                break
+            raw = html.unescape(raw)
+        root = safe_xml_fromstring(raw)
+        if record and root.tag.lower() not in ("recordinfo", "datalist", "dataitem", "msg", "appmsg"):
+            return True
+        for node in root.iter():
+            tag = node.tag.rsplit("}", 1)[-1].lower()
+            value = (node.text or "").strip()
+            if tag in _FORWARD_AUTHOR and value and excluded(value):
+                return True
+            if tag == "dataitem":
+                # A child's author cannot establish its parent's identity.
+                if not any(
+                    child.tag.lower() in _FORWARD_AUTHOR and (child.text or "").strip()
+                    for parent in (node, *node.findall("dataitemsource")) for child in parent
+                ):
+                    return True
+            if tag in ("des", "desc", "datadesc") and (":" in value or "：" in value):
+                for line in _unescape_bounded(value).splitlines():
+                    speaker = re.split(r"[:：]", line, maxsplit=1)
+                    if len(speaker) == 2 and excluded(speaker[0]):
+                        return True
+            if tag == "datalist" and any(child.tag.lower() != "dataitem" for child in node):
+                return True
+            if tag == "recorditem" and not value:
+                if not len(node) or any(
+                    child.tag.lower() not in ("recordinfo", "datalist", "dataitem") for child in node
+                ):
+                    return True
+            if value and (tag in ("recorditem", "recordxml") or _FORWARD_RE.search(value)):
+                if inspect(value, depth + 1, record=tag in ("recorditem", "recordxml")):
+                    return True
+        return False
+
+    try:
+        return inspect(text, 0)
+    except (ParseError, ExpatError, ValueError, RecursionError):
+        return True
 
 
 def _scrub_refermsg_blocks(
@@ -396,17 +469,17 @@ class PrivacyPolicy:
             return any(name in groups_norm for name in candidate_names)
         return any(name in contacts_norm for name in candidate_names)
 
-    def sanitize_session(
+    def sanitize_session_with_status(
         self,
         sess: Mapping[str, Any],
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
-    ) -> Dict[str, Any]:
-        """Scrub excluded sender names and message previews from a visible session summary."""
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Scrub excluded sender previews and return (sanitized_session, summary_was_hidden)."""
         out = dict(sess)
         if self.is_empty:
-            return out
+            return out, False
         meta_lookup = session_meta_map or {}
         name_index = (
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
@@ -426,11 +499,27 @@ class PrivacyPolicy:
                     speaker, speaker, meta_lookup, name_index
                 ):
                     hide_preview = True
+        if not hide_preview and ("<" in summary or "&" in summary) and _FORWARD_RE.search(summary):
+            clean = self.filter_message({"content": summary}, meta_lookup, _name_index=name_index)
+            hide_preview = not clean or clean["content"] != summary
         if hide_preview:
             if summary:
                 out["summary"] = "[已隐藏]"
             if last_sender:
                 out["last_msg_sender"] = ""
+        return out, bool(hide_preview and summary)
+
+    def sanitize_session(
+        self,
+        sess: Mapping[str, Any],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Scrub excluded sender names and message previews from a visible session summary."""
+        out, _ = self.sanitize_session_with_status(
+            sess, session_meta_map=session_meta_map, _name_index=_name_index
+        )
         return out
 
     def filter_sessions(
@@ -488,8 +577,12 @@ class PrivacyPolicy:
                 continue
             uname = str(meta_val.get("username") or "").strip()
             dedup_id = uname or str(id(meta_val))
-            for key in ("username", "display_name", "remark", "nick_name", "nickname", "alias"):
-                val = str(meta_val.get(key) or "").strip().casefold()
+            names = [meta_val.get(key) for key in (
+                "username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname",
+            )]
+            names.extend(meta_val.get("group_aliases") or ())
+            for candidate in names:
+                val = _normalize_text(candidate)
                 if not val:
                     continue
                 seen = seen_by_key.setdefault(val, set())
@@ -526,7 +619,7 @@ class PrivacyPolicy:
         if disp:
             if self.is_excluded("", display_name=disp, is_group=False):
                 return True
-            for cand in name_index.get(disp.casefold(), ()):
+            for cand in name_index.get(_normalize_text(disp), ()):
                 c_uid = str(cand.get("username") or "").strip()
                 if self.is_excluded(
                     c_uid,
@@ -548,7 +641,9 @@ class PrivacyPolicy:
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
         query: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Filter one message dictionary and redact nested quoted replies from excluded authors."""
+        """Filter one message and redact embedded quotes and forwarded records."""
+        if self.is_empty:
+            return dict(msg)
         meta_lookup = session_meta_map or {}
         name_index = (
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
@@ -627,8 +722,31 @@ class PrivacyPolicy:
                 return None
 
         out = dict(msg)
-        if self.is_empty:
-            return out
+        content = out.get("content")
+        source = content.source if isinstance(content, ForwardPreview) else content
+        if isinstance(source, str) and (
+            isinstance(content, ForwardPreview) or msg.get("sub_type") in (19, "19")
+            or (("<" in source or "&" in source) and _FORWARD_RE.search(source))
+        ):
+            def excluded(value: str) -> bool:
+                name = strip_invisible_controls(_unescape_bounded(value)).strip()
+                entry = meta_lookup.get(name) or {}
+                if entry.get("is_group") and self.is_excluded(
+                    name, display_name=entry.get("display_name", ""), remark=entry.get("remark", ""),
+                    nick_name=entry.get("nick_name", ""), alias=entry.get("alias", ""), is_group=True,
+                ):
+                    return True
+                return self._is_person_excluded(name, name, meta_lookup, name_index)
+
+            if _forward_needs_redaction(source, excluded):
+                if query and query.strip():
+                    return None
+                for field in ("snippet", "title", "description", "summary", "quoted", "reply_to_server_id"):
+                    out.pop(field, None)
+                out["content"] = _FORWARD_HIDDEN
+                return out
+        if isinstance(content, ForwardPreview):
+            out["content"] = str(content)
 
         quote_redacted = False
         quoted_obj = out.get("quoted")
@@ -651,7 +769,9 @@ class PrivacyPolicy:
                 quote_redacted = True
 
         content_val = out.get("content")
-        if isinstance(content_val, str) and "<refermsg" in content_val.lower():
+        if isinstance(content_val, str) and "refermsg" in content_val.lower():
+            encoded = "<refermsg" not in content_val.lower()
+
             def _block_references_excluded(block: str) -> bool:
                 decoded = _unescape_bounded(block)
                 for from_m in _REFERMSG_FROM_RE.finditer(decoded):
@@ -669,8 +789,10 @@ class PrivacyPolicy:
                 return False
 
             content_val, xml_redacted = _scrub_refermsg_blocks(
-                content_val, _block_references_excluded
+                _unescape_bounded(content_val) if encoded else content_val, _block_references_excluded
             )
+            if not xml_redacted and encoded:
+                content_val = out["content"]
             if xml_redacted:
                 quote_redacted = True
             out["content"] = content_val
@@ -718,6 +840,8 @@ class PrivacyPolicy:
         name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
     ) -> List[Dict[str, Any]]:
         """Filter message dictionaries using message fields and optional session_meta_map."""
+        if self.is_empty:
+            return [dict(msg) for msg in messages]
         resolved_name_index = (
             name_index
             if name_index is not None
@@ -803,15 +927,10 @@ class PrivacyPolicy:
         """Filter multimodal index search hits against excluded sessions and contacts."""
         if self.is_empty:
             return [dict(h) for h in hits]
-        meta_lookup = session_meta_map or {}
-        name_index = self.build_name_meta_index(meta_lookup)
-        return [
-            dict(h)
-            for h in hits
-            if not self.is_index_hit_excluded(
-                h, session_meta_map=meta_lookup, _name_index=name_index
-            )
-        ]
+        from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_index_hit
+
+        meta = SessionMetaIndex(dict(session_meta_map or {}))
+        return [clean for hit in hits if (clean := filter_index_hit(self, hit, meta)) is not None]
 
 
 def _record_hit(counts: Dict[str, int], category: str) -> None:

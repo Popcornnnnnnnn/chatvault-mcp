@@ -861,7 +861,8 @@ def sync(
             click.echo(
                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
                 f"synced={cycle_summary.synced} up_to_date={cycle_summary.up_to_date} "
-                f"skipped={cycle_summary.skipped} failed={cycle_summary.failed}"
+                f"skipped={cycle_summary.skipped} failed={cycle_summary.failed} "
+                f"source_busy={cycle_summary.source_busy} using_previous_snapshot={cycle_summary.using_previous_snapshot}"
             )
             if trigger_engine is not None and trigger_reader is not None:
                 try:
@@ -2209,6 +2210,8 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
 def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir: str | None, session: str | None, once: bool, config: str | None) -> None:
     """Run anti-recall watcher with dual-signal detection and message archiving."""
     import time
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_recall, scoped_recall_stats
     from chatvault_mcp.watcher.recall import RecallArchive
 
     config_file = _resolve_config_path(ctx, config)
@@ -2216,6 +2219,8 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir)
     except Exception as e:
+        if config_file:
+            raise click.ClickException("Cannot verify recall privacy settings.") from e
         logger.debug("Config load note: %s", e)
 
     target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else Path("decrypted"))
@@ -2234,13 +2239,23 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     click.echo(f"RecallArchive initialized (archive_path={archive.archive_path})")
     click.echo(f"Monitoring DB directory: {target_db_dir}")
 
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+
+    def visible_recalls(rows):
+        if not rows or policy.is_empty:
+            return rows
+        meta = SessionMetaIndex.build(archive.reader, policy=policy)
+        return [clean for row in rows if (clean := filter_recall(policy, row, meta)) is not None]
+
     if once:
         click.echo("Running single scan...")
-        detected = archive.scan(session=session)
+        detected = visible_recalls(archive.scan(session=session))
         click.secho(f"Scan complete. Detected {len(detected)} recalled messages.", fg="green")
         for rec in detected:
             click.echo(f"  [{rec.get('source')}] {rec.get('session')} | {rec.get('sender')}: {rec.get('content')}")
-        stats = archive.get_recall_stats()
+        stats = archive.get_recall_stats() if policy.is_empty else scoped_recall_stats(
+            policy, archive, SessionMetaIndex.build(archive.reader, policy=policy)
+        )
         click.echo(f"Total archived: {stats.get('total', 0)} (tip: {stats.get('tip', 0)}, diff: {stats.get('diff', 0)})")
         return
 
@@ -2248,7 +2263,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     try:
         while True:
             try:
-                detected = archive.scan(session=session, skip_unchanged=True)
+                detected = visible_recalls(archive.scan(session=session, skip_unchanged=True))
                 if detected:
                     for rec in detected:
                         click.secho(
@@ -2686,6 +2701,7 @@ def dossier_cmd(
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
     from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.moments import MomentsReader
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -2835,6 +2851,7 @@ def favorites_cmd(
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
@@ -2849,6 +2866,8 @@ def favorites_cmd(
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         if policy.is_empty:
+            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
             if query.strip():
                 res = fav_reader.search_favorites(
                     query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
@@ -2857,32 +2876,21 @@ def favorites_cmd(
                 res = fav_reader.list_favorites(
                     limit=limit, offset=offset, type_filter=fav_type, tag=tag
                 )
+            if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                res = dict(res)
+                res["favorites"] = [
+                    strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
+                    for fav in res["favorites"]
+                ]
         else:
-            available = fav_reader.available()
-            visible: list[dict[str, Any]] = []
-            if available:
-                scan_offset = 0
-                batch_size = min(500, max(limit * 4, 100))
-                for _ in range(25):
-                    batch_res = (
-                        fav_reader.search_favorites(
-                            query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                        )
-                        if query.strip()
-                        else fav_reader.list_favorites(
-                            limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                        )
-                    )
-                    rows = list(batch_res.get("favorites") or [])
-                    if not rows:
-                        break
-                    for fav in rows:
-                        cleaned = filter_favorite(policy, fav, meta_index)
-                        if cleaned is not None:
-                            visible.append(cleaned)
-                    if len(rows) < batch_size:
-                        break
-                    scan_offset += len(rows)
+            available, all_items = fav_reader.query_all(
+                query=query, type_filter=fav_type, tag=tag
+            )
+            visible = [
+                cleaned
+                for fav in all_items
+                if (cleaned := filter_favorite(policy, fav, meta_index, query=query)) is not None
+            ]
             page = visible[offset : offset + limit]
             res = {
                 "available": available,
@@ -3087,6 +3095,11 @@ def timeline_cmd(
                 has_more=bool(res.get("has_more")),
                 prev_page_tail_ts=prev_tl_ts,
             )
+            meta_index = (
+                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                if (not include_hidden and not policy.is_empty)
+                else SessionMetaIndex.empty()
+            )
             merged = merge_recalls_inline(
                 tl_msgs,
                 effective_recalls,
@@ -3098,11 +3111,16 @@ def timeline_cmd(
                 sender=sender_only,
                 query=query,
                 timeline_sort=True,
-            )
-            meta_index = (
-                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-                if (not include_hidden and not policy.is_empty)
-                else SessionMetaIndex.empty()
+                filter_message_fn=(
+                    None
+                    if (include_hidden or policy.is_empty)
+                    else lambda m: policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                        query=query,
+                    )
+                ),
             )
             for msg in merged:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -3580,14 +3598,23 @@ def index_cmd(
     import tempfile
 
     from chatvault_mcp.db.embeddings import build_embedding_client
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, scoped_index_stats
 
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
+    ctx.call_on_close(reader.close)
+    policy = PrivacyPolicy.from_env_and_config(cfg)
     idx = MultimodalIndex(data_dir)
+
+    def index_stats():
+        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy))
+
     if stats_only:
-        summary = {"stats": idx.stats()}
+        summary = {"stats": index_stats()}
         click.echo(json.dumps(summary, ensure_ascii=False, indent=2) if as_json else str(summary["stats"]))
         return
 
@@ -3663,7 +3690,9 @@ def index_cmd(
             force=embed_force,
         )
 
-    report["stats"] = idx.stats()
+    if not policy.is_empty:
+        report = {"note": "Raw processing counts omitted under active privacy policy."}
+    report["stats"] = index_stats()
     if as_json:
         click.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -3712,6 +3741,7 @@ def find_cmd(
 ) -> None:
     """Search across chat history, parsed Favorites, and the FTS5 + semantic multimodal index (enforces PrivacyPolicy)."""
     from chatvault_mcp.db.embeddings import build_embedding_client
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -3720,7 +3750,7 @@ def find_cmd(
         PrivacyMetadataError,
         SessionMetaIndex,
         filter_favorite,
-        is_index_hit_visible,
+        filter_index_hit,
         is_session_excluded,
         is_target_excluded,
         resolve_meta_matches_by_name,
@@ -3838,16 +3868,31 @@ def find_cmd(
         )
         if not policy.is_empty:
             idx_hits = [
-                hit for hit in raw_idx if is_index_hit_visible(policy, hit, meta_index)
+                clean
+                for hit in raw_idx
+                if (
+                    clean := filter_index_hit(
+                        policy, hit, meta_index, query, favorites_reader=fav_reader
+                    )
+                )
+                is not None
             ][:limit]
             fav_hits = [
                 cleaned
-                for cleaned in (filter_favorite(policy, fav, meta_index) for fav in raw_favs)
+                for cleaned in (
+                    filter_favorite(policy, fav, meta_index, query=query)
+                    for fav in raw_favs
+                )
                 if cleaned is not None
             ][:limit]
         else:
+            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
             idx_hits = raw_idx[:limit]
-            fav_hits = raw_favs[:limit]
+            fav_hits = [
+                strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
+                for fav in raw_favs[:limit]
+            ]
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -4054,6 +4099,11 @@ def context_cmd(
                         order="asc",
                         compact=not raw,
                         window_bounds=ctx_bounds,
+                        filter_message_fn=(
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                        ),
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
@@ -4826,15 +4876,19 @@ def _fetch_cli_messages(
     redact: bool,
     include_hidden: bool,
     include_recalls: bool = True,
+    max_content_bytes: Optional[int] = None,
 ) -> tuple[Optional[Config], Path, list[dict[str, Any]], dict[str, Any], Any, dict[str, dict[str, Any]]]:
     """Load DB context, enforce PrivacyPolicy, and fetch bounded messages cleanly."""
     import sqlite3
     import time
 
+    from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+    from chatvault_mcp.privacy import redact_message
     from chatvault_mcp.privacy_scope import PolicyProvider
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
+
+    eff_content_bytes = MAX_CONTENT_BYTES if max_content_bytes is None else max_content_bytes
 
     if limit < 1:
         raise click.ClickException("Invalid --limit: must be >= 1.")
@@ -4886,6 +4940,7 @@ def _fetch_cli_messages(
                 redact=(False if defer_redact else redact),
                 include_hidden=include_hidden,
                 session=target_uname,
+                max_content_bytes=eff_content_bytes,
             )
             batch = list(res.get("messages") or [])
             res_meta = res.get("meta") or {}
@@ -4908,6 +4963,11 @@ def _fetch_cli_messages(
                 compact=False,
                 since_time=max(0, eff_since) or None,
                 until_time=until_ts,
+                filter_message_fn=(
+                    None
+                    if (include_hidden or policy.is_empty)
+                    else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                ),
             )
             for msg in collected:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -5380,6 +5440,7 @@ def report_favorites_cmd(
     import sqlite3
     import time
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import redact_message, redact_text
@@ -5437,7 +5498,9 @@ def report_favorites_cmd(
                                     meta_map,
                                     name_index=cur_policy.build_name_meta_index(meta_map),
                                 )
-                            filtered_fav = filter_favorite(cur_policy, fav, cached_meta_index)
+                            filtered_fav = filter_favorite(
+                                cur_policy, fav, cached_meta_index, query=query
+                            )
                             if filtered_fav is None:
                                 continue
                             fav = filtered_fav
@@ -5449,7 +5512,9 @@ def report_favorites_cmd(
                     item_ts = int(fav.get("update_time") or fav.get("create_time") or 0)
                     if cutoff_ts > 0 and item_ts > 0 and item_ts < cutoff_ts:
                         continue
-                    clean_fav = dict(fav)
+                    from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
+                    clean_fav = strip_internal_favorite_fields(dict(fav))
                     if redact:
                         clean_fav, _ = redact_message(clean_fav)
                         for fld in (
@@ -5778,6 +5843,8 @@ def export_obsidian_cmd(
     if all_favorites:
         raise click.ClickException("--all-favorites requires --incremental.")
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
+
     eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
@@ -5793,6 +5860,7 @@ def export_obsidian_cmd(
         redact=redact,
         include_hidden=include_hidden,
         include_recalls=include_recalls,
+        max_content_bytes=MAX_MESSAGE_XML_BYTES,
     )
     active_policy = None if include_hidden else policy
 
@@ -5907,6 +5975,7 @@ def _run_obsidian_incremental_cmd(
     import tempfile
     import time
 
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
@@ -6025,6 +6094,7 @@ def _run_obsidian_incremental_cmd(
                     redact=False,
                     include_hidden=include_hidden,
                     session=sid,
+                    max_content_bytes=MAX_MESSAGE_XML_BYTES,
                 )
                 batch = list(res.get("messages") or [])
                 collected.extend(batch)
@@ -6049,6 +6119,11 @@ def _run_obsidian_incremental_cmd(
                         compact=False,
                         since_time=sess_since or None,
                         until_time=until_val,
+                        filter_message_fn=(
+                            None
+                            if (include_hidden or effective_policy.is_empty)
+                            else lambda m: effective_policy.filter_message(m, session_meta_map=meta_map)
+                        ),
                     )
                     if len(collected) > eff_limit:
                         collected = collected[:eff_limit]
@@ -6197,6 +6272,7 @@ def _run_file_export_cmd(
     as_json: bool,
 ) -> None:
     """Shared implementation for file-based private exporters (html, csv, jsonl)."""
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.reports.exporters import (
         export_jsonl,
         export_offline_html_transcript,
@@ -6217,6 +6293,7 @@ def _run_file_export_cmd(
         redact=redact,
         include_hidden=include_hidden,
         include_recalls=include_recalls,
+        max_content_bytes=MAX_MESSAGE_XML_BYTES,
     )
     active_policy = None if include_hidden else policy
 
@@ -6735,6 +6812,8 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
+    except TimeoutError as exc:
+        raise click.ClickException("Timed out waiting for the trigger state lock. Try again later.") from exc
     except PrivacyMetadataError as exc:
         raise _privacy_metadata_click_exception(exc) from exc
     except ValueError as exc:
@@ -6746,9 +6825,12 @@ def triggers_check_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if res.get("warning"):
+        click.echo(f"Warning: {res['warning']}", err=True)
     click.echo(
         f"Triggers (rules={res['rules_loaded']}, seeded={res['seeded']}, "
-        f"scanned={res['scanned_sessions']}, matched={res['matched']}, fired={res['fired']})"
+        f"scanned={res['scanned_sessions']}, matched={res['matched']}, fired={res['fired']}, "
+        f"abandoned={res['abandoned']}, skipped_invalid={res['skipped_invalid']})"
     )
     for ev in res.get("events", []):
         click.echo(

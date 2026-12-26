@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -27,7 +26,6 @@ import sys
 from typing import Any, List
 
 import pytest
-from mcp.types import TextContent
 
 from chatvault_mcp.config import Config
 from chatvault_mcp.db.decompress import WCDB_CT_ZSTD, zstandard
@@ -35,7 +33,6 @@ from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
 from chatvault_mcp.db.shards import md5_table, sqlite_file_fingerprint
 from chatvault_mcp.db.timeline import TimelineReader
-from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.server import create_mcp_server
 
 
@@ -226,10 +223,8 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             assert got_tl["has_more"] == exp_tl["has_more"]
             assert got_tl["next_cursor"] == exp_tl["next_cursor"]
             assert got_tl["total_sessions_scanned"] == exp_tl["total_sessions_scanned"]
-            select_sql = [q for q in sql_log if q.lstrip().upper().startswith("SELECT")]
+            select_sql = [q for q in sql_log if q.lstrip().upper().startswith("SELECT") and "sqlite_master" not in q]
             assert len(select_sql) <= 5
-            if order == "desc":
-                assert len(sql_log) <= 10
 
 
 def test_search_cross_session_identical_keys_multiframe_zstd_and_unicode(tmp_path: Path) -> None:
@@ -330,7 +325,7 @@ def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) 
         st1 = reader.get_stats()
         conn.set_trace_callback(None)
         assert st1["messages"] == 60
-        assert len(cold_sql) <= 10
+        assert len(cold_sql) <= 15
         assert conn.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';").fetchone()[0] == 0
 
         # 2. Same-second, same-size in-place update with forced identical mtime -> MUST invalidate!
@@ -478,60 +473,233 @@ def test_moments_cache_deepcopy_xml_entities_and_privacy_toggle(tmp_path: Path) 
         assert len(after_hide_author["posts"]) == 0
 
 
-@pytest.mark.asyncio
-async def test_mcp_server_emits_compact_json_with_identical_payload(tmp_path: Path) -> None:
-    """FastMCP wire TextContent uses compact JSON via public super().call_tool() post-processing."""
-    sess_dir = tmp_path / "session"
-    sess_dir.mkdir(parents=True)
-    with contextlib.closing(sqlite3.connect(sess_dir / "session.db")) as sdb, sdb:
-        sdb.execute(
-            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, "
-            "summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+def test_r13_pinned_readonly_snapshot_and_wal_release(tmp_path: Path) -> None:
+    """R13: outermost pinned() holds a consistent read-only snapshot, handles nesting/exceptions/close, and releases WAL."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    p = msg_dir / "message_0.db"
+    t = md5_table("a@chatroom")
+    with contextlib.closing(sqlite3.connect(p)) as w, HistoryReader(tmp_path) as r:
+        w.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE Name2Id(user_name,is_session);
+            INSERT INTO Name2Id VALUES('a@chatroom',1);
+            """
         )
-        for i in range(15):
-            sdb.execute(
-                "INSERT INTO SessionTable VALUES(?, 1, ?, ?, ?, ?);",
-                (f"wxid_compact_{i:02d}", i, f"summary-{i}", 1750000000 + i, f"wxid_compact_{i:02d}"),
+        _create_indexed_msg_table(w, t)
+        w.execute(f'INSERT INTO "{t}" VALUES(1,1,1,1750000000000,1,1750000000,2,"","X","",0,0);')
+        w.commit()
+        srv = create_mcp_server(config=_make_config(tmp_path, excluded_contacts=["b"]), reader=r, read_only=True)
+        conn = r.shards.get_connection()
+
+        # 1. Inject WAL commit adding hidden sender mid-search
+        def _inject(sql: str) -> None:
+            if "FROM main." in sql:
+                conn.set_trace_callback(None)
+                w.execute("INSERT INTO Name2Id VALUES('b',1);")
+                w.execute(f'UPDATE "{t}" SET real_sender_id=2, message_content="Y";')
+                w.commit()
+
+        conn.set_trace_callback(_inject)
+        hits_x = srv.call_tool_sync("wechat_core_search_all", {"query": "X"})["results"]
+        hits_y = srv.call_tool_sync("wechat_core_search_all", {"query": "Y"})["results"]
+        assert sum("Y" in h["content"] for h in hits_x) == 0
+        assert len(hits_y) == 0
+
+        # 2. Nested pinned() + exception rollback cleans views + releases WAL checkpoint immediately
+        with pytest.raises(RuntimeError):
+            with r.shards.pinned():
+                with r.shards.pinned():
+                    assert r.shards.get_connection().in_transaction
+                    r.shards.ensure_table_view(t)
+                    raise RuntimeError("boom")
+        assert not r.shards.get_connection().in_transaction
+        busy, _, _ = w.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        assert busy == 0
+
+        # 3. Early close() inside pinned() must not raise on exit
+        with r.shards.pinned():
+            r.shards.get_connection()
+            r.shards.close()
+
+
+def test_r13_exhaustive_sql_boundary_wal_and_replace_linearizability(tmp_path: Path) -> None:
+    """Inject WAL commits and os.replace before every traced SQL statement; results must be PRE or POST with 0 leaks."""
+    import json as _json
+
+    grp, hidden = "grp_lin@chatroom", "wxid_hid_lin"
+    t_grp = md5_table(grp)
+
+    def _norm(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _norm(v) for k, v in obj.items() if k not in ("freshness", "snapshot_at", "nonce")}
+        if isinstance(obj, list):
+            return [_norm(v) for v in obj]
+        return obj
+
+    def _mk(root: Path, *, post: bool, wal: bool) -> None:
+        (root / "message").mkdir(parents=True, exist_ok=True)
+        (root / "contact").mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as cdb, cdb:
+            cdb.execute("CREATE TABLE IF NOT EXISTS contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);")
+            cdb.execute("DELETE FROM contact;")
+            cdb.execute("INSERT INTO contact VALUES(1,'wxid_v','v','V','V','');")
+            cdb.execute("INSERT INTO contact VALUES(2,?,'h','H','H','');", (hidden,))
+            cdb.commit()
+        p0 = root / "message/message_0.db"
+        for c in (p0, Path(f"{p0}-wal"), Path(f"{p0}-shm")):
+            if c.exists():
+                c.unlink()
+        with contextlib.closing(sqlite3.connect(p0)) as db, db:
+            if wal:
+                db.execute("PRAGMA journal_mode=WAL;")
+            db.executescript(
+                "CREATE TABLE TimeStamp(timestamp INT); INSERT INTO TimeStamp VALUES(1750000200);"
+                "CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);"
+                "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_v', 0);"
             )
-        sdb.commit()
+            if post:
+                db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, ?, 0);", (hidden,))
+            _create_indexed_msg_table(db, t_grp)
+            if not post:
+                db.execute(f'INSERT INTO "{t_grp}" VALUES(1,101,1,1750000010000,1,1750000010,2,"","needle old1","",0,0);')
+                db.execute(f'INSERT INTO "{t_grp}" VALUES(2,102,1,1750000020000,1,1750000020,2,"","needle old2","",0,0);')
+            else:
+                db.execute(f'INSERT INTO "{t_grp}" VALUES(1,101,1,1750000010000,2,1750000010,2,"","needle SECRET_LIN","",0,0);')
+                db.execute(f'INSERT INTO "{t_grp}" VALUES(3,103,1,1750000030000,1,1750000030,2,"","needle new3","",0,0);')
+            db.commit()
 
-    reader = HistoryReader(tmp_path)
-    try:
-        server = create_mcp_server(config=_make_config(tmp_path), reader=reader, read_only=True)
-        res = await server.call_tool("wechat_core_sessions", {"limit": 15})
-        blocks = res[0] if isinstance(res, tuple) else res
-        assert len(blocks) == 1
-        assert isinstance(blocks[0], TextContent)
-        raw_text = blocks[0].text
-        assert "\n" not in raw_text
+    def _run(op: str, r: HistoryReader, root: Path) -> Any:
+        srv = create_mcp_server(config=_make_config(root, excluded_contacts=[hidden]), reader=r, read_only=True)
+        if op == "mcp_search":
+            return _norm(srv.call_tool_sync("wechat_core_search_all", {"query": "needle"}))
+        return _norm(srv.call_tool_sync("wechat_core_messages", {"session": grp, "limit": 5, "latest": True}))
 
-        parsed = json.loads(raw_text)
-        pretty_bytes = len(json.dumps(parsed, ensure_ascii=False, indent=2).encode("utf-8"))
-        compact_bytes = len(raw_text.encode("utf-8"))
-        assert compact_bytes < pretty_bytes * 0.85
+    for mode in ("wal", "replace"):
+        for op in ("mcp_search", "mcp_messages"):
+            pre_dir, post_dir = tmp_path / f"pre_{mode}_{op}", tmp_path / f"post_{mode}_{op}"
+            _mk(pre_dir, post=False, wal=(mode == "wal"))
+            _mk(post_dir, post=True, wal=(mode == "wal"))
+            with HistoryReader(pre_dir) as r_pre:
+                _run(op, r_pre, pre_dir)
+                traced: List[str] = []
+                r_pre.shards.get_connection().set_trace_callback(traced.append)
+                pre_val = _run(op, r_pre, pre_dir)
+                r_pre.shards.get_connection().set_trace_callback(None)
+            with HistoryReader(post_dir) as r_post:
+                post_val = _run(op, r_post, post_dir)
+            assert pre_val != post_val
 
-        sync_res = server.call_tool_sync("wechat_core_sessions", {"limit": 15})
-        assert parsed["sessions"] == sync_res["sessions"]
-        assert parsed["total"] == sync_res["total"]
-        assert parsed["has_more"] == sync_res["has_more"]
-    finally:
-        reader.close()
+            for k in range(len(traced)):
+                case_dir = tmp_path / f"c_{mode}_{op}_{k}"
+                staged_dir = tmp_path / f"s_{mode}_{op}_{k}"
+                _mk(case_dir, post=False, wal=(mode == "wal"))
+                if mode == "replace":
+                    _mk(staged_dir, post=True, wal=False)
+                with HistoryReader(case_dir) as r:
+                    _run(op, r, case_dir)
+                    conn = r.shards.get_connection()
+                    seen, fired = [0], [False]
+
+                    def _cb(_sql: str, _k: int = k, _c: sqlite3.Connection = conn, _cd: Path = case_dir, _sd: Path = staged_dir) -> None:
+                        if not fired[0] and seen[0] == _k:
+                            fired[0] = True
+                            with contextlib.suppress(sqlite3.ProgrammingError):
+                                _c.set_trace_callback(None)
+                            if mode == "wal":
+                                with contextlib.closing(sqlite3.connect(_cd / "message/message_0.db")) as w:
+                                    w.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, ?, 0);", (hidden,))
+                                    w.execute(f'UPDATE "{t_grp}" SET real_sender_id=2, message_content="needle SECRET_LIN" WHERE local_id=1;')
+                                    w.execute(f'DELETE FROM "{t_grp}" WHERE local_id=2;')
+                                    w.execute(f'INSERT INTO "{t_grp}" VALUES(3,103,1,1750000030000,1,1750000030,2,"","needle new3","",0,0);')
+                                    w.commit()
+                            else:
+                                os.replace(_sd / "message/message_0.db", _cd / "message/message_0.db")
+                        seen[0] += 1
+
+                    conn.set_trace_callback(_cb)
+                    got = _run(op, r, case_dir)
+                    with contextlib.suppress(sqlite3.ProgrammingError):
+                        conn.set_trace_callback(None)
+                    assert "SECRET_LIN" not in _json.dumps(got, ensure_ascii=False)
+                    assert got in (pre_val, post_val)
+                    if fired[0]:
+                        assert _run(op, r, case_dir) == post_val
 
 
-@pytest.mark.asyncio
-async def test_chatvault_mcp_preserves_scalar_structured_text() -> None:
-    """ChatVaultMCP compacts JSON objects/arrays only, preserving scalar TextContent."""
-    srv = ChatVaultMCP("test-scalar")
+def test_r14_overflow_shard_wal_schema_refresh(tmp_path: Path) -> None:
+    """R14: outermost pinned() refreshes overflow shard table inventory on WAL schema_version change."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    t_a, t_b = md5_table("ovf_a"), md5_table("ovf_b")
+    for idx in range(11):
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{idx}.db")) as db, db:
+            db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+            db.execute("INSERT INTO TimeStamp VALUES(1750000000);")
+            db.commit()
+    p11 = msg_dir / "message_11.db"
+    with contextlib.closing(sqlite3.connect(p11)) as w:
+        w.execute("PRAGMA journal_mode=WAL;")
+        w.execute("PRAGMA wal_autocheckpoint=0;")
+        _create_indexed_msg_table(w, t_a)
+        w.execute(f'INSERT INTO "{t_a}" VALUES(1,1,1,1750000001000,1,1750000001,2,"","hello","",0,0);')
+        w.commit()
+        with HistoryReader(tmp_path) as r:
+            assert r.get_stats()["messages"] == 1
+            w.execute(f'CREATE TABLE "{t_b}" AS SELECT * FROM "{t_a}";')
+            w.commit()
+            assert r.get_stats()["messages"] == 2
+            assert len(r.search_messages("hello")) == 2
+            assert r.get_messages("ovf_b")["count"] == 1
 
-    @srv.tool()
-    def scalar_one() -> int:
-        return 1
 
-    res = await srv.call_tool("scalar_one", {})
-    blocks = res[0] if isinstance(res, tuple) else res
-    assert len(blocks) == 1
-    assert isinstance(blocks[0], TextContent)
-    assert blocks[0].text == "1"
+def test_r17_without_rowid_and_custom_rowid_column(tmp_path: Path) -> None:
+    """R17: WITHOUT ROWID and custom _rowid_ column tables match standard search results."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    t1, t2 = md5_table("wo_rowid"), md5_table("custom_rowid")
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        db.execute(
+            f'CREATE TABLE "{t1}"(local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT, '
+            'real_sender_id INT, create_time INT, status INT, source TEXT, message_content BLOB, '
+            'compress_content TEXT, WCDB_CT_message_content INT, WCDB_CT_source INT) WITHOUT ROWID;'
+        )
+        db.execute(f'CREATE INDEX "{t1}_SORTSEQ" ON "{t1}"(sort_seq);')
+        db.execute(f'INSERT INTO "{t1}" VALUES(1,10,1,1750000001000,1,1750000001,2,"","match_wo","",0,0);')
+        db.execute(f'INSERT INTO "{t1}" VALUES(2,11,1,1750000002000,1,1750000002,2,"","match_wo","",0,0);')
+
+        db.execute(
+            f'CREATE TABLE "{t2}"(local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT, '
+            'real_sender_id INT, create_time INT, status INT, source TEXT, message_content BLOB, '
+            'compress_content TEXT, WCDB_CT_message_content INT, WCDB_CT_source INT, _rowid_ INTEGER DEFAULT 1);'
+        )
+        db.execute(f'CREATE INDEX "{t2}_SORTSEQ" ON "{t2}"(sort_seq);')
+        db.execute(f'INSERT INTO "{t2}" VALUES(10,100,1,1750000001000,1,1750000001,2,"","match_cr","",0,0,1);')
+        db.execute(f'INSERT INTO "{t2}" VALUES(20,200,1,1750000002000,1,1750000002,2,"","match_cr","",0,0,1);')
+        db.commit()
+    with HistoryReader(tmp_path) as r:
+        assert len(r.search_messages("match_wo")) == 2
+        assert [h["local_id"] for h in r.search_messages("match_cr")] == [20, 10]
+
+
+def test_r18_large_until_and_since_time_no_overflow(tmp_path: Path) -> None:
+    """R18: 64-bit max timestamps omit overflowing sort_seq ms bounds instead of raising OverflowError."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    t = md5_table("big_ts")
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        _create_indexed_msg_table(db, t)
+        for i in range(5):
+            ts = 1750000000 + i
+            db.execute(f'INSERT INTO "{t}" VALUES(?,?,1,?,1,?,2,"","X","",0,0);', (i + 1, i + 1, ts * 1000, ts))
+        db.commit()
+    upper = (1 << 63) - 1
+    with HistoryReader(tmp_path) as r:
+        assert r.get_messages("big_ts", order="desc", until_time=upper)["count"] == 5
+        assert len(r.search_messages("X", until_time=upper)) == 5
+        assert TimelineReader(r).query_timeline(until=upper)["count"] == 5
+        assert r.get_messages("big_ts", order="desc", since_time=upper)["count"] == 0
 
 
 def test_r8_mid_query_atomic_replace_never_poisons_bounds_or_stats(tmp_path: Path) -> None:

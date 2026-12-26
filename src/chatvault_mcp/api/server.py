@@ -56,8 +56,11 @@ from chatvault_mcp.privacy_scope import (
     filter_favorite,
     filter_paged_items,
     filter_recall,
+    filter_session,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    filter_index_hit,
+    scoped_history_stats,
+    scoped_index_stats,
     is_session_excluded,
     is_target_excluded,
 )
@@ -279,6 +282,7 @@ def create_api_app(
     expected = api_token.encode("utf-8")
     bearer = HTTPBearer(auto_error=False)
     sync_lock = threading.Lock()
+    sync_manager = SyncManager(config) if config is not None else None
 
     def require_token(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -382,6 +386,9 @@ def create_api_app(
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
         """Aggregate statistics across chats, messages, and contacts."""
+        policy = policy_provider.get()
+        if not policy.is_empty:
+            return scoped_history_stats(policy, reader)
         try:
             return reader.get_stats()
         except (FileNotFoundError, Exception) as e:
@@ -407,7 +414,7 @@ def create_api_app(
         """List active chat sessions sorted by last_timestamp descending."""
         policy = policy_provider.get()
         chat_kw: Dict[str, Any] = {}
-        if q:
+        if q and policy.is_empty:
             chat_kw["query"] = q
         if is_group is not None:
             chat_kw["is_group"] = is_group
@@ -421,26 +428,8 @@ def create_api_app(
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         paged = filter_transform_paged_items(
             lambda lim, off: reader.list_chats(limit=lim, offset=off, **chat_kw),
-            lambda sess: (
-                policy.sanitize_session(
-                    sess,
-                    session_meta_map=meta_index.meta_map,
-                    _name_index=meta_index.name_index,
-                )
-                if not is_session_excluded(
-                    policy,
-                    str(sess.get("username") or ""),
-                    meta_index,
-                    extra_display=str(sess.get("display_name") or ""),
-                    extra_remark=str(sess.get("remark") or ""),
-                    extra_nick=str(sess.get("nick_name") or ""),
-                    extra_alias=str(sess.get("alias") or ""),
-                    extra_tags=sess.get("tags"),
-                    is_group=sess.get("is_group")
-                    if isinstance(sess.get("is_group"), bool)
-                    else None,
-                )
-                else None
+            lambda sess: filter_session(
+                policy, sess, meta_index, q, require_visible_preview=unread_only or since_time is not None
             ),
             limit=limit,
             offset=offset,
@@ -710,6 +699,13 @@ def create_api_app(
                     window_bounds=window_bounds,
                     sender=sender,
                     type_=type_,
+                    filter_message_fn=(
+                        None
+                        if policy.is_empty
+                        else lambda m: policy.filter_message(
+                            m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                        )
+                    ),
                 )
                 if not policy.is_empty:
                     messages = policy.filter_messages(
@@ -878,6 +874,13 @@ def create_api_app(
                         order="asc",
                         compact=compact,
                         window_bounds=ctx_bounds,
+                        filter_message_fn=(
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(
+                                m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                            )
+                        ),
                     )
                     changed = True
 
@@ -1090,13 +1093,11 @@ def create_api_app(
                     limit=limit, offset=offset, type_filter=fav_type, tag=tag
                 )
             if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
                 res = dict(res)
                 res["favorites"] = [
-                    {
-                        k: v
-                        for k, v in fav.items()
-                        if k not in ("_source_from_users", "_source_chats")
-                    }
+                    strip_internal_favorite_fields(dict(fav))
                     if isinstance(fav, Mapping)
                     else fav
                     for fav in res["favorites"]
@@ -1104,48 +1105,35 @@ def create_api_app(
             return res
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        envelope_box: Dict[str, Any] = {}
-
-        def _fetch_favs(lim: int, off: int) -> List[Dict[str, Any]]:
-            if q and q.strip():
-                raw = favorites_reader.search_favorites(
-                    q, limit=lim, offset=off, type_filter=fav_type, tag=tag
-                )
-            else:
-                raw = favorites_reader.list_favorites(
-                    limit=lim, offset=off, type_filter=fav_type, tag=tag
-                )
-            if isinstance(raw, Mapping):
-                if not envelope_box:
-                    envelope_box.update(raw)
-                favs = raw.get("favorites")
-                return list(favs) if isinstance(favs, list) else []
-            return []
-
-        paged = filter_transform_paged_items(
-            _fetch_favs,
-            lambda fav: filter_favorite(policy, fav, meta_index),
-            limit=limit,
-            offset=offset,
-            max_batch=500,
-            count_total=True,
+        available, all_items = favorites_reader.query_all(
+            query=(q or ""), type_filter=fav_type, tag=tag
         )
-        out = dict(envelope_box) if envelope_box else {
+        visible = [
+            cleaned
+            for fav in all_items
+            if (cleaned := filter_favorite(policy, fav, meta_index, query=q)) is not None
+        ]
+        total_visible = len(visible)
+        page = visible[offset : offset + limit]
+        out: Dict[str, Any] = {
             "schema": "wechat.core.v1",
-            "available": favorites_reader.available(),
+            "available": available,
+            "favorites": page,
+            "total": total_visible,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(page)) < total_visible,
             "freshness": int(time.time()),
         }
-        out["favorites"] = paged.items
-        out["total"] = paged.total
-        out["offset"] = offset
-        out["limit"] = limit
-        out["has_more"] = paged.has_more
+        if q and q.strip():
+            out["query"] = q
         return out
 
     @app.get("/api/index/stats")
     def index_stats_endpoint() -> Dict[str, Any]:
         """Return status and counts of the private FTS5 multimodal index."""
-        return multimodal_index.stats()
+        policy = policy_provider.get()
+        return scoped_index_stats(policy, multimodal_index, SessionMetaIndex.build(reader, policy=policy))
 
     @app.get("/api/index/search")
     def index_search_endpoint(
@@ -1212,9 +1200,11 @@ def create_api_app(
                 return list(raw.get("results") or [])
             return []
 
-        paged = filter_paged_items(
+        paged = filter_transform_paged_items(
             _fetch_idx,
-            lambda hit: is_index_hit_visible(policy, hit, meta_index),
+            lambda hit: filter_index_hit(
+                policy, hit, meta_index, q, favorites_reader=favorites_reader
+            ),
             limit=limit,
             offset=offset,
             max_batch=200,
@@ -1400,10 +1390,10 @@ def create_api_app(
         """Trigger database sync and return execution summary."""
         with sync_lock:
             logs = []
-            if config is not None:
+            summary = None
+            if sync_manager is not None:
                 try:
-                    manager = SyncManager(config)
-                    summary = manager.sync_all()
+                    summary = sync_manager.sync_all()
                     logs = [f"Synced {summary.synced}/{summary.total} databases"]
                 except Exception as e:
                     safe_err = redact_sensitive(str(e))
@@ -1415,6 +1405,8 @@ def create_api_app(
                 "status": "sync_completed",
                 "timestamp": int(time.time()),
                 "log": logs,
+                "source_busy": getattr(summary, "source_busy", 0),
+                "using_previous_snapshot": getattr(summary, "using_previous_snapshot", 0),
             }
 
     return app

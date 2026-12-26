@@ -19,6 +19,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import ctypes
+import errno
 import json
 import logging
 import os
@@ -27,9 +28,11 @@ import shutil
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import weakref
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -58,8 +61,8 @@ from chatvault_mcp.platform.fs import (
     _clonefile_apfs as _clonefile_apfs,
     clone_or_copy,
     clone_snapshot_fd,
-    private_tempdir,
     safe_replace,
+    suspend_replace_readers,
 )
 from chatvault_mcp.platform.secrets import load_saved_passphrase
 from chatvault_mcp.privacy import redact_sensitive
@@ -125,11 +128,11 @@ def _stat_regular_nofollow(path: Path) -> Optional[os.stat_result]:
     return st if stat.S_ISREG(st.st_mode) else None
 
 
-def _stat_fingerprint(st: Optional[os.stat_result]) -> Optional[Tuple[int, int, int, int]]:
-    """Return stable (dev, ino, size, mtime_ns) tuple for a stat_result, or None if absent."""
+def _stat_fingerprint(st: Optional[os.stat_result]) -> Optional[List[int]]:
+    """Return a JSON-compatible [dev, ino, size, mtime_ns] fingerprint, or None if absent."""
     if st is None:
         return None
-    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    return [int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)]
 
 
 def _read_regular_prefix(path: Path, nbytes: int) -> Optional[bytes]:
@@ -229,6 +232,7 @@ class DatabaseEntry:
     wal_mtime_ns: int = 0
 
 
+_BUSY_DELAYS = (3.0, 6.0, 12.0, 30.0)
 DEFAULT_WATCH_INTERVAL = 5.0 if os.name == "nt" else 15.0
 
 
@@ -249,6 +253,8 @@ class SyncSummary:
     skipped: int = 0
     failed: int = 0
     results: List[SyncResult] = field(default_factory=list)
+    source_busy: int = 0
+    using_previous_snapshot: int = 0
 
 
 def is_sqlite_plaintext(path: Path) -> bool:
@@ -472,6 +478,8 @@ PRAGMA wal_checkpoint(TRUNCATE);
         timeout=timeout,
     )
     if res.returncode != 0:
+        if isinstance(res.stderr, str) and "database or disk is full" in res.stderr.lower():
+            raise OSError(errno.ENOSPC, "Disk full during WAL checkpoint")
         return False
     stdout = res.stdout if isinstance(res.stdout, str) else ""
     for raw_line in stdout.splitlines():
@@ -535,6 +543,8 @@ def checkpoint_wal_ctypes(snap_db: Path, key_bytes: bytes) -> bool:
             None,
             ctypes.byref(errmsg),
         )
+        if rc == 13:  # SQLITE_FULL
+            raise OSError(errno.ENOSPC, "Disk full during WAL checkpoint")
         return rc == 0
     finally:
         if errmsg.value:
@@ -543,16 +553,21 @@ def checkpoint_wal_ctypes(snap_db: Path, key_bytes: bytes) -> bool:
             lib.sqlite3_close(db_ptr)
 
 
+def _wal_empty(path: Path) -> bool:
+    """TRUNCATE must actually drain the WAL, even when sqlite3_exec returned SQLITE_OK."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+
 def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4096) -> bool:
     """Tier 3: Pure-Python SQLite WAL frame replayer (zero external binary dependencies)."""
-    if not snap_wal.is_file():
+    if _wal_empty(snap_wal):
         return True
-    try:
-        if snap_wal.stat().st_size < 32:
-            return True
-    except OSError:
-        return True
-
     try:
         committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
         if committed_db_size > 0:
@@ -568,6 +583,8 @@ def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4
             f_wal.truncate(0)
         return True
     except Exception as e:
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise
         logger.warning("Pure-Python WAL replay failed: %s", e)
         return False
 
@@ -579,12 +596,7 @@ def checkpoint_wal(
     sqlcipher_bin: Optional[Path] = None,
 ) -> bool:
     """Execute WAL checkpoint using the highest available tier."""
-    if not snap_wal.is_file():
-        return True
-    try:
-        if snap_wal.stat().st_size == 0:
-            return True
-    except OSError:
+    if _wal_empty(snap_wal):
         return True
 
     coerced = _coerce_sync_key(key)
@@ -597,19 +609,179 @@ def checkpoint_wal(
     if sqlcipher_bin and sqlcipher_bin.is_file():
         try:
             if checkpoint_wal_cli(sqlcipher_bin, snap_db, key_hex):
-                return True
+                return _wal_empty(snap_wal)
         except Exception as e:
+            if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                raise
             logger.debug("CLI checkpoint failed, falling back: %s", e)
 
     # Tier 2: ctypes
     try:
         if checkpoint_wal_ctypes(snap_db, key_bytes):
-            return True
+            return _wal_empty(snap_wal)
     except Exception as e:
+        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            raise
         logger.debug("ctypes checkpoint failed, falling back: %s", e)
 
     # Tier 3: Pure-Python
     return checkpoint_wal_pure_python(snap_db, snap_wal)
+
+
+class _SnapshotChanged(RuntimeError):
+    """The source changed while copying the database and WAL."""
+
+
+@dataclass(frozen=True)
+class _WalState:
+    stat: Optional[os.stat_result]
+    salt: bytes = b""
+    occupied: int = 0
+    tip: Optional[dict] = None
+
+    def extends(self, prior: "_WalState") -> bool:
+        """Only an unchanged generation or append can cover a pre-copy base."""
+        if self.stat is None or prior.stat is None:
+            return self.stat is prior.stat
+        return (
+            self.stat.st_dev == prior.stat.st_dev
+            and self.stat.st_ino == prior.stat.st_ino
+            and self.salt == prior.salt
+            and self.stat.st_size >= prior.stat.st_size
+            and bool(self.stat.st_size) == bool(prior.stat.st_size)
+            and self.occupied >= prior.occupied
+            and bool(self.occupied) == bool(prior.occupied)
+            and (prior.tip is None or self.tip == prior.tip or (
+                self.tip is not None and self.tip["frames"] > prior.tip["frames"]
+            ))
+        )
+
+
+def _inspect_wal(path: Path) -> _WalState:
+    """Probe generation and commit boundary, leaving checksum validation to replay."""
+    stride = PAGE_SZ + 24
+    if path.is_symlink():
+        raise OSError("Refusing symlink WAL")
+    try:
+        fd = os.open(path, _NOFOLLOW_FLAGS)
+    except FileNotFoundError:
+        return _WalState(None)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Refusing non-regular WAL")
+        if st.st_size < 32:
+            return _WalState(st)
+        header = f.read(32)
+        if len(header) != 32:
+            raise _SnapshotChanged("WAL header changed")
+        salt = header[16:24]
+
+        def frame_header(index: int) -> bytes:
+            f.seek(32 + index * stride)
+            frame = f.read(24)
+            if len(frame) != 24:
+                raise _SnapshotChanged("WAL truncated during probe")
+            return frame
+
+        # Find the occupied prefix without scanning a preallocated file.
+        lo, hi = 0, (st.st_size - 32) // stride
+        last = b""
+        while lo < hi:
+            mid = (lo + hi) // 2
+            frame = frame_header(mid)
+            if frame[:4] != bytes(4) and frame[8:16] == salt:
+                last = frame
+                lo = mid + 1
+            else:
+                hi = mid
+        # After a rollback, a short commit can overwrite the start of the
+        # spill while leaving its physical end and timestamp unchanged.
+        occupied = lo
+        while lo and last[4:8] == bytes(4):
+            lo -= 1
+            if lo:
+                last = frame_header(lo - 1)
+        if not lo:
+            return _WalState(st, salt, occupied)
+        f.seek(32 + (lo - 1) * stride + 24)
+        body = f.read(PAGE_SZ)
+        if len(body) != PAGE_SZ:
+            raise _SnapshotChanged("WAL truncated during probe")
+        tip = {"salt": salt.hex(), "frames": lo, "checksum": last[16:].hex(), "crc": zlib.crc32(body)}
+        return _WalState(st, salt, occupied, tip)
+
+
+def _base_changed(path: Path, before: os.stat_result) -> bool:
+    after = _stat_regular_nofollow(path)
+    return (
+        after is None
+        or _stat_fingerprint(after) != _stat_fingerprint(before)
+        or after.st_ctime_ns != before.st_ctime_ns
+    )
+
+
+def _capture_wal(src: Path, snap: Path, before: _WalState) -> None:
+    copied = _copy_regular_snapshot(src, snap)
+    after = _inspect_wal(src)
+    clone = _inspect_wal(snap)
+    if (
+        copied != (before.stat is not None)
+        or _stat_fingerprint(before.stat) != _stat_fingerprint(after.stat)
+        or not (before.salt == after.salt == clone.salt)
+        or not (before.occupied == after.occupied == clone.occupied)
+        or not (before.tip == after.tip == clone.tip)
+    ):
+        raise _SnapshotChanged("WAL changed during copy")
+
+
+def _sidecars(dst: Path) -> List[Path]:
+    return [Path(str(dst) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+
+def _publish(staged: Path, dst: Path) -> None:
+    # The cache is read-only to consumers. Its main file is independently
+    # complete, so detach obsolete journals BEFORE the atomic replacement.
+    # A sharing violation leaves the old main file in place.
+    if dst.is_symlink() or _syncstate_path(dst).is_symlink():
+        raise OSError("Refusing symlink destination")
+    with suspend_replace_readers(dst):
+        for side in _sidecars(dst):
+            if side.is_symlink():
+                raise OSError("Refusing symlink sidecar")
+            side.unlink(missing_ok=True)
+        safe_replace(staged, dst)
+    # A crash between renames is detected by dst_fp.
+    safe_replace(_syncstate_path(staged), _syncstate_path(dst))
+
+
+def _matching_syncstate(
+    dst_path: Path, dst_st: os.stat_result, src_path: Path, src_st: Optional[os.stat_result],
+) -> Optional[Dict[str, Any]]:
+    """Only reuse the exact publication paired with this base, even after an interrupted replace."""
+    if src_st is None:
+        return None
+    try:
+        with open_private_input(_syncstate_path(dst_path), require_owner=True) as f:
+            state = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(state, dict)
+        or state.get("dst_fp") != _stat_fingerprint(dst_st)
+        or state.get("src_dev") != src_st.st_dev
+        or state.get("src_ino") != src_st.st_ino
+        or state.get("src_size") != src_st.st_size
+        or state.get("src_mtime_ns") != src_st.st_mtime_ns
+        or "wal_fp" not in state
+        or "wal_tip" not in state
+        or any(os.path.lexists(side) for side in _sidecars(dst_path))
+    ):
+        return None
+    salt = _read_regular_prefix(src_path, SALT_SZ)
+    if not salt or len(salt) != SALT_SZ or state.get("page1_salt_hex") != salt.hex():
+        return None
+    return state
 
 
 def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
@@ -619,10 +791,27 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     except OSError:
         return True
 
+    if os.path.lexists(_stage_path(dst_path)):
+        return True
     if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
         return True
 
     try:
+        # A commit after snapshot capture can predate publication. Compare what
+        # was copied, not the time at which decryption happened to finish.
+        if (isinstance(src, DatabaseEntry) and src.is_encrypted) or (
+            isinstance(src, Path) and _syncstate_path(dst_path).exists()
+        ):
+            path = src.abs_path if isinstance(src, DatabaseEntry) else src
+            state = _matching_syncstate(dst_path, dst_st, path, _stat_regular_nofollow(path))
+            if state is None:
+                return True
+            wal_path = Path(str(path) + "-wal")
+            wal = _inspect_wal(wal_path)
+            return state["wal_tip"] != wal.tip or (
+                wal.tip is not None and state["wal_fp"] != _stat_fingerprint(wal.stat)
+            )
+
         dst_mtime = dst_st.st_mtime
         dst_mtime_ns = dst_st.st_mtime_ns
         if isinstance(src, DatabaseEntry):
@@ -653,7 +842,7 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
                 pass
             except OSError:
                 return True
-    except OSError:
+    except (OSError, _SnapshotChanged):
         return True
     return False
 
@@ -671,8 +860,14 @@ def _write_syncstate(
     page1_salt: bytes,
     page_size: int = PAGE_SZ,
     reserve: int = RESERVE_SZ,
+    *,
+    wal_stat: Optional[os.stat_result] = None,
+    wal_tip: Optional[dict] = None,
 ) -> None:
     payload = {
+        "dst_fp": _stat_fingerprint(dst_path.lstat()),
+        "wal_fp": _stat_fingerprint(wal_stat) if wal_tip else None,
+        "wal_tip": wal_tip,
         "src_dev": int(src_stat.st_dev),
         "src_ino": int(src_stat.st_ino),
         "src_size": int(src_stat.st_size),
@@ -685,8 +880,55 @@ def _write_syncstate(
         json.dump(payload, out)
 
 
+def _stage_path(dst: Path) -> Path:
+    return dst.parent / f".wxmcp_sync_{dst.name}.stage"
+
+
 def _make_private_staging_dir(dst_path: Path) -> Path:
-    return private_tempdir(prefix=".wxmcp_sync_", dir=dst_path.parent)
+    # Install ownership proof before creating any snapshot or plaintext.
+    stage = _stage_path(dst_path)
+    if os.path.lexists(stage):
+        raise OSError("Unexpected staging path")
+    fresh = Path(tempfile.mkdtemp(prefix=f".wxmcp_sync_{dst_path.name}.", dir=dst_path.parent))
+    try:
+        (fresh / ".owner").write_bytes(os.fsencode(dst_path.name))
+        fresh.rename(stage)
+    except BaseException:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
+    return stage
+
+
+def _reap_staging(dst: Path) -> None:
+    """Called only under this destination's cross-process lock."""
+    stage = _stage_path(dst)
+    try:
+        st = stage.lstat()
+    except FileNotFoundError:
+        return
+    expected = os.fsencode(dst.name)
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or getattr(st, "st_reparse_tag", 0)
+        or (os.name == "posix" and (st.st_uid != os.geteuid() or st.st_mode & 0o077))
+        or (stage / ".owner").is_symlink()
+        or _read_regular_prefix(stage / ".owner", len(expected) + 1) != expected
+    ):
+        raise OSError("Refusing unrecognized staging path")
+    _discard_stage(stage)
+
+
+def _discard_stage(stage: Path) -> None:
+    # Keep the marker through every potentially large unlink. No nested
+    # directories are created here and links must never be traversed.
+    for child in stage.iterdir():
+        if child.name != ".owner":
+            child.unlink()
+    # Retire the now empty staging area before removing its proof of ownership.
+    retired = stage.with_name(stage.name + "." + os.urandom(8).hex())
+    stage.rename(retired)
+    (retired / ".owner").unlink()
+    retired.rmdir()
 
 
 def _try_incremental_wal_sync(
@@ -700,69 +942,41 @@ def _try_incremental_wal_sync(
     if dst_st is None or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
         return False
 
-    state_file = _syncstate_path(dst_path)
-    try:
-        with open_private_input(state_file, require_owner=True) as f:
-            state = json.load(f)
-    except Exception:
-        return False
-
-    if not isinstance(state, dict):
+    st_before = _stat_regular_nofollow(entry.abs_path)
+    state = _matching_syncstate(dst_path, dst_st, entry.abs_path, st_before)
+    if state is None or st_before is None:
         return False
 
     page_size = state.get("page_size")
     reserve = state.get("reserve")
-    salt_hex = state.get("page1_salt_hex")
-    if (
-        page_size != PAGE_SZ
-        or reserve != RESERVE_SZ
-        or not isinstance(salt_hex, str)
-        or len(salt_hex) != SALT_SZ * 2
-    ):
+    if page_size != PAGE_SZ or reserve != RESERVE_SZ:
         return False
-    try:
-        salt = bytes.fromhex(salt_hex)
-    except ValueError:
-        return False
-
-    st_before = _stat_regular_nofollow(entry.abs_path)
-    if st_before is None:
-        return False
-    if (
-        state.get("src_dev") != st_before.st_dev
-        or state.get("src_ino") != st_before.st_ino
-        or state.get("src_size") != st_before.st_size
-        or state.get("src_mtime_ns") != st_before.st_mtime_ns
-    ):
-        return False
-
-    src_salt = _read_regular_prefix(entry.abs_path, SALT_SZ)
-    if src_salt != salt:
-        return False
+    salt = bytes.fromhex(state["page1_salt_hex"])
 
     src_wal = Path(str(entry.abs_path) + "-wal")
-    wal_st = _stat_regular_nofollow(src_wal)
-    if wal_st is None or wal_st.st_size < 32:
+    wal = _inspect_wal(src_wal)
+    wal_st, tip = wal.stat, wal.tip
+    if wal_st is None or not tip:
         return False
-    if not (
-        wal_st.st_mtime_ns > dst_st.st_mtime_ns
-        or wal_st.st_mtime > dst_st.st_mtime
-        or entry.wal_mtime > dst_st.st_mtime
-    ):
-        return False
-
     snap_wal = tmp_dir / "inc.db-wal"
-    if not _copy_regular_snapshot(src_wal, snap_wal):
+    _capture_wal(src_wal, snap_wal, wal)
+    if _base_changed(entry.abs_path, st_before):
         return False
 
-    st_after = _stat_regular_nofollow(entry.abs_path)
-    wal_st_after = _stat_regular_nofollow(src_wal)
-    if (
-        st_after is None
-        or _stat_fingerprint(st_after) != _stat_fingerprint(st_before)
-        or _stat_fingerprint(wal_st_after) != _stat_fingerprint(wal_st)
-    ):
-        return False
+    # Never overlay a different or shortened generation on previously patched pages.
+    previous = state["wal_fp"]
+    if previous is not None:
+        if not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int):
+            return False
+        if (
+            previous[:2] != [wal_st.st_dev, wal_st.st_ino]
+            or previous[2] > wal_st.st_size
+            or not isinstance(state["wal_tip"], dict)
+            or state["wal_tip"].get("salt") != tip["salt"]
+            or not isinstance(state["wal_tip"].get("frames"), int)
+            or state["wal_tip"]["frames"] > tip["frames"]
+        ):
+            return False
 
     try:
         committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
@@ -826,8 +1040,8 @@ def _try_incremental_wal_sync(
         os.fsync(f_out.fileno())
 
     os.chmod(staged_dst, 0o600)
-    safe_replace(staged_dst, dst_path)
-    _write_syncstate(dst_path, st_before, salt, page_size=page_size, reserve=reserve)
+    _write_syncstate(staged_dst, st_before, salt, wal_stat=wal_st, wal_tip=tip)
+    _publish(staged_dst, dst_path)
     return True
 
 
@@ -880,6 +1094,7 @@ def sync_database_file(
         try:
             lock_ctx = _cross_process_lock(dst_path)
             with lock_ctx:
+                _reap_staging(dst_path)
                 if not force and not is_stale(entry, dst_path):
                     try:
                         restrict_existing_database(dst_path)
@@ -898,7 +1113,9 @@ def sync_database_file(
                 attempts = max(1, max_retries)
                 healed_once = False
 
-                for attempt in range(1, attempts + 1):
+                attempt = 0
+                while attempt < attempts:
+                    attempt += 1
                     tmp_dir = _make_private_staging_dir(dst_path)
                     try:
                         if not force and _try_incremental_wal_sync(entry, dst_path, key_bytes, tmp_dir):
@@ -915,21 +1132,32 @@ def sync_database_file(
                         if st_before is None:
                             raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
                         src_wal = Path(str(entry.abs_path) + "-wal")
-                        wal_before = _stat_regular_nofollow(src_wal)
-
-                        # 1. Snapshot copy (omit live -shm)
+                        # A checkpoint can rewrite the base without a visible stat
+                        # change. Keep the pre-copy generation as a lower bound.
+                        anchor = _inspect_wal(src_wal)
                         if not _copy_regular_snapshot(entry.abs_path, snap_db):
-                            raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
-                        _copy_regular_snapshot(src_wal, snap_wal)
-                        st_after = _stat_regular_nofollow(entry.abs_path)
-                        wal_after = _stat_regular_nofollow(src_wal)
-                        stable_src = (
-                            st_after is not None
-                            and _stat_fingerprint(st_after) == _stat_fingerprint(st_before)
-                            and _stat_fingerprint(wal_after) == _stat_fingerprint(wal_before)
-                        )
-                        if not stable_src and attempt < attempts:
-                            raise RuntimeError("Source database or WAL mutated during snapshot copy")
+                            raise FileNotFoundError("Source database missing")
+                        while True:
+                            current = _inspect_wal(src_wal)
+                            if not current.extends(anchor):
+                                raise _SnapshotChanged("WAL generation changed during base copy")
+                            try:
+                                _capture_wal(src_wal, snap_wal, current)
+                                break
+                            except _SnapshotChanged:
+                                if attempt >= attempts or _base_changed(entry.abs_path, st_before):
+                                    raise
+                                snap_wal.unlink(missing_ok=True)
+                                time.sleep(0.05 * attempt)
+                                # Detect reset now so the next attempt can recopy
+                                # the base within the same bounded retry budget.
+                                anchor = _inspect_wal(src_wal)
+                                if not anchor.extends(current):
+                                    raise
+                                attempt += 1
+                        if _base_changed(entry.abs_path, st_before):
+                            raise _SnapshotChanged("Source database changed during copy")
+                        wal_before, tip = current.stat, current.tip
 
                         # 2. Checkpoint WAL into snap_db
                         if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
@@ -937,8 +1165,8 @@ def sync_database_file(
 
                         snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
 
-                        # Decryption publishes a private file atomically.
-                        decrypted_ok = decrypt_database(snap_db, dst_path, key_bytes)
+                        staged = tmp_dir / "staged.db"
+                        decrypted_ok = decrypt_database(snap_db, staged, key_bytes)
                         snap_page1: Optional[bytes] = None
                         mismatch_cb = (
                             on_key_mismatch
@@ -963,13 +1191,20 @@ def sync_database_file(
                                     and verify_page1_hmac(snap_page1, healed_key)
                                 ):
                                     key_bytes = healed_key
-                                    decrypted_ok = decrypt_database(snap_db, dst_path, key_bytes)
+                                    decrypted_ok = decrypt_database(snap_db, staged, key_bytes)
 
                         if decrypted_ok:
-                            if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
-                                _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
-                            else:
-                                _syncstate_path(dst_path).unlink(missing_ok=True)
+                            with staged.open("r+b") as output:
+                                output.seek(18)
+                                if output.read(2) != b"\x01\x01":
+                                    output.seek(18)
+                                    output.write(b"\x01\x01")
+                                    output.flush()
+                                    os.fsync(output.fileno())
+                            if snap_salt is None or len(snap_salt) != SALT_SZ:
+                                raise OSError("Cannot read snapshot salt")
+                            _write_syncstate(staged, st_before, snap_salt, wal_stat=wal_before, wal_tip=tip)
+                            _publish(staged, dst_path)
                             return SyncResult(
                                 entry.rel_path,
                                 SyncStatus.SYNCED,
@@ -987,10 +1222,13 @@ def sync_database_file(
 
                     except Exception as e:
                         last_error = e
+                        if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                            break
                         if attempt < attempts:
                             time.sleep(0.2 * attempt)
                     finally:
-                        shutil.rmtree(tmp_dir, ignore_errors=True)
+                        with contextlib.suppress(OSError):
+                            _reap_staging(dst_path)
 
                 err_msg = (
                     _redact_sync_error(last_error, entry.rel_path, entry.abs_path, dst_path)
@@ -1002,7 +1240,7 @@ def sync_database_file(
                     SyncStatus.FAILED,
                     (time.monotonic() - t0) * 1000,
                     err_msg,
-                    source_busy=(
+                    source_busy=isinstance(last_error, _SnapshotChanged) or (
                         os.name == "nt"
                         and isinstance(last_error, PermissionError)
                         and last_error.filename in (str(entry.abs_path), str(entry.abs_path) + "-wal")
@@ -1113,7 +1351,7 @@ class SyncManager:
         self._last_core_check_time: Optional[float] = None
         self._cached_keys: Optional[Dict[str, str]] = None
         self._cached_keys_fp: Optional[Tuple[int, int, int, int]] = None
-        self._failed_backoff: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], float]] = {}
+        self._failed_backoff: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], float, int]] = {}
         self._lock = threading.RLock()
         self._heal_lock = threading.Lock()
 
@@ -1334,15 +1572,18 @@ class SyncManager:
                         continue
                 ordered_results[idx] = SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
                 continue
-            if not force and failure_cooldown_seconds > 0:
-                backoff = self._failed_backoff.get(entry.rel_path)
-                if backoff is not None and backoff[0] == keys_fp and now < backoff[1]:
-                    ordered_results[idx] = SyncResult(
-                        entry.rel_path,
-                        SyncStatus.FAILED,
-                        error="Skipped during sync failure cooldown",
-                    )
-                    continue
+            backoff = self._failed_backoff.get(entry.rel_path)
+            if backoff and backoff[0] != keys_fp:
+                self._failed_backoff.pop(entry.rel_path)
+                backoff = None
+            if not force and backoff and now < backoff[1] and (backoff[2] or failure_cooldown_seconds > 0):
+                ordered_results[idx] = SyncResult(
+                    entry.rel_path,
+                    SyncStatus.FAILED,
+                    error="Skipped during sync failure cooldown",
+                    source_busy=backoff[2] > 0,
+                )
+                continue
             to_sync.append((idx, entry, dst_path, keys[entry.rel_path]))
 
         if len(to_sync) == 1:
@@ -1381,11 +1622,21 @@ class SyncManager:
                 self._failed_backoff.pop(res.rel_path, None)
             elif res.status == SyncStatus.FAILED:
                 summary.failed += 1
-                if failure_cooldown_seconds > 0 and res.error and not res.error.startswith(
-                    "Skipped during sync failure cooldown"
-                ):
-                    cooldown = min(3.0, failure_cooldown_seconds) if res.source_busy else failure_cooldown_seconds
-                    self._failed_backoff[res.rel_path] = (keys_fp, synced_at + cooldown)
+                if res.source_busy:
+                    summary.source_busy += 1
+                    dst = self.config.decrypted_dir / res.rel_path
+                    if is_sqlite_plaintext(dst):
+                        summary.using_previous_snapshot += 1
+                if res.error == "Skipped during sync failure cooldown":
+                    continue
+                if res.source_busy:
+                    prior = self._failed_backoff.get(res.rel_path)
+                    count = min(len(_BUSY_DELAYS), (prior[2] if prior else 0) + 1)
+                    self._failed_backoff[res.rel_path] = (keys_fp, synced_at + _BUSY_DELAYS[count - 1], count)
+                elif failure_cooldown_seconds > 0:
+                    self._failed_backoff[res.rel_path] = (keys_fp, synced_at + failure_cooldown_seconds, 0)
+                else:
+                    self._failed_backoff.pop(res.rel_path, None)
             else:
                 summary.skipped += 1
 
@@ -1474,6 +1725,8 @@ def write_sync_status_file(status_file: Path, summary: SyncSummary, cli_exit: in
             f"  Up-to-date: {summary.up_to_date}",
             f"  Skipped:    {summary.skipped}",
             f"  Failed:     {summary.failed}",
+            f"  Source-busy: {summary.source_busy}",
+            f"  Using-previous-snapshot: {summary.using_previous_snapshot}",
             "",
         ]
     )
@@ -1591,7 +1844,7 @@ def run_sync_watch(
                     if core_summary.synced > 0 or core_summary.failed > 0:
                         last_summary = core_summary
                         _safe_write_status(core_summary)
-                    if on_cycle is not None and (core_summary.synced > 0 or changed):
+                    if on_cycle is not None and (core_summary.synced > 0 or changed or core_summary.source_busy):
                         on_cycle(core_summary, "incremental" if changed else "fallback_core")
             except Exception as exc:
                 logger.warning("Sync watcher cycle error (%s); retrying", type(exc).__name__)

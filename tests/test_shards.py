@@ -437,3 +437,50 @@ def test_search_survives_shard_republished_mid_scan(multi_shard_environment: Pat
         assert reader.shards.get_connection() is not stale
     finally:
         reader.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["messages", "recall_lookup", "relationships"])
+def test_reads_keep_one_snapshot_when_shards_are_republished(tmp_path: Path, monkeypatch, read: str):
+    """Swapping shard files between lookups must not silently return an empty result."""
+    from chatvault_mcp.db.relationships import RelationshipAnalyzer
+    from tests.test_relationships import _build_crm_fixture
+
+    now = 1_760_000_000
+    root = _build_crm_fixture(tmp_path, now)
+    msg_dir = root / "message"
+    for i in range(2, 13):
+        with contextlib.closing(sqlite3.connect(msg_dir / f"message_{i}.db")) as db, db:
+            db.execute("CREATE TABLE Name2Id(user_name TEXT)")
+    # Enough tables that views are created on demand and lost with their connection.
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        for i in range(33):
+            db.execute(f"CREATE TABLE {md5_table(str(i))} (local_id INT)")
+    with HistoryReader(root) as reader:
+        username = "wxid_alice"
+        server_id = reader.get_messages(username, limit=1)["messages"][0]["server_id"]
+
+        def run():
+            if read == "messages":
+                rows, _ = reader.fetch_message_keyset_batch(username)
+                return [key for key, _ in rows]
+            if read == "recall_lookup":
+                return len(reader.find_recall_db_rows(username, [server_id])[0])
+            contacts = RelationshipAnalyzer(reader, self_wxid="wxid_self").analyze(now_ts=now)["contacts"]
+            return sum(contact["total_messages"] for contact in contacts)
+
+        expected = run()
+        assert expected
+        lookup = reader.shards.get_overflow_tables
+        swaps = []
+
+        def republish_then_lookup():
+            staged = msg_dir / "staged"
+            shutil.copyfile(msg_dir / "message_0.db", staged)
+            os.replace(staged, msg_dir / "message_0.db")
+            swaps.append(1)
+            return lookup()
+
+        monkeypatch.setattr(reader.shards, "get_overflow_tables", republish_then_lookup)
+        assert run() == expected
+        assert swaps

@@ -25,17 +25,6 @@ _HINTS = {
 }
 
 
-def _compact_json_text(text: str) -> tuple[str, Any]:
-    """Compact pretty-printed JSON object/array text without altering scalars."""
-    if text.startswith(("{\n", "[\n")):
-        try:
-            parsed = json.loads(text)
-        except ValueError:
-            return text, None
-        return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")), parsed
-    return text, None
-
-
 class ChatVaultMCP(FastMCP):
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
@@ -44,6 +33,18 @@ class ChatVaultMCP(FastMCP):
     def remove_tool(self, name: str) -> None:
         super().remove_tool(name)
         self.sync_handlers.pop(name, None)
+
+    async def list_resources(self) -> list[types.Resource]:
+        resources = await super().list_resources()
+        push = getattr(self, "_wechat_event_push", None)
+        if push and push.privacy_active and push.privacy_active():
+            # Group names themselves are private. This also handles a policy
+            # enabled after the static resources were initially registered.
+            resources = [
+                r for r in resources
+                if str(r.uri) not in push.resources or await push.discoverable(r.uri)
+            ]
+        return resources
 
     async def list_tools(self) -> list[types.Tool]:
         tools = await super().list_tools()
@@ -72,22 +73,15 @@ class ChatVaultMCP(FastMCP):
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         result = await super().call_tool(name, arguments)
-        # Keep the SDK's exact serialized content, only compacting pretty-printed JSON text.
+        # Keep the SDK's exact serialized text, including all redaction and hints.
         # Only a top-level error envelope is an error, never quoted chat content.
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], list) and len(result[0]) == 1 and isinstance(result[0][0], types.TextContent):
-            compact, _ = _compact_json_text(result[0][0].text)
-            return ([types.TextContent(type="text", text=compact)], result[1]) if compact != result[0][0].text else result
         if isinstance(result, list) and len(result) == 1 and isinstance(result[0], types.TextContent):
             text = result[0].text
-            compact, parsed = _compact_json_text(text)
-            content = [types.TextContent(type="text", text=compact)] if compact != text else result
-            if ERROR_SCHEMA in compact:
-                if parsed is None:
-                    try:
-                        parsed = json.loads(compact)
-                    except ValueError:
-                        return content
-                if isinstance(parsed, dict) and parsed.get("schema") == ERROR_SCHEMA:
-                    return types.CallToolResult(content=content, isError=True)
-            return content
+            if ERROR_SCHEMA in text:
+                try:
+                    payload = json.loads(text)
+                except ValueError:
+                    return result
+                if isinstance(payload, dict) and payload.get("schema") == ERROR_SCHEMA:
+                    return types.CallToolResult(content=result, isError=True)
         return result

@@ -16,6 +16,7 @@
 """Multi-shard connection pool and SQLite ATTACH / TEMP VIEW union engine."""
 from __future__ import annotations
 
+import contextlib
 from contextlib import contextmanager
 import hashlib
 import logging
@@ -34,21 +35,21 @@ logger = logging.getLogger("chatvault_mcp.db.shards")
 
 _EAGER_VIEW_THRESHOLD = 32
 _SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
-_SORT_SEQ_INDEX_RE = re.compile(
-    r"\(\s*\"?sort_seq\"?\s*(?:ASC|DESC)?\s*(?:,|\))",
-    re.IGNORECASE,
-)
+_SORT_SEQ_INDEX_RE = re.compile(r"\(\s*\"?sort_seq\"?\s*(?:ASC|DESC)?\s*(?:,|\))", re.IGNORECASE)
 SORT_SEQ_MIN_EPOCH = 1_000_000_000
 SORT_SEQ_MAX_DRIFT_MS = 3_600_000
 SORT_SEQ_MAX_DRIFT_SEC = SORT_SEQ_MAX_DRIFT_MS // 1000
+_SQLITE_MAX_INT = (1 << 63) - 1
+
+
+def sort_seq_bound_ms(ts: int, *, upper: bool = False) -> Optional[int]:
+    """Convert epoch seconds to SQLite-safe ms sort_seq bound, or None on 64-bit overflow."""
+    ms = (int(ts) + (SORT_SEQ_MAX_DRIFT_SEC if upper else 0)) * 1000
+    return ms if 0 <= ms <= _SQLITE_MAX_INT else None
 
 
 def sqlite_file_fingerprint(path: Path) -> Tuple[Any, ...]:
-    """Stat-only change fingerprint for a SQLite DB and its WAL/SHM/journal sidecars.
-
-    Never opens/closes SQLite files (closing an fd on POSIX releases SQLite locks).
-    Omits mtime/ctime for -shm because SQLite updates -shm timestamps on read-only opens.
-    """
+    """Stat-only fingerprint for DB and WAL/SHM/journal sidecars (never opens files)."""
     parts: List[Any] = []
     for cand, is_shm in ((path, False), (Path(f"{path}-wal"), False), (Path(f"{path}-shm"), True), (Path(f"{path}-journal"), False)):
         try:
@@ -59,22 +60,8 @@ def sqlite_file_fingerprint(path: Path) -> Tuple[Any, ...]:
     return tuple(parts)
 
 
-def _path_file_id(path: Path) -> Optional[Tuple[int, int]]:
-    try:
-        st = os.stat(path)
-        return (int(st.st_dev), int(st.st_ino))
-    except OSError:
-        return None
-
-
 def is_sort_seq_ms_aligned(create_time: object, sort_seq: object) -> bool:
-    """Return True if (create_time, sort_seq) follows WeChat 4.x ms-epoch ordering."""
-    return (
-        type(create_time) is int
-        and type(sort_seq) is int
-        and create_time >= SORT_SEQ_MIN_EPOCH
-        and 0 <= sort_seq - create_time * 1000 <= SORT_SEQ_MAX_DRIFT_MS
-    )
+    return type(create_time) is int and type(sort_seq) is int and create_time >= SORT_SEQ_MIN_EPOCH and 0 <= sort_seq - create_time * 1000 <= SORT_SEQ_MAX_DRIFT_MS
 
 
 def md5_table(username: str) -> str:
@@ -97,8 +84,9 @@ class ShardManager:
     seamless querying across annual shards while eliminating connection leaks.
     """
 
-    def __init__(self, message_dir: Path | str):
+    def __init__(self, message_dir: Path | str, *, on_snapshot: Optional[Any] = None):
         self.message_dir = Path(message_dir)
+        self._on_snapshot = on_snapshot
         self._lock = threading.RLock()
         self._pins = 0
         self._pin_fresh = False
@@ -118,8 +106,12 @@ class ShardManager:
         self._source_paths: Dict[str, Path] = {}
         self._opened_file_ids: Dict[str, Optional[Tuple[int, int]]] = {}
         self._schema_versions: Dict[str, int] = {}
+        self._pin_tx_conns: List[sqlite3.Connection] = []
+        self._pin_created_views: Set[str] = set()
+        self._pin_shard_fps: Dict[str, Tuple[Any, ...]] = {}
         self._sort_seq_indexed: Set[Tuple[str, str]] = set()
         self._tables_missing_wcdb_ct: Set[str] = set()
+        self._sort_seq_meta_loaded = False
         self._shard_sort_seq_version: Dict[str, Any] = {}
         self._shard_sort_seq_bounds: Dict[str, Dict[str, Optional[Tuple[int, int]]]] = {}
         self._table_time_bounds_version: Tuple[Any, ...] = ()
@@ -131,17 +123,71 @@ class ShardManager:
         """Thread synchronization lock for shared connection operations."""
         return self._lock
 
+    def _start_ro_tx(self, conn: sqlite3.Connection, schemas: List[str], keys: List[str]) -> None:
+        if conn in self._pin_tx_conns or conn.in_transaction:
+            return
+        for k in keys:
+            if (p := self._source_paths.get(k)) is not None:
+                self._pin_shard_fps[k] = sqlite_file_fingerprint(p)
+        try:
+            conn.execute("BEGIN;")
+            for sc in schemas:
+                conn.execute(f"SELECT 1 FROM {sc}.sqlite_master LIMIT 1;").fetchone()
+            self._pin_tx_conns.append(conn)
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+
+    def _end_pin_snapshot(self, *, rollback: bool) -> None:
+        cmd = "ROLLBACK;" if rollback else "COMMIT;"
+        for conn in self._pin_tx_conns:
+            with contextlib.suppress(sqlite3.Error):
+                if conn.in_transaction:
+                    conn.execute(cmd)
+        if rollback and self._pin_created_views:
+            self._created_views.difference_update(self._pin_created_views)
+        self._pin_tx_conns.clear()
+        self._pin_created_views.clear()
+        self._pin_shard_fps.clear()
+
+    def _check_overflow_schema_versions(self) -> None:
+        if self._overflow_tables is not None and any(
+            (sv := self._read_schema_version(oc, None)) is not None and sv != self._schema_versions.get(lbl)
+            for lbl, oc in self._overflow_conns.values()
+        ):
+            self._overflow_tables, self._table_time_bounds, self._table_time_bounds_version = None, None, ()
+
     @contextmanager
     def pinned(self) -> Iterator[None]:
-        """Hold the lock and keep one connection for a whole read.
-
-        A sync in another process can republish shards mid-scan. Without the pin, the next
-        lookup would close the connection that the running cursors still use.
-        """
+        """Hold the lock, one connection set, and a consistent read-only snapshot."""
         with self._lock:
             self._pins += 1
+            outer = self._pins == 1
+            if outer and (shards := self.discover_shards()):
+                if self._connection is not None and (shards != self._shards or self._shard_fingerprints(shards) != self._shard_state or self._attached_schema_changed(self._connection)):
+                    self._close_internal()
+                elif self._connection is not None:
+                    self._check_overflow_schema_versions()
+                if self._connection is None:
+                    with contextlib.suppress(Exception):
+                        self._connection = self._init_connection()
+                if self._connection is not None:
+                    self._start_ro_tx(self._connection, self._attached_schemas, self._attached_schemas)
+                    for label, oconn in self._overflow_conns.values():
+                        self._start_ro_tx(oconn, ["main"], [label])
+                    self._pin_fresh = True
+                    if self._on_snapshot is not None and self.connection_is_current():
+                        self._on_snapshot()
             try:
                 yield
+            except BaseException:
+                if outer:
+                    self._end_pin_snapshot(rollback=True)
+                raise
+            else:
+                if outer:
+                    self._end_pin_snapshot(rollback=False)
             finally:
                 self._pins -= 1
                 if not self._pins:
@@ -214,6 +260,8 @@ class ShardManager:
             if self._query_only_enabled:
                 conn.execute("PRAGMA query_only = ON;")
         self._created_views.add(tname)
+        if self._pins > 0:
+            self._pin_created_views.add(tname)
 
     def _read_schema_version(self, db_conn: sqlite3.Connection, schema: Optional[str]) -> Optional[int]:
         try:
@@ -242,7 +290,7 @@ class ShardManager:
         self._opened_file_ids = {}
         self._schema_versions = {}
         main_shard = shards[0]
-        pre_main_id = _path_file_id(main_shard)
+        pre_st = os.stat(main_shard)
         # Open in read-only URI mode to prevent journal/wal creation on main shard
         conn = sqlite3.connect(
             f"{main_shard.resolve().as_uri()}?mode=ro",
@@ -250,27 +298,27 @@ class ShardManager:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        post_main_id = _path_file_id(main_shard)
+        post_st = os.stat(main_shard)
 
         schemas = ["main"]
         # SQLite schema aliases follow attachment order. Sender dictionaries
         # follow file numbers, which need not be contiguous or start at zero.
         self._shard_labels = {"main": _shard_label(main_shard, 0)}
         self._source_paths = {"main": main_shard}
-        self._opened_file_ids["main"] = pre_main_id if pre_main_id and pre_main_id == post_main_id else None
+        self._opened_file_ids["main"] = (int(pre_st.st_dev), int(pre_st.st_ino)) if (pre_st.st_dev, pre_st.st_ino) == (post_st.st_dev, post_st.st_ino) else None
         for idx, shard_path in enumerate(shards[1:], start=1):
             schema_name = f"shard_{idx}"
             try:
-                pre_id = _path_file_id(shard_path)
+                p_st = os.stat(shard_path)
                 conn.execute(
                     f"ATTACH DATABASE ? AS {schema_name};",
                     (f"{shard_path.resolve().as_uri()}?mode=ro",),
                 )
-                post_id = _path_file_id(shard_path)
+                q_st = os.stat(shard_path)
                 schemas.append(schema_name)
                 self._shard_labels[schema_name] = _shard_label(shard_path, idx)
                 self._source_paths[schema_name] = shard_path
-                self._opened_file_ids[schema_name] = pre_id if pre_id and pre_id == post_id else None
+                self._opened_file_ids[schema_name] = (int(p_st.st_dev), int(p_st.st_ino)) if (p_st.st_dev, p_st.st_ino) == (q_st.st_dev, q_st.st_ino) else None
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                 err_msg = str(e).lower()
                 if "too many attached databases" in err_msg:
@@ -284,30 +332,22 @@ class ShardManager:
 
         self._attached_schemas = schemas
 
-        # Discover all Msg_% tables, sort_seq indexes, and schema_version across attached schemas
+        # Discover all Msg_% tables and schema_version across attached schemas
         table_owners: Dict[str, List[str]] = {}
-        sort_seq_indexed: Set[Tuple[str, str]] = set()
-        missing_wcdb_ct: Set[str] = set()
         for schema in schemas:
             try:
                 if (sv := self._read_schema_version(conn, schema)) is not None:
                     self._schema_versions[schema] = sv
-                for tname, tbl_sql in conn.execute(
-                    f"SELECT name, sql FROM {schema}.sqlite_master WHERE type='table' AND name LIKE 'Msg_%';"
+                for row in conn.execute(
+                    f"SELECT name FROM {schema}.sqlite_master WHERE type='table' AND name LIKE 'Msg_%';"
                 ).fetchall():
-                    table_owners.setdefault(tname, []).append(schema)
-                    if "wcdb_ct_message_content" not in (tbl_sql or "").lower():
-                        missing_wcdb_ct.add(tname)
-                for tbl_name, idx_sql in conn.execute(
-                    f"SELECT tbl_name, sql FROM {schema}.sqlite_master WHERE type='index' AND tbl_name LIKE 'Msg_%' AND sql IS NOT NULL;"
-                ).fetchall():
-                    if idx_sql and _SORT_SEQ_INDEX_RE.search(idx_sql):
-                        sort_seq_indexed.add((schema, tbl_name))
+                    table_owners.setdefault(row[0], []).append(schema)
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                 self._inventory_incomplete = True
                 logger.warning("Error discovering tables in schema %s: %s", schema, e)
 
-        self._table_shards, self._sort_seq_indexed, self._tables_missing_wcdb_ct = table_owners, sort_seq_indexed, missing_wcdb_ct
+        self._table_shards = table_owners
+        self._sort_seq_meta_loaded = False
         if len(table_owners) <= _EAGER_VIEW_THRESHOLD:
             for tname, owner_schemas in table_owners.items():
                 self._create_table_view(conn, tname, owner_schemas)
@@ -348,8 +388,17 @@ class ShardManager:
             ):
                 self._close_internal()
                 self._connection = self._init_connection()
-            self._pin_fresh = self._pins > 0
+            if self._pins > 0:
+                self._start_ro_tx(self._connection, self._attached_schemas, self._attached_schemas)
+                self._pin_fresh = True
             return self._connection
+
+    def connection_is_current(self) -> bool:
+        """Whether the open connection still reads the shard files now on disk."""
+        with self._lock:
+            return self._connection is not None and self._shard_state == self._shard_fingerprints(
+                self.discover_shards()
+            )
 
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""
@@ -399,18 +448,18 @@ class ShardManager:
             for offset, shard_path in enumerate(self._overflow_shards):
                 cached = self._overflow_conns.get(shard_path)
                 if cached is None:
-                    pre_id = _path_file_id(shard_path)
+                    pre_id = sqlite_file_fingerprint(shard_path)[0][1:3]
                     oconn = self._open_ro_shard(shard_path)
                     if oconn is None:
                         continue
-                    post_id = _path_file_id(shard_path)
+                    post_id = sqlite_file_fingerprint(shard_path)[0][1:3]
                     label = _shard_label(shard_path, base_idx + offset)
                     cached = (label, oconn)
                     self._overflow_conns[shard_path] = cached
                     self._source_paths[label] = shard_path
-                    self._opened_file_ids[label] = (
-                        pre_id if pre_id is not None and pre_id == post_id else None
-                    )
+                    self._opened_file_ids[label] = pre_id if pre_id[1] and pre_id == post_id else None
+                    if self._pins > 0:
+                        self._start_ro_tx(oconn, ["main"], [label])
                 items.append(cached)
             return iter(items)
 
@@ -453,14 +502,8 @@ class ShardManager:
             if not self._overflow_shards:
                 return {}
             if self._overflow_tables is not None:
-                if not self._pin_fresh:
-                    for label, oconn in self._overflow_conns.values():
-                        sv = self._read_schema_version(oconn, None)
-                        if sv is not None and sv != self._schema_versions.get(label):
-                            self._overflow_tables = None
-                            self._table_time_bounds = None
-                            self._table_time_bounds_version = ()
-                            break
+                if not self._pins:
+                    self._check_overflow_schema_versions()
                 if self._overflow_tables is not None:
                     return self._overflow_tables
 
@@ -538,65 +581,67 @@ class ShardManager:
             return raw_name in self.get_overflow_tables()
 
     def _shard_version_key(self, source_key: str, db_conn: sqlite3.Connection, schema: Optional[str]) -> Optional[Tuple[Any, ...]]:
-        """Bind shard snapshot to open-time file identity, stat fingerprint, and SQLite PRAGMAs."""
         opened_id, p = self._opened_file_ids.get(source_key), self._source_paths.get(source_key)
         if opened_id is None or p is None:
             return None
         file_fp = sqlite_file_fingerprint(p)
-        if (file_fp[0][1], file_fp[0][2]) != opened_id:
+        if file_fp[0][1:3] != opened_id or (self._pins > 0 and source_key in self._pin_shard_fps and self._pin_shard_fps[source_key] != file_fp):
             return None
         try:
-            prefix = f"{schema}." if schema else ""
-            dv = db_conn.execute(f"PRAGMA {prefix}data_version;").fetchone()
-            sv = db_conn.execute(f"PRAGMA {prefix}schema_version;").fetchone()
-            if not dv or dv[0] is None or not sv or sv[0] is None:
-                return None
-            return (opened_id, file_fp, int(dv[0]), int(sv[0]))
+            pre = f"{schema}." if schema else ""
+            dv, sv = db_conn.execute(f"PRAGMA {pre}data_version;").fetchone(), db_conn.execute(f"PRAGMA {pre}schema_version;").fetchone()
+            return (opened_id, file_fp, int(dv[0]), int(sv[0])) if dv and dv[0] is not None and sv and sv[0] is not None else None
         except sqlite3.Error:
             return None
 
-    def _all_shard_sources(self, conn: sqlite3.Connection) -> List[Tuple[str, sqlite3.Connection, Optional[str]]]:
-        return [(sc, conn, sc) for sc in self._attached_schemas] + (
-            [(lbl, oc, None) for lbl, oc in self.iter_overflow_connections()] if self._overflow_shards else []
-        )
-
     def all_shards_version_key(self) -> Optional[Tuple[Any, ...]]:
-        """Snapshot version across all shards, or None if any shard was replaced."""
         with self._lock:
             if not self.discover_shards():
                 return ()
+            conn = self.get_connection()
             items: List[Tuple[str, Tuple[Any, ...]]] = []
-            for key, sconn, sc in self._all_shard_sources(self.get_connection()):
+            for key, sconn, sc in [(sc, conn, sc) for sc in self._attached_schemas] + ([(lbl, oc, None) for lbl, oc in self.iter_overflow_connections()] if self._overflow_shards else []):
                 if (ver := self._shard_version_key(key, sconn, sc)) is None:
                     return None
                 items.append((key, ver))
             return tuple(items)
 
-    def _drop_shard_bounds(self, source_key: str) -> None:
-        self._shard_sort_seq_version.pop(source_key, None)
-        self._shard_sort_seq_bounds.pop(source_key, None)
-        self._table_time_bounds, self._table_time_bounds_version = None, ()
+    def has_cached_table_time_bounds(self) -> bool:
+        with self._lock:
+            return self._table_time_bounds is not None and bool(self.discover_shards()) and self._table_time_bounds_version == self.all_shards_version_key()
 
-    def _ensure_shard_cache_fresh(
-        self, source_key: str, db_conn: sqlite3.Connection, schema: Optional[str]
-    ) -> Tuple[Optional[Tuple[Any, ...]], Optional[Dict[str, Optional[Tuple[int, int]]]]]:
+    def _refresh_shard_bounds_cache(self, source_key: str, db_conn: sqlite3.Connection, schema: Optional[str]) -> Tuple[Optional[Tuple[Any, ...]], Optional[Dict[str, Optional[Tuple[int, int]]]]]:
         if (ver := self._shard_version_key(source_key, db_conn, schema)) is None:
-            self._drop_shard_bounds(source_key)
+            self._shard_sort_seq_version.pop(source_key, None)
+            self._shard_sort_seq_bounds.pop(source_key, None)
+            self._table_time_bounds, self._table_time_bounds_version = None, ()
             return None, None
         if self._shard_sort_seq_version.get(source_key) != ver:
             self._shard_sort_seq_version[source_key], self._shard_sort_seq_bounds[source_key] = ver, {}
             self._table_time_bounds, self._table_time_bounds_version = None, ()
         return ver, self._shard_sort_seq_bounds[source_key]
 
-    def get_shard_sort_seq_bounds(
-        self, db_conn: sqlite3.Connection, source_key: str, schema: Optional[str], table_name: str, *, assume_fresh: bool = False,
-    ) -> Optional[Tuple[int, int]]:
-        """Return (min_lower_ts, max_upper_ts) only after proving every row is ms-aligned."""
-        ver_before, shard_cache = (
-            (self._shard_sort_seq_version.get(source_key), self._shard_sort_seq_bounds[source_key])
-            if assume_fresh and source_key in self._shard_sort_seq_bounds
-            else self._ensure_shard_cache_fresh(source_key, db_conn, schema)
-        )
+    def _ensure_sort_seq_meta(self) -> None:
+        if self._sort_seq_meta_loaded or self._connection is None:
+            return
+        self._sort_seq_meta_loaded = True
+        for schema in self._attached_schemas:
+            with contextlib.suppress(sqlite3.OperationalError, sqlite3.DatabaseError):
+                for obj_type, obj_name, tbl_name, obj_sql in self._connection.execute(
+                    f"SELECT type, name, tbl_name, sql FROM {schema}.sqlite_master WHERE tbl_name LIKE 'Msg_%' AND type IN ('table','index');"
+                ).fetchall():
+                    if obj_type == "table" and "wcdb_ct_message_content" not in (obj_sql or "").lower():
+                        self._tables_missing_wcdb_ct.add(obj_name)
+                    elif obj_type == "index" and obj_sql and _SORT_SEQ_INDEX_RE.search(obj_sql):
+                        self._sort_seq_indexed.add((schema, tbl_name))
+
+    def table_missing_wcdb_ct(self, table_name: str) -> bool:
+        self._ensure_sort_seq_meta()
+        return table_name in self._tables_missing_wcdb_ct
+
+    def get_shard_sort_seq_bounds(self, db_conn: sqlite3.Connection, source_key: str, schema: Optional[str], table_name: str, *, assume_fresh: bool = False) -> Optional[Tuple[int, int]]:
+        self._ensure_sort_seq_meta()
+        ver_before, shard_cache = ((self._shard_sort_seq_version.get(source_key), self._shard_sort_seq_bounds[source_key]) if assume_fresh and source_key in self._shard_sort_seq_bounds else self._refresh_shard_bounds_cache(source_key, db_conn, schema))
         if ver_before is None or shard_cache is None:
             return None
         if table_name in shard_cache:
@@ -612,21 +657,17 @@ class ShardManager:
             first = db_conn.execute(f"SELECT create_time, sort_seq FROM {ref} ORDER BY sort_seq ASC LIMIT 1;").fetchone()
             if first is None:
                 computed = (0, 0)
-            else:
-                last = db_conn.execute(f"SELECT create_time, sort_seq FROM {ref} ORDER BY sort_seq DESC LIMIT 1;").fetchone()
-                if last is not None and is_sort_seq_ms_aligned(first[0], first[1]) and is_sort_seq_ms_aligned(last[0], last[1]):
-                    viol = db_conn.execute(
-                        f"SELECT 1 FROM {ref} WHERE typeof(create_time)!='integer' OR typeof(sort_seq)!='integer' "
-                        f"OR create_time<{SORT_SEQ_MIN_EPOCH} OR sort_seq<create_time*1000 "
-                        f"OR sort_seq>(create_time+{SORT_SEQ_MAX_DRIFT_SEC})*1000 LIMIT 1;"
-                    ).fetchone()
-                    if viol is None:
-                        computed = (max(0, (first[1] - SORT_SEQ_MAX_DRIFT_MS) // 1000), last[1] // 1000)
+            elif (last := db_conn.execute(f"SELECT create_time, sort_seq FROM {ref} ORDER BY sort_seq DESC LIMIT 1;").fetchone()) is not None and is_sort_seq_ms_aligned(first[0], first[1]) and is_sort_seq_ms_aligned(last[0], last[1]) and db_conn.execute(
+                f"SELECT 1 FROM {ref} WHERE typeof(create_time)!='integer' OR typeof(sort_seq)!='integer' OR create_time<{SORT_SEQ_MIN_EPOCH} OR sort_seq<create_time*1000 OR sort_seq>(create_time+{SORT_SEQ_MAX_DRIFT_SEC})*1000 LIMIT 1;"
+            ).fetchone() is None:
+                computed = (max(0, (first[1] - SORT_SEQ_MAX_DRIFT_MS) // 1000), last[1] // 1000)
         except sqlite3.Error:
             computed = None
 
         if self._shard_version_key(source_key, db_conn, schema) != ver_before:
-            self._drop_shard_bounds(source_key)
+            self._shard_sort_seq_version.pop(source_key, None)
+            self._shard_sort_seq_bounds.pop(source_key, None)
+            self._table_time_bounds, self._table_time_bounds_version = None, ()
             return None
         shard_cache[table_name] = computed
         return computed
@@ -636,28 +677,24 @@ class ShardManager:
         with self._lock:
             if not self.discover_shards():
                 return types.MappingProxyType({})
-            conn = self.get_connection()
-            overflow = self.get_overflow_tables() if self._overflow_shards else {}
+            conn, overflow = self.get_connection(), (self.get_overflow_tables() if self._overflow_shards else {})
             if (ver_before := self.all_shards_version_key()) is None:
                 self._table_time_bounds, self._table_time_bounds_version = None, ()
                 return types.MappingProxyType({})
             if self._table_time_bounds is not None and self._table_time_bounds_version == ver_before:
                 return self._table_time_bounds
-            for key, sconn, sc in self._all_shard_sources(conn):
-                if self._ensure_shard_cache_fresh(key, sconn, sc)[0] is None:
+            for key, sconn, sc in [(sc, conn, sc) for sc in self._attached_schemas] + ([(lbl, oc, None) for lbl, oc in self.iter_overflow_connections()] if self._overflow_shards else []):
+                if self._refresh_shard_bounds_cache(key, sconn, sc)[0] is None:
                     return types.MappingProxyType({})
 
             bounds_map: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
             for tname in set(self._table_shards) | set(overflow):
-                min_lo, max_hi, unbounded = None, None, False
-                for sconn, skey, sc in [(conn, sc, sc) for sc in self._table_shards.get(tname, ())] + [(oc, lbl, None) for lbl, oc in overflow.get(tname, ())]:
-                    if (sb := self.get_shard_sort_seq_bounds(sconn, skey, sc, tname, assume_fresh=True)) is None:
-                        unbounded = True
-                        break
-                    if sb != (0, 0):
-                        min_lo = sb[0] if min_lo is None else min(min_lo, sb[0])
-                        max_hi = sb[1] if max_hi is None else max(max_hi, sb[1])
-                bounds_map[tname] = (None, None) if unbounded else ((0, 0) if min_lo is None or max_hi is None else (min_lo, max_hi))
+                sbs = [self.get_shard_sort_seq_bounds(sconn, skey, sc, tname, assume_fresh=True) for sconn, skey, sc in [(conn, sc, sc) for sc in self._table_shards.get(tname, ())] + [(oc, lbl, None) for lbl, oc in overflow.get(tname, ())]]
+                if any(sb is None for sb in sbs):
+                    bounds_map[tname] = (None, None)
+                else:
+                    nz = [sb for sb in sbs if sb is not None and sb != (0, 0)]
+                    bounds_map[tname] = (min(sb[0] for sb in nz), max(sb[1] for sb in nz)) if nz else (0, 0)
 
             if self.all_shards_version_key() != ver_before:
                 self._table_time_bounds, self._table_time_bounds_version = None, ()
@@ -667,14 +704,10 @@ class ShardManager:
 
     def fetch_shard_top_k_by_sort_seq(
         self, db_conn: sqlite3.Connection, source_key: str, schema: Optional[str], table_name: str, *,
-        cols_sql: str, local_id_idx: int, create_time_idx: int, sort_seq_idx: int,
-        where_clauses: List[str], params: List[Any], limit: int, descending: bool = True,
-        since_time: Optional[int] = None, until_time: Optional[int] = None,
-        fallback_cols_sql: Optional[str] = None, assume_fresh: bool = False,
+        cols_sql: str, create_time_idx: int, sort_seq_idx: int, where_clauses: List[str], params: List[Any], limit: int,
+        since_time: Optional[int] = None, until_time: Optional[int] = None, assume_fresh: bool = False,
     ) -> Optional[List[Any]]:
         """Fetch an exact DESC superset of top-K rows by create_time using a proven sort_seq index."""
-        if not descending:
-            return None
         if limit <= 0:
             return []
         if (bounds := self.get_shard_sort_seq_bounds(db_conn, source_key, schema, table_name, assume_fresh=assume_fresh)) is None:
@@ -683,38 +716,25 @@ class ShardManager:
             return []
 
         tbl_ref = f'{schema}."{table_name.replace(chr(34), chr(34) * 2)}"' if schema else f'"{table_name.replace(chr(34), chr(34) * 2)}"'
+        sql_clauses, sql_params = list(where_clauses), list(params)
+        if since_time is not None and since_time > 0 and (lo_ms := sort_seq_bound_ms(since_time)) is not None:
+            sql_clauses.append("sort_seq >= ?")
+            sql_params.append(lo_ms)
+        if until_time is not None and (hi_ms := sort_seq_bound_ms(until_time, upper=True)) is not None:
+            sql_clauses.append("sort_seq <= ?")
+            sql_params.append(hi_ms)
 
         def _exec(clauses: List[str], qparams: List[Any], lim: Optional[int]) -> List[Any]:
             w_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-            lim_sql, exec_params = (" LIMIT ?", (*qparams, lim)) if lim is not None else ("", tuple(qparams))
-            try:
-                return db_conn.execute(f"SELECT {cols_sql} FROM {tbl_ref} {w_sql} ORDER BY sort_seq DESC{lim_sql};", exec_params).fetchall()
-            except sqlite3.OperationalError as exc:
-                if fallback_cols_sql is None or "WCDB_CT_message_content" not in str(exc):
-                    raise
-                return db_conn.execute(f"SELECT {fallback_cols_sql} FROM {tbl_ref} {w_sql} ORDER BY sort_seq DESC{lim_sql};", exec_params).fetchall()
-
-        sql_clauses, sql_params = list(where_clauses), list(params)
-        if since_time is not None and since_time > 0:
-            sql_clauses.append("sort_seq >= ?")
-            sql_params.append(int(since_time) * 1000)
-        if until_time is not None:
-            sql_clauses.append("sort_seq <= ?")
-            sql_params.append((int(until_time) + SORT_SEQ_MAX_DRIFT_SEC) * 1000)
+            return db_conn.execute(f"SELECT {cols_sql} FROM {tbl_ref} {w_sql} ORDER BY sort_seq DESC{' LIMIT ?' if lim is not None else ''};", (*qparams, lim) if lim is not None else tuple(qparams)).fetchall()
 
         rows = _exec(sql_clauses, sql_params, limit + 1)
         if not rows or len(rows) <= limit:
             return rows
-        kept = rows[:limit]
-        min_ct = min(r[create_time_idx] for r in kept)
+        min_ct = min(r[create_time_idx] for r in rows[:limit])
         if rows[limit][sort_seq_idx] < min_ct * 1000:
-            return kept
-        seen_lids = {r[local_id_idx] for r in rows}
-        for r in _exec([*sql_clauses, "sort_seq >= ? AND sort_seq <= ?"], [*sql_params, min_ct * 1000, min(r[sort_seq_idx] for r in kept)], None):
-            if r[local_id_idx] not in seen_lids:
-                seen_lids.add(r[local_id_idx])
-                rows.append(r)
-        return rows
+            return rows[:limit]
+        return None if (cut_ms := sort_seq_bound_ms(min_ct)) is None else _exec([*sql_clauses, "sort_seq >= ?"], [*sql_params, cut_ms], None)
 
     def _close_internal(self) -> None:
         """Internal close without acquiring lock (caller must hold lock)."""
@@ -749,11 +769,16 @@ class ShardManager:
         self._overflow_shards = []
         self._overflow_tables = None
         self._query_only_enabled = False
+        self._pin_fresh = False
+        self._pin_tx_conns.clear()
+        self._pin_created_views.clear()
+        self._pin_shard_fps.clear()
         self._source_paths = {}
         self._opened_file_ids = {}
         self._schema_versions = {}
         self._sort_seq_indexed = set()
         self._tables_missing_wcdb_ct = set()
+        self._sort_seq_meta_loaded = False
         self._shard_sort_seq_version.clear()
         self._shard_sort_seq_bounds.clear()
         self._table_time_bounds = None

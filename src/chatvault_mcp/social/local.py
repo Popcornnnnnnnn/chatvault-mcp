@@ -20,7 +20,14 @@ from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
 from chatvault_mcp.privacy import redact_sensitive
-from chatvault_mcp.privacy_scope import filter_favorite, is_moment_author_excluded
+from chatvault_mcp.privacy_scope import (
+    filter_favorite,
+    is_moment_author_excluded,
+    is_moment_finder_excluded,
+    is_session_excluded,
+    is_target_excluded,
+    resolve_meta_matches_by_name,
+)
 from chatvault_mcp.social.records import Attachment, Comment, Contact, Data, Favorite, Group, Member, Post, Tag
 
 _ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_@.:-]{0,191}")
@@ -245,11 +252,62 @@ def _attachment(node: ET.Element, index: int, *, note: bool) -> Attachment:
     )
 
 
+def _load_contact_name_lookup(view: View) -> dict[str, set[str]]:
+    """Map normalized display/nick/remark/alias -> set of usernames from contact.db."""
+    lookup: dict[str, set[str]] = {}
+    contact_db = getattr(view.reader, "contact_db", None)
+    if contact_db is None or not Path(contact_db).is_file():
+        return lookup
+    try:
+        with closing(_open(Path(contact_db))) as cdb:
+            cols = _fields(cdb, "contact", ("username", "remark", "nick_name", "alias"))
+            if "username" not in cols:
+                return lookup
+            for row in cdb.execute(f"SELECT {','.join(cols)} FROM contact"):
+                uname = _id(row["username"])
+                if not uname:
+                    continue
+                for col in cols:
+                    val = row[col]
+                    if isinstance(val, str) and val.strip():
+                        lookup.setdefault(val.strip().casefold(), set()).add(uname)
+    except (sqlite3.Error, OSError):
+        return lookup
+    return lookup
+
+
 def _favorites(data: Data, view: View) -> None:
     reader = FavoritesReader(view.reader.db_dir, reader=view.reader)
     if not reader.available():
         data.gaps.append("favorites_unavailable")
         return
+    contact_name_lookup: dict[str, set[str]] | None = None
+
+    def _source_allowed_in_rooms(src: str) -> bool:
+        nonlocal contact_name_lookup
+        cleaned_id = _id(src)
+        if cleaned_id and cleaned_id in view.rooms:
+            return True
+        if is_target_excluded(view.privacy, src, view.meta):
+            return False
+        resolved_ids: set[str] = set()
+        for entry in resolve_meta_matches_by_name(src, view.meta):
+            uname = _id(entry.get("username"))
+            if uname:
+                resolved_ids.add(uname)
+        if not resolved_ids:
+            if contact_name_lookup is None:
+                contact_name_lookup = _load_contact_name_lookup(view)
+            resolved_ids.update(contact_name_lookup.get(src.strip().casefold(), ()))
+        if not resolved_ids:
+            return False
+        if any(
+            is_session_excluded(view.privacy, uid, view.meta)
+            for uid in resolved_ids
+        ):
+            return False
+        return all(uid in view.rooms for uid in resolved_ids)
+
     with closing(reader._connect()) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -275,7 +333,7 @@ def _favorites(data: Data, view: View) -> None:
             origin = _id(item["chat"] or item["from_user"])
             if origin not in view.rooms:
                 continue
-            if any(_id(src) not in view.rooms for src in extra_sources):
+            if any(not _source_allowed_in_rooms(src) for src in extra_sources):
                 continue
             if item["parse_error"] or item["local_id"] <= 0 or (item["from_user"] and not _id(item["from_user"])):
                 data.gaps.append("incomplete_favorites")
@@ -330,23 +388,34 @@ def _comments(node: ET.Element) -> list[Comment]:
     return items
 
 
-def _local_comments(node: ET.Element) -> list[Comment]:
-    items: list[Comment] = []
+def _local_comments(node: ET.Element) -> list[tuple[str, str, str, str, str | None, str, str]]:
+    """Parse LocalExtraInfo/comment_user_list row-by-row, preserving ref_username and legacy idless rows.
+
+    Returns tuples of ``(cid, author, nickname, text, parent_id, ref_username, create_time)``.
+    """
+    rows: list[tuple[str, str, str, str, str | None, str, str]] = []
+    seen_cids: set[str] = set()
     for c in node.findall("user_comment"):
         if (c.findtext("b_deleted") or "0").strip() != "0":
             continue
-        cid64 = (c.findtext("comment_64id") or "").strip()
-        cid = cid64 if cid64 and cid64 != "0" else (c.findtext("comment_id") or "").strip()
         author = _id(c.findtext("username"))
+        if not author:
+            continue
+        cid64 = (c.findtext("comment_64id") or "").strip()
+        cid_raw = cid64 if cid64 and cid64 != "0" else (c.findtext("comment_id") or "").strip()
+        cid = _id(cid_raw) if cid_raw and cid_raw != "0" else ""
+        if cid:
+            if cid in seen_cids:
+                raise ValueError("Ambiguous comment ID")
+            seen_cids.add(cid)
         ref64 = (c.findtext("ref_comment_64id") or "").strip()
         ref = ref64 if ref64 and ref64 != "0" else (c.findtext("ref_comment_id") or "").strip()
         parent = _id(ref) if ref and ref != "0" else None
-        if not cid or not author:
-            raise ValueError("Invalid local comment")
-        items.append(Comment(id=cid, author=author, text=_text(c.findtext("content")), parent=parent))
-    if len(items) != len({c.id for c in items}):
-        raise ValueError("Ambiguous comment ID")
-    return items
+        ref_user = (c.findtext("ref_username") or "").strip()
+        nick = (c.findtext("nickname") or "").strip()
+        ct = (c.findtext("create_time") or "").strip()
+        rows.append((cid, author, nick, _text(c.findtext("content")), parent, ref_user, ct))
+    return rows
 
 
 def _likes(node: ET.Element) -> list[str]:
@@ -356,18 +425,18 @@ def _likes(node: ET.Element) -> list[str]:
     return authors
 
 
-def _local_likes(node: ET.Element) -> list[str]:
-    authors: list[str] = []
+def _local_likes(node: ET.Element) -> list[tuple[str, str]]:
+    authors: list[tuple[str, str]] = []
     seen: set[str] = set()
     for like in node.findall("user_comment"):
         if (like.findtext("b_deleted") or "0").strip() != "0":
             continue
         author = _id(like.findtext("username"))
         if not author:
-            raise ValueError("Invalid local like")
+            continue
         if author not in seen:
             seen.add(author)
-            authors.append(author)
+            authors.append((author, (like.findtext("nickname") or "").strip()))
     return authors
 
 
@@ -403,17 +472,30 @@ def _moments(data: Data, view: View) -> int:
                         except (ValueError, TypeError, OverflowError):
                             data.gaps.append("incomplete_timeline")
                 local = root.find("LocalExtraInfo")
+                raw_local_comments = None
+                raw_local_likes = None
                 if local is not None:
-                    for key, tag, parser in (
-                        ("comments", "comment_user_list", _local_comments),
-                        ("likes", "like_user_list", _local_likes),
-                    ):
-                        if key not in fields and (node := local.find(tag)) is not None:
-                            try:
-                                fields[key] = parser(node)
-                            except (ValueError, TypeError, OverflowError):
-                                data.gaps.append("incomplete_timeline")
-                if "likes" in fields and isinstance(fields["likes"], list):
+                    if "comments" not in fields and (node := local.find("comment_user_list")) is not None:
+                        try:
+                            raw_local_comments = _local_comments(node)
+                        except (ValueError, TypeError, OverflowError):
+                            data.gaps.append("incomplete_timeline")
+                    if "likes" not in fields and (node := local.find("like_user_list")) is not None:
+                        try:
+                            raw_local_likes = _local_likes(node)
+                        except (ValueError, TypeError, OverflowError):
+                            data.gaps.append("incomplete_timeline")
+
+                if raw_local_likes is not None:
+                    fields["likes"] = [
+                        who
+                        for who, nick in raw_local_likes
+                        if who in view.rooms
+                        and not is_moment_author_excluded(
+                            view.privacy, {"user_name": who, "nickname": nick}, view.meta
+                        )
+                    ]
+                elif "likes" in fields and isinstance(fields["likes"], list):
                     fields["likes"] = [
                         who
                         for who in fields["likes"]
@@ -422,7 +504,73 @@ def _moments(data: Data, view: View) -> int:
                             view.privacy, {"user_name": who}, view.meta
                         )
                     ]
-                if "comments" in fields and isinstance(fields["comments"], list):
+
+                if raw_local_comments is not None:
+                    def _ref_user_blocked(ref_user: str) -> bool:
+                        if not ref_user:
+                            return False
+                        if is_target_excluded(view.privacy, ref_user, view.meta, is_group=False):
+                            return True
+                        if is_session_excluded(view.privacy, ref_user, view.meta, is_group=False):
+                            return True
+                        ref_id = _id(ref_user)
+                        return bool(ref_id and ref_id not in view.rooms)
+
+                    by_cid = {row[0]: row for row in raw_local_comments if row[0]}
+                    allowed_by_cid: dict[str, bool] = {}
+
+                    def _cid_visible(cid_val: str) -> bool:
+                        if cid_val in allowed_by_cid:
+                            return allowed_by_cid[cid_val]
+                        path_seen: set[str] = set()
+                        cur: str | None = cid_val
+                        while cur and cur not in allowed_by_cid and cur not in path_seen:
+                            path_seen.add(cur)
+                            node_row = by_cid.get(cur)
+                            if (
+                                node_row is None
+                                or node_row[1] not in view.rooms
+                                or is_moment_author_excluded(
+                                    view.privacy,
+                                    {"user_name": node_row[1], "nickname": node_row[2]},
+                                    view.meta,
+                                )
+                                or _ref_user_blocked(node_row[5])
+                            ):
+                                break
+                            cur = node_row[4]
+                        ok = not cur or allowed_by_cid.get(cur, False)
+                        allowed_by_cid.update(dict.fromkeys(path_seen, ok))
+                        return ok
+
+                    vis_comments: list[Comment] = []
+                    anon_seq = 0
+                    for cid, c_author, c_nick, c_text, c_parent, c_ref_user, c_ct in raw_local_comments:
+                        if cid:
+                            if not _cid_visible(cid):
+                                continue
+                            vis_comments.append(
+                                Comment(id=cid, author=c_author, text=c_text, parent=c_parent)
+                            )
+                        else:
+                            if (
+                                c_author not in view.rooms
+                                or is_moment_author_excluded(
+                                    view.privacy,
+                                    {"user_name": c_author, "nickname": c_nick},
+                                    view.meta,
+                                )
+                                or _ref_user_blocked(c_ref_user)
+                                or (c_parent is not None and not _cid_visible(c_parent))
+                            ):
+                                continue
+                            anon_seq += 1
+                            synth_id = f"anon-{digest(c_author, c_text, c_ct, anon_seq)[:12]}"
+                            vis_comments.append(
+                                Comment(id=synth_id, author=c_author, text=c_text, parent=c_parent)
+                            )
+                    fields["comments"] = vis_comments
+                elif "comments" in fields and isinstance(fields["comments"], list):
                     raw_c = fields["comments"]
                     by_id = {c.id: c for c in raw_c}
                     allowed_c = {}
@@ -444,15 +592,46 @@ def _moments(data: Data, view: View) -> int:
                         include = not cur or allowed_c.get(cur, False)
                         allowed_c.update(dict.fromkeys(path_seen, include))
                     fields["comments"] = [c for c in raw_c if allowed_c.get(c.id, False)]
+
+                cobj = obj.find("ContentObject")
+                finder_excluded = False
+                finder_media_nodes: set[ET.Element] = set()
+                if cobj is not None:
+                    ff = cobj.find("finderFeed")
+                    fl = cobj.find("finderLive")
+                    finder_info = None
+                    if ff is not None:
+                        finder_info = {
+                            "username": (ff.findtext("username") or "").strip(),
+                            "nickname": (ff.findtext("nickname") or "").strip(),
+                        }
+                        finder_media_nodes = set(ff.findall(".//mediaList/media"))
+                    elif fl is not None:
+                        finder_info = {
+                            "username": (fl.findtext("finderUsername") or "").strip(),
+                            "nickname": (fl.findtext("nickname") or "").strip(),
+                        }
+                    if finder_info is not None and is_moment_finder_excluded(
+                        view.privacy, finder_info, view.meta
+                    ):
+                        finder_excluded = True
+
+                ctype_str = (cobj.findtext("type") or "").strip() if cobj is not None else ""
+                media_nodes = [
+                    node
+                    for node in obj.findall(".//mediaList/media")
+                    if not (
+                        finder_excluded
+                        and (node in finder_media_nodes or ctype_str in ("28", "34"))
+                    )
+                ]
                 post = Post(
                     id=ident,
                     author=author,
                     created=created,
                     text=_text(obj.findtext("contentDesc")),
                     **fields,
-                    media=[
-                        _attachment(node, i, note=False) for i, node in enumerate(obj.findall(".//mediaList/media"))
-                    ],
+                    media=[_attachment(node, i, note=False) for i, node in enumerate(media_nodes)],
                 )
             except (ET.ParseError, expat.ExpatError, TypeError, ValueError, OverflowError, LookupError):
                 data.gaps.append("incomplete_timeline")

@@ -211,7 +211,7 @@ def _read_status_snapshot(status_path: Path) -> Optional[Dict[str, Any]]:
         k, v = ln.split(":", 1)
         key = k.strip().lower().replace("-", "_")
         val = v.strip()
-        if key in ("total", "synced", "up_to_date", "skipped", "failed"):
+        if key in ("total", "synced", "up_to_date", "skipped", "failed", "source_busy", "using_previous_snapshot"):
             try:
                 snapshot[key] = int(val)
             except ValueError:

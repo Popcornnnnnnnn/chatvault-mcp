@@ -73,7 +73,6 @@ class ShadowSearch:
         return tuple(state)
 
     def needs_viability_check(self, paths: list[Path]) -> bool:
-        """Return True if FTS viability has not yet been evaluated for the current snapshot."""
         state = self._snapshot(paths) if self.path.is_file() else ()
         return bool(state) and (self._viable is None or state != self._state)
 
@@ -95,14 +94,8 @@ class ShadowSearch:
                 else:
                     sids = {md5_table(n): i for i, n in db.execute("SELECT rowid, username FROM name2id") if isinstance(n, str) and n}
                     nonzero = [(t, c) for t, c in sample_table_counts.items() if c > 0]
-                    self._viable = not nonzero or any(
-                        (sid := sids.get(t)) is not None
-                        and sum(int((db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone() or (0,))[0] or 0) for tbl in tables) == c
-                        for t, c in nonzero
-                    )
-                self._tables = tables if self._viable else []
-                if not self._viable:
-                    self._verified = {}
+                    self._viable = not nonzero or any((sid := sids.get(t)) is not None and sum(int((db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone() or (0,))[0] or 0) for tbl in tables) == c for t, c in nonzero)
+                self._tables, self._verified = (tables, self._verified) if self._viable else ([], {})
             return bool(self._viable)
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
             self._viable, self._verified = False, {}

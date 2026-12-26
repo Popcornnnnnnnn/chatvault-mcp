@@ -420,6 +420,7 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert len(received_webhooks) == 1
         assert received_webhooks[0]["session"] == "wxid_alice"
         assert "Urgent" in received_webhooks[0]["preview"]
+        assert received_webhooks[0]["event_id"] == r_live["events"][0]["event_id"]
 
         # 4. Cooldown suppresses second alert within 300s even on another message
         with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
@@ -455,6 +456,23 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         srv.shutdown()
         srv.server_close()
         reader.shards.close()
+
+
+def test_trigger_cli_warns_and_handles_lock_timeout(tmp_path, monkeypatch):
+    db_dir, _ = _seed_synthetic_workspace(tmp_path)
+    path = tmp_path / "state"
+    path.write_bytes(b"{")
+    args = ["triggers", "check", "--db-dir", str(db_dir), "--state-file", str(path)]
+    runner = CliRunner()
+    result = runner.invoke(cli_main, args)
+    assert result.exit_code == 0 and "Warning:" in result.output and "abandoned=0" in result.output
+
+    def timeout(self):
+        raise TimeoutError
+
+    monkeypatch.setattr(WatchTriggerEngine, "evaluate_once", timeout)
+    failed = runner.invoke(cli_main, args)
+    assert failed.exit_code != 0 and "trigger state lock" in failed.output and "Traceback" not in failed.output
 
 
 def test_cli_open_loops_triggers_check_and_sync_watch_wiring(
@@ -501,16 +519,12 @@ def test_cli_open_loops_triggers_check_and_sync_watch_wiring(
     # Verify sync --watch --triggers invokes WatchTriggerEngine on cycle
     called: List[int] = []
 
-    class _DummySummary:
-        synced = 1
-        up_to_date = 0
-        skipped = 0
-        failed = 0
+    from chatvault_mcp.crypto.sync import SyncSummary
 
     def _fake_watch(manager: Any, **kwargs: Any) -> None:
         on_cycle = kwargs.get("on_cycle")
         assert callable(on_cycle)
-        on_cycle(_DummySummary(), "kqueue")
+        on_cycle(SyncSummary(synced=1), "kqueue")
         called.append(1)
 
     monkeypatch.setenv("WECHAT_DB_DIR", str(tmp_path))
