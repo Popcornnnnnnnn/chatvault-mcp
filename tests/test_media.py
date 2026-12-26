@@ -1055,7 +1055,7 @@ def test_video_without_checksum_needs_unique_resource_record(tmp_path, monkeypat
 
         def get_message_by_server_id(self, session, sid):
             return {"type": 43, "content": '<msg><videomsg rawlength="8" length="5"/></msg>',
-                    "server_id": sid, "local_id": 2, "create_time": ts}
+                    "server_id": sid, "local_id": 2, "create_time": str(ts)}
 
         def media_packed_info(self, session, msg):
             return b"\x22\x22\x42\x20" + stem.encode()
@@ -1182,6 +1182,8 @@ def test_attachment_budget_and_large_file_status(tmp_path, monkeypatch):
     for method in (mgr.media_inbox, mgr.media_retention):
         result = method()
         assert result["total"] == 20
+        assert result["missing"] == 0 and result["unverified"] == 20
+        assert result["hash_budget_exhausted"] is True
         assert all(item["verification_status"] == "unverified" for item in result["items"])
         assert result.get("expired", 0) == 0
 
@@ -1198,14 +1200,14 @@ def test_bad_raw_digest_and_unreadable_directory(tmp_path, monkeypatch):
     for month in ("2025-01", "2025-02"):
         (root / month).mkdir(parents=True)
     (root / "2025-02" / "valid").write_bytes(data)
-    original = Path.iterdir
+    original = media.os.scandir
 
     def scan(path):
-        if path.name == "2025-01":
+        if path == root / "2025-01":
             raise PermissionError
         return original(path)
 
-    monkeypatch.setattr(Path, "iterdir", scan)
+    monkeypatch.setattr(media.os, "scandir", scan)
     mgr = media.MediaManager(object(), tmp_path)
     file_ref = dict(media_type="file", expected_size=5, md5_candidates=[digest], title=".")
     assert mgr._attachment_candidates("sample", {}, file_ref)[0]["file_name"] == "attachment"
@@ -1307,5 +1309,47 @@ def test_renamed_file_prefers_current_month_and_sanitizes_title(tmp_path, monkey
     result = mgr._attachment_candidates("sample", {"create_time": ts}, ref)[0]
     assert result["_path"].parent.name == "2025-02"
     assert result["file_name"] == "attachment"
-    monkeypatch.setattr(hashlib, "md5", lambda *args: pytest.fail("Repeated hash of verified file"))
     assert mgr._read_resource_bytes(result) == data
+    result["_path"].write_bytes(data[::-1])
+    monkeypatch.setattr(media, "_stamp", lambda _: result["_stamp"])
+    with pytest.raises(MediaDecodeError, match="checksum"):
+        mgr._read_resource_bytes(result)
+
+
+@pytest.mark.parametrize("bound", ["entries", "hashes"])
+def test_single_file_scan_defers_only_fallback(tmp_path, monkeypatch, bound):
+    import datetime
+    from chatvault_mcp.db import media
+
+    folder = tmp_path / "msg/file/2025-01"
+    folder.mkdir(parents=True)
+    if bound == "entries":
+        monkeypatch.setattr(media, "_SCAN_ENTRIES", 3, raising=False)
+    for i in range(17):
+        (folder / str(i)).write_bytes(b"wrong" if bound == "hashes" else b"longer")
+    digest = hashlib.md5(b"right").hexdigest()
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>direct</title><appattach>"
+                   f"<totallen>5</totallen><md5>{digest}</md5></appattach></appmsg></msg>")
+            return dict(type=49, content=xml, create_time=int(datetime.datetime(2025, 1, 10).timestamp()))
+
+    mgr = MediaManager(Reader(), tmp_path)
+    status = mgr.media_status("sample", "1")
+    assert status["acquisition_plan"]["type"] == "unverified"
+    assert status["verification_status"] == "unverified"
+    assert not status["media_bytes_available"]
+    with pytest.raises(MediaDecodeError, match="budget"):
+        mgr.local_blob("sample", "1")
+    (folder / "direct").write_bytes(b"right")
+    assert mgr.local_blob("sample", "1")[0] == b"right"
+
+
+def test_subpath_rejects_drive_relative_components(tmp_path, monkeypatch):
+    from chatvault_mcp.db.media import _safe_subpath
+
+    # Simulate an existing entry without creating a drive-relative Windows path.
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+    assert _safe_subpath(tmp_path, "C:relative") is None
+    assert _safe_subpath(tmp_path, "month/d:relative") is None

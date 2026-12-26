@@ -25,6 +25,7 @@ import contextlib
 import datetime
 import hashlib
 import io
+from itertools import islice
 import json
 import logging
 import os
@@ -91,7 +92,7 @@ def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
             rel = Path(part)
         except (ValueError, OSError):
             return None
-        if ".." in rel.parts:
+        if ".." in rel.parts or any(re.match(r"^[A-Za-z]:", seg) for seg in rel.parts):
             return None
         for seg in rel.parts:
             if seg in ("", "."):
@@ -277,6 +278,19 @@ def _format_extension(fmt: str) -> str:
 
 
 _LIST_HASH_BYTES = 64 * 1024 * 1024
+_SCAN_ENTRIES = 10_000
+_SCAN_HASHES = 16
+
+
+def media_list_counts(items: list[dict]) -> dict:
+    """Count only the caller-visible items, including after privacy filtering."""
+    unverified = sum(item.get("verification_status") == "unverified" for item in items)
+    return {
+        "total": len(items),
+        "missing": len(items) - unverified,
+        "unverified": unverified,
+        "hash_budget_exhausted": any(item.get("hash_budget_exhausted") for item in items),
+    }
 
 
 def _stamp(st: os.stat_result) -> tuple:
@@ -288,24 +302,41 @@ class _AttachmentScan:
 
     def __init__(self, budget: int | None = None):
         self.remaining = budget
+        self.entries = _SCAN_ENTRIES
+        self.hashes = _SCAN_HASHES
         self.digests: dict[tuple, str] = {}
         self.files: dict[int, list[Path]] | None = None
         self.deferred = False
+
+    def _entries(self, folder: Path) -> list[Path]:
+        if self.remaining is not None:
+            return sorted(folder.iterdir())
+        # Path.iterdir can materialize the whole directory before yielding.
+        with os.scandir(folder) as entries:
+            paths = [Path(entry.path) for entry in islice(entries, self.entries + 1)]
+        if len(paths) > self.entries:
+            self.deferred = True
+            paths.pop()
+        self.entries -= len(paths)
+        return sorted(paths)
 
     def candidates(self, root: Path, size: int, month: str) -> list[Path]:
         if self.files is None:
             self.files = {}
             try:
-                folders = sorted(root.iterdir())
+                folders = self._entries(root)
             except OSError:
                 return []
-            for folder in folders:
+            for folder in sorted(folders, key=lambda p: p.name != month):
+                if not self.entries:
+                    self.deferred = True
+                    break
                 if not re.fullmatch(r"\d{4}-\d{2}", folder.name):
                     continue
                 try:
                     if not stat.S_ISDIR(folder.lstat().st_mode):
                         continue
-                    for path in sorted(folder.iterdir()):
+                    for path in self._entries(folder):
                         try:
                             info = path.lstat()
                         except OSError:
@@ -634,7 +665,8 @@ class MediaManager:
     def _indexed_video(self, session: str, msg: dict, packed: str, size: int) -> bool:
         """Bind checksum-less video to one downloaded resource in the same account."""
         sid, lid = _safe_int(msg.get("server_id")), _safe_int(msg.get("local_id"))
-        if not self._db_dir or min(sid, lid, size) <= 0:
+        created = _safe_int(msg.get("create_time"))
+        if not self._db_dir or min(sid, lid, size, created) <= 0:
             return False
         path = _safe_subpath(self._db_dir, "message", "message_resource.db")
         if not path:
@@ -648,7 +680,7 @@ class MediaManager:
                        WHERE c.user_name=? AND i.message_svr_id=? AND i.message_local_id=?
                          AND i.message_create_time=? AND i.message_local_type=43
                          AND d.type=131074 AND length(i.packed_info)<=65536 LIMIT 2""",
-                    (session, sid, lid, msg["create_time"]),
+                    (session, sid, lid, created),
                 ).fetchall()
             if len(rows) != 1 or rows[0][1:] != (size, 1) or not isinstance(rows[0][0], bytes):
                 return False
@@ -658,7 +690,8 @@ class MediaManager:
 
     @staticmethod
     def _checked_attachment(
-        path: Path, kind: str, pairs: list[tuple[str, int]], scan: _AttachmentScan, *, indexed_only: bool = False,
+        path: Path, kind: str, pairs: list[tuple[str, int]], scan: _AttachmentScan, *,
+        indexed_only: bool = False,
     ) -> dict | None:
         try:
             info = path.lstat()
@@ -722,6 +755,11 @@ class MediaManager:
         for path in scan.candidates(root, size, months[0] if months else ""):
             candidate = _safe_subpath(root, path.parent.name, path.name)
             if candidate:
+                if scan.remaining is None:
+                    if not scan.hashes:
+                        scan.deferred = True
+                        break
+                    scan.hashes -= 1
                 checked = self._checked_attachment(candidate, kind, pairs, scan)
                 if checked:
                     title = ref["title"]
@@ -1077,7 +1115,7 @@ class MediaManager:
         return exact or resources
 
     def _resolve_message_and_resources(
-        self, session: str, source_server_id: str
+        self, session: str, source_server_id: str, *, status_only: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
         msg = self.reader.get_message_by_server_id(session, source_server_id)
         if msg is None:
@@ -1095,7 +1133,12 @@ class MediaManager:
                 create_time=_safe_int(msg.get("create_time"), 0),
             )
         else:
-            resources = self._attachment_candidates(session, msg, ref)
+            scan = _AttachmentScan()
+            resources = self._attachment_candidates(session, msg, ref, scan)
+            if scan.deferred and not any(r["exists_locally"] for r in resources):
+                if not status_only:
+                    raise MediaDecodeError("Attachment verification budget exhausted")
+                ref["verification_status"] = "unverified"
         for item in resources:
             if item["variant"] == "hd":
                 item["_hd_size"] = ref.get("hd_size", 0)
@@ -1176,7 +1219,7 @@ class MediaManager:
                     data = fh.read(size + 1)
             except OSError:
                 raise MediaDecodeError("Local media could not be read") from None
-            if res.get("_verify_md5") and "_stamp" not in res and hashlib.md5(data).hexdigest() != res["md5"]:
+            if res.get("_verify_md5") and hashlib.md5(data).hexdigest() != res["md5"]:
                 raise MediaDecodeError("Attachment checksum mismatch")
             if len(data) != res["size"]:
                 raise MediaDecodeError("Media changed after selection")
@@ -1272,7 +1315,7 @@ class MediaManager:
         verify_after_open: bool = False,
     ) -> Dict[str, Any]:
         """Inspect local availability and container format for one media message."""
-        msg, ref, resources = self._resolve_message_and_resources(group, source_server_id)
+        msg, ref, resources = self._resolve_message_and_resources(group, source_server_id, status_only=True)
         if msg is None:
             return {
                 "schema": "wechat.core.v1",
@@ -1294,6 +1337,9 @@ class MediaManager:
         verification = self._file_verification(resources[0]) if resources else {}
         if not ref["is_media"]:
             plan_type = "not_media"
+        elif ref.get("verification_status") == "unverified":
+            plan_type = "unverified"
+            verification.update(verification_status="unverified", content_verified=False)
         elif possible:
             plan_type = "possible_local_file"
         elif available_flag:
@@ -1361,6 +1407,7 @@ class MediaManager:
             items.append(
                 {
                     "verification_status": "unverified" if deferred else "missing",
+                    "hash_budget_exhausted": scan.deferred,
                     "session": msg["session"],
                     "server_id": sid,
                     "local_id": msg["local_id"],
@@ -1389,7 +1436,7 @@ class MediaManager:
             "schema": "wechat.core.v1",
             "media_schema": "wechat.core.media.need-original.v1",
             "items": items,
-            "total": len(items),
+            **media_list_counts(items),
             "freshness": int(time.time()),
         }
 
@@ -1428,7 +1475,7 @@ class MediaManager:
             "schema": "wechat.core.v1",
             "media_schema": "wechat.core.media.retention.v1",
             "items": items,
-            "total": len(items),
+            **media_list_counts(items),
             "expired": expired_count,
             "retention_seconds": window,
             "freshness": now,
