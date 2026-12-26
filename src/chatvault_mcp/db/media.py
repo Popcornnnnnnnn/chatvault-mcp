@@ -43,7 +43,11 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.crypto.image_keys import derive_v2_image_keys
-from chatvault_mcp.db.doc_parser import extract_document_text, safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import (
+    MAX_MESSAGE_XML_BYTES,
+    extract_document_text,
+    safe_xml_fromstring,
+)
 from chatvault_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
@@ -408,7 +412,7 @@ class MediaManager:
         root: Optional[ET.Element] = None
         if idx >= 0:
             try:
-                root = safe_xml_fromstring(content[idx:], max_bytes=512 * 1024)
+                root = safe_xml_fromstring(content[idx:], max_bytes=MAX_MESSAGE_XML_BYTES)
             except (ET.ParseError, expat.ExpatError, RecursionError, ValueError):
                 root = None
 

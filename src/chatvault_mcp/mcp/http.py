@@ -30,6 +30,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from chatvault_mcp.api.server import _parse_loopback_authority
 from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.env import get_env
 from chatvault_mcp.platform.paths import get_app_dirs, get_user_home
@@ -121,11 +122,27 @@ def ensure_http_token_file(path: Path) -> Path:
     return path
 
 
+def _allowed_authorities(authority: str) -> list[str]:
+    parsed = _parse_loopback_authority(authority)
+    if parsed is None:
+        return [authority.strip().lower()]
+    host_part, port_num = parsed
+    out: list[str] = [f"{host_part}:{port_num}"]
+    if port_num == 80:
+        out.append(host_part)
+    if host_part == "[::1]":
+        out.append(f"localhost:{port_num}")
+        if port_num == 80:
+            out.append("localhost")
+    return out
+
+
 def _transport_security(authority: str) -> TransportSecuritySettings:
+    allowed = _allowed_authorities(authority)
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=[authority],
-        allowed_origins=[f"http://{authority}"],
+        allowed_hosts=allowed,
+        allowed_origins=[f"http://{h}" for h in allowed],
     )
 
 
@@ -135,10 +152,15 @@ async def _deny(scope: Scope, receive: Receive, send: Send, code: int) -> None:
 
 
 def _check_host_origin(headers: Headers, authority: str) -> int | None:
-    if headers.getlist("host") != [authority]:
+    allowed_hosts = frozenset(_allowed_authorities(authority))
+    hosts = headers.getlist("host")
+    if len(hosts) != 1 or hosts[0].strip().lower() not in allowed_hosts:
         return 421
-    if headers.getlist("origin") not in ([], [f"http://{authority}"]):
-        return 403
+    origins = headers.getlist("origin")
+    if origins:
+        allowed_origins = frozenset(f"http://{h}" for h in allowed_hosts)
+        if len(origins) != 1 or origins[0].strip().lower() not in allowed_origins:
+            return 403
     return None
 
 

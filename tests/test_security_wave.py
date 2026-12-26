@@ -914,3 +914,514 @@ def test_vision_ocr_cache_binary_is_owner_only_0700(
     assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(compiled.stat().st_mode) == 0o700
     assert hashlib.sha256(compiled.read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Wave review regressions (post-5580c3d CHANGES REQUESTED fixes)
+# ---------------------------------------------------------------------------
+
+
+def _build_merged_forward_xml(num_items: int, body_pad_bytes: int, title: str = "Team History") -> str:
+    items = []
+    pad = "X" * body_pad_bytes
+    for i in range(1, num_items + 1):
+        items.append(
+            f"<dataitem>"
+            f"<sourcename>Member{i}</sourcename>"
+            f"<sourcetime>2026-04-01 10:{i % 60:02d}:00</sourcetime>"
+            f"<datadesc>Item-{i:02d} {pad}</datadesc>"
+            f"</dataitem>"
+        )
+    record_inner = f"<recordinfo><datalist>{''.join(items)}</datalist></recordinfo>"
+    escaped = (
+        record_inner.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    )
+    return (
+        f"<msg><appmsg><type>19</type><title>{title}</title>"
+        f"<recorditem>{escaped}</recorditem></appmsg></msg>"
+    )
+
+
+def test_exporters_handle_542kb_60_item_merged_forward_and_summarize_over_limit(
+    tmp_path: Path,
+) -> None:
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, MAX_XML_BYTES
+    from chatvault_mcp.reports.exporters import (
+        export_obsidian_markdown,
+        export_offline_html_transcript,
+    )
+
+    assert 542 * 1024 < MAX_MESSAGE_XML_BYTES <= MAX_XML_BYTES
+
+    # 1. Normal ~560 KB, 60-item merged forward must export completely in both HTML and Markdown
+    xml_560k = _build_merged_forward_xml(60, body_pad_bytes=9100, title="Quarterly Review")
+    assert len(xml_560k.encode("utf-8")) > 542 * 1024
+    assert len(xml_560k.encode("utf-8")) < MAX_MESSAGE_XML_BYTES
+
+    parsed = _parse_rich_content({"content": xml_560k})
+    assert len(parsed["merged_items"]) == 60
+    assert parsed["merged_title"] == "Quarterly Review"
+
+    msg_ok = {
+        "local_id": 1,
+        "server_id": 1001,
+        "create_time": 1760000100,
+        "sender": "Alice",
+        "content": xml_560k,
+        "type": 49,
+    }
+    md_res = export_obsidian_markdown("Alice", [msg_ok], tmp_path / "md_ok")
+    md_text = Path(md_res["path"]).read_text(encoding="utf-8")
+    assert "> [!quote] Merged Forward: Quarterly Review" in md_text
+    assert "Item-60" in md_text
+    assert "<recorditem>" not in md_text
+
+    html_path = export_offline_html_transcript("Alice", [msg_ok], tmp_path / "ok.html")
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "Quarterly Review" in html_text
+    assert "Item-60" in html_text
+    assert "&lt;recorditem&gt;" not in html_text
+
+    # Sibling XML parsers (favorites, dossier) also handle >512 KB up to MAX_MESSAGE_XML_BYTES
+    fav_560k = f"<fav><title>Big Favorite</title><desc>{'Y' * (560 * 1024)}</desc></fav>"
+    fav_parsed = _parse_fav_xml(fav_560k)
+    assert not fav_parsed.get("parse_error")
+    assert fav_parsed["title"] == "Big Favorite"
+    assert _extract_media_title(xml_560k, 49) == "Quarterly Review"
+
+    # 2. Over MAX_MESSAGE_XML_BYTES must output readable truncated summary, NEVER raw XML
+    xml_over = _build_merged_forward_xml(
+        250, body_pad_bytes=9000, title="Huge Forward Archive"
+    )
+    assert len(xml_over.encode("utf-8")) > MAX_MESSAGE_XML_BYTES
+
+    parsed_over = _parse_rich_content({"content": xml_over})
+    assert "truncated" in parsed_over["text"].lower()
+    assert "Huge Forward Archive" in parsed_over["text"]
+    assert "<msg" not in parsed_over["text"]
+    assert "<recorditem" not in parsed_over["text"]
+
+    msg_over = {**msg_ok, "local_id": 2, "server_id": 1002, "content": xml_over}
+    md_over = export_obsidian_markdown("Alice", [msg_over], tmp_path / "md_over")
+    md_over_text = Path(md_over["path"]).read_text(encoding="utf-8")
+    assert "truncated" in md_over_text.lower()
+    assert "Huge Forward Archive" in md_over_text
+    assert "<msg>" not in md_over_text
+    assert "<recorditem>" not in md_over_text
+
+    html_over = export_offline_html_transcript("Alice", [msg_over], tmp_path / "over.html")
+    html_over_text = html_over.read_text(encoding="utf-8")
+    assert "truncated" in html_over_text.lower()
+    assert "Huge Forward Archive" in html_over_text
+    assert "&lt;recorditem&gt;" not in html_over_text
+
+
+def test_cli_privacy_metadata_error_outputs_redacted_click_exception_across_commands(
+    tmp_path: Path,
+) -> None:
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main as cli_main
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    reader.close()
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "decrypted_dir": str(cfg.decrypted_dir),
+                "wxid": cfg.wxid,
+                "privacy": {"excluded_tags": ["secret"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Corrupt contact.db so PrivacyMetadataError fires fail-closed
+    (cfg.decrypted_dir / "contact" / "contact.db").write_bytes(b"corrupted-contact-db")
+
+    runner = CliRunner()
+    commands = [
+        ["threads", "wxid_alice", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+        [
+            "context",
+            "wxid_alice",
+            "--around-time",
+            "1760000100",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+        ],
+        ["dossier", "wxid_alice", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+        ["timeline", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+        ["calls", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+        ["crm", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+        ["open-loops", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path)],
+    ]
+    for argv in commands:
+        res = runner.invoke(cli_main, argv)
+        assert res.exit_code != 0, f"{argv[0]} should fail closed"
+        assert res.output.strip(), f"{argv[0]} produced empty output on PrivacyMetadataError"
+        assert "Privacy metadata unavailable" in res.output, f"{argv[0]} missing reason: {res.output}"
+        assert "chatvault-mcp sync" in res.output, f"{argv[0]} missing next step: {res.output}"
+        assert "Traceback" not in res.output
+        assert str(tmp_path) not in res.output
+
+
+def test_resolve_session_roundtrip_with_invisible_controls_and_ambiguity(
+    tmp_path: Path,
+) -> None:
+    db_dir = tmp_path / "decrypted"
+    (db_dir / "contact").mkdir(parents=True)
+    (db_dir / "session").mkdir(parents=True)
+    (db_dir / "message").mkdir(parents=True)
+
+    contacts = [
+        (1, "wxid_zwnj_001", "", "Alice\u200cChen", "Alice\u200cChen"),
+        (2, "wxid_zwj_002", "", "Family\u200dLead 👨‍👩‍👧‍👦", "Family\u200dLead 👨‍👩‍👧‍👦"),
+        (3, "wxid_alm_003", "", "Omar\u061cAli", "Omar\u061cAli"),
+        (4, "wxid_rlm_004", "", "Nadia\u200fK", "Nadia\u200fK"),
+        (5, "wxid_dup_001", "", "Same\u200cName", "Same\u200cName"),
+        (6, "wxid_dup_002", "", "SameName", "SameName"),
+    ]
+    with sqlite3.connect(db_dir / "contact" / "contact.db") as conn:
+        conn.execute(
+            "CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, local_type INTEGER DEFAULT 1)"
+        )
+        conn.executemany(
+            "INSERT INTO contact (id, username, alias, remark, nick_name) VALUES (?, ?, ?, ?, ?)",
+            contacts,
+        )
+        conn.commit()
+    with sqlite3.connect(db_dir / "session" / "session.db") as conn:
+        conn.execute(
+            "CREATE TABLE SessionTable (username TEXT PRIMARY KEY, type INTEGER, unread_count INTEGER, summary TEXT, last_timestamp INTEGER, last_msg_sender TEXT)"
+        )
+        for i, (_, uname, _, _, _) in enumerate(contacts, start=1):
+            conn.execute(
+                "INSERT INTO SessionTable VALUES (?, 1, 0, 'hi', ?, ?)",
+                (uname, 1760000000 + i, uname),
+            )
+        conn.commit()
+    with sqlite3.connect(db_dir / "message" / "message_0.db") as conn:
+        conn.execute("CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT)")
+        conn.execute("CREATE TABLE Timestamp (timestamp INTEGER)")
+        conn.execute("INSERT INTO Timestamp VALUES (1760000000)")
+        conn.commit()
+
+    cfg = Config(
+        wechat_base_dir=tmp_path / "wechat",
+        db_dir=tmp_path / "db_storage",
+        decrypted_dir=db_dir,
+        keys_file=tmp_path / "keys.json",
+        decoded_image_dir=tmp_path / "images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_owner_synth",
+    )
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=cfg, reader=reader, spotlighting=True)
+        sess_res = server.call_tool_sync("wechat_core_sessions", {"limit": 20})
+        by_id = {s["username"]: s["display_name"] for s in sess_res["sessions"]}
+
+        # Display strips U+200C, U+061C, U+200F while preserving U+200D
+        assert "\u200c" not in by_id["wxid_zwnj_001"]
+        assert "\u061c" not in by_id["wxid_alm_003"]
+        assert "\u200f" not in by_id["wxid_rlm_004"]
+        assert "\u200d" in by_id["wxid_zwj_002"]
+
+        # Round-trip every displayed name back into wechat_core_resolve_session
+        for expected_wxid in ("wxid_zwnj_001", "wxid_zwj_002", "wxid_alm_003", "wxid_rlm_004"):
+            displayed = by_id[expected_wxid]
+            resolved = server.call_tool_sync("wechat_core_resolve_session", {"query": displayed})
+            assert resolved["found"] is True, f"Failed round-trip for {expected_wxid} ({displayed!r})"
+            assert resolved["ambiguous"] is False
+            assert resolved["session"] == expected_wxid
+
+        # Same visible name collision preserves existing ambiguity rules
+        amb = server.call_tool_sync("wechat_core_resolve_session", {"query": by_id["wxid_dup_001"]})
+        assert amb["found"] is True
+        assert amb["ambiguous"] is True
+        assert amb["session"] is None
+        assert {c["username"] for c in amb["candidates"]} == {"wxid_dup_001", "wxid_dup_002"}
+
+        # Exact wxid still resolves unambiguously
+        exact = server.call_tool_sync("wechat_core_resolve_session", {"query": "wxid_dup_001"})
+        assert exact["found"] is True
+        assert exact["ambiguous"] is False
+        assert exact["session"] == "wxid_dup_001"
+    finally:
+        reader.close()
+
+
+def test_obsidian_sync_reuses_session_meta_index_and_honors_mid_sync_policy_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"n": 0}
+    orig_build = PrivacyPolicy.build_name_meta_index
+
+    def _counting_build(self, session_meta_map):
+        calls["n"] += 1
+        return orig_build(self, session_meta_map)
+
+    monkeypatch.setattr(PrivacyPolicy, "build_name_meta_index", _counting_build)
+
+    meta_map = {
+        "wxid_alice": {"username": "wxid_alice", "display_name": "Alice", "tags": []},
+        "wxid_secret_bob": {
+            "username": "wxid_secret_bob",
+            "display_name": "SecretBob",
+            "tags": ["secret"],
+        },
+    }
+    favorites = [
+        {
+            "local_id": i,
+            "update_time": 1760000000 + i,
+            "title": f"Fav {i}",
+            "text": f"Note {i}",
+            "from_user": "wxid_secret_bob" if i % 10 == 0 else "wxid_alice",
+            "from_name": "SecretBob" if i % 10 == 0 else "Alice",
+        }
+        for i in range(1, 51)
+    ]
+
+    res = sync_obsidian_vault(
+        {"wxid_alice": [{"local_id": 1, "server_id": 1, "create_time": 1760000001, "sender": "Alice", "sender_wxid": "wxid_alice", "content": "hello"}]},
+        tmp_path / "vault1",
+        all_favorites=True,
+        favorites=favorites,
+        privacy_policy=PrivacyPolicy(excluded_contacts=("wxid_secret_bob",)),
+        session_meta_map=meta_map,
+    )
+    assert res["favorites"]["synced"] == 45
+    assert calls["n"] <= 2, f"Expected <=2 index builds, got {calls['n']}"
+
+    # Mid-sync policy change: policy starts empty for first 2 favorites, then excludes wxid_alice
+    calls["n"] = 0
+    seen_calls = {"n": 0}
+
+    def _dynamic_policy() -> PrivacyPolicy:
+        seen_calls["n"] += 1
+        # Empty for initial check + favorites #1..#2, then excludes wxid_alice for favorites #3..#5
+        if seen_calls["n"] <= 3:
+            return PrivacyPolicy()
+        return PrivacyPolicy(excluded_contacts=("wxid_alice",))
+
+    res2 = sync_obsidian_vault(
+        {},
+        tmp_path / "vault2",
+        all_favorites=True,
+        favorites=favorites[:5],
+        privacy_policy=_dynamic_policy,  # type: ignore[arg-type]
+        session_meta_map=meta_map,
+    )
+    assert res2["favorites"]["synced"] == 2
+    assert calls["n"] == 1
+
+
+def test_http_api_loopback_default_port_80_and_ipv6_localhost_aliases(
+    tmp_path: Path,
+) -> None:
+    from chatvault_mcp.api.server import loopback_allowed_hosts
+    from chatvault_mcp.mcp.http import _check_host_origin
+    from starlette.datastructures import Headers
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    reader.close()
+
+    # 1. REST API on IPv4 port 80 accepts bare Host & Origin without :80
+    app_80 = create_api_app(cfg, api_token=_TEST_TOKEN, allowed_hosts=loopback_allowed_hosts("127.0.0.1", 80))
+    headers = {"Authorization": f"Bearer {_TEST_TOKEN}"}
+    with TestClient(app_80) as client:
+        for ok_host in ("127.0.0.1", "localhost", "127.0.0.1:80", "localhost:80"):
+            r = client.get("/api/stats", headers={**headers, "Host": ok_host})
+            assert r.status_code == 200, f"Host {ok_host} failed on port 80: {r.status_code}"
+        for ok_origin in ("http://127.0.0.1", "http://localhost", "http://127.0.0.1:80"):
+            r = client.get(
+                "/api/stats", headers={**headers, "Host": "127.0.0.1", "Origin": ok_origin}
+            )
+            assert r.status_code == 200
+        for bad_host in ("evil.example", "192.168.1.5", "127.0.0.1:8080", "0.0.0.0"):
+            r = client.get("/api/stats", headers={**headers, "Host": bad_host})
+            assert r.status_code == 421, f"Non-allowed host {bad_host} was not 421"
+        r_bad_orig = client.get(
+            "/api/stats", headers={**headers, "Host": "localhost", "Origin": "http://evil.example"}
+        )
+        assert r_bad_orig.status_code == 403
+
+    # 2. REST API on IPv6 ::1:8300 accepts [::1]:8300 and localhost:8300, rejects non-loopback
+    app_v6 = create_api_app(cfg, api_token=_TEST_TOKEN, allowed_hosts=loopback_allowed_hosts("::1", 8300))
+    with TestClient(app_v6) as client:
+        for ok_host in ("[::1]:8300", "localhost:8300"):
+            r = client.get("/api/stats", headers={**headers, "Host": ok_host})
+            assert r.status_code == 200, f"IPv6 host {ok_host} failed: {r.status_code}"
+        for bad_host in ("[::1]", "localhost", "evil.example:8300", "[fe80::1]:8300"):
+            r = client.get("/api/stats", headers={**headers, "Host": bad_host})
+            assert r.status_code == 421
+
+    # 3. REST API on IPv6 ::1:80 accepts bare [::1] and localhost
+    app_v6_80 = create_api_app(cfg, api_token=_TEST_TOKEN, allowed_hosts=loopback_allowed_hosts("::1", 80))
+    with TestClient(app_v6_80) as client:
+        for ok_host in ("[::1]", "localhost", "[::1]:80", "localhost:80"):
+            r = client.get("/api/stats", headers={**headers, "Host": ok_host})
+            assert r.status_code == 200
+
+    # 4. MCP HTTP _check_host_origin also accepts bare port 80 and IPv6 localhost while rejecting evil
+    assert _check_host_origin(Headers({"host": "127.0.0.1"}), "127.0.0.1:80") is None
+    assert _check_host_origin(Headers({"host": "[::1]"}), "[::1]:80") is None
+    assert _check_host_origin(Headers({"host": "localhost:8302"}), "[::1]:8302") is None
+    assert _check_host_origin(Headers({"host": "evil.example"}), "127.0.0.1:80") == 421
+
+
+def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chatvault_mcp.watcher.triggers as triggers_mod
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    msg_db = cfg.decrypted_dir / "message" / "message_0.db"
+    alice_table = md5_table("wxid_alice")
+    contact_db = cfg.decrypted_dir / "contact" / "contact.db"
+    contact_backup = contact_db.read_bytes()
+
+    def _insert_alice_msg(local_id: int, server_id: int, create_time: int, content: str) -> None:
+        with sqlite3.connect(msg_db) as conn:
+            conn.execute(
+                f'INSERT INTO "{alice_table}" VALUES (?, ?, 1, ?, 1, ?, 2, "", ?, NULL, 0, 0)',
+                (local_id, server_id, local_id * 10, create_time, content),
+            )
+            conn.commit()
+        with sqlite3.connect(cfg.decrypted_dir / "session" / "session.db") as conn:
+            conn.execute(
+                "UPDATE SessionTable SET last_timestamp = MAX(last_timestamp, ?) WHERE username = 'wxid_alice'",
+                (create_time,),
+            )
+            conn.commit()
+
+    try:
+        rule = TriggerRule(
+            name="urgent",
+            keywords=("ALERT",),
+            sessions=("wxid_alice",),
+            action="log",
+            cooldown_seconds=0,
+        )
+
+        # --- Part A: Same-second late arrival (smaller server_id), out-of-order, restart & parser stability ---
+        state_a = tmp_path / "state_a.json"
+        eng = WatchTriggerEngine(
+            reader, [rule], state_path=state_a, lookback_seconds=300
+        )
+        assert eng.evaluate_once()["seeded"] is True
+
+        base_t = 1760001000
+        _insert_alice_msg(101, 500, base_t, "ALERT first-in-second")
+        r1 = eng.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in r1["events"]] == [500]
+
+        # Same second, SMALLER server_id arrives late!
+        _insert_alice_msg(102, 450, base_t, "ALERT late-smaller-sid")
+        r2 = eng.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in r2["events"]] == [450]
+
+        # Out-of-order earlier message within lookback window arrives!
+        _insert_alice_msg(103, 440, base_t - 15, "ALERT out-of-order-earlier")
+        r3 = eng.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in r3["events"]] == [440]
+
+        # Restart + mutate content/sender display name -> dedupe key must NOT re-fire!
+        with sqlite3.connect(msg_db) as conn:
+            conn.execute(
+                f"UPDATE {alice_table} SET message_content = 'ALERT parser-reformatted' WHERE server_id = 500"
+            )
+            conn.commit()
+        eng_restarted = WatchTriggerEngine(
+            reader, [rule], state_path=state_a, lookback_seconds=300
+        )
+        r4 = eng_restarted.evaluate_once(changed_sessions=["wxid_alice"])
+        assert r4["fired"] == 0
+
+        # --- Part B: Legacy v1 cursor upgrade must NOT re-fire old messages, then catches new ones ---
+        state_legacy = tmp_path / "state_legacy.json"
+        state_legacy.write_text(
+            json.dumps(
+                {
+                    "cursors": {"wxid_alice": [base_t, 500]},
+                    "last_fired": {},
+                    "seen_keys": [],
+                    "updated_at": base_t,
+                }
+            ),
+            encoding="utf-8",
+        )
+        _insert_alice_msg(104, 510, base_t + 5, "ALERT after-upgrade")
+        eng_up = WatchTriggerEngine(
+            reader, [rule], state_path=state_legacy, lookback_seconds=300
+        )
+        r_up = eng_up.evaluate_once(changed_sessions=["wxid_alice"])
+        # Old messages (440, 450, 500 <= legacy floor (base_t, 500)) must NOT re-fire; only 510 fires
+        assert [e["server_id"] for e in r_up["events"]] == [510]
+
+        # Now after upgrade, a late message in the same second as 510 with smaller sid DOES fire
+        _insert_alice_msg(105, 505, base_t + 5, "ALERT late-after-upgrade")
+        r_up2 = eng_up.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in r_up2["events"]] == [505]
+
+        # --- Part C: Metadata outage -> >40 backlog -> recovery drains in ascending batches with 0 loss/dupes ---
+        policy = PrivacyPolicy(excluded_tags=("secret",))
+        state_backlog = tmp_path / "state_backlog.json"
+        eng_bl = WatchTriggerEngine(
+            reader,
+            [rule],
+            state_path=state_backlog,
+            privacy_policy=policy,
+            messages_per_session=40,
+            lookback_seconds=300,
+        )
+        assert eng_bl.evaluate_once()["seeded"] is True
+
+        # Outage: corrupt contact.db -> engine fails closed without advancing cursor
+        contact_db.write_bytes(b"corrupted-during-outage")
+        with pytest.raises(PrivacyMetadataError):
+            eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+
+        # 65 new messages arrive while metadata is broken
+        backlog_start = base_t + 100
+        expected_sids = []
+        for idx in range(1, 66):
+            sid = 2000 + idx
+            expected_sids.append(sid)
+            _insert_alice_msg(200 + idx, sid, backlog_start + idx, f"ALERT backlog-{idx:02d}")
+
+        # Metadata recovers
+        contact_db.write_bytes(contact_backup)
+
+        b1 = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        b2 = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        b3 = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+
+        sids_b1 = [e["server_id"] for e in b1["events"]]
+        sids_b2 = [e["server_id"] for e in b2["events"]]
+        sids_b3 = [e["server_id"] for e in b3["events"]]
+
+        assert len(sids_b1) == 40
+        assert len(sids_b2) == 25
+        assert sids_b3 == []
+        assert sids_b1 + sids_b2 == expected_sids
+
+        # --- Part D: Window pruning & state file size cap ---
+        _insert_alice_msg(400, 9001, backlog_start + 2000, "ALERT far-future")
+        r_prune = eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        assert [e["server_id"] for e in r_prune["events"]] == [9001]
+        saved = json.loads(state_backlog.read_text(encoding="utf-8"))
+        # All earlier backlog keys (< far_future - 300) were pruned
+        assert list(saved["processed_keys"]["wxid_alice"].keys()) == ["s:9001"]
+
+        monkeypatch.setattr(triggers_mod, "_MAX_STATE_FILE_BYTES", 512)
+        for j in range(1, 30):
+            _insert_alice_msg(500 + j, 9100 + j, backlog_start + 2001, f"ALERT cap-{j}")
+        eng_bl.evaluate_once(changed_sessions=["wxid_alice"])
+        assert state_backlog.stat().st_size <= 512
+    finally:
+        reader.close()

@@ -44,7 +44,7 @@ from chatvault_mcp.db.message_format import (
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
 from chatvault_mcp.db.shards import ShardManager, md5_table
-from chatvault_mcp.privacy import redact_sensitive
+from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
 
@@ -709,7 +709,8 @@ class HistoryReader:
     ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
         limit = max(1, min(int(limit), 100))
-        needle = (query or "").strip()
+        needle_raw = (query or "").strip()
+        needle = strip_invisible_controls(needle_raw).strip()
         if not needle:
             return {
                 "query": query,
@@ -728,6 +729,9 @@ class HistoryReader:
                 contact_cache = dict(self.sender._contact_cache)
 
             candidates_map: Dict[str, Dict[str, Any]] = {}
+
+            def _clean_match(value: str) -> str:
+                return strip_invisible_controls(value).strip().lower()
 
             def _upsert(
                 uname: str,
@@ -750,16 +754,17 @@ class HistoryReader:
                 nick = cinfo.get("nick_name", "")
                 alias = cinfo.get("alias", "")
                 disp = remark or nick or alias or uname
-                fields = (uname, alias, remark, nick, disp)
-                if not any(needle_l in f.lower() for f in fields if f):
+
+                uname_l = _clean_match(uname)
+                alias_l = _clean_match(alias)
+                remark_l = _clean_match(remark)
+                nick_l = _clean_match(nick)
+                disp_l = _clean_match(disp)
+                clean_fields = (uname_l, alias_l, remark_l, nick_l, disp_l)
+                if not any(needle_l in f for f in clean_fields if f):
                     return
 
-                uname_l = uname.lower()
-                alias_l = alias.lower()
-                remark_l = remark.lower()
-                nick_l = nick.lower()
-                disp_l = disp.lower()
-                if uname == needle:
+                if uname == needle_raw or uname == needle:
                     rank = -1
                     match_type = "exact_id"
                 elif uname_l == needle_l or (alias_l and alias_l == needle_l):
@@ -768,7 +773,7 @@ class HistoryReader:
                 elif remark_l == needle_l or nick_l == needle_l or disp_l == needle_l:
                     rank = 1
                     match_type = "exact_name"
-                elif any(f.lower().startswith(needle_l) for f in (remark, nick, disp, alias, uname) if f):
+                elif any(f.startswith(needle_l) for f in (remark_l, nick_l, disp_l, alias_l, uname_l) if f):
                     rank = 2
                     match_type = "prefix"
                 else:

@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
@@ -277,7 +277,7 @@ def _favorites(data: Data, view: View) -> None:
                     content = content.decode(errors="replace")
                 if isinstance(content, str) and "<" in content:
                     try:
-                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=512 * 1024)
+                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=MAX_MESSAGE_XML_BYTES)
                     except (ET.ParseError, expat.ExpatError, ValueError, LookupError):
                         data.gaps.append("incomplete_favorites")
                         continue
@@ -370,7 +370,7 @@ def _moments(data: Data, view: View) -> int:
             if user not in view.rooms:
                 continue
             try:
-                root = safe_xml_fromstring(content, max_bytes=512 * 1024)
+                root = safe_xml_fromstring(content, max_bytes=MAX_MESSAGE_XML_BYTES)
                 obj = root.find("TimelineObject")
                 if obj is None:
                     raise ValueError
