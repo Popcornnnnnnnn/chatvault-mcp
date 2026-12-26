@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -1002,14 +1003,28 @@ def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
 
     reader = HistoryReader(db_dir)
     try:
-        # Warm connection pool and Name2Id cache once, then measure portfolio query latency
+        # Warm connection pool and Name2Id cache once, then verify bounded query complexity
+        # (machine-speed-independent in CI; real wall-clock <500ms gated via CHATVAULT_RUN_PERF_BENCHMARKS=1).
         analyzer = RelationshipAnalyzer(reader, self_wxid="wxid_self")
-        _ = reader.shards.get_connection()
+        conn = reader.shards.get_connection()
         reader.sender.reload_if_changed()
+        run_wall_clock = os.environ.get("CHATVAULT_RUN_PERF_BENCHMARKS") == "1"
+        total_dm_tables = num_dm * 3  # 3 shards x 1,000 DM contacts = 3,000 Msg_* tables
 
-        t0 = time.perf_counter()
-        result = analyzer.analyze(limit=50, now_ts=now_ts)
-        recency_ms = (time.perf_counter() - t0) * 1000.0
+        def _trace_analyze(sort_by: str):
+            sqls: list[str] = []
+            conn.set_trace_callback(sqls.append)
+            try:
+                t0 = time.perf_counter()
+                res = analyzer.analyze(sort_by=sort_by, limit=50, now_ts=now_ts)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            finally:
+                conn.set_trace_callback(None)
+            msg_scans = [s for s in sqls if "Msg_" in s]
+            fallback_scans = [s for s in msg_scans if "WCDB_CT_message_content" in s]
+            return res, elapsed_ms, msg_scans, fallback_scans
+
+        result, recency_ms, recency_scans, recency_fallbacks = _trace_analyze("recency")
 
         assert result["total"] == num_dm
         assert result["returned"] == 50
@@ -1017,16 +1032,24 @@ def test_relationships_performance_under_500ms(tmp_path: Path) -> None:
         assert result["contacts"][0]["artifacts"]["files"]["count"] == 3
         assert result["contacts"][0]["artifacts"]["transfers"]["count"] == 3
         assert result["contacts"][0]["artifacts"]["links"]["count"] == 6
-        assert recency_ms < 500.0, f"Expected recency <500ms, took {recency_ms:.1f}ms"
+        assert len(recency_fallbacks) == 0, f"Unexpected fallback content fetches: {len(recency_fallbacks)}"
+        assert len(recency_scans) <= 450 < total_dm_tables, (
+            f"Expected shortlisted recency scan <=450 of {total_dm_tables} tables, ran {len(recency_scans)}"
+        )
+        if run_wall_clock:
+            assert recency_ms < 500.0, f"Expected recency <500ms, took {recency_ms:.1f}ms"
 
-        t1 = time.perf_counter()
-        dormant_res = analyzer.analyze(sort_by="dormant", limit=50, now_ts=now_ts)
-        dormant_ms = (time.perf_counter() - t1) * 1000.0
+        dormant_res, dormant_ms, dormant_scans, dormant_fallbacks = _trace_analyze("dormant")
 
         assert dormant_res["total"] == num_dm
         assert dormant_res["returned"] == 50
         assert dormant_res["contacts"][0]["dormant"] is True
-        assert dormant_ms < 500.0, f"Expected dormant <500ms, took {dormant_ms:.1f}ms"
+        assert len(dormant_fallbacks) == 0, f"Unexpected fallback content fetches: {len(dormant_fallbacks)}"
+        assert len(dormant_scans) <= 450 < total_dm_tables, (
+            f"Expected shortlisted dormant scan <=450 of {total_dm_tables} tables, ran {len(dormant_scans)}"
+        )
+        if run_wall_clock:
+            assert dormant_ms < 500.0, f"Expected dormant <500ms, took {dormant_ms:.1f}ms"
     finally:
         reader.close()
 

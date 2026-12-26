@@ -47,4 +47,7 @@ async def serve_observation(tool: str, description: str, observe: Callable[[], d
 
     server.request_handlers[types.CallToolRequest] = call
     async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
+        try:
+            await server.run(read, write, server.create_initialization_options())
+        finally:
+            await write.aclose()

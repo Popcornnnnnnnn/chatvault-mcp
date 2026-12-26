@@ -203,21 +203,30 @@ def test_send_text_concurrent_retry_of_failed_key_claims_atomically(tmp_path, mo
     calls = []
     lock = threading.Lock()
     barrier = threading.Barrier(2)
+    loser_finished = threading.Event()
     results = []
 
     def slow_urlopen(request, timeout):
-        time.sleep(0.05)
         with lock:
             calls.append(request)
+            duplicate_dispatch = len(calls) > 1
+        if duplicate_dispatch:
+            # Fail fast if atomic claiming regresses instead of waiting for timeout.
+            loser_finished.set()
+        else:
+            loser_finished.wait(timeout=5.0)
         return _FakeResponse(b'{"status":"ok","retcode":0}')
 
     monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
 
     def worker():
         barrier.wait()
-        res = send_mod.send_text("filehelper", "retry_me", "k_race")
-        with lock:
-            results.append(res)
+        try:
+            res = send_mod.send_text("filehelper", "retry_me", "k_race")
+            with lock:
+                results.append(res)
+        finally:
+            loser_finished.set()
 
     t1 = threading.Thread(target=worker)
     t2 = threading.Thread(target=worker)

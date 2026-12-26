@@ -260,6 +260,47 @@ def test_profile_updates_serialize_and_re_reads_are_fresh(profile):
     assert profile.update(grants=list(reversed(profile.policy().grants))).revision == 13
 
 
+def test_private_bytes_retries_transient_unlinked_inode_but_rejects_hardlinks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from chatvault_mcp.companion.profile import ConnectionProblem, private_bytes
+
+    target = tmp_path / "policy.json"
+    target.write_bytes(b'{"ok":true}')
+    target.chmod(0o600)
+
+    # Simulate an atomic os.replace() unlinking the old inode between os.open() and os.fstat().
+    real_fstat = os.fstat
+    calls = 0
+
+    def transient_zero_nlink(fd):
+        nonlocal calls
+        calls += 1
+        st = real_fstat(fd)
+        if calls == 1:
+            return SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid, st_nlink=0, st_size=st.st_size)
+        return st
+
+    monkeypatch.setattr(os, "fstat", transient_zero_nlink)
+    assert private_bytes(target) == b'{"ok":true}'
+    assert calls == 2
+
+    # Real hardlinks (st_nlink >= 2) must fail closed immediately with zero retries.
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    hardlink = tmp_path / "policy.hardlink"
+    os.link(target, hardlink)
+    hardlink_calls = 0
+
+    def count_fstat(fd):
+        nonlocal hardlink_calls
+        hardlink_calls += 1
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", count_fstat)
+    with pytest.raises(ConnectionProblem, match="private_file_required"):
+        private_bytes(target)
+    assert hardlink_calls == 1
+
+
 def queue(profile, transport):
     ledger = OutboundLedger(profile.root / "fixture-ledger.sqlite")
     rules = RuleSet([ReplyRule("rule", "reply", match="any")])

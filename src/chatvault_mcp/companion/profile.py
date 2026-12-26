@@ -45,26 +45,33 @@ def checked_directory(path: Path) -> Path:
 def private_bytes(path: Path, limit: int = 65536) -> bytes:
     """Read bounded, regular, owner-only input. Do not change an unsafe input's permissions."""
     try:
-        _reject_path_symlinks(path)
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-            ):
-                raise ConnectionProblem("private_file_required")
-            if info.st_size > limit:
-                raise ConnectionProblem("input_too_large")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                raw = stream.read(limit + 1)
-            if len(raw) > limit:
-                raise ConnectionProblem("input_too_large")
-            return raw
-        finally:
-            os.close(fd)
+        for attempt in range(4):
+            _reject_path_symlinks(path)
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise ConnectionProblem("private_file_required")
+                if info.st_nlink == 0:
+                    # A concurrent atomic os.replace() unlinked the old inode between
+                    # os.open() and os.fstat(). Retry opening the newly replaced path;
+                    # hardlinks (st_nlink >= 2) never retry and always fail closed.
+                    if attempt < 3:
+                        time.sleep(0.005 * (attempt + 1))
+                        continue
+                    raise ConnectionProblem("private_file_required")
+                if info.st_nlink != 1:
+                    raise ConnectionProblem("private_file_required")
+                if info.st_size > limit:
+                    raise ConnectionProblem("input_too_large")
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    raw = stream.read(limit + 1)
+                if len(raw) > limit:
+                    raise ConnectionProblem("input_too_large")
+                return raw
+            finally:
+                os.close(fd)
+        raise ConnectionProblem("private_file_required")
     except (OSError, AttributeError):
         raise ConnectionProblem("input_unavailable") from None
 
