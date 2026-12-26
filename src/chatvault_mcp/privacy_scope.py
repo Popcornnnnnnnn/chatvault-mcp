@@ -25,7 +25,7 @@ import sqlite3
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.shards import consistent_read, md5_table
 from chatvault_mcp.privacy import PrivacyPolicy
 
 logger = logging.getLogger("chatvault_mcp.privacy_scope")
@@ -218,7 +218,7 @@ def _merge_meta_entry(
     return out
 
 
-def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[str, set[str]]]:
+def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[str, set[Tuple[str, str]]]]:
     """Load contact tags and room aliases from contact.db, failing closed on symlink or SQLite read error."""
     if not isinstance(contact_db, Path):
         return {}, {}
@@ -227,7 +227,7 @@ def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[
     if not contact_db.is_file():
         return {}, {}
 
-    aliases: Dict[str, set[str]] = {}
+    aliases: Dict[str, set[Tuple[str, str]]] = {}
     tags_by_user: Dict[str, List[str]] = {}
     try:
         with contextlib.closing(
@@ -251,25 +251,25 @@ def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[
                             t.strip() for t in raw_tags.split(",") if t.strip()
                         ]
             member_cols = {r[1] for r in db.execute("PRAGMA table_info(chatroom_member)")}
-            if "member_id" in member_cols:
-                sources = []
-                if {"id", "username"} <= cols:
-                    sources.append(("contact", "id"))
+            room_cols = {r[1] for r in db.execute("PRAGMA table_info(chat_room)")}
+            if {"room_id", "member_id"} <= member_cols and {"id", "username"} <= room_cols:
+                # member_id refers to name2id when available. Contact ids are a separate namespace.
                 if "username" in {r[1] for r in db.execute("PRAGMA table_info(name2id)")}:
-                    sources.append(("name2id", "rowid"))
-                # Different snapshots bind member_id to different tables. Keep both
-                # candidates on a conflict, as with colliding display names.
+                    join = "name2id c ON c.rowid=m.member_id"
+                elif {"id", "username"} <= cols:
+                    join = "contact c ON c.id=m.member_id"
+                else:
+                    return tags_by_user, aliases
                 for field in member_cols & {"alias", "display_name", "nick_name", "nickname"}:
-                    for table, key in sources:
-                        for uid, alias in db.execute(
-                            f"SELECT c.username, m.{field} FROM chatroom_member m "
-                            f"JOIN {table} c ON c.{key}=m.member_id WHERE m.{field} != ''"
-                        ):
-                            if uid and alias:
-                                aliases.setdefault(str(uid), set()).add(str(alias))
+                    for room, uid, alias in db.execute(
+                        f"SELECT r.username, c.username, m.{field} FROM chatroom_member m "
+                        f"JOIN chat_room r ON r.id=m.room_id JOIN {join} WHERE m.{field} != ''"
+                    ):
+                        if room and uid and alias:
+                            aliases.setdefault(uid, set()).add((room, alias))
     except sqlite3.Error as exc:
         raise PrivacyMetadataError(
-            f"Failed to read contact tags for privacy evaluation: {type(exc).__name__}"
+            f"Failed to read contact metadata for privacy evaluation: {type(exc).__name__}"
         ) from exc
     return tags_by_user, aliases
 
@@ -359,6 +359,7 @@ class SessionMetaIndex:
         name_index: Optional[Dict[str, List[Mapping[str, Any]]]] = None,
         all_name_index: Optional[Dict[str, List[Mapping[str, Any]]]] = None,
     ) -> None:
+        self.sessions: Dict[str, Mapping[str, Any]] = {}
         self.meta_map: Dict[str, Dict[str, Any]] = meta_map
         self.name_index: Dict[str, List[Mapping[str, Any]]] = (
             name_index
@@ -556,6 +557,8 @@ class SessionMetaIndex:
                 "is_group": is_group,
             }
 
+            if uname not in contact_cache:
+                meta_map[uname]["is_contact"] = False
             if uname in group_aliases:
                 meta_map[uname]["group_aliases"] = sorted(group_aliases[uname])
 
@@ -588,7 +591,9 @@ class SessionMetaIndex:
 
         person_name_index = (policy or PrivacyPolicy()).build_name_meta_index(meta_map)
         all_name_index = _build_all_name_index(meta_map)
-        return cls(meta_map, name_index=person_name_index, all_name_index=all_name_index)
+        index = cls(meta_map, name_index=person_name_index, all_name_index=all_name_index)
+        index.sessions = chats_by_user
+        return index
 
     def resolve_matches_by_name(self, identifier: str) -> List[Mapping[str, Any]]:
         ident = str(identifier or "").strip()
@@ -705,19 +710,24 @@ def filter_session(
     *, require_visible_preview: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Match only visible session fields, before applying pagination."""
-    uid = str(sess.get("username") or "")
+    uid = str(sess.get("username") or sess.get("session_id") or sess.get("session") or "")
     if is_session_excluded(
         policy, uid, meta, extra_display=str(sess.get("display_name") or ""),
-        extra_remark=str(sess.get("remark") or ""), extra_nick=str(sess.get("nick_name") or ""),
-        extra_alias=str(sess.get("alias") or ""), extra_tags=sess.get("tags"), is_group=sess.get("is_group"),
+        extra_remark=str(sess.get("remark") or ""), extra_nick=str(sess.get("nick_name") or sess.get("nickname") or ""),
+        extra_alias=str(sess.get("alias") or ""), extra_tags=sess.get("tags", sess.get("labels")), is_group=sess.get("is_group"),
     ):
         return None
-    clean = policy.sanitize_session(sess, meta.meta_map, _name_index=meta.name_index)
-    preview_hidden = any(clean.get(key) != sess.get(key) for key in ("summary", "last_msg_sender"))
+    snapshot = meta.sessions.get(uid, {})
+    probe = dict(sess)
+    if "last_msg_sender" not in probe and snapshot.get("last_msg_sender"):
+        probe["last_msg_sender"] = snapshot["last_msg_sender"]
+    clean, preview_hidden = policy.sanitize_session_with_status(probe, meta.meta_map, _name_index=meta.name_index)
+    if "last_msg_sender" not in sess:
+        clean.pop("last_msg_sender", None)
     if preview_hidden:
         if require_visible_preview:
             return None
-        for key in ("last_timestamp", "last_time", "unread_count"):
+        for key in ("summary", "last_timestamp", "last_time", "unread_count"):
             clean.pop(key, None)
     needle = query.strip().casefold()
     if needle:
@@ -728,6 +738,42 @@ def filter_session(
         if not any(needle in str(field).casefold() for field in fields if field):
             return None
     return clean
+
+
+def recent_visible_messages(
+    reader: Any, policy: PrivacyPolicy, session: str, meta: SessionMetaIndex, limit: int,
+    *, since: Optional[int] = None, compact: bool = False,
+) -> list[dict]:
+    """Read backward until the chronological preview contains enough visible rows."""
+    visible = []
+    cursor = None
+    while len(visible) < limit:
+        pairs, more = reader.fetch_message_keyset_batch(
+            session, limit=max(32, limit), desc=True, since_time=since, compact=compact, after_key=cursor,
+        )
+        if not pairs:
+            break
+        for _, raw in pairs:
+            row = policy.filter_message(raw, meta.meta_map, session=session, _name_index=meta.name_index)
+            if row is not None:
+                visible.append(row)
+                if len(visible) == limit:
+                    break
+        if not more or cursor == pairs[-1][0]:
+            break
+        cursor = pairs[-1][0]
+    return list(reversed(visible))
+
+
+def resolve_visible_session(
+    reader: Any, policy: PrivacyPolicy, query: str, limit: int, *, allowed_sessions=None
+) -> Dict[str, Any]:
+    """Filter before ranking so even limit=1 preserves ambiguity among visible matches."""
+    options = {} if allowed_sessions is None else {"allowed_sessions": allowed_sessions}
+    if not policy.is_empty:
+        meta = SessionMetaIndex.build(reader, policy=policy)
+        options["candidate_filter"] = lambda row: filter_session(policy, row, meta)
+    return reader.resolve_session(query, limit=limit, **options)
 
 
 def excluded_search_sessions(policy: PrivacyPolicy, meta: MetaSource) -> List[str]:
@@ -1075,11 +1121,18 @@ def filter_event(
             return None
         if key == "payload":
             actor = actor or sender or str(msg.get("sender_wxid") or "")
-        clean = policy.filter_message(msg, meta.meta_map, _name_index=meta.name_index)
+        has_id = "sender_wxid" in msg
+        if not has_id and actor:
+            msg["sender_wxid"] = actor
+        clean = policy.filter_message(msg, meta.meta_map, _name_index=meta.name_index, session=group)
         if clean is None:
             return None
+        if not has_id:
+            clean.pop("sender_wxid", None)
         if isinstance(clean.get("text"), str):
-            text = policy.filter_message({"content": clean["text"]}, meta.meta_map, _name_index=meta.name_index)
+            text = policy.filter_message(
+                {"content": clean["text"]}, meta.meta_map, _name_index=meta.name_index, session=group
+            )
             if text is None:
                 return None
             clean["text"] = text["content"]
@@ -1093,27 +1146,36 @@ def visible_event_page(
     policy: PrivacyPolicy, journal: Any, group: str, meta: SessionMetaIndex,
     *, cursor: Optional[str] = None, limit: int = 0,
 ) -> Dict[str, Any]:
-    """Use dense, per-group visible sequences for both replay and change hints."""
+    """Keep journal cursors stable across policy changes. Seek backwards for the visible head."""
     if not group or is_target_excluded(policy, group, meta):
         return {"excluded": True, "head_cursor": "0"}
     start = int(cursor or 0)
-    seq = raw_seq = 0
     events = []
-    while journal is not None:
-        batch = journal.drain(cursor=str(raw_seq), chatroom_id=group, limit=1000)
-        for row in batch:
-            if int(row["seq"]) <= raw_seq:
-                raise PrivacyMetadataError("Event journal cursor did not advance")
-            raw_seq = int(row["seq"])
-            event = filter_event(policy, row, meta)
-            if event is not None:
-                seq += 1
-                if start < seq <= start + limit:
-                    events.append({**event, "seq": seq})
-        if len(batch) < 1000:
-            break
-    end = start + len(events)
-    return {"events": events, "head_cursor": str(seq), "next_cursor": str(end), "has_more": end < seq}
+    head = 0
+    if journal is not None:
+        before = 2**63 - 1
+        while not head:
+            tail = journal.drain(chatroom_id=group, before=before, limit=32)
+            head = next((row["seq"] for row in tail if filter_event(policy, row, meta) is not None), 0)
+            if len(tail) < 32:
+                break
+            before = tail[-1]["seq"]
+        pos = start
+        while pos < head and len(events) < limit:
+            page = journal.drain(chatroom_id=group, cursor=pos, limit=max(32, limit - len(events)))
+            if not page or page[-1]["seq"] <= pos:
+                break
+            for row in page:
+                if row["seq"] > head:
+                    break
+                event = filter_event(policy, row, meta)
+                if event is not None:
+                    events.append(event)
+                    if len(events) == limit:
+                        break
+            pos = page[-1]["seq"]
+    end = events[-1]["seq"] if events else start
+    return {"events": events, "head_cursor": str(head), "next_cursor": str(end), "has_more": end < head}
 
 
 def media_source_visible(
@@ -1127,7 +1189,7 @@ def media_source_visible(
         return False
     room = session.endswith(_GROUP_SUFFIXES) or (meta.meta_map.get(session) or {}).get("is_group")
     needs_actor = room or session.startswith("Msg_")
-    if item is None or (needs_actor and not item.get("sender_wxid")):
+    if item is None or (needs_actor and "sender_wxid" not in item):
         lookup = getattr(reader, "get_message_by_server_id", None)
         item = lookup(session, server_id) if callable(lookup) else None
     if not item:
@@ -1135,7 +1197,9 @@ def media_source_visible(
     actor = str(item.get("sender_wxid") or "").strip()
     if needs_actor and (not actor or actor.isdecimal()):
         return False
-    return policy.filter_message(item, meta.meta_map, _name_index=meta.name_index) is not None
+    clean = policy.filter_message(item, meta.meta_map, _name_index=meta.name_index, session=session)
+    # Never let the media parser follow a reference removed by the message policy.
+    return clean is not None and clean.get("content") == item.get("content") and clean.get("quoted") == item.get("quoted")
 
 
 def is_recall_visible(
@@ -1474,7 +1538,7 @@ def _index_source_visible(
             return False
     for disp_key in ("chat_name", "session_display_name"):
         disp = str(hit.get(disp_key) or hit_meta.get(disp_key) or "").strip()
-        if disp and is_target_excluded(policy, disp, meta):
+        if disp and sess not in meta_map and is_target_excluded(policy, disp, meta):
             return False
     if str(hit.get("source_kind") or "").strip().lower() == "favorite":
         fav_probe: Dict[str, Any] = {
@@ -1535,10 +1599,15 @@ def filter_index_hit(
     query: str = "",
     *,
     favorites_reader: Optional[Any] = None,
+    verified_sources: Optional[dict[tuple[str, str], int]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Recheck stored chat XML at read time, even for indexes built without a policy."""
     if policy.is_empty:
         return dict(hit)
+    if hit.get("source_kind") in _DERIVED_MEDIA:
+        key = (hit.get("session"), str(hit.get("source_id")))
+        if not verified_sources or verified_sources.get(key) != _DERIVED_MEDIA[hit["source_kind"]]:
+            return None
     if not _index_source_visible(
         policy, hit, meta, favorites_reader=favorites_reader
     ):
@@ -1551,7 +1620,9 @@ def filter_index_hit(
             if not isinstance(text, str):
                 continue
             # This also rechecks a lexical or vector match after any redaction.
-            clean = policy.filter_message({"content": text}, mapping, _name_index=names, query=query)
+            clean = policy.filter_message(
+                {"content": text}, mapping, _name_index=names, query=query, session=hit.get("session") or ""
+            )
             if clean is None:
                 return None
             if clean["content"] != text:
@@ -1561,20 +1632,40 @@ def filter_index_hit(
     return out
 
 
-def is_index_hit_visible(
-    policy: PrivacyPolicy,
-    hit: Mapping[str, Any],
-    meta: MetaSource,
-    *,
-    favorites_reader: Optional[Any] = None,
-) -> bool:
-    """Boolean consumers may only return an unmodified, already-safe hit."""
-    return (
-        filter_index_hit(
-            policy, hit, meta, favorites_reader=favorites_reader
-        )
-        == hit
-    )
+_DERIVED_MEDIA = {"image_ocr": 3, "voice": 34, "file": 49}
+
+
+def filter_index_batch(
+    policy: PrivacyPolicy, reader: Any, hits: list, meta: SessionMetaIndex, query: str = "",
+    *, favorites_reader: Any = None,
+) -> list:
+    """Keep raw page positions (None for hidden hits) so pagination advances by source rows."""
+    if policy.is_empty:
+        return hits
+    groups: dict[str, set[int]] = {}
+    for hit in hits:
+        if hit.get("source_kind") in _DERIVED_MEDIA:
+            sid = str(hit.get("source_id") or "")
+            session = hit.get("session")
+            if session and sid.isascii() and sid.isdecimal() and len(sid) <= 19 and 0 < int(sid) < 2**63:
+                groups.setdefault(session, set()).add(int(sid))
+    verified = {}
+    for session, ids in groups.items():
+        if not hasattr(reader, "iter_media_messages") or is_target_excluded(policy, session, meta):
+            continue
+        seen = set()
+        for row in reader.iter_media_messages(session=session, server_ids=ids):
+            key = (session, str(row["server_id"]))
+            actor = str(row.get("sender_wxid") or "").strip()
+            if key in seen:
+                verified.pop(key, None)
+            elif actor and not actor.isdecimal() and media_source_visible(policy, reader, *key, meta, item=row):
+                verified[key] = row["type"]
+            seen.add(key)
+    return [
+        filter_index_hit(policy, hit, meta, query, favorites_reader=favorites_reader, verified_sources=verified)
+        for hit in hits
+    ]
 
 
 def scoped_recall_stats(
@@ -1617,7 +1708,7 @@ def scoped_recall_stats(
     }
 
 
-def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex, reader: Any) -> Dict[str, Any]:
     if policy.is_empty:
         return index.stats()
     exists = index.exists()
@@ -1627,13 +1718,15 @@ def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex
     if exists:
         try:
             with contextlib.closing(index._connect_ro()) as conn:
-                for row in conn.execute("SELECT * FROM index_entries"):
-                    entry = filter_index_hit(policy, index._row_to_entry(row), meta)
-                    if entry is None:
-                        continue
-                    kind = entry["source_kind"]
-                    by_kind[kind] = by_kind.get(kind, 0) + 1
-                    last = max(last or 0, entry["indexed_at"])
+                cursor = conn.execute("SELECT * FROM index_entries")
+                while rows := cursor.fetchmany(200):
+                    hits = [index._row_to_entry(row) for row in rows]
+                    for entry in filter_index_batch(policy, reader, hits, meta):
+                        if entry is None:
+                            continue
+                        kind = entry["source_kind"]
+                        by_kind[kind] = by_kind.get(kind, 0) + 1
+                        last = max(last or 0, entry["indexed_at"])
         except (sqlite3.Error, TypeError, ValueError):
             return {**result, "available": False, "totals_omitted": True,
                     "note": "Visible index coverage could not be verified."}
@@ -1644,6 +1737,12 @@ def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex
 
 
 def scoped_history_stats(policy: PrivacyPolicy, reader: Any) -> Dict[str, Any]:
+    """Retry the metadata and all shard counts together on file replacement."""
+    return _history_counts(reader, policy)
+
+
+@consistent_read
+def _history_counts(reader: Any, policy: PrivacyPolicy) -> Dict[str, Any]:
     """Group by shard-local sender before accumulating counts or either time bound."""
     meta = SessionMetaIndex.build(reader, policy=policy)
     out: Dict[str, Any] = {"privacy_scoped": True}
@@ -1730,7 +1829,7 @@ def filter_dossier_payload(
             filtered_dm
             for filtered_dm in (
                 policy.filter_message(
-                    dm, session_meta_map=meta_map, _name_index=resolved_name_index
+                    dm, session=c_uname, session_meta_map=meta_map, _name_index=resolved_name_index
                 )
                 for dm in out["direct_messages"]
                 if isinstance(dm, Mapping)

@@ -30,7 +30,14 @@ from chatvault_mcp.mcp.spotlighting import (
     resolve_spotlighting_mode,
 )
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded, is_target_excluded
+from chatvault_mcp.privacy_scope import (
+    PolicyProvider,
+    SessionMetaIndex,
+    filter_session,
+    is_session_excluded,
+    is_target_excluded,
+    resolve_visible_session,
+)
 from chatvault_mcp.reply.receipts import account_scope
 from chatvault_mcp.reply.receipts import server_id as parse_server_id
 
@@ -126,11 +133,7 @@ class Snapshot:
     def _resolve(self, conversations: list[str], query: str, limit: int) -> dict[str, Any]:
         assert self.reader is not None
         policy = self._privacy.get()
-        allowed = frozenset(conversations)
-        if not policy.is_empty:
-            index = SessionMetaIndex.build(self.reader, include_chats=True, policy=policy)
-            allowed = frozenset(name for name in allowed if not is_session_excluded(policy, name, index))
-        result = self.reader.resolve_session(query, limit, allowed_sessions=allowed)
+        result = resolve_visible_session(self.reader, policy, query, limit, allowed_sessions=frozenset(conversations))
         result.pop("query", None)
         result["candidates"] = [
             {field: record[field] for field in ("username", "display_name", "match_type", "is_group")}
@@ -157,12 +160,8 @@ class Snapshot:
         rows = self.reader.list_chats(limit=128, allowed_sessions=allowed, unread_only=unread_only)
         if index is not None:
             rows = [
-                clean
-                for row in rows
-                if (
-                    clean := policy.sanitize_session(row, session_meta_map=index.meta_map, _name_index=index.name_index)
-                )
-                is not None
+                clean for row in rows
+                if (clean := filter_session(policy, row, index, require_visible_preview=unread_only)) is not None
             ]
         page = rows[offset : offset + limit]
         return apply_spotlighting(
@@ -200,7 +199,7 @@ class Snapshot:
             return (
                 policy.filter_message(
                     {"sender_wxid": actor, "sender": display},
-                    session_meta_map=index.meta_map,
+                    session=session, session_meta_map=index.meta_map,
                     _name_index=index.name_index,
                 )
                 is not None

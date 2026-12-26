@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 
 from chatvault_mcp.mcp.errors import ERROR_SCHEMA
 
@@ -33,6 +34,14 @@ class ChatVaultMCP(FastMCP):
     def remove_tool(self, name: str) -> None:
         super().remove_tool(name)
         self.sync_handlers.pop(name, None)
+
+    async def read_resource(self, uri):
+        push = getattr(self, "_wechat_event_push", None)
+        if push and push.privacy_active and str(uri).startswith("wechat-core://events/") and push.privacy_active():
+            # A hide list may have been enabled after static resource registration.
+            content = json.dumps(await push.read(uri), ensure_ascii=False)
+            return [ReadResourceContents(content=content, mime_type="application/json")]
+        return await super().read_resource(uri)
 
     async def list_resources(self) -> list[types.Resource]:
         resources = await super().list_resources()

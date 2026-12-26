@@ -38,6 +38,8 @@ Select one private profile with `mcp --connection-profile DIR`. The [operator gu
 
 Subscribe to `wechat-core://events/{group}` using a percent-encoded identifier. A resource notification signals that the head changed. Re-read `wechat_core_events` with the last processed cursor. Persist `next_cursor` after processing. Cancel idle requests with MCP cancellation or end a subscription with `resources/unsubscribe`. Resubscribe after reconnecting or changing permissions.
 
+Legacy journal cursors use global sequence numbers, so gaps are normal and the head only identifies the last visible event.
+
 The profile's opaque event cursors are separate from legacy numeric journal cursors and from message page cursors. A gap returns no events, a null `next_cursor`, a reason and `resume_cursor` for explicit recovery at the earliest retained position. Silent rewind and automatic account switching are disabled.
 
 With `--message-tools`, the scoped server also offers `wechat_core_sessions` and `wechat_core_message_count`. The [offline action guide](MESSAGE_ACTIONS.md) describes these reads and the five extra `wechat_sandbox_*` tools on an explicitly configured synthetic stdio server. A standard server has no action sandbox.

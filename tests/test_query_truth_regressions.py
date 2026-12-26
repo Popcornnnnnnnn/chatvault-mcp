@@ -201,7 +201,7 @@ def test_sessions_query_does_not_match_scrubbed_hidden_summary(
         # Querying by the visible group's own name still finds it, with summary scrubbed
         res_name = _call_tool(server, "wechat_core_sessions", query="Project Alpha", limit=50)
         assert [s["username"] for s in res_name["sessions"]] == ["room_alpha@chatroom"]
-        assert res_name["sessions"][0]["summary"] == "[已隐藏]"
+        assert "summary" not in res_name["sessions"][0]
     finally:
         reader.close()
 
@@ -499,7 +499,7 @@ def test_unread_preview_refills_visible_messages_when_tail_is_hidden(
     )
     _init_session_db(
         db_dir,
-        [("room_unread@chatroom", 2, 5, "Hidden: secret", 1760000500, "wxid_hidden")],
+        [("room_unread@chatroom", 2, 5, "Visible: hello", 1760000600, "wxid_visible")],
     )
     _init_msg_shard(
         db_dir / "message" / "message_0.db",
@@ -693,8 +693,8 @@ def test_r6_unread_preview_batched_refill_and_scan_limit_flag(
     _init_session_db(
         db_dir,
         [
-            ("room_refill@chatroom", 2, 5, "Hid: hidden", 1760005000, "wxid_hid"),
-            ("room_capped@chatroom", 2, 9, "Hid: hidden", 1760004000, "wxid_hid"),
+            ("room_refill@chatroom", 2, 5, "Vis: hello", 1760005000, "wxid_vis"),
+            ("room_capped@chatroom", 2, 9, "Vis: hello", 1760004000, "wxid_vis"),
         ],
     )
     # room_refill: 2 visible + 250 hidden tail (within 1000-row cap -> fully refilled!)
@@ -1271,8 +1271,9 @@ def test_b5_encrypted_cursor_opacity_aad_and_oob_total(
         reader.close()
 
 
+@pytest.mark.parametrize("rule", ["wxid_v", "dup"])
 def test_b6_stats_homonym_parity_and_invalid_timestamp_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rule: str
 ) -> None:
     """B6+P3: stats shares sender homonym visibility with messages and distinguishes invalid-timestamp omissions."""
     db_dir = tmp_path / "decrypted"
@@ -1302,13 +1303,13 @@ def test_b6_stats_homonym_parity_and_invalid_timestamp_note(
         },
     )
 
-    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_v")
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", rule)
     reader = HistoryReader(db_dir)
     try:
         server = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
         msgs = _call_tool(server, "wechat_core_messages", session=g, include_recalls=False)
         st = _call_tool(server, "wechat_core_stats")
-        # stats delegates to scoped_history_stats -> always matches messages' filter_message visibility
+        assert {m["server_id"] for m in msgs["messages"]} == ({1, 3} if rule == "wxid_v" else {3})
         assert st["messages"] == msgs["count"]
         assert st.get("time_span_omitted") is True
         assert "timestamp" in str(st.get("note") or "").lower()

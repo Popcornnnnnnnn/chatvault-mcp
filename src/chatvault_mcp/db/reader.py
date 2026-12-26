@@ -859,7 +859,8 @@ class HistoryReader:
 
     @consistent_read
     def resolve_session(
-        self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
+        self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None,
+        candidate_filter: Optional[Callable[[dict], Optional[dict]]] = None,
     ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
         limit = max(1, min(int(limit), 100))
@@ -976,12 +977,15 @@ class HistoryReader:
             for uname in contact_cache:
                 _upsert(uname)
 
+        candidates = candidates_map.values()
+        if candidate_filter:
+            candidates = filter(None, map(candidate_filter, candidates))
         ranked = sorted(
-            candidates_map.values(),
+            candidates,
             key=lambda c: (
                 c["_rank"],
                 0 if c["has_history"] else 1,
-                -c["last_timestamp"],
+                -c.get("last_timestamp", 0),
                 c["display_name"].lower(),
                 c["username"],
             ),
@@ -2119,11 +2123,19 @@ class HistoryReader:
         since: int = 0,
         until: Optional[int] = None,
         limit: int = 50,
+        *,
+        visible: Optional[Callable[[dict], bool]] = None,
+        allowed_sessions: Optional[Iterable[str]] = None,
+        server_ids: Optional[set[int]] = None,
     ) -> List[Dict[str, Any]]:
-        """Return bounded recent media-bearing messages (image/voice/video/file)."""
+        """Read recent visible media or verify a batch of exact index sources."""
+        if server_ids is not None and (not server_ids or not session):
+            return []
         scan_cap = max(1, min(int(limit), 200)) * 4
         if session:
             sessions = [session]
+        elif allowed_sessions is not None:
+            sessions = list(allowed_sessions)[:25]
         else:
             sessions = [c["username"] for c in self.list_chats(limit=25) if c.get("username")]
 
@@ -2135,6 +2147,8 @@ class HistoryReader:
             except Exception:
                 return []
 
+            if server_ids is not None and not self.shards.inventory_complete():
+                return []
             overflow_tables = self.shards.get_overflow_tables()
             for sess in sessions:
                 tname = md5_table(sess)
@@ -2152,62 +2166,44 @@ class HistoryReader:
                     params.append(int(until))
                 where_sql = " AND ".join(clauses)
 
-                tagged_rows = []
+                if server_ids is not None:
+                    where_sql = "server_id IN (" + ",".join("?" for _ in server_ids) + ")"
+                    params = list(server_ids)
+                sources = [(c, tname, "NULL", tag) for tag, c in overflow_entries]
                 if in_attached:
+                    sources.insert(0, (conn, f"v_{tname}", "_shard", "main"))
+                for db, table, shard, fallback in sources:
                     try:
-                        rows = conn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, _shard, real_sender_id
-                            FROM "v_{tname}"
-                            WHERE {where_sql}
-                            ORDER BY create_time DESC
-                            LIMIT ?;
-                            """,
-                            (*params, scan_cap),
-                        ).fetchall()
-                        tagged_rows.extend((r, r[7] or "main") for r in rows)
+                        rows = db.execute(
+                            f"SELECT local_id, server_id, local_type, create_time, message_content, "
+                            f"compress_content, WCDB_CT_message_content, {shard}, real_sender_id "
+                            f'FROM "{table}" WHERE {where_sql} ORDER BY create_time DESC LIMIT ?',
+                            (*params, -1 if visible or server_ids is not None else scan_cap),
+                        )
+                        accepted = 0
+                        for r in rows:
+                            text = decomp_fn(r[4], r[6], r[5])
+                            raw_type = r[2] or 0
+                            tag = r[7] or fallback
+                            actor, display = self.sender.resolve_message(tag, r[8] or 0, raw_type, text)
+                            msg = {
+                                "session": sess, "sender_wxid": actor, "sender": display,
+                                "local_id": r[0], "server_id": r[1],
+                                "type": raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type,
+                                "sub_type": (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0,
+                                "create_time": r[3] or 0, "content": text, "shard": tag,
+                            }
+                            if visible and not visible(msg):
+                                continue
+                            collected.append(msg)
+                            accepted += 1
+                            if server_ids is None and accepted >= scan_cap:
+                                break
                     except sqlite3.OperationalError:
-                        pass
-
-                for shard_tag, oconn in overflow_entries:
-                    try:
-                        rows = oconn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time,
-                                   message_content, compress_content, WCDB_CT_message_content, NULL, real_sender_id
-                            FROM "{tname}"
-                            WHERE {where_sql}
-                            ORDER BY create_time DESC
-                            LIMIT ?;
-                            """,
-                            (*params, scan_cap),
-                        ).fetchall()
-                        tagged_rows.extend((r, shard_tag) for r in rows)
-                    except sqlite3.OperationalError:
-                        pass
-
-                for r, shard_tag in tagged_rows:
-                    text = decomp_fn(r[4], r[6], r[5])
-                    raw_type = r[2] or 0
-                    base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
-                    sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
-                    actor, display = self.sender.resolve_message(shard_tag, r[8] or 0, raw_type, text)
-                    collected.append(
-                        {
-                            "session": sess,
-                            "sender_wxid": actor,
-                            "sender": display,
-                            "local_id": r[0],
-                            "server_id": r[1],
-                            "type": base_type,
-                            "sub_type": sub_type,
-                            "create_time": r[3] or 0,
-                            "content": text,
-                            "shard": shard_tag,
-                        }
-                    )
-
+                        if server_ids is not None:
+                            return []  # Cannot establish uniqueness across shards.
+        if server_ids is not None:
+            return collected
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
 

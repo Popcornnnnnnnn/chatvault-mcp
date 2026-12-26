@@ -3615,7 +3615,7 @@ def index_cmd(
     idx = MultimodalIndex(data_dir)
 
     def index_stats():
-        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy))
+        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy), reader)
 
     if stats_only:
         summary = {"stats": index_stats()}
@@ -3754,7 +3754,7 @@ def find_cmd(
         PrivacyMetadataError,
         SessionMetaIndex,
         filter_favorite,
-        filter_index_hit,
+        filter_index_batch,
         is_session_excluded,
         is_target_excluded,
         resolve_meta_matches_by_name,
@@ -3871,16 +3871,9 @@ def find_cmd(
             else []
         )
         if not policy.is_empty:
-            idx_hits = [
-                clean
-                for hit in raw_idx
-                if (
-                    clean := filter_index_hit(
-                        policy, hit, meta_index, query, favorites_reader=fav_reader
-                    )
-                )
-                is not None
-            ][:limit]
+            idx_hits = [hit for hit in filter_index_batch(
+                policy, reader, raw_idx, meta_index, query, favorites_reader=fav_reader
+            ) if hit is not None][:limit]
             fav_hits = [
                 cleaned
                 for cleaned in (
@@ -3943,64 +3936,11 @@ def resolve_cmd(
 ) -> None:
     """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
+    from chatvault_mcp.privacy_scope import resolve_visible_session
 
     cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
-        policy = PrivacyPolicy.from_env_and_config(cfg)
-        if policy.is_empty:
-            res = reader.resolve_session(query, limit=limit)
-        else:
-            meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-            fetch_lim = min(100, max(limit * 4, 20))
-            raw_res = reader.resolve_session(query, limit=fetch_lim)
-            visible_cands = []
-            for cand in raw_res.get("candidates") or []:
-                uname = str(cand.get("username") or "")
-                if is_session_excluded(
-                    policy,
-                    uname,
-                    meta_index,
-                    extra_display=str(cand.get("display_name") or ""),
-                    extra_remark=str(cand.get("remark") or ""),
-                    extra_nick=str(cand.get("nick_name") or ""),
-                    extra_alias=str(cand.get("alias") or ""),
-                    is_group=cand.get("is_group") if isinstance(cand.get("is_group"), bool) else None,
-                ):
-                    continue
-                visible_cands.append(cand)
-                if len(visible_cands) >= limit:
-                    break
-            needle_l = (query or "").strip().lower()
-            if not visible_cands:
-                res = {
-                    "query": query,
-                    "found": False,
-                    "ambiguous": False,
-                    "session": None,
-                    "display_name": None,
-                    "is_group": False,
-                    "candidates": [],
-                }
-            else:
-                first = visible_cands[0]
-                first_uname = str(first.get("username") or "").lower()
-                first_alias = str(first.get("alias") or "").lower()
-                ambiguous = (
-                    False
-                    if (len(visible_cands) == 1 or first_uname == needle_l or (first_alias and first_alias == needle_l))
-                    else (first.get("match_type") == visible_cands[1].get("match_type"))
-                )
-                winner = None if ambiguous else first
-                res = {
-                    "query": query,
-                    "found": True,
-                    "ambiguous": ambiguous,
-                    "session": winner.get("username") if winner else None,
-                    "display_name": winner.get("display_name") if winner else None,
-                    "is_group": bool(winner.get("is_group")) if winner else False,
-                    "candidates": visible_cands,
-                }
+        res = resolve_visible_session(reader, PrivacyPolicy.from_env_and_config(cfg), query, limit)
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -4106,14 +4046,14 @@ def context_cmd(
                         filter_message_fn=(
                             None
                             if policy.is_empty
-                            else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                            else lambda m: policy.filter_message(m, session=target_session, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
         if not policy.is_empty and msgs:
-            msgs = policy.filter_messages(msgs, session_meta_map=meta_map)
+            msgs = policy.filter_messages(msgs, session=target_session, session_meta_map=meta_map)
         anchor_index: Optional[int] = None
         for idx, msg in enumerate(msgs):
             if isinstance(msg, dict) and (
@@ -4971,7 +4911,7 @@ def _fetch_cli_messages(
                 filter_message_fn=(
                     None
                     if (include_hidden or policy.is_empty)
-                    else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                    else lambda m: policy.filter_message(m, session=target_uname, session_meta_map=meta_map)
                 ),
                 reader=reader,
             )
@@ -5987,7 +5927,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_session
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
@@ -6056,8 +5996,8 @@ def _run_obsidian_incremental_cmd(
                     meta_map[k] = dict(v)
             visible_sessions = (
                 all_sessions
-                if include_hidden
-                else policy.filter_sessions(all_sessions, session_meta_map=meta_map)
+                if privacy_meta is None
+                else [row for sess in all_sessions if (row := filter_session(policy, sess, privacy_meta))]
             )
             excluded_count = len(all_sessions) - len(visible_sessions)
             for s in visible_sessions:
@@ -6128,7 +6068,7 @@ def _run_obsidian_incremental_cmd(
                         filter_message_fn=(
                             None
                             if (include_hidden or cur_policy.is_empty)
-                            else lambda m: cur_policy.filter_message(m, session_meta_map=meta_map)
+                            else lambda m: cur_policy.filter_message(m, session=sid, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
@@ -6681,7 +6621,7 @@ def threads_cmd(
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
-                        session_meta_map=meta_index.meta_map,
+                        session=target_session, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
                     )
                     if fm is None:

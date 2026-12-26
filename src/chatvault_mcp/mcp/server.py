@@ -108,7 +108,9 @@ from chatvault_mcp.privacy_scope import (
     filter_moment_post,
     filter_paged_items,
     filter_transform_paged_items,
-    filter_index_hit,
+    filter_index_batch,
+    filter_session,
+    resolve_visible_session,
     scoped_history_stats,
     scoped_recall_stats,
     scoped_index_stats,
@@ -1069,46 +1071,12 @@ def create_mcp_server(
                 sessions = raw_sessions[:eff_limit]
             else:
                 meta_index = _build_session_meta_index(policy)
-                q_low = (query or "").strip().lower()
-                # Fetch without SQL-side query so hidden raw summaries are scrubbed BEFORE matching.
-                # Redacted placeholder text (e.g. "[已隐藏]") is also excluded from query matching so
-                # searching placeholder characters cannot reveal hidden summaries via count or has_more.
                 unqueried_filter_kw = {k: v for k, v in filter_kw.items() if k != "query"}
 
                 def _filter_sanitize_session(sess: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                    uname = str(sess.get("username") or "")
-                    if is_session_excluded(
-                        policy,
-                        uname,
-                        meta_index,
-                        extra_display=str(sess.get("display_name") or ""),
-                        extra_remark=str(sess.get("remark") or ""),
-                        extra_nick=str(sess.get("nick_name") or ""),
-                        extra_alias=str(sess.get("alias") or ""),
-                        extra_tags=sess.get("tags"),
-                        is_group=sess.get("is_group")
-                        if isinstance(sess.get("is_group"), bool)
-                        else None,
-                    ):
-                        return None
-                    sanitized, summary_hidden = policy.sanitize_session_with_status(
-                        sess,
-                        session_meta_map=meta_index.meta_map,
-                        _name_index=meta_index.name_index,
+                    return filter_session(
+                        policy, sess, meta_index, query, require_visible_preview=unread_only or since is not None
                     )
-                    if q_low:
-                        meta = meta_index.meta_map.get(uname) or {}
-                        visible_haystack = (
-                            uname,
-                            sanitized.get("display_name", ""),
-                            sess.get("remark") or meta.get("remark", ""),
-                            sess.get("nick_name") or meta.get("nick_name", ""),
-                            sess.get("alias") or meta.get("alias", ""),
-                            "" if summary_hidden else sanitized.get("summary", ""),
-                        )
-                        if not any(q_low in str(val).lower() for val in visible_haystack if val):
-                            return None
-                    return sanitized
 
                 matched: List[Dict[str, Any]] = []
                 need_count = eff_offset + eff_limit + 1
@@ -1348,57 +1316,7 @@ def create_mcp_server(
         def _impl() -> dict:
             _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
-            needle_l = (query or "").strip().lower()
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                res = dict(reader.resolve_session(query, limit=eff_limit))
-            else:
-                meta_index = _build_session_meta_index(policy)
-                fetch_lim = min(100, max(eff_limit * 4, 20))
-                raw_res = reader.resolve_session(query, limit=fetch_lim)
-                raw_cands = list(raw_res.get("candidates") or [])
-                visible_cands = [
-                    dict(c)
-                    for c in raw_cands
-                    if isinstance(c, Mapping)
-                    and not is_session_excluded(
-                        policy,
-                        str(c.get("username") or c.get("session") or ""),
-                        meta_index,
-                        extra_display=str(c.get("display_name") or ""),
-                        extra_remark=str(c.get("remark") or ""),
-                        extra_nick=str(c.get("nick_name") or ""),
-                        extra_alias=str(c.get("alias") or ""),
-                        is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
-                    )
-                ]
-                if not visible_cands:
-                    res = {
-                        "query": query,
-                        "found": False,
-                        "ambiguous": False,
-                        "session": None,
-                        "display_name": None,
-                        "is_group": False,
-                        "candidates": [],
-                    }
-                else:
-                    first = visible_cands[0]
-                    first_uname = str(first.get("username") or "").lower()
-                    if len(visible_cands) == 1 or first_uname == needle_l:
-                        ambiguous = False
-                    else:
-                        ambiguous = first.get("match_type") == visible_cands[1].get("match_type")
-                    winner = None if ambiguous else first
-                    res = {
-                        "query": query,
-                        "found": True,
-                        "ambiguous": ambiguous,
-                        "session": winner.get("username") if winner else None,
-                        "display_name": winner.get("display_name") if winner else None,
-                        "is_group": bool(winner.get("is_group")) if winner else False,
-                        "candidates": visible_cands[:eff_limit],
-                    }
+            res = resolve_visible_session(reader, _get_privacy_policy(), query, eff_limit)
             return {
                 "schema": "wechat.core.v1",
                 **res,
@@ -1540,7 +1458,7 @@ def create_mcp_server(
                 None
                 if policy.is_empty
                 else lambda m: policy.filter_message(
-                    m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                    m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                 )
             )
 
@@ -1552,7 +1470,7 @@ def create_mcp_server(
                     return enrich_messages(
                         msgs,
                         multimodal_index=multimodal_index,
-                        media_manager=active_media,
+                        media_manager=_request_media(policy),
                         mode=norm_enrich,
                         max_enrich=eff_max_enrich,
                         default_session=session,
@@ -1709,7 +1627,7 @@ def create_mcp_server(
                     if not policy.is_empty:
                         fm = policy.filter_message(
                             m,
-                            session_meta_map=meta_index.meta_map,
+                            session=session, session_meta_map=meta_index.meta_map,
                             _name_index=meta_index.name_index,
                         )
                         if fm is None:
@@ -1750,7 +1668,7 @@ def create_mcp_server(
                             None
                             if policy.is_empty
                             else lambda m: policy.filter_message(
-                                m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                                m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                             )
                         )
                         visible_messages = merge_recalls_inline(
@@ -1875,7 +1793,7 @@ def create_mcp_server(
                                     None
                                     if policy.is_empty
                                     else lambda m: policy.filter_message(
-                                        m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                                        m, session=session, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                                     )
                                 ),
                                 reader=reader,
@@ -1884,13 +1802,13 @@ def create_mcp_server(
                             if messages and not res.get("found") and around_time is not None:
                                 res["found"] = True
             if not policy.is_empty and messages:
-                messages = policy.filter_messages(messages, session_meta_map=meta_index.meta_map)
+                messages = policy.filter_messages(messages, session=session, session_meta_map=meta_index.meta_map)
             if norm_enrich != "none":
                 model_p, cmd_str = _resolve_stt_config()
                 messages, enrichment_summary = enrich_messages(
                     messages,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     default_session=session,
@@ -1968,27 +1886,7 @@ def create_mcp_server(
                         unread_only=True,
                         is_group=group_filter,
                     ),
-                    lambda sess: (
-                        policy.sanitize_session(
-                            sess,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if not is_session_excluded(
-                            policy,
-                            str(sess.get("username") or ""),
-                            meta_index,
-                            extra_display=str(sess.get("display_name") or ""),
-                            extra_remark=str(sess.get("remark") or ""),
-                            extra_nick=str(sess.get("nick_name") or ""),
-                            extra_alias=str(sess.get("alias") or ""),
-                            extra_tags=sess.get("tags"),
-                            is_group=sess.get("is_group")
-                            if isinstance(sess.get("is_group"), bool)
-                            else None,
-                        )
-                        else None
-                    ),
+                    lambda sess: filter_session(policy, sess, meta_index, require_visible_preview=True),
                     limit=eff_limit,
                     offset=0,
                 )
@@ -2029,7 +1927,7 @@ def create_mcp_server(
                             for _, raw_m in pairs:
                                 fm = policy.filter_message(
                                     raw_m,
-                                    session_meta_map=meta_index.meta_map,
+                                    session=uname, session_meta_map=meta_index.meta_map,
                                     _name_index=meta_index.name_index,
                                 )
                                 if fm is not None:
@@ -2063,7 +1961,7 @@ def create_mcp_server(
                 grouped_enriched, enrichment_summary = enrich_session_message_groups(
                     groups,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     prefer_newest_within_group=True,
@@ -2436,7 +2334,7 @@ def create_mcp_server(
                 enriched_tl, enrichment_summary = enrich_messages(
                     tl_messages,
                     multimodal_index=multimodal_index,
-                    media_manager=active_media,
+                    media_manager=_request_media(policy),
                     mode=norm_enrich,
                     max_enrich=eff_max_enrich,
                     redact=redact,
@@ -2845,7 +2743,10 @@ def create_mcp_server(
                             res_page = _run_idx_query(lim, 0)
                         if isinstance(res_page, dict) and res_page.get("mode"):
                             idx_mode_seen.append(str(res_page["mode"]))
-                        return list(res_page.get("results", []))
+                        return filter_index_batch(
+                            policy, reader, list(res_page.get("results", [])), meta_index, query,
+                            favorites_reader=favorites_reader,
+                        )
 
                     def _fetch_fav_page(lim: int, off: int) -> List[Dict[str, Any]]:
                         check_cancelled()
@@ -2868,9 +2769,7 @@ def create_mcp_server(
 
                     idx_hits = filter_transform_paged_items(
                         _fetch_idx_page,
-                        lambda hit: filter_index_hit(
-                            policy, hit, meta_index, query, favorites_reader=favorites_reader
-                        ),
+                        lambda hit: hit,
                         limit=eff_limit,
                         offset=0,
                         max_batch=200,
@@ -3857,7 +3756,7 @@ def create_mcp_server(
         limit: int = 100,
         refresh: bool = False,
     ) -> dict:
-        """Poll journal events. Reuse decimal next_cursor with the same group and privacy policy only."""
+        """Poll journal events. Reuse the decimal next_cursor for the same group across policy changes."""
         def _impl() -> dict:
             if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
                 raise InvalidCursor("Invalid event cursor; use the decimal next_cursor from the previous poll")
@@ -3898,6 +3797,26 @@ def create_mcp_server(
             return result
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=True)
 
+    def _request_media(policy, meta=None):
+        if policy.is_empty or not isinstance(active_media, MediaManager):
+            return active_media
+        meta = meta or _build_session_meta_index(policy)
+        def sessions():
+            visible = []
+            for uid, row in meta.sessions.items():
+                if filter_session(policy, row, meta) is not None:
+                    visible.append(uid)
+                    if len(visible) == 25:
+                        break
+            return visible
+
+        return active_media.scoped(
+            lambda row: media_source_visible(
+                policy, reader, str(row.get("session") or ""), str(row.get("server_id") or ""), meta, item=row
+            ),
+            sessions,
+        )
+
     @_register_tool()
     def wechat_core_media_status(
         group: str,
@@ -3909,27 +3828,57 @@ def create_mcp_server(
         def _impl() -> dict:
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
-            if not policy.is_empty:
-                meta_index = _build_session_meta_index(policy)
-                if not media_source_visible(policy, reader, group, source_server_id, meta_index):
-                    return {
-                        "schema": "wechat.core.v1",
-                        "media_schema": "wechat.media.v1",
-                        "recipient": group,
-                        "found_message": False,
-                        "media_type": None,
-                        "media_bytes_available": False,
-                        "encrypted_container": False,
-                        "resources": [],
-                        "acquisition_plan": {"type": "excluded", "verified": False},
-                        "excluded": True,
-                    }
-            return active_media.media_status(
+            meta_index = _build_session_meta_index(policy) if not policy.is_empty else None
+            if meta_index and not media_source_visible(policy, reader, group, source_server_id, meta_index):
+                return {
+                    "schema": "wechat.core.v1",
+                    "media_schema": "wechat.media.v1",
+                    "recipient": group,
+                    "found_message": False,
+                    "media_type": None,
+                    "media_bytes_available": False,
+                    "encrypted_container": False,
+                    "resources": [],
+                    "acquisition_plan": {"type": "excluded", "verified": False},
+                    "excluded": True,
+                }
+            return _request_media(policy, meta_index).media_status(
                 group=group,
                 source_server_id=source_server_id,
                 verify_after_open=verify_after_open,
             )
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
+
+    def _media_list(session, since, until, limit, refresh, retention_seconds=None):
+        _ensure_fresh(refresh)
+        policy = _get_privacy_policy()
+        meta = _build_session_meta_index(policy) if not policy.is_empty else None
+        retention = retention_seconds is not None
+        options = {"retention_seconds": retention_seconds} if retention else {}
+        if meta and session and is_target_excluded(policy, session, meta):
+            return {
+                "schema": "wechat.core.v1", "media_schema": "wechat.media.v1",
+                "items": [], **media_list_counts([]), "excluded": True, "freshness": int(time.time()),
+                **({"expired": 0, **options} if retention else {}),
+            }
+        manager = _request_media(policy, meta)
+        fetch = manager.media_retention if retention else manager.media_inbox
+        if policy.is_empty or isinstance(manager, MediaManager):
+            return fetch(session=session, since=since, until=until, limit=limit, **options)
+        # Third-party managers may only expose a bounded list, without author metadata.
+        raw = fetch(session=session, since=since, until=until, limit=5000, **options)
+        items = [
+            it for it in raw.get("items") or [] if isinstance(it, Mapping) and media_source_visible(
+                policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta, item=it
+            )
+        ][:max(1, min(int(limit), 1000))]
+        out = {**raw, "items": items, **media_list_counts(items)}
+        if retention:
+            out["expired"] = sum(
+                1 for it in items if it.get("verification_status") != "unverified"
+                and (it.get("expired") or int(it.get("age_seconds") or 0) >= max(1, int(retention_seconds)))
+            )
+        return out
 
     @_register_tool()
     def wechat_core_media_inbox(
@@ -3941,38 +3890,7 @@ def create_mcp_server(
     ) -> dict:
         """List exact media messages whose original is not verified locally; read-only, no download."""
         def _impl() -> dict:
-            _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                return active_media.media_inbox(
-                    session=session, since=since, until=until, limit=limit
-                )
-            eff_limit = max(1, min(int(limit), 1000))
-            meta_index = _build_session_meta_index(policy)
-            if session and is_target_excluded(policy, session, meta_index):
-                return {
-                    "schema": "wechat.core.v1",
-                    "media_schema": "wechat.media.v1",
-                    "items": [],
-                    **media_list_counts([]),
-                    "excluded": True,
-                    "freshness": int(time.time()),
-                }
-            internal_limit = eff_limit if session else min(5000, max(eff_limit * 10, 500))
-            raw = active_media.media_inbox(
-                session=session, since=since, until=until, limit=internal_limit
-            )
-            items = [
-                it
-                for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and media_source_visible(
-                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
-                )
-            ][:eff_limit]
-            out = dict(raw)
-            out["items"] = items
-            out.update(media_list_counts(items))
-            return out
+            return _media_list(session, since, until, limit, refresh)
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     @_register_tool()
@@ -4030,54 +3948,7 @@ def create_mcp_server(
     ) -> dict:
         """List missing originals with arrival age and an age-based risk hint; read-only."""
         def _impl() -> dict:
-            _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                return active_media.media_retention(
-                    session=session,
-                    since=since,
-                    until=until,
-                    limit=limit,
-                    retention_seconds=retention_seconds,
-                )
-            eff_limit = max(1, min(int(limit), 1000))
-            meta_index = _build_session_meta_index(policy)
-            if session and is_target_excluded(policy, session, meta_index):
-                return {
-                    "schema": "wechat.core.v1",
-                    "media_schema": "wechat.media.v1",
-                    "items": [],
-                    **media_list_counts([]),
-                    "expired": 0,
-                    "retention_seconds": retention_seconds,
-                    "excluded": True,
-                    "freshness": int(time.time()),
-                }
-            internal_limit = eff_limit if session else min(5000, max(eff_limit * 10, 500))
-            raw = active_media.media_retention(
-                session=session,
-                since=since,
-                until=until,
-                limit=internal_limit,
-                retention_seconds=retention_seconds,
-            )
-            items = [
-                it
-                for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and media_source_visible(
-                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
-                )
-            ][:eff_limit]
-            out = dict(raw)
-            out["items"] = items
-            out.update(media_list_counts(items))
-            out["expired"] = sum(
-                1
-                for it in items
-                if it.get("verification_status") != "unverified"
-                and (it.get("expired") or int(it.get("age_seconds") or 0) >= max(1, int(retention_seconds)))
-            )
-            return out
+            return _media_list(session, since, until, limit, refresh, retention_seconds)
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
     def _sync_wechat_core_media_export(
@@ -4095,11 +3966,12 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Exporting local media bytes...")
-            res = active_media.export_media(
+            res = _request_media(policy).export_media(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -4176,11 +4048,12 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Decoding voice audio to WAV...")
-            res = active_media.derive_audio(
+            res = _request_media(policy).derive_audio(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -4262,10 +4135,11 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
+            policy = _get_privacy_policy()
+            blocked = _enforce_session(policy, session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
-            res = active_media.derive_image(
+            res = _request_media(policy).derive_image(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
@@ -4911,8 +4785,6 @@ def create_mcp_server(
                 return journal.head(group)
             return {"group": group, "change_token": "token_0", "head_cursor": "0"}
         page = visible_event_page(policy, journal, group, _build_session_meta_index(policy))
-        if page.get("excluded"):
-            return {"excluded": True}
         cursor = page["head_cursor"]
         return {"head_cursor": cursor, "change_token": f"token_{cursor}"}
 
@@ -4994,7 +4866,7 @@ def create_mcp_server(
     def resource_index_stats() -> str:
         def _impl() -> dict:
             policy = _get_privacy_policy()
-            return scoped_index_stats(policy, multimodal_index, _build_session_meta_index(policy))
+            return scoped_index_stats(policy, multimodal_index, _build_session_meta_index(policy), reader)
         return json.dumps(safe(_impl), ensure_ascii=False)
 
     def _build_open_loops_digest(days: int = 14) -> str:
@@ -5194,7 +5066,7 @@ def create_mcp_server(
                 msgs = policy.filter_messages(
                     msgs,
                     meta_index.meta_map,
-                    name_index=meta_index.name_index,
+                    session=target, name_index=meta_index.name_index,
                 )
             lines = [f"# Group Digest Context: {sanitize_untrusted_text(group_name) if resolved_spotlighting else group_name} (`{target}`)", ""]
             for m in msgs:
