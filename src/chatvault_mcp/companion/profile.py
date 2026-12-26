@@ -44,11 +44,22 @@ def checked_directory(path: Path) -> Path:
 
 def private_bytes(path: Path, limit: int = 65536) -> bytes:
     """Read bounded, regular, owner-only input. Do not change an unsafe input's permissions."""
+    for _ in range(2):
+        data = _private_bytes_once(path, limit)
+        if data is not None:
+            return data
+    raise ConnectionProblem("private_file_required")
+
+
+def _private_bytes_once(path: Path, limit: int) -> bytes | None:
     try:
         _reject_path_symlinks(path)
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
+            if info.st_nlink == 0:
+                # Atomic publication unlinked the old inode between open and fstat.
+                return None
             if (
                 not stat.S_ISREG(info.st_mode)
                 or info.st_uid != os.geteuid()

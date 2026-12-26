@@ -249,6 +249,31 @@ def test_unsupported_registration_and_malformed_results_fail_closed(profile, bin
             assert "untrusted example" not in json.dumps(result)
 
 
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_profile_reopens_policy_replaced_between_open_and_stat(profile, monkeypatch, unsafe):
+    path = profile.root / "policy.json"
+    replacement = path.with_suffix(".new")
+    next_policy = read_json(path)
+    next_policy["revision"] += 1
+    write_json(replacement, next_policy)
+    if unsafe:
+        replacement.chmod(0o666)
+    original = os.open
+
+    def open_then_replace(name, *args, **kwargs):
+        fd = original(name, *args, **kwargs)
+        if name == path and replacement.exists():
+            replacement.replace(path)
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_replace)
+    if unsafe:
+        with pytest.raises(ConnectionProblem, match="private_file_required"):
+            profile.policy()
+    else:
+        assert profile.policy().revision == next_policy["revision"]
+
+
 def test_profile_updates_serialize_and_re_reads_are_fresh(profile):
     def change(i):
         return Profile(profile.root).update(conversations=[f"fixture-{i}"]).revision
