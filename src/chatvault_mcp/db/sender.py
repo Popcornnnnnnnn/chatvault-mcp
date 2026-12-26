@@ -66,9 +66,14 @@ class SenderResolver:
     def reload(self) -> None:
         """Reload contact and Name2Id caches via atomic dict swap under lock."""
         with self._lock:
-            new_contacts = self._read_contacts()
-            new_name2id = self._read_all_name2id()
-            new_state = self._compute_source_state()
+            state = self._compute_source_state()
+            for _ in range(3):
+                new_contacts = self._read_contacts()
+                new_name2id = self._read_all_name2id()
+                # A sync can replace files mid-load. Never cache old rows under a new fingerprint.
+                new_state, state = state, self._compute_source_state()
+                if new_state == state:
+                    break
             self._contact_cache = new_contacts
             self._name2id_cache = new_name2id
             self._source_state = new_state

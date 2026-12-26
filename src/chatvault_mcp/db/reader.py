@@ -1641,7 +1641,11 @@ class HistoryReader:
             verify = False
             if global_order and use_fast_decomp:
                 candidates = self._shadow.candidates(self.shards.discover_shards(), query_lower)
-                verify = not where_sql and not sender_low and self._shadow.needs_coverage()
+                # The index is verified against files on disk, so it cannot vouch for an older connection.
+                current = self.shards.connection_is_current()
+                if not current:
+                    candidates = {}
+                verify = current and not where_sql and not sender_low and self._shadow.needs_coverage()
 
             def table_hits(tname: str):
                 ids = candidates.get(tname)

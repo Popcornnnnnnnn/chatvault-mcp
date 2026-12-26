@@ -267,6 +267,13 @@ class ShardManager:
             self._pin_fresh = self._pins > 0
             return self._connection
 
+    def connection_is_current(self) -> bool:
+        """Whether the open connection still reads the shard files now on disk."""
+        with self._lock:
+            return self._connection is not None and self._shard_state == self._shard_fingerprints(
+                self.discover_shards()
+            )
+
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""
         with self._lock:
