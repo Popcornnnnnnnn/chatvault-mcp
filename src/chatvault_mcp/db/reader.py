@@ -44,6 +44,7 @@ from chatvault_mcp.db.message_format import (
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
 from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.privacy import redact_sensitive
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
 
@@ -292,7 +293,7 @@ class HistoryReader:
             try:
                 sync_summary = self._serialize_sync_result(self.syncer())
             except Exception as e:
-                logger.error("Syncer execution failed: %s", e)
+                logger.error("Syncer execution failed: %s", redact_sensitive(str(e)))
         self.invalidate_caches()
         out: Dict[str, Any] = {"status": "ok", "refreshed_at": int(time.time())}
         if sync_summary is not None:

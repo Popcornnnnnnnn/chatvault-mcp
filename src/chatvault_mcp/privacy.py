@@ -735,6 +735,9 @@ class PrivacyPolicy:
             _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
         )
         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
+        for tag_src in (hit.get("tags"), meta.get("tags")):
+            if tag_src and self.is_excluded("", tags=tag_src):
+                return True
         sess_id = str(hit.get("session") or meta.get("table") or "").strip()
         if sess_id:
             s_meta = meta_lookup.get(sess_id) or {}

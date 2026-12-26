@@ -277,7 +277,7 @@ def create_mcp_server(
             else:
                 raise
         except Exception as e:
-            logger.warning("Could not auto-load config for HistoryReader: %s", e)
+            logger.warning("Could not auto-load config for HistoryReader: %s", redact_sensitive(str(e)))
 
     auto_sync_core: Optional[Callable[[], Any]] = None
     core_refresh_syncer: Optional[Callable[[], Any]] = None
@@ -3598,7 +3598,7 @@ def create_mcp_server(
                 source_server_id=source_server_id,
                 verify_after_open=verify_after_open,
             )
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
 
     def _media_item_visible(
         policy: PrivacyPolicy,
@@ -4320,6 +4320,7 @@ def create_mcp_server(
                 and res.get("status") == "awaiting_approval"
                 and not res.get("deduplicated")
                 and not str(res.get("result") or "").startswith("bridge_approval_required:")
+                and not (res.get("receipt") or {}).get("approval_id")
             ):
                 active_ledger = existing_ledger or _get_outbound_ledger(create=False)
                 res = await asyncio.to_thread(

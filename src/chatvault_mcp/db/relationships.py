@@ -31,6 +31,7 @@ from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import (
+    PrivacyMetadataError,
     SessionMetaIndex,
     is_session_excluded,
     is_target_excluded,
@@ -371,12 +372,11 @@ class RelationshipAnalyzer:
         room_members: Dict[str, Set[str]] = {}
 
         contact_db = getattr(self.reader, "contact_db", None)
-        if (
-            isinstance(contact_db, Path)
-            and not contact_db.is_symlink()
-            and not contact_db.parent.is_symlink()
-            and contact_db.is_file()
-        ):
+        if isinstance(contact_db, Path) and (contact_db.is_symlink() or contact_db.parent.is_symlink()):
+            if self._has_active_policy():
+                raise PrivacyMetadataError("Refusing symlink contact.db during privacy evaluation")
+            return contacts, rooms, room_members
+        if isinstance(contact_db, Path) and contact_db.is_file():
             try:
                 with contextlib.closing(
                     sqlite3.connect(
@@ -543,6 +543,10 @@ class RelationshipAnalyzer:
                             if muname:
                                 room_members[runame].add(muname)
             except sqlite3.Error as exc:
+                if self._has_active_policy():
+                    raise PrivacyMetadataError(
+                        f"Failed to read contact.db for privacy evaluation: {type(exc).__name__}"
+                    ) from exc
                 logger.debug("RelationshipAnalyzer contact.db read error: %s", exc)
 
         return contacts, rooms, room_members

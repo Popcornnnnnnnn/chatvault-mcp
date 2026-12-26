@@ -26,6 +26,9 @@ import stat
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -181,8 +184,8 @@ class MomentsReader:
         user_str = _coerce_text(user_name)
         content_str = _coerce_text(content)
         try:
-            root = ET.fromstring(content_str)
-        except (ET.ParseError, TypeError, ValueError, RecursionError):
+            root = safe_xml_fromstring(content_str, max_bytes=512 * 1024)
+        except (ET.ParseError, expat.ExpatError, TypeError, ValueError, RecursionError):
             return None
         obj = root.find("TimelineObject")
         if obj is None:
