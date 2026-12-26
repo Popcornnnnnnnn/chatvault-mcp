@@ -14,27 +14,10 @@ from mcp.server.fastmcp import FastMCP
 from chatvault_mcp.mcp.errors import ERROR_SCHEMA
 
 
-def parse_snapshot_cursor(cursor: str | int) -> int:
-    if isinstance(cursor, str):
-        try:
-            value = int(cursor.strip().removeprefix("cursor_"))
-        except ValueError as exc:
-            raise ValueError("Invalid cursor format; use next_cursor from the previous page") from exc
-    elif type(cursor) is int:
-        value = cursor
-    else:
-        raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
-    if value < 0:
-        raise ValueError("Cursor offset must be non-negative")
-    if value > 2**63 - 1:
-        raise ValueError("Cursor offset exceeds the snapshot range")
-    return value
-
-
 _HINTS = {
     "cursor": "Reuse next_cursor with the same filters.",
     "offset": "Rows to skip. Omit with cursor.",
-    "latest": "Use false when paging with cursor.",
+    "latest": "Keep the same value when paging.",
     "order": "asc oldest first, desc newest first.",
     "enrich_media": "auto derives locally. Read-only uses cache.",
     "session": "Exact resolved session ID.",
