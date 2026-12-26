@@ -1275,6 +1275,40 @@ def test_moments_round3_hidden_finder_unified_and_dat_video_recheck(tmp_path, mo
     res_r4 = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
     assert res_r4["count"] == 1 and res_r4["skipped_unattributable"] == 1
     assert Path(res_r4["exported"][0]["path"]).read_bytes() == vis_jpg
+
+    # R5 #5: streaming MD5 hashes multi-chunk (>64 KiB) plaintext cache files without Path.read_bytes
+    # and respects MAX_MOMENTS_BYTES size cap.
+    big_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xda\x00\x08\x01\x01\x00\x00?\x00" + (b"\x55" * 70000) + b"\xff\xd9"
+    big_md5 = hashlib.md5(big_jpg).hexdigest()
+    big_with_trailer = big_jpg + b"\x5c\x8a\xa9\xc0" + bytes(4) + hashlib.md5(big_jpg).digest()
+    with sqlite3.connect(dec / "sns" / "sns.db") as sdb:
+        sdb.execute(
+            "INSERT INTO SnsTimeLine VALUES (806, 'wxid_alice', ?, '')",
+            (
+                "<SnsDataItem><TimelineObject><id>806</id><username>wxid_alice</username><createTime>1700000600</createTime>"
+                f"<ContentObject><type>1</type><mediaList><media><id>m_big</id><type>2</type><url md5=\"{big_md5}\">https://example.invalid/big.jpg</url></media></mediaList></ContentObject>"
+                "</TimelineObject></SnsDataItem>",
+            ),
+        )
+        sdb.commit()
+    (opaque_dir / ("a" * 30)).unlink()
+    (opaque_dir / ("b" * 30)).unlink()
+    big_path = opaque_dir / ("c" * 30)
+    big_path.write_bytes(big_with_trailer)
+    orig_read_bytes = Path.read_bytes
+
+    def _forbid_read_bytes(self):
+        if self == big_path:
+            raise AssertionError("read_bytes must not be used for cache MD5 attribution")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    res_stream = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_stream["count"] == 1 and res_stream["exported"][0]["bytes"] == len(big_with_trailer)
+    import chatvault_mcp.mcp.server as mcp_srv_mod
+    monkeypatch.setattr(mcp_srv_mod, "MAX_MOMENTS_BYTES", 1024)
+    res_capped = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 10})
+    assert res_capped["count"] == 0 and res_capped["skipped_unattributable"] == 1
     reader.shards.close()
 
 
