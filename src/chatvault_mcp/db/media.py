@@ -624,6 +624,16 @@ class MediaManager:
         kind = ref["media_type"]
         size = ref["expected_size"]
         missing = [r for r in resources if not r["exists_locally"]]
+        if kind == "file" and not ref["md5_candidates"]:
+            # Count all name matches before filtering by size. A different-sized
+            # duplicate still makes the filename ambiguous.
+            if len(resources) != 1 or missing or size <= 0:
+                return missing
+            item = resources[0]
+            if item["file_name"] != ref["title"] or item["size"] != size:
+                return missing
+            item["_indexed_size"] = size
+            return resources
         digest = next(iter(ref["md5_candidates"]), "").lower()
         if not re.fullmatch("[a-f0-9]{32}", digest):
             return missing
@@ -911,10 +921,14 @@ class MediaManager:
                             d.name
                             for d in file_root.iterdir()
                             if not d.is_symlink() and d.is_dir() and d.name != ym_val
-                        )[:120]
+                        )
                     except OSError:
+                        if not md5_list:
+                            return []
                         sub_dirs = []
-                    for sub_name in sub_dirs:
+                    if not md5_list and len(sub_dirs) > 120:
+                        return []  # A partial scan cannot establish uniqueness.
+                    for sub_name in sub_dirs[:120]:
                         for cname in cand_names:
                             probe_specs.append((file_root, (sub_name, cname)))
 
@@ -930,8 +944,12 @@ class MediaManager:
                     if cand is None or str(cand) in seen_paths:
                         continue
                     try:
+                        if not md5_list and cand.name not in os.listdir(cand.parent):
+                            continue
                         cand_size, _ = _peek_dat_header(cand)
                     except OSError:
+                        if not md5_list:
+                            return []
                         continue
                     seen_paths.add(str(cand))
                     md5_tag = md5_list[0] if md5_list else _safe_token(cand.name, "file")
@@ -1050,8 +1068,13 @@ class MediaManager:
         return msg, ref, resources
 
     @staticmethod
+    def _file_verification(res: dict) -> dict:
+        return {"content_verified": bool(res.get("_verify_md5"))} if res.get("kind") == "file" else {}
+
+    @staticmethod
     def _public_resource_view(res: Dict[str, Any]) -> Dict[str, Any]:
         return {
+            **MediaManager._file_verification(res),
             "resource_id": res["resource_id"],
             "kind": res["kind"],
             "variant": res["variant"],
@@ -1202,6 +1225,7 @@ class MediaManager:
             "source_id": str(source_server_id),
             "original_verified": False,
             "source_sha256": hashlib.sha256(data).hexdigest(),
+            **self._file_verification(chosen),
         }
 
     def media_status(
@@ -1229,6 +1253,7 @@ class MediaManager:
         available = [r for r in resources if r["exists_locally"]]
         available_flag = bool(available)
         primary_container = available[0]["encrypted_container"] if available else None
+        verification = self._file_verification(available[0]) if available else {}
         if not ref["is_media"]:
             plan_type = "not_media"
         elif available_flag:
@@ -1248,7 +1273,11 @@ class MediaManager:
             "original_verified": False,
             "encrypted_container": primary_container,
             "resources": [self._public_resource_view(r) for r in resources],
-            "acquisition_plan": {"type": plan_type, "verified": available_flag},
+            **verification,
+            "acquisition_plan": {
+                "type": plan_type,
+                "verified": available_flag and verification.get("content_verified", True),
+            },
         }
 
     def _collect_missing_originals(
@@ -1396,6 +1425,7 @@ class MediaManager:
             "variant": chosen["variant"],
             "original_verified": False,
             "media_type": ref["media_type"],
+            **self._file_verification(chosen),
         }
 
     def _decode_image(self, chosen: dict) -> tuple[bytes, str, str, int, int]:
@@ -1580,6 +1610,7 @@ class MediaManager:
             "original_verified": False,
             "file_name": chosen["file_name"],
             **doc_res,
+            **self._file_verification(chosen),
         }
 
 
