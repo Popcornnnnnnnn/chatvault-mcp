@@ -655,7 +655,11 @@ class WatchTriggerEngine:
                 method="POST",
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
             )
-            opener = urllib.request.build_opener(_NoRedirectHandler())
+            # Webhook targets are validated loopback URLs; never route them through
+            # ambient proxies (macOS CI sets system proxy settings).
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), _NoRedirectHandler()
+            )
             with opener.open(req, timeout=5.0) as resp:
                 _ = resp.read(1024 * 1024)
             return f"webhook_{getattr(resp, 'status', 200)}"
