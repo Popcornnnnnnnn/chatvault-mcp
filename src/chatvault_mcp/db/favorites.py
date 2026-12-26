@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -33,6 +34,7 @@ from chatvault_mcp.db.decompress import clean_content
 logger = logging.getLogger("chatvault_mcp.db.favorites")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_PARAM_SPLIT_RE = re.compile(r"[_-]+")
 
 FAV_TYPE_NAMES: Dict[int, str] = {
     1: "text",
@@ -56,9 +58,19 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "token",
     "key",
     "enc_key",
+    "aes_key",
+    "aeskey",
+    "api_key",
+    "apikey",
     "thumb_token",
     "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "csrf_token",
+    "session_token",
     "auth",
+    "authorization",
     "authkey",
     "auth_key",
     "sig",
@@ -66,7 +78,6 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "signature",
     "cdn_datakey",
     "cdn_thumbkey",
-    "aeskey",
     "encfilekey",
     "wxfilekey",
     "filekey",
@@ -75,24 +86,50 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "exportkey",
     "ticket",
     "secret",
+    "client_secret",
     "session",
     "session_id",
+    "sessionid",
+    "sid",
     "uin",
+    "wxuin",
+    "cookie",
+    "password",
+    "passwd",
 })
 
-_SENSITIVE_KEY_SUBSTRINGS = ("key", "token", "secret", "ticket", "auth", "sig", "chksm")
+_SENSITIVE_KEY_TOKENS = frozenset({
+    "token",
+    "key",
+    "secret",
+    "ticket",
+    "auth",
+    "authkey",
+    "sig",
+    "sign",
+    "signature",
+    "chksm",
+    "session",
+    "uin",
+    "wxuin",
+    "password",
+    "passwd",
+})
 _CDN_MEDIA_HOST_SUFFIXES = (".qq.com", ".qpic.cn", ".qlogo.cn")
 
 
 def _is_sensitive_query_key(param_name: str) -> bool:
     low = param_name.strip().lower()
+    if not low:
+        return False
     if low in _SENSITIVE_QUERY_KEYS:
         return True
-    return any(sub in low for sub in _SENSITIVE_KEY_SUBSTRINGS)
+    tokens = [tok for tok in _PARAM_SPLIT_RE.split(low) if tok]
+    return any(tok in _SENSITIVE_KEY_TOKENS for tok in tokens)
 
 
-def _strip_sensitive_url(url: str, *, strip_all_query: bool = False) -> str:
-    """Strip sensitive auth/key query params and fragments from URLs."""
+def sanitize_public_url(url: str, *, strip_all_query: bool = False) -> str:
+    """Strip sensitive auth/key/session query params and fragments from public URLs."""
     raw = (url or "").strip()
     if not raw:
         return ""
@@ -113,6 +150,9 @@ def _strip_sensitive_url(url: str, *, strip_all_query: bool = False) -> str:
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(safe_q), ""))
     except Exception:
         return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+_strip_sensitive_url = sanitize_public_url
 
 
 def _coerce_text(val: Any) -> str:
@@ -424,18 +464,31 @@ class FavoritesReader:
         content = row["content"] if "content" in cols else ""
 
         parsed = _parse_fav_xml(content, legacy=legacy)
-        raw_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
-        if not raw_from and name_id_map and "fromusr_id" in cols:
+        col_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
+        n2i_from = ""
+        if name_id_map and "fromusr_id" in cols:
             from_id = _safe_int(row["fromusr_id"])
             if from_id is not None:
-                raw_from = name_id_map.get(from_id, "")
-        from_user = raw_from or parsed["from_user"] or ""
-        raw_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
-        if not raw_chat and name_id_map and "realchatname_id" in cols:
+                n2i_from = name_id_map.get(from_id, "")
+        xml_from = parsed["from_user"] or ""
+        from_user = col_from or n2i_from or xml_from
+        extra_from_users: List[str] = []
+        for cand in (col_from, n2i_from, xml_from):
+            if cand and cand != from_user and cand not in extra_from_users:
+                extra_from_users.append(cand)
+
+        col_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
+        n2i_chat = ""
+        if name_id_map and "realchatname_id" in cols:
             chat_id = _safe_int(row["realchatname_id"])
             if chat_id is not None:
-                raw_chat = name_id_map.get(chat_id, "")
-        chat = raw_chat or parsed["chat"] or ""
+                n2i_chat = name_id_map.get(chat_id, "")
+        xml_chat = parsed["chat"] or ""
+        chat = col_chat or n2i_chat or xml_chat
+        extra_chats: List[str] = []
+        for cand in (col_chat, n2i_chat, xml_chat):
+            if cand and cand != chat and cand not in extra_chats:
+                extra_chats.append(cand)
 
         tags = list(tag_map.get(local_id, []))
         for t in parsed["inline_tags"]:
@@ -465,7 +518,7 @@ class FavoritesReader:
             if p and p not in text_parts:
                 text_parts.append(p)
 
-        return {
+        out: Dict[str, Any] = {
             "local_id": local_id,
             "server_id": server_id,
             "type": fav_type,
@@ -491,6 +544,11 @@ class FavoritesReader:
             "items": parsed["items"],
             "parse_error": parsed["parse_error"],
         }
+        if extra_from_users:
+            out["_source_from_users"] = extra_from_users
+        if extra_chats:
+            out["_source_chats"] = extra_chats
+        return out
 
     def _load_filtered_items(
         self,

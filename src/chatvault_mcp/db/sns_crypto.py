@@ -219,17 +219,62 @@ def _plain_ext(data: bytes) -> Optional[str]:
     return None
 
 
+def _is_complete_media(data: bytes, ext: str) -> bool:
+    """Verify structural completeness of decoded media bytes (reject header-only payloads)."""
+    if not data:
+        return False
+    if ext == "jpg":
+        if len(data) < 4 or not data.startswith(b"\xff\xd8\xff"):
+            return False
+        if data.endswith(b"\xff\xd9"):
+            return True
+        if (
+            len(data) >= 26
+            and data[-26:-16] == _WECHAT_JPEG_TRAILER
+            and hashlib.md5(data[:-24]).digest() == data[-16:]
+        ):
+            return True
+        return False
+    if ext == "png":
+        return (
+            len(data) >= 33
+            and data.startswith(b"\x89PNG\r\n\x1a\n")
+            and media_crypto._PNG_IEND in data[-32:]
+        )
+    if ext == "gif":
+        return len(data) >= 14 and data.endswith(b"\x3b")
+    if ext == "webp":
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+            return False
+        riff_size = struct.unpack("<I", data[4:8])[0]
+        return riff_size >= 4 and riff_size + 8 <= len(data)
+    if ext == "bmp":
+        if len(data) < 26 or not data.startswith(b"BM"):
+            return False
+        bmp_size = struct.unpack("<I", data[2:6])[0]
+        return bmp_size >= 26 and bmp_size <= len(data)
+    if ext == "mp4":
+        if len(data) < 12 or data[4:8] != b"ftyp":
+            return False
+        box_size = struct.unpack(">I", data[0:4])[0]
+        return 8 <= box_size <= len(data)
+    if ext in ("heic", "wxgf"):
+        return len(data) >= 16
+    return False
+
+
 def decode_sns_cache_image(
     data: bytes,
     *,
     aes_key: Optional[Union[str, bytes]] = None,
     xor_key: Optional[int] = None,
 ) -> Tuple[bytes, str]:
-    """Decode a locally cached Moments image (plain, V1 DAT, or V2 DAT).
+    """Decode a locally cached Moments media payload (plain, V1 DAT, or V2 DAT).
 
     Returns ``(decoded_bytes, extension)`` where ``extension`` is lowercase
-    (e.g. ``"jpg"``, ``"png"``). Raises ``MediaDecodeError`` /
-    ``ImageKeyRequiredError`` if the payload cannot be decoded safely.
+    (e.g. ``"jpg"``, ``"png"``, ``"mp4"``). Raises ``MediaDecodeError`` /
+    ``ImageKeyRequiredError`` if the payload cannot be decoded safely or is
+    structurally truncated/corrupted.
     """
     if not data:
         raise media_crypto.MediaDecodeError("Empty Moments cache image payload")
@@ -240,7 +285,11 @@ def decode_sns_cache_image(
     if container == "plain":
         ext = _plain_ext(data)
         if ext is None:
-            raise media_crypto.MediaDecodeError("Unrecognized plain Moments cache image format")
+            raise media_crypto.MediaDecodeError("Unrecognized plain Moments cache media format")
+        if not _is_complete_media(data, ext):
+            raise media_crypto.MediaDecodeError(
+                f"Plain Moments cache {ext} payload is truncated or incomplete"
+            )
         return data, ext
 
     if container in ("dat_v1", "dat_v2"):
@@ -257,7 +306,7 @@ def decode_sns_cache_image(
             key_bytes = media_crypto.parse_aes_key(aes_key)
             if key_bytes is None:
                 raise media_crypto.ImageKeyRequiredError(
-                    "V2 DAT Moments image requires a configured AES key"
+                    "V2 DAT Moments media requires a configured AES key"
                 )
 
         if aes_enc_len > 0:
@@ -290,7 +339,7 @@ def decode_sns_cache_image(
                 xk = xor_key
             if xk is None:
                 raise media_crypto.ImageKeyRequiredError(
-                    "Unable to auto-detect DAT XOR tail key for Moments cache image"
+                    "Unable to auto-detect DAT XOR tail key for Moments cache media"
                 )
             plain_tail = media_crypto._xor_bytes(encrypted_tail, xk)
         else:
@@ -299,11 +348,15 @@ def decode_sns_cache_image(
         decoded = plain_head + raw_middle + plain_tail
         ext = _plain_ext(decoded)
         if ext is None:
-            raise media_crypto.MediaDecodeError("Decoded Moments cache DAT output is not a recognized image")
+            raise media_crypto.MediaDecodeError("Decoded Moments cache DAT output is not a recognized format")
+        if not _is_complete_media(decoded, ext):
+            raise media_crypto.MediaDecodeError(
+                f"Decoded Moments cache {ext} payload is truncated or corrupted"
+            )
         return decoded, ext
 
     decoded, _ = media_crypto.decode_dat_bytes(data, aes_key=aes_key, xor_key=xor_key)
     ext = _plain_ext(decoded)
-    if ext is None:
-        raise media_crypto.MediaDecodeError("Decoded Moments cache image is not a recognized format")
+    if ext is None or not _is_complete_media(decoded, ext):
+        raise media_crypto.MediaDecodeError("Decoded Moments cache media is not a complete recognized format")
     return decoded, ext

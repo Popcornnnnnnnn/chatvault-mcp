@@ -16,6 +16,7 @@
 """Tests for the decrypted Moments (朋友圈) reader."""
 from __future__ import annotations
 
+from pathlib import Path
 import sqlite3
 import sys
 
@@ -260,14 +261,14 @@ def test_moments_parses_comments_likes_shared_content_finder_livephoto_and_locat
     assert post["like_count"] == 1
     assert post["likes"][0]["user_name"] == "wxid_bob"
 
-    # Direct media + LivePhoto (stripped of secrets) + both FinderFeed media (including thumb-only!)
+    # Document-order media: FinderFeed (2, including thumb-only!) + direct media with LivePhoto (stripped of secrets)
     assert len(post["media"]) == 3
-    assert post["media"][0]["live_photo"]["md5"] == "55556666777788889999aaaabbbbcccc"
-    assert "key" not in post["media"][0]["live_photo"]
-    assert "token" not in post["media"][0]["live_photo"]
-    assert "thumb_key" not in post["media"][0]
-    assert post["media"][1]["type"] == "video" and post["media"][1]["thumb"] == "https://example.com/t1"
-    assert post["media"][2]["type"] == "image" and post["media"][2]["thumb"] == "https://example.com/t2_only"
+    assert post["media"][0]["type"] == "video" and post["media"][0]["thumb"] == "https://example.com/t1"
+    assert post["media"][1]["type"] == "image" and post["media"][1]["thumb"] == "https://example.com/t2_only"
+    assert post["media"][2]["live_photo"]["md5"] == "55556666777788889999aaaabbbbcccc"
+    assert "key" not in post["media"][2]["live_photo"]
+    assert "token" not in post["media"][2]["live_photo"]
+    assert "thumb_key" not in post["media"][2]
 
     # Search matches shared title, finder description, and location name even when contentDesc is empty!
     assert reader.search("Shared Title")["matches"] == 1
@@ -437,3 +438,515 @@ def test_mcp_moments_scrubs_excluded_interactions_and_attributes_video_by_md5(tm
     assert cache_res["privacy_filtered"] is True
     assert cache_res["count"] == 2
     reader.shards.close()
+
+
+def test_moments_r1_all_exits_filter_interactions_via_shared_privacy_layer(tmp_path):
+    """R1: MCP tools, Resource, Prompt, HTTP REST, and DossierBuilder all filter hidden comments/likes."""
+    import asyncio
+    import json
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.dossier import DossierBuilder
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.privacy import PrivacyPolicy
+
+    dec = tmp_path / "decrypted"
+    (dec / "sns").mkdir(parents=True)
+    (dec / "contact").mkdir(parents=True)
+    (dec / "message").mkdir(parents=True)
+    (dec / "session").mkdir(parents=True)
+
+    cdb = sqlite3.connect(dec / "contact" / "contact.db")
+    cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+    cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', 'alice', 'Alice', 'Alice');")
+    cdb.execute("INSERT INTO contact VALUES(2, 'wxid_carol', 'carol', 'Carol', 'Carol');")
+    cdb.execute("INSERT INTO contact VALUES(3, 'wxid_secret', 'secret', 'SecretPerson', 'SecretNick');")
+    cdb.commit()
+    cdb.close()
+
+    mdb = sqlite3.connect(dec / "message" / "message_0.db")
+    mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+    mdb.commit()
+    mdb.close()
+
+    recent_ts = int(time.time()) - 3600
+    sdb = sqlite3.connect(dec / "session" / "session.db")
+    sdb.execute(
+        "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+    )
+    sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'hello', ?, 'wxid_alice');", (recent_ts,))
+    sdb.commit()
+    sdb.close()
+
+    xml = (
+        "<SnsDataItem><TimelineObject>"
+        f"<id>301</id><username>wxid_alice</username><createTime>{recent_ts}</createTime>"
+        "<contentDesc>Alice visible moment</contentDesc>"
+        "<ContentObject><type>2</type></ContentObject>"
+        "</TimelineObject><LocalExtraInfo><tid>301</tid><nickname>Alice</nickname>"
+        "<comment_user_list>"
+        f"<user_comment><comment_id>1</comment_id><comment_64id>11</comment_64id><username>wxid_secret</username><nickname>SecretNick</nickname><content>Secret comment body</content><create_time>{recent_ts + 10}</create_time><b_deleted>0</b_deleted></user_comment>"
+        f"<user_comment><comment_id>2</comment_id><comment_64id>12</comment_64id><username>wxid_carol</username><nickname>Carol</nickname><content>Visible comment body</content><create_time>{recent_ts + 20}</create_time><b_deleted>0</b_deleted></user_comment>"
+        "</comment_user_list>"
+        "<like_user_list>"
+        f"<user_comment><username>wxid_secret</username><nickname>SecretNick</nickname><create_time>{recent_ts + 5}</create_time><b_deleted>0</b_deleted></user_comment>"
+        f"<user_comment><username>wxid_carol</username><nickname>Carol</nickname><create_time>{recent_ts + 6}</create_time><b_deleted>0</b_deleted></user_comment>"
+        "</like_user_list>"
+        "</LocalExtraInfo></SnsDataItem>"
+    )
+    snsdb = sqlite3.connect(dec / "sns" / "sns.db")
+    snsdb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)")
+    snsdb.execute("INSERT INTO SnsTimeLine VALUES (301, 'wxid_alice', ?, '')", (xml,))
+    snsdb.commit()
+    snsdb.close()
+
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    reader = HistoryReader(dec)
+    server = create_mcp_server(config=cfg, reader=reader, core_only=False)
+
+    def _assert_clean_post(post: dict) -> None:
+        assert post["comment_count"] == 1
+        assert [c["user_name"] for c in post["comments"]] == ["wxid_carol"]
+        assert post["like_count"] == 1
+        assert [lk["user_name"] for lk in post["likes"]] == ["wxid_carol"]
+        blob = json.dumps(post, ensure_ascii=False)
+        for forbidden in ("wxid_secret", "SecretNick", "Secret comment body"):
+            assert forbidden not in blob
+
+    # 1. MCP wechat_core_moments & compat alias wechat_moments
+    _assert_clean_post(server.call_tool_sync("wechat_core_moments", {"limit": 10})["posts"][0])
+    _assert_clean_post(server.call_tool_sync("wechat_moments", {"limit": 10})["posts"][0])
+
+    # 2. MCP wechat_core_moments_search & compat alias wechat_moments_search
+    _assert_clean_post(
+        server.call_tool_sync("wechat_core_moments_search", {"query": "visible", "limit": 10})["posts"][0]
+    )
+    _assert_clean_post(
+        server.call_tool_sync("wechat_moments_search", {"query": "visible", "limit": 10})["posts"][0]
+    )
+
+    # 3. MCP wechat_core_dossier (both JSON and Markdown)
+    mcp_dossier = server.call_tool_sync(
+        "wechat_core_dossier", {"contact": "wxid_alice", "days": 0, "format": "json"}
+    )
+    _assert_clean_post(mcp_dossier["moments"][0])
+    assert "wxid_secret" not in json.dumps(mcp_dossier, ensure_ascii=False)
+    mcp_dossier_md = server.call_tool_sync(
+        "wechat_core_dossier", {"contact": "wxid_alice", "days": 0, "format": "markdown"}
+    )
+    assert "wxid_secret" not in json.dumps(mcp_dossier_md, ensure_ascii=False)
+
+    # 4. MCP Resource wechat-core://dossier/{contact}
+    res_raw = asyncio.run(server.read_resource("wechat-core://dossier/wxid_alice"))
+    res_text = res_raw[0].content if isinstance(res_raw, list) else str(res_raw)
+    res_dossier = json.loads(res_text)
+    _assert_clean_post(res_dossier["moments"][0])
+    assert "wxid_secret" not in res_text
+
+    # 5. MCP Prompt pre_meeting_brief
+    prompt_res = asyncio.run(server.get_prompt("pre_meeting_brief", {"contact": "wxid_alice", "days": 0}))
+    prompt_text = str(prompt_res)
+    assert "wxid_secret" not in prompt_text and "SecretNick" not in prompt_text
+
+    # 6. HTTP REST GET /api/dossier/{contact}
+    app = create_api_app(reader=reader, config=cfg, api_token="tok_test")
+    client = TestClient(app)
+    http_res = client.get(
+        "/api/dossier/wxid_alice?days=0",
+        headers={"Authorization": "Bearer tok_test"},
+    )
+    assert http_res.status_code == 200
+    http_dossier = http_res.json()
+    _assert_clean_post(http_dossier["moments"][0])
+    assert "wxid_secret" not in json.dumps(http_dossier, ensure_ascii=False)
+
+    # 7. DossierBuilder.build() directly (CLI path)
+    builder = DossierBuilder(
+        reader,
+        moments_reader=MomentsReader(dec),
+        privacy_policy=PrivacyPolicy(excluded_contacts=("wxid_secret",)),
+    )
+    cli_dossier = builder.build("wxid_alice", days=0)
+    _assert_clean_post(cli_dossier["moments"][0])
+    assert "wxid_secret" not in json.dumps(cli_dossier, ensure_ascii=False)
+    reader.shards.close()
+
+
+def test_moments_r2_strips_hidden_missing_inconsistent_and_ambiguous_parent_refs():
+    """R2: Both reply_comment_id and reply_to are validated; hidden/missing/uncertain parents are stripped."""
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_moment_post
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret",))
+    meta = SessionMetaIndex.empty()
+    post = {
+        "tid": 1,
+        "user_name": "wxid_alice",
+        "nickname": "Alice",
+        "comments": [
+            {"id": "10", "user_name": "wxid_secret", "nickname": "SharedNick", "text": "hidden root", "reply_to": "", "reply_comment_id": ""},
+            {"id": "20", "user_name": "wxid_carol", "nickname": "Carol", "text": "visible root", "reply_to": "", "reply_comment_id": ""},
+            {"id": "30", "user_name": "wxid_dave", "nickname": "SharedNick", "text": "dup id 1", "reply_to": "", "reply_comment_id": ""},
+            {"id": "30", "user_name": "wxid_erin", "nickname": "Erin", "text": "dup id 2", "reply_to": "", "reply_comment_id": ""},
+            # Case 1: ONLY reply_comment_id pointing to hidden comment 10
+            {"id": "41", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply hidden id only", "reply_to": "", "reply_comment_id": "10"},
+            # Case 2: ONLY reply_comment_id pointing to missing comment 999
+            {"id": "42", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply missing id", "reply_to": "", "reply_comment_id": "999"},
+            # Case 3: ONLY reply_comment_id pointing to ambiguous duplicate ID 30
+            {"id": "43", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply dup id", "reply_to": "", "reply_comment_id": "30"},
+            # Case 4: ONLY reply_to pointing to hidden user wxid_secret
+            {"id": "44", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply hidden user only", "reply_to": "wxid_secret", "reply_comment_id": ""},
+            # Case 5: ONLY reply_to pointing to user with NO visible comment (missing parent)
+            {"id": "45", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply missing user", "reply_to": "wxid_ghost", "reply_comment_id": ""},
+            # Case 6: ONLY reply_to matching nickname that collides with hidden commenter
+            {"id": "46", "user_name": "wxid_alice", "nickname": "Alice", "text": "reply ambiguous nick", "reply_to": "SharedNick", "reply_comment_id": ""},
+            # Case 7: reply_comment_id is visible (20/Carol), but reply_to is inconsistent (wxid_dave)
+            {"id": "47", "user_name": "wxid_alice", "nickname": "Alice", "text": "inconsistent ref", "reply_to": "wxid_dave", "reply_comment_id": "20"},
+            # Case 8: Valid unambiguous reference to visible comment 20 by Carol
+            {"id": "48", "user_name": "wxid_alice", "nickname": "Alice", "text": "valid reply", "reply_to": "wxid_carol", "reply_comment_id": "20"},
+            # Case 9: Valid reply_comment_id-only to unique visible comment 20
+            {"id": "49", "user_name": "wxid_alice", "nickname": "Alice", "text": "valid id only", "reply_to": "", "reply_comment_id": "20"},
+        ],
+        "likes": [],
+    }
+    filtered = filter_moment_post(policy, post, meta)
+    assert filtered is not None
+    by_id = {c["id"]: c for c in filtered["comments"] if c["id"] != "30"}
+    assert "10" not in by_id
+    for stripped_id in ("41", "42", "43", "44", "45", "46", "47"):
+        assert by_id[stripped_id]["reply_to"] == ""
+        assert by_id[stripped_id]["reply_comment_id"] == ""
+    assert by_id["48"]["reply_to"] == "wxid_carol" and by_id["48"]["reply_comment_id"] == "20"
+    assert by_id["49"]["reply_comment_id"] == "20"
+
+
+def test_moments_r3_filters_hidden_finder_share_before_search_and_count(tmp_path):
+    """R3: Visible user sharing hidden Finder author must scrub finder/derived description before search/counting."""
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+
+    dec = tmp_path / "decrypted"
+    (dec / "sns").mkdir(parents=True)
+    (dec / "contact").mkdir(parents=True)
+    (dec / "message").mkdir(parents=True)
+
+    cdb = sqlite3.connect(dec / "contact" / "contact.db")
+    cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+    cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'Alice');")
+    cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'SecretChannel', 'SecretChannel');")
+    cdb.commit()
+    cdb.close()
+
+    mdb = sqlite3.connect(dec / "message" / "message_0.db")
+    mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+    mdb.commit()
+    mdb.close()
+
+    finder_xml = (
+        "<SnsDataItem><TimelineObject>"
+        "<id>401</id><username>wxid_alice</username><createTime>1700003000</createTime>"
+        "<contentDesc>Alice comment on clip</contentDesc>"
+        "<ContentObject><type>28</type>"
+        "<title>HiddenFinderClipTitle</title>"
+        "<contentUrl>https://example.com/finder/401</contentUrl>"
+        "<finderFeed>"
+        "<username>wxid_secret</username><nickname>SecretChannel</nickname>"
+        "<desc>UniqueFinderSecretPhrase</desc>"
+        "<mediaList><media><mediaType>4</mediaType><url>https://example.com/v401</url></media></mediaList>"
+        "</finderFeed>"
+        "</ContentObject>"
+        "</TimelineObject><LocalExtraInfo><tid>401</tid><nickname>Alice</nickname></LocalExtraInfo></SnsDataItem>"
+    )
+    sdb = sqlite3.connect(dec / "sns" / "sns.db")
+    sdb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)")
+    sdb.execute("INSERT INTO SnsTimeLine VALUES (401, 'wxid_alice', ?, '')", (finder_xml,))
+    sdb.commit()
+    sdb.close()
+
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    reader = HistoryReader(dec)
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+
+    # Post itself is by visible Alice, but hidden Finder source & derived fields must be scrubbed
+    listed = server.call_tool_sync("wechat_core_moments", {"limit": 10})
+    assert len(listed["posts"]) == 1
+    post = listed["posts"][0]
+    assert "finder" not in post
+    assert post["description"] == ""
+    assert post["title"] == ""
+    assert post["url"] == ""
+    assert post["media"] == []
+    assert "SecretChannel" not in str(post) and "UniqueFinderSecretPhrase" not in str(post)
+
+    # Search for hidden Finder author / derived description / title must return 0 matches!
+    for secret_q in ("UniqueFinderSecretPhrase", "SecretChannel", "HiddenFinderClipTitle"):
+        srch = server.call_tool_sync("wechat_core_moments_search", {"query": secret_q, "limit": 10})
+        assert srch["matches"] == 0 and srch["posts"] == []
+
+    # Search for Alice's own visible contentDesc still matches!
+    vis = server.call_tool_sync("wechat_core_moments_search", {"query": "Alice comment", "limit": 10})
+    assert vis["matches"] == 1 and "finder" not in vis["posts"][0]
+    reader.shards.close()
+
+
+def test_moments_r4_cache_strict_dir_pairing_conflict_rejection_and_bkg_only_user_attr(tmp_path):
+    """R4: Reject cross-month cover reuse, filename-vs-MD5 conflict, and username-only Sns/Img attribution."""
+    import hashlib
+
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+
+    dec = tmp_path / "decrypted"
+    (dec / "sns").mkdir(parents=True)
+    (dec / "contact").mkdir(parents=True)
+    (dec / "message").mkdir(parents=True)
+
+    cdb = sqlite3.connect(dec / "contact" / "contact.db")
+    cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+    cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'Alice');")
+    cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'Secret', 'Secret');")
+    cdb.commit()
+    cdb.close()
+
+    mdb = sqlite3.connect(dec / "message" / "message_0.db")
+    mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+    mdb.commit()
+    mdb.close()
+
+    alice_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"alice-video-bytes"
+    secret_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"secret-video-bytes"
+    alice_md5 = hashlib.md5(alice_mp4).hexdigest()
+    secret_md5 = hashlib.md5(secret_mp4).hexdigest()
+
+    def _vid_xml(tid: int, uname: str, mid: str, md5_hex: str) -> str:
+        return (
+            "<SnsDataItem><TimelineObject>"
+            f"<id>{tid}</id><username>{uname}</username><createTime>{1700000000 + tid}</createTime>"
+            "<contentDesc>v</contentDesc>"
+            f"<ContentObject><type>15</type><mediaList><media><id>{mid}</id><type>6</type>"
+            f"<url md5=\"{md5_hex}\">http://example/{mid}.mp4</url></media></mediaList></ContentObject>"
+            f"</TimelineObject><LocalExtraInfo><tid>{tid}</tid><nickname>{uname}</nickname></LocalExtraInfo></SnsDataItem>"
+        )
+
+    sdb = sqlite3.connect(dec / "sns" / "sns.db")
+    sdb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)")
+    sdb.execute("INSERT INTO SnsTimeLine VALUES (501, 'wxid_alice', ?, '')", (_vid_xml(501, "wxid_alice", "vid_alice", alice_md5),))
+    sdb.execute("INSERT INTO SnsTimeLine VALUES (502, 'wxid_secret', ?, '')", (_vid_xml(502, "wxid_secret", "vid_secret", secret_md5),))
+    sdb.commit()
+    sdb.close()
+
+    container = tmp_path / "container"
+    # 1. Cross-month cover: 2026-11 has Alice's mp4; 2026-12 has ONLY a same-name .jpg cover (no mp4 in 2026-12)
+    stem = "a" * 30
+    d11 = container / "cache" / "2026-11" / "Sns" / "Video" / "aa"
+    d12 = container / "cache" / "2026-12" / "Sns" / "Video" / "aa"
+    d11.mkdir(parents=True)
+    d12.mkdir(parents=True)
+    (d11 / f"{stem}.mp4").write_bytes(alice_mp4)
+    (d12 / f"{stem}.jpg").write_bytes(b"\xff\xd8\xff\xe0cross-month-cover\xff\xd9")
+
+    # 2. Evidence conflict: filename says vid_alice.mp4, but content MD5 belongs to wxid_secret!
+    d_conf = container / "cache" / "2026-12" / "Sns" / "Video" / "bb"
+    d_conf.mkdir(parents=True)
+    (d_conf / "vid_alice.mp4").write_bytes(secret_mp4)
+
+    # 3. Ordinary Sns/Img named with md5(wxid_alice) -> MUST NOT be allowed by username alone!
+    alice_user_md5 = hashlib.md5(b"wxid_alice").hexdigest()
+    d_img = container / "cache" / "2026-12" / "Sns" / "Img" / "cc"
+    d_img.mkdir(parents=True)
+    (d_img / f"{alice_user_md5}.jpg").write_bytes(b"\xff\xd8\xff\xe0img-by-user\xff\xd9")
+
+    # 4. Profile background cover business/sns/bkg/<md5(wxid_alice)>.jpg -> ALLOWED!
+    d_bkg = container / "business" / "sns" / "bkg"
+    d_bkg.mkdir(parents=True)
+    (d_bkg / f"{alice_user_md5}.jpg").write_bytes(b"\xff\xd8\xff\xe0bkg-by-user\xff\xd9")
+
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=container,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    reader = HistoryReader(dec)
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    res = server.call_tool_sync("wechat_core_moments_cache_export", {"limit": 20})
+
+    exported_names = {Path(it["path"]).name for it in res["exported"]}
+    # Only the 2026-11 Alice mp4 and the business/sns/bkg Alice cover may be exported!
+    assert res["count"] == 2
+    assert exported_names == {f"{stem}.mp4", f"{alice_user_md5}.jpg"}
+    assert res["excluded_count"] == 1  # conflicting vid_alice.mp4 with secret content MD5
+    assert res["skipped_unattributable"] == 2  # cross-month cover + username-named Sns/Img
+    reader.shards.close()
+
+
+def test_moments_r6_r7_legacy_contracts_redact_and_dat_video_integrity(tmp_path):
+    """Verify R6 URL cleaning, R7 caps/truncation, legacy contracts, redact=True, and DAT video/integrity."""
+    import struct
+
+    from Crypto.Cipher import AES
+
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.media_crypto import V2_MAGIC
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+
+    dec = tmp_path / "decrypted"
+    (dec / "sns").mkdir(parents=True)
+    (dec / "contact").mkdir(parents=True)
+    (dec / "message").mkdir(parents=True)
+
+    cdb = sqlite3.connect(dec / "contact" / "contact.db")
+    cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+    cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice', 'Alice');")
+    cdb.execute("INSERT INTO contact VALUES(2, 'wxid_secret', '', 'Secret', 'Secret');")
+    cdb.commit()
+    cdb.close()
+
+    mdb = sqlite3.connect(dec / "message" / "message_0.db")
+    mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+    mdb.commit()
+    mdb.close()
+
+    # Build 125 comments (15 hidden at front + 110 visible) and 115 likes (10 hidden + 105 visible)
+    hidden_cs = "".join(
+        f"<user_comment><comment_id>{i}</comment_id><comment_64id>{i}</comment_64id>"
+        f"<username>wxid_secret</username><nickname>Secret</nickname><content>hid {i}</content>"
+        f"<create_time>{1700000000 + i}</create_time><b_deleted>0</b_deleted></user_comment>"
+        for i in range(1, 16)
+    )
+    visible_cs = "".join(
+        f"<user_comment><comment_id>{i}</comment_id><comment_64id>{i}</comment_64id>"
+        f"<username>wxid_alice</username><nickname>Alice</nickname><content>vis {i} call 13800138000</content>"
+        f"<create_time>{1700000100 + i}</create_time><b_deleted>0</b_deleted></user_comment>"
+        for i in range(100, 210)
+    )
+    hidden_ls = "".join(
+        f"<user_comment><username>wxid_secret</username><nickname>Secret</nickname><create_time>{1700000000 + i}</create_time><b_deleted>0</b_deleted></user_comment>"
+        for i in range(10)
+    )
+    visible_ls = "".join(
+        f"<user_comment><username>wxid_alice</username><nickname>Alice</nickname><create_time>{1700000500 + i}</create_time><b_deleted>0</b_deleted></user_comment>"
+        for i in range(105)
+    )
+    # Includes: R6 URL params, nested LivePhoto token, legacy nested mediaList, type=4, zero-coord "0.0", PII for redact
+    xml = (
+        "<SnsDataItem><TimelineObject>"
+        "<id>601</id><username>wxid_alice</username><createTime>1700005000</createTime>"
+        "<contentDesc>Reach me at 13800138000 or ops@example.com</contentDesc>"
+        "<location latitude=\"0.0\" longitude=\"0.0\"/>"
+        "<extraWrap><mediaList><media><id>nested_1</id><type>4</type>"
+        "<url>https://example.com/clip?keyword=alpha&amp;uin=777&amp;session_id=s1&amp;token=T1</url>"
+        "<LivePhoto><liveMedia><id>lp_601</id>"
+        "<url>https://example.com/lp?keyword=beta&amp;token=LPSECRET&amp;uin=888</url>"
+        "<thumb>https://example.com/lpt?token=LPTSECRET&amp;id=2</thumb>"
+        "</liveMedia></LivePhoto>"
+        "</media></mediaList></extraWrap>"
+        "<ContentObject><type>3</type>"
+        "<title>Call 13800138000</title>"
+        "<contentUrl>https://example.com/share?keyword=keepme&amp;author=alice&amp;uin=123&amp;session_id=xyz&amp;token=t9</contentUrl>"
+        "</ContentObject>"
+        "</TimelineObject><LocalExtraInfo><tid>601</tid><nickname>Alice</nickname>"
+        f"<comment_user_list>{hidden_cs}{visible_cs}</comment_user_list>"
+        f"<like_user_list>{hidden_ls}{visible_ls}</like_user_list>"
+        "</LocalExtraInfo></SnsDataItem>"
+    )
+    sdb = sqlite3.connect(dec / "sns" / "sns.db")
+    sdb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)")
+    sdb.execute("INSERT INTO SnsTimeLine VALUES (601, 'wxid_alice', ?, '')", (xml,))
+    sdb.commit()
+    sdb.close()
+
+    # Check direct MomentsReader (no privacy policy): R6, R7, and legacy contracts
+    mr = MomentsReader(dec)
+    p_open = mr.posts(limit=5)["posts"][0]
+    assert p_open["url"] == "https://example.com/share?keyword=keepme&author=alice"
+    assert p_open["location"] == {"latitude": "0.0", "longitude": "0.0"}
+    assert len(p_open["media"]) == 1
+    assert p_open["media"][0]["id"] == "nested_1" and p_open["media"][0]["type"] == "4"
+    assert p_open["media"][0]["url"] == "https://example.com/clip?keyword=alpha"
+    assert p_open["media"][0]["live_photo"]["url"] == "https://example.com/lp?keyword=beta"
+    assert p_open["media"][0]["live_photo"]["thumb"] == "https://example.com/lpt?id=2"
+    assert len(p_open["comments"]) == 100 and p_open["comment_count"] == 125 and p_open["comments_truncated"] is True
+    assert len(p_open["likes"]) == 100 and p_open["like_count"] == 115 and p_open["likes_truncated"] is True
+
+    # Check MCP with privacy policy + redact=True: post-filter counts (110/105) & PII redaction
+    cfg = Config(
+        db_dir=tmp_path / "raw_db",
+        wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_secret"],
+    )
+    reader = HistoryReader(dec)
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    p_priv = server.call_tool_sync("wechat_core_moments", {"limit": 5, "redact": True})["posts"][0]
+    assert len(p_priv["comments"]) == 100 and p_priv["comment_count"] == 110 and p_priv["comments_truncated"] is True
+    assert len(p_priv["likes"]) == 100 and p_priv["like_count"] == 105 and p_priv["likes_truncated"] is True
+    assert "13800138000" not in str(p_priv) and "ops@example.com" not in str(p_priv)
+
+    # Redacted search must NOT match redacted PII!
+    srch_pii = server.call_tool_sync("wechat_core_moments_search", {"query": "13800138000", "redact": True})
+    assert srch_pii["matches"] == 0 and srch_pii["posts"] == []
+    reader.shards.close()
+
+    # Check export_cache: rejects truncated header-only JPEG in V2 DAT, exports DAT MP4 as kind="video"
+    aes_key = "0123456789abcdef"
+    xor_key = 0x2A
+
+    def _v2(plain: bytes) -> bytes:
+        head = plain[:16]
+        pad = 16 - (len(head) % 16)
+        enc_head = AES.new(aes_key.encode("ascii"), AES.MODE_ECB).encrypt(head + bytes([pad]) * pad)
+        tail = plain[16:]
+        return V2_MAGIC + struct.pack("<II", len(head), len(tail)) + b"\x00" + enc_head + bytes(b ^ xor_key for b in tail)
+
+    c_dir = tmp_path / "c2"
+    img_dir = c_dir / "cache" / "2026-12" / "Sns" / "Img" / "ab"
+    img_dir.mkdir(parents=True)
+    (img_dir / ("1" * 30)).write_bytes(_v2(b"\xff\xd8\xff\xe0truncated-header-only-jpeg"))
+    mp4_payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00\x00\x00\x08free" + b"M" * 24
+    (img_dir / ("2" * 30)).write_bytes(_v2(mp4_payload))
+
+    mr_cache = MomentsReader(dec, container_dir=c_dir, image_aes_key=aes_key, image_xor_key=xor_key)
+    out = mr_cache.export_cache(tmp_path / "cache_out", limit=10)
+    assert out["count"] == 1 and out["failed_count"] == 1 and out["status"] == "partial"
+    assert out["exported"][0]["kind"] == "video"
+    assert Path(out["exported"][0]["path"]).name == f"ab{'2' * 30}.mp4"
+    assert Path(out["exported"][0]["path"]).read_bytes() == mp4_payload

@@ -1082,12 +1082,26 @@ def create_api_app(
         policy = policy_provider.get()
         if policy.is_empty:
             if q and q.strip():
-                return favorites_reader.search_favorites(
+                res = favorites_reader.search_favorites(
                     q, limit=limit, offset=offset, type_filter=fav_type, tag=tag
                 )
-            return favorites_reader.list_favorites(
-                limit=limit, offset=offset, type_filter=fav_type, tag=tag
-            )
+            else:
+                res = favorites_reader.list_favorites(
+                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+            if isinstance(res, dict) and isinstance(res.get("favorites"), list):
+                res = dict(res)
+                res["favorites"] = [
+                    {
+                        k: v
+                        for k, v in fav.items()
+                        if k not in ("_source_from_users", "_source_chats")
+                    }
+                    if isinstance(fav, Mapping)
+                    else fav
+                    for fav in res["favorites"]
+                ]
+            return res
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         envelope_box: Dict[str, Any] = {}

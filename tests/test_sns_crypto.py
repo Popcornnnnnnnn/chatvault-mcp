@@ -107,3 +107,25 @@ def test_decode_sns_cache_image_handles_24b_trailer_and_eoi_collision():
 
     with pytest.raises(ImageKeyRequiredError):
         sns_crypto.decode_sns_cache_image(v2_blob, aes_key=None, xor_key=xor_key)
+
+
+def test_decode_sns_cache_image_rejects_header_only_jpeg_and_returns_mp4_for_dat_video():
+    import pytest
+
+    from chatvault_mcp.db.media_crypto import MediaDecodeError
+
+    aes_key = b"0123456789abcdef"
+    xor_key = 0x42
+
+    # Header-only truncated JPEG (missing FF D9 EOI) must be rejected
+    truncated_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00" + b"A" * 40
+    trunc_v2 = _build_v2_dat(truncated_jpg, aes_key=aes_key, xor_key=xor_key, aes_size=16)
+    with pytest.raises(MediaDecodeError, match="truncated|corrupted"):
+        sns_crypto.decode_sns_cache_image(trunc_v2, aes_key=aes_key, xor_key=xor_key)
+
+    # Valid MP4 wrapped in V2 DAT must decode and report extension "mp4"
+    mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00\x00\x00\x08free" + b"X" * 32
+    mp4_v2 = _build_v2_dat(mp4_bytes, aes_key=aes_key, xor_key=xor_key, aes_size=16)
+    dec_mp4, ext_mp4 = sns_crypto.decode_sns_cache_image(mp4_v2, aes_key=aes_key, xor_key=xor_key)
+    assert ext_mp4 == "mp4"
+    assert dec_mp4 == mp4_bytes

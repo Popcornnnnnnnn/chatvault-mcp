@@ -610,6 +610,9 @@ def encode_message_cursor(
     return f"{MESSAGE_CURSOR_PREFIX}{token}"
 
 
+_BAD_CURSOR = "Invalid cursor format. Pass next_cursor unchanged, or omit cursor to start over."
+
+
 def decode_message_cursor(
     cursor: Any,
     offset: int,
@@ -648,22 +651,22 @@ def decode_message_cursor(
     if c_str.startswith(MESSAGE_CURSOR_PREFIX):
         body = c_str[len(MESSAGE_CURSOR_PREFIX) :]
         if not body:
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         pad = "=" * (-len(body) % 4)
         try:
             payload = json.loads(base64.urlsafe_b64decode(body + pad).decode("utf-8"))
         except Exception as exc:
-            raise ValueError(f"Invalid cursor format: {cursor}") from exc
+            raise ValueError(_BAD_CURSOR) from exc
         if not isinstance(payload, dict) or payload.get("v") != 1:
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         direction = payload.get("d")
         if direction not in ("asc", "desc"):
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         if direction != expected_direction:
             raise ValueError("Cursor direction does not match query order")
         raw_k = payload.get("k")
         if not isinstance(raw_k, list) or len(raw_k) != 5:
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         ct, ss, src, sh, rid = raw_k
         if (
             isinstance(ct, bool)
@@ -676,13 +679,13 @@ def decode_message_cursor(
             or isinstance(rid, bool)
             or not isinstance(rid, int)
         ):
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         raw_o = payload.get("o", 0)
         if isinstance(raw_o, bool) or not isinstance(raw_o, int) or raw_o < 0:
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         raw_sk = payload.get("sk", 0)
         if isinstance(raw_sk, bool) or not isinstance(raw_sk, int) or raw_sk < 0:
-            raise ValueError(f"Invalid cursor format: {cursor}")
+            raise ValueError(_BAD_CURSOR)
         return ParsedMessageCursor(
             start_key=(ct, ss, src, sh, rid),
             skip_offset=raw_sk,
@@ -694,7 +697,7 @@ def decode_message_cursor(
     try:
         parsed_off = int(raw_num)
     except ValueError as exc:
-        raise ValueError(f"Invalid cursor format: {cursor}") from exc
+        raise ValueError(_BAD_CURSOR) from exc
     if parsed_off < 0:
         raise ValueError("Cursor offset must be non-negative")
     return ParsedMessageCursor(
