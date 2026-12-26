@@ -720,6 +720,12 @@ class PrivacyPolicy:
                 kept.append(filtered)
         return kept
 
+    @staticmethod
+    def _is_known_direct_chat(hit: Mapping[str, Any], meta_lookup: Mapping[str, Mapping[str, Any]]) -> bool:
+        """In a direct chat the session check alone covers both possible senders."""
+        session = str(hit.get("session") or "").strip()
+        return session in meta_lookup and not session.endswith("chatroom") and not meta_lookup[session].get("is_group")
+
     def is_index_hit_excluded(
         self,
         hit: Mapping[str, Any],
@@ -738,7 +744,7 @@ class PrivacyPolicy:
         # Older index entries may predate sender recovery and contain only a snippet.
         if str(meta.get("type")) == "43" and hit.get("source_kind") == "chat":
             actor = str(meta.get("sender_wxid") or "").strip()
-            if not actor or actor.isdigit():
+            if (not actor or actor.isdigit()) and not self._is_known_direct_chat(hit, meta_lookup):
                 return True
         sess_id = str(hit.get("session") or meta.get("table") or "").strip()
         if sess_id:

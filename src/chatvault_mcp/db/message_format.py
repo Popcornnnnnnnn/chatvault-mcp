@@ -610,7 +610,7 @@ def format_message_for_agent(
         event = root.get("type") if root is not None and root.tag == "sysmsg" else None
         kind = "system"
         if base_type == 10002 or event == "revokemsg" or re.fullmatch(
-            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*撤回了(?:一条消息|一則訊息|一條訊息)(?:\s*(?:重新编辑|重新編輯))?'
+            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*(?:撤回|收回)了(?:一条消息|一則訊息|一條訊息)(?:\s*(?:重新编辑|重新編輯))?'
             r'|(?:You|"[^"\n]+") recalled a message\.?(?:\s*Edit again)?', cleaned
         ):
             kind = "revoke"
