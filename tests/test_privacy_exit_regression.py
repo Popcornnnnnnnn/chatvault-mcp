@@ -1092,14 +1092,6 @@ def test_logs_and_error_envelopes_do_not_leak_hidden_data(
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #1 (联系人档案里的朋友圈互动): "
-        "db/dossier.py:720-758 & privacy_scope.py:964-969 filter Moments only by post author "
-        "and do not scrub excluded contacts' comments, likes, or reply_to targets on visible contacts' posts."
-    ),
-)
 def test_known_leak_1_dossier_moments_interactions(hidden_mcp, hidden_api_client):
     _, client = hidden_api_client
     mcp_dos = hidden_mcp.call_tool_sync("wechat_core_dossier", {"contact": VISIBLE_USER, "format": "json"})
@@ -1113,14 +1105,6 @@ def test_known_leak_1_dossier_moments_interactions(hidden_mcp, hidden_api_client
             assert CANARY_TOKENS[key] not in text, f"{label} dossier leaked {key}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #2 (视频号作者): "
-        "mcp/server.py:3222-3260 (_scrub_moment_post) and db/moments.py:650-670 do not check or scrub "
-        "post['finder'] (username/nickname/description) for excluded contacts."
-    ),
-)
 def test_known_leak_2_moments_finder_author(hidden_mcp):
     for tool in ("wechat_core_moments", "wechat_moments"):
         res = hidden_mcp.call_tool_sync(tool, {"limit": 50})
@@ -1132,14 +1116,6 @@ def test_known_leak_2_moments_finder_author(hidden_mcp):
         _assert_search_oracle_equal(res, empty_m, label=tool)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #3 (收藏 Name2Id 与 XML 来源冲突): "
-        "db/favorites.py:422-435 lets Name2Id (fromusr_id/realchatname_id) shadow conflicting XML "
-        "<fromusr>/<realchatname>, allowing a hidden XML source to bypass filter_favorite."
-    ),
-)
 def test_known_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_client):
     _, client = hidden_api_client
     mcp_favs = hidden_mcp.call_tool_sync("wechat_core_favorites", {"limit": 50})
@@ -1150,14 +1126,6 @@ def test_known_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_clie
     assert CANARY_TOKENS["fav_n2i_conflict"] not in brief.messages[0].content.text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #4 (sessions 用占位符搜索): "
-        "mcp/server.py:1049-1060 includes sanitized summary '[已隐藏]' in visible_haystack, "
-        "so querying '已隐藏' matches visible groups whose hidden sender's raw summary contained '已隐藏'."
-    ),
-)
 def test_known_leak_4_sessions_placeholder_search(hidden_mcp):
     res = hidden_mcp.call_tool_sync("wechat_core_sessions", {"query": "已隐藏", "limit": 50})
     returned_sessions = [s["username"] for s in res.get("sessions", [])]
@@ -1406,14 +1374,6 @@ def test_new_leak_7_media_tools_hidden_member_in_visible_group(
         assert exp.get("exported_path") is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #8 (Social local snapshot favorites omits Name2Id lookup): "
-        "social/local.py:252 calls FavoritesReader._row_to_item(row, labels) without name_id_map, "
-        "so hidden favorites whose sender is only stored via fromusr_id -> Name2Id leak into social favorites."
-    ),
-)
 def test_new_leak_8_social_favorites_omits_name2id(
     companion_env,
     monkeypatch: pytest.MonkeyPatch,
