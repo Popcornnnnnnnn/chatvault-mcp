@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import json
 import logging
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.private_files import open_private_input
 
 logger = logging.getLogger("chatvault_mcp.privacy_scope")
 
@@ -80,30 +82,83 @@ def _extract_config_field(config: Any, key: str) -> Any:
 
 
 class PolicyProvider:
-    """Thread-safe cached PrivacyPolicy provider reading env + config atomically."""
+    """Thread-safe cached PrivacyPolicy provider reading env, config, and optional config_path atomically."""
 
     def __init__(
         self,
         config: Optional[Any] = None,
         *,
         env: Optional[Mapping[str, str]] = None,
+        config_path: Optional[Union[Path, str]] = None,
     ) -> None:
         self._config = config
         self._env = env
+        raw_path = config_path if config_path is not None else getattr(config, "config_file", None)
+        self._config_path: Optional[Path] = Path(raw_path).expanduser() if raw_path else None
         self._lock = threading.Lock()
-        self._cache_key: Optional[Tuple[Tuple[Optional[str], ...], Tuple[Any, ...]]] = None
+        self._cache_key: Optional[Tuple[Any, ...]] = None
+        self._initial_file_sig: Optional[Tuple[int, int, int]] = None
+        self._file_sig_initialized: bool = False
+        self._file_cfg_snap: Optional[Tuple[Any, ...]] = None
+        self._file_cfg_sig: Optional[Tuple[int, int, int]] = None
         self._policy: PrivacyPolicy = PrivacyPolicy()
 
+    def _read_config_file_fields(self) -> Tuple[Optional[Tuple[int, int, int]], Optional[Tuple[Any, ...]]]:
+        if self._config_path is None:
+            return None, None
+        path = self._config_path
+        try:
+            if path.is_symlink():
+                raise PrivacyMetadataError("Refusing symlink config file during privacy evaluation")
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except FileNotFoundError:
+            if self._initial_file_sig is not None:
+                raise PrivacyMetadataError("Config file disappeared during privacy evaluation") from None
+            return None, None
+        except OSError as exc:
+            raise PrivacyMetadataError(f"Failed to stat config file: {type(exc).__name__}") from exc
+
+        if not self._file_sig_initialized:
+            self._initial_file_sig = sig
+            self._file_sig_initialized = True
+        if self._file_cfg_sig == sig and self._file_cfg_snap is not None:
+            return sig, self._file_cfg_snap
+        try:
+            with open_private_input(path, require_owner=False) as fh:
+                raw_obj = json.load(fh)
+        except Exception as exc:
+            raise PrivacyMetadataError(f"Failed to reload config file for privacy policy: {type(exc).__name__}") from exc
+        if not isinstance(raw_obj, Mapping):
+            raise PrivacyMetadataError("Invalid config file root for privacy policy")
+        priv = raw_obj.get("privacy") if isinstance(raw_obj.get("privacy"), Mapping) else {}
+        vals: list[Any] = []
+        for k in _CFG_POLICY_KEYS:
+            val = priv.get(k) if k in priv else raw_obj.get(k)
+            vals.append(_freeze_policy_value(val))
+        snap = tuple(vals)
+        self._file_cfg_sig = sig
+        self._file_cfg_snap = snap
+        return sig, snap
+
     def get(self) -> PrivacyPolicy:
-        """Return a PrivacyPolicy consistent with an atomic snapshot of env + config."""
+        """Return a PrivacyPolicy consistent with an atomic snapshot of env + config (+ live config file)."""
         with self._lock:
             env_map: Mapping[str, str] = os.environ if self._env is None else self._env
             env_snap = tuple(env_map.get(k) for k in _ENV_POLICY_KEYS)
-            cfg_snap = tuple(
+            in_mem_snap = tuple(
                 _freeze_policy_value(_extract_config_field(self._config, k))
                 for k in _CFG_POLICY_KEYS
             )
-            cache_key = (env_snap, cfg_snap)
+            file_sig, file_snap = self._read_config_file_fields()
+            # Use live disk config when config_path was updated on disk (or when no in-memory config was supplied)
+            if file_snap is not None and (
+                self._config is None or file_sig != self._initial_file_sig
+            ):
+                cfg_snap = file_snap
+            else:
+                cfg_snap = in_mem_snap
+            cache_key = (env_snap, cfg_snap, file_sig)
             if self._cache_key != cache_key:
                 snap_env: Dict[str, str] = {}
                 for env_key, env_val in zip(_ENV_POLICY_KEYS, env_snap):

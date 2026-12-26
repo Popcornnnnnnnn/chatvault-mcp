@@ -347,8 +347,11 @@ def test_cli_mcp_sse_dispatch(cli_runner: CliRunner, tmp_path: Path, monkeypatch
         assert result.exit_code == 0, result.output
         assert (mock_server.settings.host, mock_server.settings.port) == ("127.0.0.1", 8355)
         assert mock_server.settings.transport_security.enable_dns_rebinding_protection is True
-        assert mock_server.settings.transport_security.allowed_hosts == ["127.0.0.1:8355"]
-        assert mock_server.settings.transport_security.allowed_origins == ["http://127.0.0.1:8355"]
+        assert mock_server.settings.transport_security.allowed_hosts == ["127.0.0.1:8355", "localhost:8355"]
+        assert mock_server.settings.transport_security.allowed_origins == [
+            "http://127.0.0.1:8355",
+            "http://localhost:8355",
+        ]
         mock_server.sse_app.assert_called_once_with()
         app = run.call_args.args[0]
         assert isinstance(app, LocalSSE)

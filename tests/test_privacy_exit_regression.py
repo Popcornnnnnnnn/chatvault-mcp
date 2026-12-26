@@ -1291,14 +1291,6 @@ def test_new_leak_3_multimodal_index_unscrubbed_quote(hidden_mcp, hidden_api_cli
     assert not sa.get("index_hits")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #4 (CLI `favorites` command ignores PrivacyPolicy completely): "
-        "cli.py:2792-2836 (favorites_cmd) never loads PrivacyPolicy and has no --config option, "
-        "returning all hidden favorites (top-level, tag-hidden, Name2Id, nested) to stdout."
-    ),
-)
 def test_new_leak_4_cli_favorites_ignores_privacy_policy(
     corpus: PrivacyCorpus,
     monkeypatch: pytest.MonkeyPatch,
