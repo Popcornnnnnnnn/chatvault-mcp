@@ -805,3 +805,122 @@ def test_setup_wizard_optional_toolsets_and_read_only(tmp_path: Path) -> None:
         "triage",
         "--read-only",
     ]
+
+
+@pytest.mark.parametrize("client", ["cursor", "openclaw"])
+def test_repeat_write_preserves_original_backup_and_refuses_conflicts(tmp_path, client):
+    target = tmp_path / "client.json"
+    original = '{"other": true}\n'
+    target.write_text(original, encoding="utf-8")
+    first = write_client_config(client, config_path=target, command="custom", read_only=True)
+    saved = target.read_bytes()
+    backup = Path(first["backup_path"])
+    write_client_config(client, config_path=target, command="custom", read_only=True)
+    assert backup.read_text(encoding="utf-8") == original
+    assert target.read_bytes() == saved
+    with pytest.raises(ValueError, match="--print"):
+        write_client_config(client, config_path=target, command="custom")
+    assert backup.read_text(encoding="utf-8") == original
+    assert target.read_bytes() == saved
+    second = write_client_config(client, config_path=target, command="custom", demo=True)
+    assert Path(second["backup_path"]).read_bytes() == saved
+    assert backup.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_client_directory_permission_error_is_actionable(tmp_path, monkeypatch, interactive):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+
+    def denied(*args, **kwargs):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.private_output", denied)
+    args = ["--interactive"] if interactive else ["--client", "cursor", "--write"]
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "--config-path", str(target), *args], input="cursor\ny\ny\n")
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Permission denied" in result.output and "--print" in result.output
+    assert not target.exists()
+
+
+def test_explicit_source_config_survives_client_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "source.json"
+    source.write_text("{}", encoding="utf-8")
+    runner = CliRunner()
+    printed = runner.invoke(main, ["--config", source.name, "setup", "--client", "cursor", "--print"])
+    entry = json.loads(printed.output)["mcpServers"]["wechat"]
+    assert entry["args"][-2:] == ["--config", str(source)]
+    target = tmp_path / "client.json"
+    saved = runner.invoke(main, [
+        "setup", "--client", "cursor", "--config", source.name, "--write", "--config-path", str(target),
+    ])
+    assert saved.exit_code == 0
+    assert json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["wechat"] == entry
+
+
+def test_custom_demo_directory_survives_client_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runner = CliRunner()
+    demo_dir = tmp_path / "demo space"
+    result = runner.invoke(main, ["demo", "--dir", demo_dir.name])
+    assert result.exit_code == 0 and result.output.count("--demo-dir") == 2
+    printed = runner.invoke(main, ["setup", "--client", "cursor", "--demo", "--demo-dir", demo_dir.name, "--print"])
+    args = json.loads(printed.output)["mcpServers"]["wechat-demo"]["args"]
+    assert args[-2:] == ["--demo-dir", str(demo_dir)]
+
+
+@pytest.mark.parametrize("args", [["--interactive"], ["--verify", "--json"], ["--json"]])
+def test_demo_onboarding_never_probes_live_account(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: pytest.fail("live doctor"))
+    runner = CliRunner()
+    assert runner.invoke(main, ["demo"]).exit_code == 0
+    result = runner.invoke(main, ["setup", "--demo", *args], input="skip\n")
+    assert result.exit_code == 0
+    assert "outbound bridge" not in result.output
+    if "--json" in args:
+        assert json.loads(result.output)["overall"] == "ok"
+
+
+@pytest.mark.parametrize("args", [["--demo-dir", "sandbox"], ["--demo", "--verify"]])
+def test_ambiguous_setup_flags_cannot_silently_skip_demo_or_write(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "--client", "cursor", "--write", "--config-path", str(target), *args])
+    assert result.exit_code == 2
+    assert not target.exists()
+
+
+def test_demo_safety_checks_before_startup_or_outbound_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.mcp.create_mcp_server", lambda *a, **kw: pytest.fail("live server"))
+    runner = CliRunner()
+    assert runner.invoke(main, ["mcp", "--demo-dir", str(tmp_path)]).exit_code == 2
+    assert runner.invoke(main, ["setup", "--demo", "--outbound"]).exit_code == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(("check", "status", "hint"), [
+    ("wechat_app", "warn", "Install the desktop app."),
+    ("full_disk_access", "warn", "Sign in once."),
+    ("full_disk_access", "fail", "Grant Full Disk Access."),
+])
+def test_onboarding_shows_doctor_reason_before_first_prompt(tmp_path, monkeypatch, check, status, hint):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = {"checks": [
+        {"id": check, "status": status, "summary": "Storage unavailable", "hint": hint},
+        {"id": "keys_file", "status": "warn"},
+        {"id": "decrypted_snapshots", "status": "warn"},
+    ]}
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: report)
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "-i", "--config-path", str(target)], input="")
+    assert result.exit_code == 1 and "Aborted" in result.output
+    assert hint in result.output and "--demo" in result.output
+    assert not target.exists()
+    assert hint in " ".join(build_onboarding_steps(report))
