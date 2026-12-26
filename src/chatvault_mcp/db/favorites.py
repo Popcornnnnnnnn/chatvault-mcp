@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
@@ -185,8 +185,8 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         "msg_id": "",
         "from_user": "",
         "chat": "",
-        "outer_from_user": "",
-        "outer_chat": "",
+        "outer_person_ids": [],
+        "outer_chat_ids": [],
         "outer_source_name": "",
         "location": None,
         "inline_tags": [],
@@ -252,21 +252,18 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
             yield child
             yield from _iter_outside_datalist(child)
 
-    outside_nodes = list(_iter_outside_datalist(root))
-    for el in outside_nodes:
+    outer_people: List[str] = []
+    outer_chats: List[str] = []
+    for el in _iter_outside_datalist(root):
         val = (el.text or "").strip()
         if not val:
             continue
         if el.tag == "srcdisplayname" and not result["outer_source_name"]:
             result["outer_source_name"] = val
-        elif el.tag == "fromusr":
-            if _is_group_id(val):
-                if not result["outer_chat"]:
-                    result["outer_chat"] = val
-            elif not result["outer_from_user"]:
-                result["outer_from_user"] = val
-        elif el.tag == "realchatname" and not result["outer_chat"]:
-            result["outer_chat"] = val
+        elif el.tag in ("fromusr", "realchatname"):
+            _add_unique(outer_chats if _is_group_id(val) else outer_people, val)
+        elif el.tag == "tousr" and _is_group_id(val):
+            _add_unique(outer_chats, val)
         elif el.tag in ("msgid", "fromnewmsgid") and not result["msg_id"]:
             result["msg_id"] = val
 
@@ -277,12 +274,17 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
                 return val
         return ""
 
+    result["outer_person_ids"] = outer_people
+    result["outer_chat_ids"] = outer_chats
     result["source_name"] = result["outer_source_name"] or _first_text(root, ".//srcdisplayname")
-    result["from_user"] = result["outer_from_user"] or next(
-        (v for el in root.iter("fromusr") if (v := (el.text or "").strip()) and not _is_group_id(v)),
+    result["from_user"] = (outer_people[0] if outer_people else "") or next(
+        (v for t in ("fromusr", "realchatname") for el in root.iter(t) if (v := (el.text or "").strip()) and not _is_group_id(v)),
         "",
     )
-    result["chat"] = result["outer_chat"] or _first_text(root, ".//realchatname")
+    result["chat"] = (outer_chats[0] if outer_chats else "") or next(
+        (v for t in ("fromusr", "tousr", "realchatname") for el in root.iter(t) if (v := (el.text or "").strip()) and _is_group_id(v)),
+        "",
+    )
     result["msg_id"] = result["msg_id"] or _first_text(root, ".//msgid", ".//fromnewmsgid")
     result["data_format"] = _first_text(root, ".//datafmt")
     if (size_el := root.find(".//fullsize")) is not None:
@@ -330,8 +332,16 @@ def _parse_record_items(root: ET.Element) -> List[Dict[str, Any]]:
             "",
         )
         raw_people, raw_rooms, raw_names = _forward_sources(di)
-        di_person_ids = list(dict.fromkeys(raw_people))
-        di_chat_ids = list(dict.fromkeys(raw_rooms))
+        di_person_ids: List[str] = []
+        di_chat_ids: List[str] = []
+        for raw_id in (*raw_people, *raw_rooms):
+            target = di_chat_ids if _is_group_id(raw_id) else di_person_ids
+            if raw_id and raw_id not in target:
+                target.append(raw_id)
+        for parent in (di, *di.findall("dataitemsource")):
+            for el in parent.findall("tousr"):
+                if (tv := (el.text or "").strip()) and _is_group_id(tv) and tv not in di_chat_ids:
+                    di_chat_ids.append(tv)
         di_names = list(dict.fromkeys(raw_names))
         if any((item_title, item_desc, item_fmt, item_md5, item_type, item_size is not None, item_dur is not None, item_url, di_person_ids, di_chat_ids, di_names)):
             entry: Dict[str, Any] = {"title": item_title, "description": item_desc, "data_format": item_fmt, "full_md5": item_md5}
@@ -483,43 +493,37 @@ class FavoritesReader:
         content = row["content"] if "content" in cols else ""
 
         parsed = _parse_fav_xml(content, legacy=legacy)
-        col_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
-        n2i_from = ""
-        if name_id_map and "fromusr_id" in cols:
-            from_id = _safe_int(row["fromusr_id"])
-            if from_id is not None:
-                n2i_from = name_id_map.get(from_id, "")
-        col_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
-        n2i_chat = ""
-        if name_id_map and "realchatname_id" in cols:
-            chat_id = _safe_int(row["realchatname_id"])
-            if chat_id is not None:
-                n2i_chat = name_id_map.get(chat_id, "")
 
-        # Route any group ID out of from_user into chat so group IDs never become from_user.
-        routed_chats: List[str] = []
-        if col_from and _is_group_id(col_from):
-            routed_chats.append(col_from)
-            col_from = ""
-        if n2i_from and _is_group_id(n2i_from):
-            routed_chats.append(n2i_from)
-            n2i_from = ""
+        def _col_or_n2i(col: str, id_col: str) -> Tuple[str, str]:
+            direct = _coerce_text(row[col] if col in cols else None).strip()
+            mapped = ""
+            if name_id_map and id_col in cols and (rid := _safe_int(row[id_col])) is not None:
+                mapped = name_id_map.get(rid, "")
+            return direct, mapped
 
-        xml_from = parsed["from_user"] or ""
-        outer_xml_from = parsed["outer_from_user"] or ""
-        from_user = col_from or n2i_from or xml_from
-        extra_from_users: List[str] = []
-        for cand in (col_from, n2i_from, outer_xml_from):
-            if cand and cand != from_user and cand not in extra_from_users:
-                extra_from_users.append(cand)
+        outer_people: List[str] = []
+        outer_chats: List[str] = []
+        for cand in (*_col_or_n2i("fromusr", "fromusr_id"), *_col_or_n2i("realchatname", "realchatname_id")):
+            if cand:
+                target = outer_chats if _is_group_id(cand) else outer_people
+                if cand not in target:
+                    target.append(cand)
+        for cand in _col_or_n2i("tousr", "tousr_id"):
+            if cand and _is_group_id(cand) and cand not in outer_chats:
+                outer_chats.append(cand)
+        for cand in parsed["outer_person_ids"]:
+            if cand and cand not in outer_people:
+                outer_people.append(cand)
+        for cand in parsed["outer_chat_ids"]:
+            if cand and cand not in outer_chats:
+                outer_chats.append(cand)
 
-        xml_chat = parsed["chat"] or ""
-        outer_xml_chat = parsed["outer_chat"] or ""
-        chat = col_chat or n2i_chat or (routed_chats[0] if routed_chats else "") or xml_chat
-        extra_chats: List[str] = []
-        for cand in (col_chat, n2i_chat, *routed_chats, outer_xml_chat):
-            if cand and cand != chat and cand not in extra_chats:
-                extra_chats.append(cand)
+        outer_from = outer_people[0] if outer_people else ""
+        outer_chat = outer_chats[0] if outer_chats else ""
+        from_user = outer_from or (parsed["from_user"] or "")
+        chat = outer_chat or (parsed["chat"] or "")
+        extra_from_users = [v for v in outer_people if v != from_user]
+        extra_chats = [v for v in outer_chats if v != chat]
 
         tags = list(tag_map.get(local_id, []))
         for t in parsed["inline_tags"]:
@@ -581,8 +585,8 @@ class FavoritesReader:
             out["_source_chats"] = extra_chats
         if fav_type in (14, 17):
             out["_outer_sources"] = {
-                "from_user": col_from or n2i_from or outer_xml_from,
-                "chat": col_chat or n2i_chat or (routed_chats[0] if routed_chats else "") or outer_xml_chat,
+                "from_user": outer_from,
+                "chat": outer_chat,
                 "source_name": parsed["outer_source_name"],
             }
             if parsed["raw_xml"]:
@@ -735,23 +739,44 @@ class FavoritesReader:
         available, matched = self.query_all(query=query, type_filter=type_filter, tag=tag)
         return self._page_envelope(available, matched, limit, offset, query=query)
 
-    def get_by_local_id(self, local_id: int) -> Optional[Dict[str, Any]]:
-        """Look up a single favorite row by local_id (including multi-source privacy hints)."""
-        lid = _safe_int(local_id)
-        if not self.available() or lid is None or not (_INT64_MIN <= lid <= _INT64_MAX):
-            return None
+    @contextlib.contextmanager
+    def open_lookup(self) -> Iterator[Callable[[Sequence[int]], Dict[int, Dict[str, Any]]]]:
+        """Open one read-only connection for bounded chunked local_id lookups."""
+        if not self.available():
+            yield lambda _ids: {}
+            return
         try:
             with contextlib.closing(self._connect()) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
                 if "fav_db_item" not in tables:
-                    return None
-                row = conn.execute("SELECT * FROM fav_db_item WHERE local_id = ? LIMIT 1;", (lid,)).fetchone()
-                if row is None:
-                    return None
-                return self._row_to_item(row, self._load_tag_map(conn, tables), self._load_name_id_map(conn, tables))
+                    yield lambda _ids: {}
+                    return
+                tag_map = self._load_tag_map(conn, tables)
+                name_id_map = self._load_name_id_map(conn, tables)
+
+                def _fetch(ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+                    valid = [lid for raw in ids if (lid := _safe_int(raw)) is not None and _INT64_MIN <= lid <= _INT64_MAX]
+                    out: Dict[int, Dict[str, Any]] = {}
+                    for i in range(0, len(valid), 500):
+                        chunk = valid[i : i + 500]
+                        qs = ",".join("?" for _ in chunk)
+                        for row in conn.execute(f"SELECT * FROM fav_db_item WHERE local_id IN ({qs});", chunk):
+                            item = self._row_to_item(row, tag_map, name_id_map)
+                            out[int(item["local_id"])] = item
+                    return out
+
+                yield _fetch
         except sqlite3.Error as exc:
-            logger.debug("Error looking up favorite local_id=%s: %s", lid, exc)
+            logger.debug("Error opening favorite lookup: %s", exc)
+            yield lambda _ids: {}
+
+    def get_by_local_id(self, local_id: int) -> Optional[Dict[str, Any]]:
+        """Look up a single favorite row by local_id (including multi-source privacy hints)."""
+        lid = _safe_int(local_id)
+        if lid is None:
             return None
+        with self.open_lookup() as fetch:
+            return fetch([lid]).get(lid)
 
     def query_all(
         self,

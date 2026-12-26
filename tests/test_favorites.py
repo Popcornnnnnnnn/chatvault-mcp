@@ -98,7 +98,7 @@ def _create_favorite_db(base_dir: Path) -> Path:
         )
         db.execute(
             "INSERT INTO fav_db_item(local_id, server_id, type, update_time, content, source_id, fromusr, realchatname, star) "
-            "VALUES(2, 1002, 8, 1710000200, ?, 'src2', 'wxid_alice', 'group1@chatroom', 0);",
+            "VALUES(2, 1002, 8, 1710000200, ?, 'src2', 'group1@chatroom', 'wxid_alice', 0);",
             (file_xml,),
         )
         db.execute(
@@ -350,13 +350,13 @@ def test_favorites_rejects_conflicting_name2id_and_xml_excluded_sources(tmp_path
     fav_dir = tmp_path / "favorite"
     fav_dir.mkdir(parents=True, exist_ok=True)
     # Row 1: Name2Id says visible wxid_alice, XML says hidden wxid_secret
-    xml_hidden_from = "<favitem type='1'><title>Hidden XML From</title><fromusr>wxid_secret</fromusr></favitem>"
-    # Row 2: Name2Id says visible room_public, XML says hidden room_secret
-    xml_hidden_chat = "<favitem type='1'><title>Hidden XML Chat</title><realchatname>room_secret@chatroom</realchatname></favitem>"
+    xml_hidden_from = "<favitem type='1'><title>Hidden XML From</title><source><fromusr>wxid_secret</fromusr></source></favitem>"
+    # Row 2: Name2Id says visible room_public@chatroom + wxid_alice, XML says hidden room_secret@chatroom
+    xml_hidden_chat = "<favitem type='1'><title>Hidden XML Chat</title><source><fromusr>room_secret@chatroom</fromusr><realchatname>wxid_alice</realchatname></source></favitem>"
     # Row 3: Name2Id says hidden wxid_secret, XML says visible wxid_alice
-    xml_visible_from = "<favitem type='1'><title>Hidden N2I From</title><fromusr>wxid_alice</fromusr></favitem>"
-    # Row 4: Both visible
-    xml_clean = "<favitem type='1'><title>Clean Fav</title><fromusr>wxid_alice</fromusr></favitem>"
+    xml_visible_from = "<favitem type='1'><title>Hidden N2I From</title><source><fromusr>wxid_alice</fromusr></source></favitem>"
+    # Row 4: Both visible (real group structure: fromusr=room, realchatname=speaker)
+    xml_clean = "<favitem type='1'><title>Clean Fav</title><source><fromusr>room_public@chatroom</fromusr><tousr>wxid_self</tousr><realchatname>wxid_alice</realchatname></source></favitem>"
 
     with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
         db.execute("CREATE TABLE Name2Id(user_name TEXT);")
@@ -373,9 +373,9 @@ def test_favorites_rejects_conflicting_name2id_and_xml_excluded_sources(tmp_path
             """
         )
         db.execute("INSERT INTO fav_db_item VALUES(1, 901, 1, 1710000100, ?, 's1', '', 1, '', 0, 0);", (xml_hidden_from,))
-        db.execute("INSERT INTO fav_db_item VALUES(2, 902, 1, 1710000200, ?, 's2', 'wxid_alice', 0, '', 3, 0);", (xml_hidden_chat,))
+        db.execute("INSERT INTO fav_db_item VALUES(2, 902, 1, 1710000200, ?, 's2', '', 3, 'wxid_alice', 0, 0);", (xml_hidden_chat,))
         db.execute("INSERT INTO fav_db_item VALUES(3, 903, 1, 1710000300, ?, 's3', '', 2, '', 0, 0);", (xml_visible_from,))
-        db.execute("INSERT INTO fav_db_item VALUES(4, 904, 1, 1710000400, ?, 's4', '', 1, '', 3, 0);", (xml_clean,))
+        db.execute("INSERT INTO fav_db_item VALUES(4, 904, 1, 1710000400, ?, 's4', '', 3, '', 1, 0);", (xml_clean,))
         db.commit()
 
     policy = PrivacyPolicy(
@@ -577,7 +577,7 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
     vis_xml = (
         "<favitem type='17'><title>Clean Record</title><desc>TopPreview</desc><datalist>"
         "<dataitem datatype='5'><sourcename>SharedNick</sourcename>"
-        "<dataitemsource><sourceusername>wxid_alice</sourceusername><realchatname>room@chatroom</realchatname></dataitemsource>"
+        "<dataitemsource><sourceusername>wxid_alice</sourceusername><fromusr>room@chatroom</fromusr></dataitemsource>"
         "<weburlitem><link>https://example.org/sub</link></weburlitem>"
         "<datadesc>VisibleSourceUser</datadesc></dataitem>"
         "</datalist></favitem>"
@@ -608,11 +608,11 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
             "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
             " content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
         )
-        fdb.execute("INSERT INTO fav_db_item VALUES(1, 601, 17, 1710000100, ?, 's1', 'wxid_alice', 'room@chatroom', 0);", (mixed_xml,))
-        fdb.execute("INSERT INTO fav_db_item VALUES(2, 602, 17, 1710000200, ?, 's2', 'wxid_alice', 'room@chatroom', 0);", (vis_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(1, 601, 17, 1710000100, ?, 's1', 'room@chatroom', 'wxid_alice', 0);", (mixed_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(2, 602, 17, 1710000200, ?, 's2', 'room@chatroom', 'wxid_alice', 0);", (vis_xml,))
         fdb.execute("INSERT INTO fav_db_item VALUES(3, 603, 5, 1710000300, ?, 's3', 'wxid_alice', '', 0);", (web_xml,))
-        fdb.execute("INSERT INTO fav_db_item VALUES(4, 604, 17, 1710000400, ?, 's4', 'wxid_alice', 'room@chatroom', 0);", (conflict_name_xml,))
-        fdb.execute("INSERT INTO fav_db_item VALUES(5, 605, 17, 1710000500, ?, 's5', 'wxid_alice', 'room@chatroom', 0);", (group_hidden_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(4, 604, 17, 1710000400, ?, 's4', 'room@chatroom', 'wxid_alice', 0);", (conflict_name_xml,))
+        fdb.execute("INSERT INTO fav_db_item VALUES(5, 605, 17, 1710000500, ?, 's5', 'room@chatroom', 'wxid_alice', 0);", (group_hidden_xml,))
         fdb.commit()
 
     reader = HistoryReader(dec)
@@ -875,4 +875,128 @@ def test_round5_mixed_deep_paging_semantic_fallback_inner_only_and_whitespace(tm
     assert fb_unbuilt["mode"] == "lexical" and fb_unbuilt["requested_mode"] == "hybrid"
     assert fb_unbuilt["fallback_reason"] == "no_embeddings_for_model"
     assert [r["source_id"] for r in fb_unbuilt["results"]] == ["1"]
+    reader.shards.close()
+
+
+def test_round6_single_shot_semantic_pushdown_cap_and_real_fav_sources(tmp_path):
+    """R6: single-shot semantic/hybrid (>200), SQL pushdown + scan-cap forward progress, and real 3-shape fav sources."""
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite, search_scoped_index
+
+    dec = tmp_path / "decrypted"
+    for sub in ("contact", "session", "message", "favorite"):
+        (dec / sub).mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(dec / "contact/contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT)")
+        cdb.executemany("INSERT INTO contact VALUES(?, ?, '', ?, ?)", [
+            (1, "wxid_alice", "Alice", "Alice"), (2, "wxid_self", "Me", "Me"),
+            (3, "wxid_secret", "Secret", "Secret"), (4, "room_ok@chatroom", "Team", "Team"),
+            (5, "room_hid@chatroom", "SecretRoom", "SecretRoom"),
+        ])
+    with contextlib.closing(sqlite3.connect(dec / "message/message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT)")
+
+    # 3 real WeChat favorite shapes (XML + DB Name2Id):
+    # 1: group sent by other (fromusr=group, tousr=me, realchatname=speaker)
+    # 2: group sent by self (fromusr=me, tousr=group, realchatname=me)
+    # 3: private DM (fromusr=peer, realchatname="")
+    # 4: group sent by hidden speaker; 5: hidden group sent by visible speaker
+    with contextlib.closing(sqlite3.connect(dec / "favorite/favorite.db")) as fdb, fdb:
+        fdb.execute("CREATE TABLE Name2Id(user_name TEXT)")
+        fdb.executemany("INSERT INTO Name2Id(rowid, user_name) VALUES(?, ?)", [
+            (1, "room_ok@chatroom"), (2, "wxid_alice"), (3, "wxid_self"), (4, "wxid_secret"), (5, "room_hid@chatroom"),
+        ])
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
+            " content TEXT, source_id TEXT, fromusr TEXT, fromusr_id INT, realchatname TEXT, realchatname_id INT, star INT)"
+        )
+        rows = [
+            (1, 1, 1, 1710000100, "<favitem type='1'><title>R6Tok GroupOther</title><source><fromusr>room_ok@chatroom</fromusr><tousr>wxid_self</tousr><realchatname>wxid_alice</realchatname></source></favitem>", "", "", 1, "", 2, 0),
+            (2, 2, 1, 1710000200, "<favitem type='1'><title>R6Tok GroupSelf</title><source><fromusr>wxid_self</fromusr><tousr>room_ok@chatroom</tousr><realchatname>wxid_self</realchatname></source></favitem>", "", "wxid_self", 0, "wxid_self", 0, 0),
+            (3, 3, 1, 1710000300, "<favitem type='1'><title>R6Tok PrivateDM</title><source><fromusr>wxid_alice</fromusr><tousr>wxid_self</tousr></source></favitem>", "", "", 2, "", 0, 0),
+            (4, 4, 1, 1710000400, "<favitem type='1'><title>R6Tok HidSpeaker</title><source><fromusr>room_ok@chatroom</fromusr><tousr>wxid_self</tousr><realchatname>wxid_secret</realchatname></source></favitem>", "", "", 1, "", 4, 0),
+            (5, 5, 1, 1710000500, "<favitem type='1'><title>R6Tok HidGroup</title><source><fromusr>room_hid@chatroom</fromusr><tousr>wxid_self</tousr><realchatname>wxid_alice</realchatname></source></favitem>", "", "", 5, "", 2, 0),
+        ]
+        # Add 245 filler favorites (newer timestamps) so local_id=1 sits past rank 200
+        rows.extend(
+            (i, i, 1, 1710001000 + i, "<favitem type='1'><title>R6Tok Filler</title></favitem>", "", "fixture_other", 0, "", 0, 0)
+            for i in range(6, 251)
+        )
+        fdb.executemany("INSERT INTO fav_db_item VALUES(?,?,?,?,?,?,?,?,?,?,?)", rows)
+        fdb.commit()
+
+    reader = HistoryReader(dec)
+    fav_reader = FavoritesReader(dec, reader=reader)
+    by_id = {f["local_id"]: f for f in fav_reader.query_all()[1]}
+    assert (by_id[1]["from_user"], by_id[1]["from_name"], by_id[1]["chat"], by_id[1]["chat_name"]) == ("wxid_alice", "Alice", "room_ok@chatroom", "Team")
+    assert (by_id[2]["from_user"], by_id[2]["chat"]) == ("wxid_self", "room_ok@chatroom")
+    assert (by_id[3]["from_user"], by_id[3]["chat"]) == ("wxid_alice", "")
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret",), excluded_groups=("room_hid@chatroom",))
+    meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+    assert filter_favorite(policy, by_id[4], meta) is None
+    assert filter_favorite(policy, by_id[5], meta) is None
+
+    mm = MultimodalIndex(dec)
+    mm.index_favorites(fav_reader)
+
+    class _Emb:
+        model = "r6-emb"
+        calls = 0
+        fail = False
+        def embed_texts(self, texts):
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("boom")
+            return [[1.0, 0.0] for _ in texts]
+
+    emb = _Emb()
+    assert mm.index_embeddings(emb, limit=300)["embedded"] == 250
+
+    # Session filter on group favorite matches BOTH group ID and speaker ID; single embed call finds rank > 200
+    for mode in ("hybrid", "semantic"):
+        emb.calls = 0
+        by_group = search_scoped_index(policy, mm, fav_reader, meta, "R6Tok", reader=reader, mode=mode, kind="favorite", session="room_ok@chatroom", embed_client=emb)
+        assert emb.calls == 1 and {r["source_id"] for r in by_group["results"]} == {"1", "2"} and by_group["total"] == 2
+        emb.calls = 0
+        by_speaker = search_scoped_index(policy, mm, fav_reader, meta, "R6Tok", reader=reader, mode=mode, kind="favorite", session="wxid_alice", embed_client=emb)
+        assert emb.calls == 1 and {r["source_id"] for r in by_speaker["results"]} == {"1", "3"} and by_speaker["total"] == 2
+
+    # Single-shot failure: semantic returns available=False (never 0 hits available=True); hybrid falls back to live lexical
+    emb.fail = True
+    sem_err = search_scoped_index(policy, mm, fav_reader, meta, "R6Tok", reader=reader, mode="semantic", kind="favorite", session="room_ok@chatroom", embed_client=emb)
+    assert sem_err["available"] is False and sem_err["fallback_reason"] == "embedding_request_failed" and sem_err.get("error")
+    hyb_fb = search_scoped_index(policy, mm, fav_reader, meta, "R6Tok", reader=reader, mode="hybrid", kind="favorite", session="room_ok@chatroom", embed_client=emb)
+    assert hyb_fb["mode"] == "lexical" and hyb_fb["requested_mode"] == "hybrid" and hyb_fb["fallback_reason"] == "embedding_request_failed"
+    assert {r["source_id"] for r in hyb_fb["results"]} == {"1", "2"}
+
+    # Lexical SQL pushdown (5500 hidden-session chats) AND scan-cap forward progress (5500 hidden-sender chats in visible group)
+    with contextlib.closing(mm._connect_rw()) as conn, conn:
+        for i in range(5500):
+            mm._upsert_entry(conn, doc_key=f"chat:h:{i}", source_kind="chat", session="wxid_secret",
+                             source_id=str(i), title="", text="CapTok", created_at=1710009000, backend="chat",
+                             metadata={"sender_wxid": "wxid_secret"})
+        conn.commit()
+    with contextlib.closing(sqlite3.connect(dec / "favorite/favorite.db")) as fdb, fdb:
+        fdb.executemany(
+            "INSERT INTO fav_db_item VALUES(?, ?, 1, ?, '<favitem type=\"1\"><title>CapTok</title></favitem>', '', 'wxid_alice', 0, '', 0, 0)",
+            [(300 + i, 300 + i, 1710000000 + i) for i in range(31)],
+        )
+        fdb.commit()
+    p0 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=0)
+    p1 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=20)
+    assert (len(p0["results"]), p0.get("total"), p0["has_more"], p0.get("total_omitted")) == (20, 31, True, None)
+    assert (len(p1["results"]), p1.get("total"), p1["has_more"]) == (11, 31, False)
+
+    # Move all 5500 hidden-sender chats into visible group room_ok@chatroom so scan cap triggers:
+    # favorites must still be returned without empty pages, and has_more stops cleanly after page 2!
+    with contextlib.closing(mm._connect_rw()) as conn, conn:
+        conn.execute("UPDATE index_entries SET session='room_ok@chatroom' WHERE source_kind='chat'")
+        conn.commit()
+    c0 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=0)
+    c1 = search_scoped_index(policy, mm, fav_reader, meta, "CapTok", reader=reader, limit=20, offset=20)
+    assert len(c0["results"]) == 20 and c0["has_more"] is True and c0.get("total_omitted") is True
+    assert len(c1["results"]) == 11 and c1["has_more"] is False and c1.get("total_omitted") is True
     reader.shards.close()
