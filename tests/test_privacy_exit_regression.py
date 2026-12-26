@@ -518,10 +518,10 @@ def test_registry_completeness_mcp_tools(hidden_mcp):
     assert not stale, f"Stale MCP tools in registry: {stale}"
 
 
-def test_registry_completeness_mcp_resources_and_prompts(hidden_mcp):
-    resources = asyncio.run(hidden_mcp.list_resources())
-    templates = asyncio.run(hidden_mcp.list_resource_templates())
-    prompts = asyncio.run(hidden_mcp.list_prompts())
+def test_registry_completeness_mcp_resources_and_prompts(baseline_mcp):
+    resources = asyncio.run(baseline_mcp.list_resources())
+    templates = asyncio.run(baseline_mcp.list_resource_templates())
+    prompts = asyncio.run(baseline_mcp.list_prompts())
 
     live_res = {str(r.uri) for r in resources}
     live_tpl = {t.uriTemplate for t in templates}
@@ -1132,28 +1132,11 @@ def test_known_leak_4_sessions_placeholder_search(hidden_mcp):
     assert PLACEHOLDER_GROUP not in returned_sessions
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "KNOWN IN-PROGRESS #5 (stats 在隐私模式下的真实数量和时间): "
-        "mcp/server.py:1084-1099 (wechat_core_stats/wechat_stats) and api/server.py:316-330 (/api/stats) "
-        "return unfiltered reader.get_stats() counts and min/max timestamps under an active privacy policy."
-    ),
-)
-def test_known_leak_5_stats_real_counts_and_timestamps(
-    baseline_mcp,
-    hidden_mcp,
-    baseline_api_client,
-    hidden_api_client,
-):
+@pytest.mark.xfail(strict=False, reason="MCP stats tracked separately from HTTP stats")
+def test_known_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp):
     base_stats = baseline_mcp.call_tool_sync("wechat_core_stats", {})
     hid_stats = hidden_mcp.call_tool_sync("wechat_core_stats", {})
     legacy_stats = hidden_mcp.call_tool_sync("wechat_stats", {})
-    _, base_client = baseline_api_client
-    _, hid_client = hidden_api_client
-    api_base = base_client.get("/api/stats").json()
-    api_hid = hid_client.get("/api/stats").json()
-
     # Hidden contacts own messages with both the earliest (base_ts-7200) and latest (base_ts+500) timestamps.
     assert hid_stats["messages"] < base_stats["messages"]
     assert hid_stats["chats"] < base_stats["chats"]
@@ -1161,7 +1144,19 @@ def test_known_leak_5_stats_real_counts_and_timestamps(
     assert hid_stats["from"] > base_stats["from"]
     assert hid_stats["to"] < base_stats["to"]
     assert legacy_stats["messages"] < base_stats["messages"]
-    assert api_hid["messages"] < api_base["messages"]
+
+
+def test_known_leak_5_http_stats(baseline_api_client, hidden_api_client):
+    _, base_client = baseline_api_client
+    _, hid_client = hidden_api_client
+    api_base = base_client.get("/api/stats").json()
+    api_hid = hid_client.get("/api/stats").json()
+
+    for key in ("messages", "contacts", "chats"):
+        assert 0 < api_hid[key] < api_base[key]
+    assert api_hid["from"] > api_base["from"]
+    assert api_hid["to"] < api_base["to"]
+    assert api_hid["privacy_scoped"] is True
 
 
 @pytest.mark.xfail(
@@ -1199,15 +1194,6 @@ def test_known_leak_6_moments_cache_image_attribution(corpus: PrivacyCorpus, hid
 # ===========================================================================
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #1 (Merged-forward inner items from hidden contact): "
-        "privacy.py:420-620 (PrivacyPolicy.filter_message) scrubs <refermsg> quotes but never scrubs "
-        "app_type=19 merged-forward <des>/<recorditem> items authored by excluded contacts. "
-        "Leaks across MCP messages/threads/context/unread/timeline/search/dossier, REST API, CLI, exports, and triggers/webhooks."
-    ),
-)
 def test_new_leak_1_merged_forward_inner_items(
     corpus: PrivacyCorpus,
     reader: HistoryReader,
@@ -1233,9 +1219,21 @@ def test_new_leak_1_merged_forward_inner_items(
     ):
         r = runner.invoke(cli_main, cli_args)
         assert r.exit_code == 0
-        _assert_no_leaks(r.output, label=f"CLI:{cli_args[0]}(merged_forward)")
+        _assert_no_leaks(json.loads(r.output), label=f"CLI:{cli_args[0]}(merged_forward)",
+                         echoed_inputs=(CANARY_TOKENS["merged_inner"],))
 
-    # Trigger webhook/log/notify/archive also fire on the unredacted merged-forward inner canary
+    for fmt, ext in (("html", "html"), ("csv", "csv"), ("jsonl", "jsonl"), ("obsidian", "")):
+        path = tmp_path / ("forward." + ext if ext else "vault")
+        result = runner.invoke(cli_main, [
+            "export", fmt, "--session", VISIBLE_GROUP, "--config", cfg, "-o", str(path), "--json",
+        ])
+        assert result.exit_code == 0
+        files = [path] if ext else list(path.rglob("*.md"))
+        exported = "".join(f.read_text(encoding="utf-8") for f in files)
+        assert VISIBLE_GRP_TEXT in exported
+        _assert_no_leaks(exported, label=f"CLI:export {fmt}")
+
+    # Trigger matching must see the same scrubbed preview as exports.
     policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
     rule = TriggerRule(name="mf", keywords=(CANARY_TOKENS["merged_inner"],), action="log", cooldown_seconds=0)
     eng = WatchTriggerEngine(reader, [rule], state_path=tmp_path / "mf_state.json", self_wxid=SELF_WXID, privacy_policy=policy, backfill_seconds=86400 * 3)
@@ -1271,16 +1269,7 @@ def test_new_leak_2_nested_favorite_dataitem(hidden_mcp, hidden_api_client, corp
     assert CANARY_TOKENS["fav_nested"] not in all_md
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #3 (Multimodal index hits do not scrub quoted <refermsg> from hidden authors): "
-        "privacy_scope.py:862-887 (is_index_hit_visible) only checks session/sender metadata of indexed chat hits "
-        "and never scrubs embedded <refermsg> quotes inside visible messages. "
-        "Leaks CNRY_QUOTE_BODY_M1 & wxid_test_hmem via wechat_core_search_all, /api/index/search, CLI find, and prompt search_multimodal_recall."
-    ),
-)
-def test_new_leak_3_multimodal_index_unscrubbed_quote(hidden_mcp, hidden_api_client):
+def test_new_leak_3_multimodal_index_unscrubbed_quote(corpus, hidden_mcp, hidden_api_client):
     _, client = hidden_api_client
     idx_res = client.get("/api/index/search", params={"q": CANARY_TOKENS["quote_body"], "limit": 20}).json()
     empty_res = client.get("/api/index/search", params={"q": NONEXISTENT_QUERY, "limit": 20}).json()
@@ -1288,7 +1277,18 @@ def test_new_leak_3_multimodal_index_unscrubbed_quote(hidden_mcp, hidden_api_cli
     _assert_search_oracle_equal(idx_res, empty_res, label="API:/api/index/search(quote)")
 
     sa = hidden_mcp.call_tool_sync("wechat_core_search_all", {"query": CANARY_TOKENS["quote_body"], "limit": 20, "include_index": True})
-    assert not sa.get("index_hits")
+    assert sa["index_results"] == [] and sa["index_matches"] == 0
+    result = CliRunner().invoke(cli_main, [
+        "find", CANARY_TOKENS["quote_body"], "--config", str(corpus.hidden_config_path), "--json",
+    ])
+    assert result.exit_code == 0
+    assert json.loads(result.output)["index"] == []
+    prompt = asyncio.run(hidden_mcp.get_prompt("search_multimodal_recall", {"query": "Visible reply to quote"}))
+    _assert_no_leaks(prompt.messages[0].content.text, label="prompt:visible quote reply")
+    visible = client.get("/api/index/search", params={"q": "Visible reply to quote"}).json()
+    assert visible["total"] == 1
+    assert "Visible reply to quote" in visible["results"][0]["text"]
+    _assert_no_leaks(visible, label="API:visible quote reply")
 
 
 @pytest.mark.xfail(
@@ -1313,31 +1313,30 @@ def test_new_leak_4_cli_favorites_ignores_privacy_policy(
     _assert_no_leaks(res.output, label="CLI:favorites")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #5 (REST /api/chats?q=... search oracle on scrubbed hidden summaries): "
-        "api/server.py:356-380 sanitizes hidden-sender group summaries to '[已隐藏]' without re-checking "
-        "whether query q still matches the sanitized session (unlike mcp/server.py:1049-1060)."
-    ),
-)
 def test_new_leak_5_api_chats_search_oracle_on_hidden_summary(hidden_api_client):
     _, client = hidden_api_client
     hid_r = client.get("/api/chats", params={"q": CANARY_TOKENS["session_summary_grp"]}).json()
     empty_r = client.get("/api/chats", params={"q": NONEXISTENT_QUERY}).json()
     assert len(hid_r) == len(empty_r) == 0
+    assert not client.get("/api/chats", params={"q": "已隐藏"}).json()
+    visible = client.get("/api/chats", params={"q": "VisibleTeamRoom"}).json()
+    assert [s["username"] for s in visible] == [VISIBLE_GROUP]
+    assert not {"last_timestamp", "last_time", "unread_count"} & visible[0].keys()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #6 (EventJournal visible-group member leak & EventPush resource bypass): "
-        "mcp/server.py:3682-3727 (wechat_core_events) does not filter per-event sender_id in visible groups, "
-        "and mcp/push.py:76-108 (wechat-core://events/{group}) checks no PrivacyPolicy for excluded groups."
-    ),
-)
 def test_new_leak_6_events_and_event_push_resource(hidden_mcp):
-    ev = hidden_mcp.call_tool_sync("wechat_core_events", {"group": VISIBLE_GROUP, "limit": 50})
+    resources = asyncio.run(hidden_mcp.list_resources())
+    templates = asyncio.run(hidden_mcp.list_resource_templates())
+    assert {item.uriTemplate for item in templates} == COVERED_MCP_RESOURCE_TEMPLATES | {"wechat-core://events/{group}"}
+    assert {str(r.uri) for r in resources} == COVERED_MCP_STATIC_RESOURCES - {
+        f"wechat-core://events/{quote(HIDDEN_GROUP, safe='')}"
+    }
+    ev = hidden_mcp.call_tool_sync("wechat_core_events", {"group": VISIBLE_GROUP, "limit": 1})
+    assert len(ev["events"]) == 1 and VISIBLE_GRP_TEXT in serialize_result(ev["events"])
+    assert ev["head_cursor"] == ev["next_cursor"] == "1"
+    assert not ev["has_more"]
+    head = asyncio.run(hidden_mcp.read_resource(f"wechat-core://events/{quote(VISIBLE_GROUP, safe='')}"))
+    assert json.loads(head[0].content)["head_cursor"] == ev["head_cursor"]
     _assert_no_leaks(ev, label="MCP:wechat_core_events(visible_group)")
 
     res = asyncio.run(hidden_mcp.read_resource(f"wechat-core://events/{quote(HIDDEN_GROUP, safe='')}"))
@@ -1346,17 +1345,9 @@ def test_new_leak_6_events_and_event_push_resource(hidden_mcp):
     assert payload.get("state") != "available" or payload.get("head_cursor") == "0"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #7 (Media tools do not check sender exclusion inside visible groups): "
-        "mcp/server.py:3733-3765 (wechat_core_media_status), 3920-3960 (wechat_core_media_export), "
-        "and 4004-4290 (audio_derive/image_derive) only check whether the group session is excluded, "
-        "exposing hidden group members' filenames and exporting their local image/file bytes."
-    ),
-)
 def test_new_leak_7_media_tools_hidden_member_in_visible_group(
     corpus: PrivacyCorpus,
+    baseline_mcp,
     hidden_mcp,
 ):
     img_ms = hidden_mcp.call_tool_sync(
@@ -1365,13 +1356,27 @@ def test_new_leak_7_media_tools_hidden_member_in_visible_group(
     )
     assert img_ms.get("found_message") is False
     assert img_ms.get("media_bytes_available") is False
-    if img_ms.get("resources"):
-        rid = img_ms["resources"][0]["resource_id"]
-        exp = hidden_mcp.call_tool_sync(
-            "wechat_core_media_export",
-            {"resource_id": rid, "session": VISIBLE_GROUP, "source_server_id": str(corpus.hidden_grp_img_svrid)},
+    assert not img_ms.get("resources") and "server_id" not in img_ms
+    visible = hidden_mcp.call_tool_sync(
+        "wechat_core_media_status",
+        {"group": VISIBLE_GROUP, "source_server_id": str(corpus.visible_grp_msg_svrid)},
+    )
+    assert visible["found_message"] is True
+    for tool, sid in (
+        ("wechat_core_media_export", corpus.hidden_grp_file_svrid),
+        ("wechat_core_image_derive", corpus.hidden_grp_img_svrid),
+        ("wechat_core_audio_derive", corpus.hidden_grp_voice_svrid),
+    ):
+        status = baseline_mcp.call_tool_sync("wechat_core_media_status",
+                                            {"group": VISIBLE_GROUP, "source_server_id": str(sid)})
+        assert status["found_message"]
+        rid = status["resources"][0]["resource_id"] if status["resources"] else "synthetic"
+        result = hidden_mcp.call_tool_sync(
+            tool, {"resource_id": rid, "session": VISIBLE_GROUP, "source_server_id": str(sid)}
         )
-        assert exp.get("exported_path") is None
+        assert result["error_type"] == "PrivacyPolicyExcluded"
+        assert not result.get("exported_path")
+        _assert_no_leaks(result, label=tool)
 
 
 def test_new_leak_8_social_favorites_omits_name2id(
@@ -1389,15 +1394,6 @@ def test_new_leak_8_social_favorites_omits_name2id(
         assert CANARY_TOKENS["fav_n2i_only"] not in serialize_result(favs)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NEW LEAK #9 (Unfiltered recall_stats & multimodal index stats under privacy policy): "
-        "mcp/server.py:2582-2605 (wechat_core_recall_stats), mcp/server.py:4795-4804 (wechat-core://index/stats), "
-        "api/server.py:1065-1068 (/api/index/stats), and cli.py:3506-3509 (`index --stats`) "
-        "return unfiltered global counts including hidden contacts."
-    ),
-)
 def test_new_leak_9_unfiltered_recall_and_index_stats(
     corpus: PrivacyCorpus,
     baseline_mcp,
@@ -1407,18 +1403,124 @@ def test_new_leak_9_unfiltered_recall_and_index_stats(
 ):
     base_rs = baseline_mcp.call_tool_sync("wechat_core_recall_stats", {})
     hid_rs = hidden_mcp.call_tool_sync("wechat_core_recall_stats", {})
-    assert hid_rs["total"] < base_rs["total"]
+    assert hid_rs["total"] == hid_rs["total_recalls"] == 1 < base_rs["total"]
+    assert hid_rs["signals"] == {"tip": 1, "diff": 0}
+    assert "indexed_messages" not in hid_rs and hid_rs["indexed_messages_omitted"]
 
     _, base_client = baseline_api_client
     _, hid_client = hidden_api_client
     base_idx = base_client.get("/api/index/stats").json()
     hid_idx = hid_client.get("/api/index/stats").json()
-    assert hid_idx["total"] < base_idx["total"]
+    assert 0 < hid_idx["total"] == sum(hid_idx["by_kind"].values()) < base_idx["total"]
+    assert "embeddings" not in hid_idx and hid_idx["embeddings_omitted"]
 
     base_res = json.loads(asyncio.run(baseline_mcp.read_resource("wechat-core://index/stats"))[0].content)
     hid_res = json.loads(asyncio.run(hidden_mcp.read_resource("wechat-core://index/stats"))[0].content)
-    assert hid_res["total"] < base_res["total"]
+    assert hid_res["total"] == hid_idx["total"] < base_res["total"]
 
-    cli_idx = CliRunner().invoke(cli_main, ["index", "--stats", "--db-dir", str(corpus.decrypted_dir), "--json"])
+    cli_idx = CliRunner().invoke(cli_main, ["--config", str(corpus.hidden_config_path), "index", "--stats", "--json"])
     assert cli_idx.exit_code == 0
-    assert json.loads(cli_idx.output)["stats"]["total"] < base_idx["total"]
+    assert json.loads(cli_idx.output)["stats"] == hid_idx
+    baseline_cli = CliRunner().invoke(
+        cli_main, ["--config", str(corpus.baseline_config_path), "index", "--stats", "--json"]
+    )
+    assert baseline_cli.exit_code == 0 and json.loads(baseline_cli.output)["stats"] == base_idx
+
+    with patch("chatvault_mcp.watcher.recall.RecallArchive.scan", return_value=corpus.recall_archive.list_recalls()):
+        recalls = CliRunner().invoke(cli_main, ["recall", "--config", str(corpus.hidden_config_path), "--once"])
+    assert recalls.exit_code == 0
+    assert "Detected 1 recalled messages" in recalls.output and "Total archived: 1" in recalls.output
+    _assert_no_leaks(recalls.output, label="CLI:recall")
+
+
+def _forward(items: str, summary: str = "", *, layers: int = 1) -> str:
+    from html import escape
+
+    payload = f"<recordinfo><datalist>{items}</datalist></recordinfo>"
+    for _ in range(layers):
+        payload = escape(payload)
+    return (
+        f"{VISIBLE_USER}:\n<msg><appmsg><title>Shared</title><type>19</type>"
+        f"<des><![CDATA[{summary}]]></des><recorditem>{payload}</recorditem></appmsg></msg>"
+    )
+
+
+def _entry(name: str, body: str = "ok") -> str:
+    return f"<dataitem><sourcename>{name}</sourcename><datadesc>{body}</datadesc></dataitem>"
+
+
+@pytest.mark.parametrize("name_key", ["remark_member", "alias_member", "nick_member", "grpmem_alias", "nick_tag"])
+def test_forward_name_only_in_nested_record(corpus, reader, name_key):
+    from html import escape
+    from chatvault_mcp.db.message_format import format_message_for_agent
+    from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+    policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
+    meta = SessionMetaIndex.build(reader, policy=policy)
+    name = CANARY_TOKENS[name_key]
+    inner = _forward(_entry(name, "private"), layers=2)
+    item = _entry("Visible", escape(inner))
+    raw = _forward(item, "Visible: copy", layers=0)
+    preview = format_message_for_agent(raw, 49)["text"]
+    for content in (raw, preview):
+        row = {"content": content, "snippet": "private", "sender_wxid": VISIBLE_USER}
+        assert PrivacyPolicy().filter_message(row, meta.meta_map) == row
+        clean = policy.filter_message(row, meta.meta_map)
+        assert "已隐藏" in clean["content"]
+        assert "private" not in serialize_result(clean)
+        assert policy.filter_message(row, meta.meta_map, query="private") is None
+
+
+def test_forward_ambiguous_names_summary_and_broken_item():
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = {uid: {"username": uid, "nick_name": "Same"} for uid in ("visible", "blocked")}
+    public = _entry("Reader", "A &amp; B")
+    for layers in (0, 1, 2):
+        raw = _forward(public, "Reader: ok", layers=layers)
+        row = {"content": raw, "title": "Shared"}
+        assert policy.filter_message(row, meta) == row
+    for raw in (
+        _forward(_entry("Same", "private")),
+        _forward(public, "Reader: ok\nSame： private"),
+        _forward(public + _entry("Reader", "private").replace("</datadesc>", "")),
+        _forward(public + "<dataitem><datadesc>private</datadesc></dataitem>"),
+        _forward('<dataitem><sourceusername>blocked</sourceusername><datadesc>private</datadesc></dataitem>'),
+        '<msg><appmsg><type>19</type><recorditem><![CDATA[<recordinfo><datalist>'
+        + _entry("Same", "private") + '</datalist></recordinfo>]]></recorditem></appmsg></msg>',
+    ):
+        clean = policy.filter_message({"content": raw}, meta)
+        assert "已隐藏" in clean["content"] and "private" not in clean["content"]
+
+
+def test_forward_ten_thousand_entries():
+    import time
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    items = _entry("Reader") * 9_999
+    visible = _forward(items + _entry("Reader"))
+    private = _forward(items + _entry("blocked", "private"))
+    start = time.perf_counter()
+    assert policy.filter_message({"content": visible})["content"] == visible
+    assert "已隐藏" in policy.filter_message({"content": private})["content"]
+    assert time.perf_counter() - start < 10
+
+
+def test_event_push_ignores_hidden_only_changes(corpus, reader, tmp_path):
+    from chatvault_mcp.watcher.journal import EventJournal
+
+    journal = EventJournal(tmp_path / "changes.sqlite")
+    journal.append("message", VISIBLE_GROUP, {"content": "first"}, sender_id=VISIBLE_USER)
+    journal.append("message", PLACEHOLDER_GROUP, {"content": "private"}, sender_id=HIDDEN_MEMBER)
+    server = create_mcp_server(config=corpus.hidden_config, reader=reader, journal=journal)
+    for group in (PLACEHOLDER_GROUP, "absent@chatroom"):
+        head = asyncio.run(server.read_resource(f"wechat-core://events/{quote(group, safe='')}"))
+        assert json.loads(head[0].content)["head_cursor"] == "0"
+    push = server._wechat_event_push
+    initial = asyncio.run(push._token(VISIBLE_GROUP))
+    journal.append("message", VISIBLE_GROUP, {"content": "private"}, sender_id=HIDDEN_MEMBER)
+    assert asyncio.run(push._token(VISIBLE_GROUP)) == initial
+    journal.append("message", VISIBLE_GROUP, {"content": "second"}, sender_id=VISIBLE_USER)
+    assert asyncio.run(push._token(VISIBLE_GROUP)) != initial
+    page = server.call_tool_sync("wechat_core_events", {"group": VISIBLE_GROUP, "cursor": "1", "limit": 1})
+    assert page["next_cursor"] == page["head_cursor"] == "2"
+    assert [e["payload"]["content"] for e in page["events"]] == ["second"]

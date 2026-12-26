@@ -2211,6 +2211,8 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
 def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir: str | None, session: str | None, once: bool, config: str | None) -> None:
     """Run anti-recall watcher with dual-signal detection and message archiving."""
     import time
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_recall, scoped_recall_stats
     from chatvault_mcp.watcher.recall import RecallArchive
 
     config_file = _resolve_config_path(ctx, config)
@@ -2218,6 +2220,8 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir)
     except Exception as e:
+        if config_file:
+            raise click.ClickException("Cannot verify recall privacy settings.") from e
         logger.debug("Config load note: %s", e)
 
     target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else Path("decrypted"))
@@ -2236,13 +2240,23 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     click.echo(f"RecallArchive initialized (archive_path={archive.archive_path})")
     click.echo(f"Monitoring DB directory: {target_db_dir}")
 
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+
+    def visible_recalls(rows):
+        if not rows or policy.is_empty:
+            return rows
+        meta = SessionMetaIndex.build(archive.reader, policy=policy)
+        return [clean for row in rows if (clean := filter_recall(policy, row, meta)) is not None]
+
     if once:
         click.echo("Running single scan...")
-        detected = archive.scan(session=session)
+        detected = visible_recalls(archive.scan(session=session))
         click.secho(f"Scan complete. Detected {len(detected)} recalled messages.", fg="green")
         for rec in detected:
             click.echo(f"  [{rec.get('source')}] {rec.get('session')} | {rec.get('sender')}: {rec.get('content')}")
-        stats = archive.get_recall_stats()
+        stats = archive.get_recall_stats() if policy.is_empty else scoped_recall_stats(
+            policy, archive, SessionMetaIndex.build(archive.reader, policy=policy)
+        )
         click.echo(f"Total archived: {stats.get('total', 0)} (tip: {stats.get('tip', 0)}, diff: {stats.get('diff', 0)})")
         return
 
@@ -2250,7 +2264,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     try:
         while True:
             try:
-                detected = archive.scan(session=session, skip_unchanged=True)
+                detected = visible_recalls(archive.scan(session=session, skip_unchanged=True))
                 if detected:
                     for rec in detected:
                         click.secho(
@@ -3536,11 +3550,19 @@ def index_cmd(
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, scoped_index_stats
 
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
+    ctx.call_on_close(reader.close)
+    policy = PrivacyPolicy.from_env_and_config(cfg)
     idx = MultimodalIndex(data_dir)
+
+    def index_stats():
+        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy))
+
     if stats_only:
-        summary = {"stats": idx.stats()}
+        summary = {"stats": index_stats()}
         click.echo(json.dumps(summary, ensure_ascii=False, indent=2) if as_json else str(summary["stats"]))
         return
 
@@ -3616,7 +3638,9 @@ def index_cmd(
             force=embed_force,
         )
 
-    report["stats"] = idx.stats()
+    if not policy.is_empty:
+        report = {"note": "Raw processing counts omitted under active privacy policy."}
+    report["stats"] = index_stats()
     if as_json:
         click.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
@@ -3673,7 +3697,7 @@ def find_cmd(
         PrivacyMetadataError,
         SessionMetaIndex,
         filter_favorite,
-        is_index_hit_visible,
+        filter_index_hit,
         is_session_excluded,
         is_target_excluded,
         resolve_meta_matches_by_name,
@@ -3791,7 +3815,7 @@ def find_cmd(
         )
         if not policy.is_empty:
             idx_hits = [
-                hit for hit in raw_idx if is_index_hit_visible(policy, hit, meta_index)
+                clean for hit in raw_idx if (clean := filter_index_hit(policy, hit, meta_index, query)) is not None
             ][:limit]
             fav_hits = [
                 cleaned

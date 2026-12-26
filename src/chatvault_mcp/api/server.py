@@ -56,8 +56,11 @@ from chatvault_mcp.privacy_scope import (
     filter_favorite,
     filter_paged_items,
     filter_recall,
+    filter_session,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    filter_index_hit,
+    scoped_history_stats,
+    scoped_index_stats,
     is_session_excluded,
     is_target_excluded,
 )
@@ -382,6 +385,9 @@ def create_api_app(
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
         """Aggregate statistics across chats, messages, and contacts."""
+        policy = policy_provider.get()
+        if not policy.is_empty:
+            return scoped_history_stats(policy, reader)
         try:
             return reader.get_stats()
         except (FileNotFoundError, Exception) as e:
@@ -407,7 +413,7 @@ def create_api_app(
         """List active chat sessions sorted by last_timestamp descending."""
         policy = policy_provider.get()
         chat_kw: Dict[str, Any] = {}
-        if q:
+        if q and policy.is_empty:
             chat_kw["query"] = q
         if is_group is not None:
             chat_kw["is_group"] = is_group
@@ -421,26 +427,8 @@ def create_api_app(
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         paged = filter_transform_paged_items(
             lambda lim, off: reader.list_chats(limit=lim, offset=off, **chat_kw),
-            lambda sess: (
-                policy.sanitize_session(
-                    sess,
-                    session_meta_map=meta_index.meta_map,
-                    _name_index=meta_index.name_index,
-                )
-                if not is_session_excluded(
-                    policy,
-                    str(sess.get("username") or ""),
-                    meta_index,
-                    extra_display=str(sess.get("display_name") or ""),
-                    extra_remark=str(sess.get("remark") or ""),
-                    extra_nick=str(sess.get("nick_name") or ""),
-                    extra_alias=str(sess.get("alias") or ""),
-                    extra_tags=sess.get("tags"),
-                    is_group=sess.get("is_group")
-                    if isinstance(sess.get("is_group"), bool)
-                    else None,
-                )
-                else None
+            lambda sess: filter_session(
+                policy, sess, meta_index, q, require_visible_preview=unread_only or since_time is not None
             ),
             limit=limit,
             offset=offset,
@@ -1145,7 +1133,8 @@ def create_api_app(
     @app.get("/api/index/stats")
     def index_stats_endpoint() -> Dict[str, Any]:
         """Return status and counts of the private FTS5 multimodal index."""
-        return multimodal_index.stats()
+        policy = policy_provider.get()
+        return scoped_index_stats(policy, multimodal_index, SessionMetaIndex.build(reader, policy=policy))
 
     @app.get("/api/index/search")
     def index_search_endpoint(
@@ -1212,9 +1201,9 @@ def create_api_app(
                 return list(raw.get("results") or [])
             return []
 
-        paged = filter_paged_items(
+        paged = filter_transform_paged_items(
             _fetch_idx,
-            lambda hit: is_index_hit_visible(policy, hit, meta_index),
+            lambda hit: filter_index_hit(policy, hit, meta_index, q),
             limit=limit,
             offset=offset,
             max_batch=200,

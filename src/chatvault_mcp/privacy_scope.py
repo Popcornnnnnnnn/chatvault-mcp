@@ -177,15 +177,16 @@ def _merge_meta_entry(
     return out
 
 
-def _load_contact_tags_strict(contact_db: Any) -> Dict[str, List[str]]:
-    """Load contact tags from contact.db, failing closed on symlink or SQLite read error."""
+def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[str, set[str]]]:
+    """Load contact tags and room aliases from contact.db, failing closed on symlink or SQLite read error."""
     if not isinstance(contact_db, Path):
-        return {}
+        return {}, {}
     if contact_db.is_symlink():
         raise PrivacyMetadataError("Refusing symlink contact.db during privacy evaluation")
     if not contact_db.is_file():
-        return {}
+        return {}, {}
 
+    aliases: Dict[str, set[str]] = {}
     tags_by_user: Dict[str, List[str]] = {}
     try:
         with contextlib.closing(
@@ -208,11 +209,28 @@ def _load_contact_tags_strict(contact_db: Any) -> Dict[str, List[str]]:
                         tags_by_user[uname] = [
                             t.strip() for t in raw_tags.split(",") if t.strip()
                         ]
+            member_cols = {r[1] for r in db.execute("PRAGMA table_info(chatroom_member)")}
+            if "member_id" in member_cols:
+                sources = []
+                if {"id", "username"} <= cols:
+                    sources.append(("contact", "id"))
+                if "username" in {r[1] for r in db.execute("PRAGMA table_info(name2id)")}:
+                    sources.append(("name2id", "rowid"))
+                # Different snapshots bind member_id to different tables. Keep both
+                # candidates on a conflict, as with colliding display names.
+                for field in member_cols & {"alias", "display_name", "nick_name", "nickname"}:
+                    for table, key in sources:
+                        for uid, alias in db.execute(
+                            f"SELECT c.username, m.{field} FROM chatroom_member m "
+                            f"JOIN {table} c ON c.{key}=m.member_id WHERE m.{field} != ''"
+                        ):
+                            if uid and alias:
+                                aliases.setdefault(str(uid), set()).add(str(alias))
     except sqlite3.Error as exc:
         raise PrivacyMetadataError(
             f"Failed to read contact tags for privacy evaluation: {type(exc).__name__}"
         ) from exc
-    return tags_by_user
+    return tags_by_user, aliases
 
 
 def _paginate_reader_items(
@@ -400,7 +418,7 @@ class SessionMetaIndex:
                         contact_cache[uname] = _merge_meta_entry(existing, row)
 
         contact_db = getattr(reader, "contact_db", None)
-        tags_by_user = _load_contact_tags_strict(contact_db)
+        tags_by_user, group_aliases = _load_contact_metadata(contact_db)
 
         chats_by_user: Dict[str, Mapping[str, Any]] = {}
         if include_chats:
@@ -417,7 +435,7 @@ class SessionMetaIndex:
                         chats_by_user[uname] = _merge_meta_entry(prev_chat, chat)
 
         all_non_msg_users = (
-            set(contact_cache) | set(tags_by_user) | set(chats_by_user) | extra_known_users
+            set(contact_cache) | set(tags_by_user) | set(group_aliases) | set(chats_by_user) | extra_known_users
         )
         reverse_md5: Dict[str, str] = {}
         for uname in all_non_msg_users:
@@ -439,6 +457,7 @@ class SessionMetaIndex:
             for u in (
                 set(contact_cache)
                 | set(tags_by_user)
+                | set(group_aliases)
                 | set(chats_by_user)
                 | set(msg_chat_by_canon)
             )
@@ -495,6 +514,9 @@ class SessionMetaIndex:
                 "tags": tags,
                 "is_group": is_group,
             }
+
+            if uname in group_aliases:
+                meta_map[uname]["group_aliases"] = sorted(group_aliases[uname])
 
         for msg_key in unmapped_msg_chats:
             chat = chats_by_user[msg_key]
@@ -611,6 +633,36 @@ def is_session_excluded(
         alias=extra_alias or str(entry.get("alias") or ""),
         is_group=resolved_is_group,
     )
+
+
+def filter_session(
+    policy: PrivacyPolicy, sess: Mapping[str, Any], meta: SessionMetaIndex, query: str = "",
+    *, require_visible_preview: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Match only visible session fields, before applying pagination."""
+    uid = str(sess.get("username") or "")
+    if is_session_excluded(
+        policy, uid, meta, extra_display=str(sess.get("display_name") or ""),
+        extra_remark=str(sess.get("remark") or ""), extra_nick=str(sess.get("nick_name") or ""),
+        extra_alias=str(sess.get("alias") or ""), extra_tags=sess.get("tags"), is_group=sess.get("is_group"),
+    ):
+        return None
+    clean = policy.sanitize_session(sess, meta.meta_map, _name_index=meta.name_index)
+    preview_hidden = any(clean.get(key) != sess.get(key) for key in ("summary", "last_msg_sender"))
+    if preview_hidden:
+        if require_visible_preview:
+            return None
+        for key in ("last_timestamp", "last_time", "unread_count"):
+            clean.pop(key, None)
+    needle = query.strip().casefold()
+    if needle:
+        entry = meta.meta_map.get(uid) or {}
+        fields = [clean.get(k) or entry.get(k) for k in ("username", "display_name", "remark", "nick_name", "alias")]
+        if not preview_hidden:
+            fields.append(clean.get("summary"))
+        if not any(needle in str(field).casefold() for field in fields if field):
+            return None
+    return clean
 
 
 def excluded_search_sessions(policy: PrivacyPolicy, meta: MetaSource) -> List[str]:
@@ -821,6 +873,94 @@ def filter_favorites_payload(
     if "count" in out:
         out["count"] = len(filtered)
     return out
+
+
+def filter_event(
+    policy: PrivacyPolicy, event: Mapping[str, Any], meta: SessionMetaIndex
+) -> Optional[Dict[str, Any]]:
+    """Require an attributable group sender even for legacy journal payloads."""
+    if policy.is_empty:
+        return dict(event)
+    group = str(event.get("chatroom_id") or "")
+    if is_target_excluded(policy, group, meta):
+        return None
+    out = dict(event)
+    actor = str(event.get("sender_id") or "")
+    if actor and is_target_excluded(policy, actor, meta):
+        return None
+    for key in ("payload", "metadata"):
+        data = event.get(key)
+        if data is None:
+            continue
+        if not isinstance(data, (Mapping, str)):
+            return None
+        msg = dict(data) if isinstance(data, Mapping) else {"content": data}
+        sender = str(msg.get("sender_id") or "")
+        if sender and is_target_excluded(policy, sender, meta):
+            return None
+        if key == "payload":
+            actor = actor or sender or str(msg.get("sender_wxid") or "")
+        clean = policy.filter_message(msg, meta.meta_map, _name_index=meta.name_index)
+        if clean is None:
+            return None
+        if isinstance(clean.get("text"), str):
+            text = policy.filter_message({"content": clean["text"]}, meta.meta_map, _name_index=meta.name_index)
+            if text is None:
+                return None
+            clean["text"] = text["content"]
+        out[key] = clean if isinstance(data, Mapping) else clean["content"]
+    if group.endswith(_GROUP_SUFFIXES) and (not actor or actor.isdecimal()):
+        return None
+    return out
+
+
+def visible_event_page(
+    policy: PrivacyPolicy, journal: Any, group: str, meta: SessionMetaIndex,
+    *, cursor: Optional[str] = None, limit: int = 0,
+) -> Dict[str, Any]:
+    """Use dense, per-group visible sequences for both replay and change hints."""
+    if not group or is_target_excluded(policy, group, meta):
+        return {"excluded": True, "head_cursor": "0"}
+    start = int(cursor or 0)
+    seq = raw_seq = 0
+    events = []
+    while journal is not None:
+        batch = journal.drain(cursor=str(raw_seq), chatroom_id=group, limit=1000)
+        for row in batch:
+            if int(row["seq"]) <= raw_seq:
+                raise PrivacyMetadataError("Event journal cursor did not advance")
+            raw_seq = int(row["seq"])
+            event = filter_event(policy, row, meta)
+            if event is not None:
+                seq += 1
+                if start < seq <= start + limit:
+                    events.append({**event, "seq": seq})
+        if len(batch) < 1000:
+            break
+    end = start + len(events)
+    return {"events": events, "head_cursor": str(seq), "next_cursor": str(end), "has_more": end < seq}
+
+
+def media_source_visible(
+    policy: PrivacyPolicy, reader: Any, session: str, server_id: str, meta: SessionMetaIndex,
+    *, item: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Check the exact author before lookup or derivation, including sender-less inbox rows."""
+    if policy.is_empty:
+        return True
+    if not session or is_target_excluded(policy, session, meta):
+        return False
+    room = session.endswith(_GROUP_SUFFIXES) or (meta.meta_map.get(session) or {}).get("is_group")
+    needs_actor = room or session.startswith("Msg_")
+    if item is None or (needs_actor and not item.get("sender_wxid")):
+        lookup = getattr(reader, "get_message_by_server_id", None)
+        item = lookup(session, server_id) if callable(lookup) else None
+    if not item:
+        return False
+    actor = str(item.get("sender_wxid") or "").strip()
+    if needs_actor and (not actor or actor.isdecimal()):
+        return False
+    return policy.filter_message(item, meta.meta_map, _name_index=meta.name_index) is not None
 
 
 def is_recall_visible(
@@ -1101,7 +1241,7 @@ def filter_moment_post(
     return cleaned
 
 
-def is_index_hit_visible(
+def _index_source_visible(
     policy: PrivacyPolicy,
     hit: Mapping[str, Any],
     meta: MetaSource,
@@ -1133,6 +1273,137 @@ def is_index_hit_visible(
         if disp and is_target_excluded(policy, disp, meta):
             return False
     return True
+
+
+def filter_index_hit(
+    policy: PrivacyPolicy, hit: Mapping[str, Any], meta: MetaSource, query: str = ""
+) -> Optional[Dict[str, Any]]:
+    """Recheck stored chat XML at read time, even for indexes built without a policy."""
+    if policy.is_empty:
+        return dict(hit)
+    if not _index_source_visible(policy, hit, meta):
+        return None
+    out = dict(hit)
+    if hit.get("source_kind") == "chat":
+        mapping, names, _ = _unwrap_meta(meta)
+        for key in ("text", "content", "snippet"):
+            text = out.get(key)
+            if not isinstance(text, str):
+                continue
+            # This also rechecks a lexical or vector match after any redaction.
+            clean = policy.filter_message({"content": text}, mapping, _name_index=names, query=query)
+            if clean is None:
+                return None
+            if clean["content"] != text:
+                out[key] = clean["content"]
+                if key != "snippet":
+                    out.pop("snippet", None)
+    return out
+
+
+def is_index_hit_visible(policy: PrivacyPolicy, hit: Mapping[str, Any], meta: MetaSource) -> bool:
+    """Boolean consumers may only return an unmodified, already-safe hit."""
+    return filter_index_hit(policy, hit, meta) == hit
+
+
+def scoped_recall_stats(policy: PrivacyPolicy, archive: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+    if policy.is_empty:
+        return archive.get_recall_stats()
+    signals = {"tip": 0, "diff": 0}
+    total = offset = 0
+    while True:
+        rows = archive.list_recalls(limit=1000, offset=offset)
+        for row in rows:
+            if filter_recall(policy, row, meta) is not None:
+                total += 1
+                source = row.get("source")
+                if source in signals:
+                    signals[source] += 1
+        if len(rows) < 1000:
+            break
+        offset += len(rows)
+    return {
+        "total": total, "total_recalls": total, **signals, "signals": signals,
+        "privacy_scoped": True, "indexed_messages_omitted": True,
+        "note": "The in-memory recall index has no verifiable visible message count.",
+    }
+
+
+def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+    if policy.is_empty:
+        return index.stats()
+    exists = index.exists()
+    result = {"schema": "wechat.core.v1", "privacy_scoped": True, "available": exists, "exists": exists}
+    by_kind: Dict[str, int] = {}
+    last = None
+    if exists:
+        try:
+            with contextlib.closing(index._connect_ro()) as conn:
+                for row in conn.execute("SELECT * FROM index_entries"):
+                    entry = filter_index_hit(policy, index._row_to_entry(row), meta)
+                    if entry is None:
+                        continue
+                    kind = entry["source_kind"]
+                    by_kind[kind] = by_kind.get(kind, 0) + 1
+                    last = max(last or 0, entry["indexed_at"])
+        except (sqlite3.Error, TypeError, ValueError):
+            return {**result, "available": False, "totals_omitted": True,
+                    "note": "Visible index coverage could not be verified."}
+    return {
+        **result, "total": sum(by_kind.values()), "by_kind": by_kind, "last_indexed_at": last,
+        "embeddings_omitted": True, "note": "Stored vectors may include text removed by the current policy.",
+    }
+
+
+def scoped_history_stats(policy: PrivacyPolicy, reader: Any) -> Dict[str, Any]:
+    """Group by shard-local sender before accumulating counts or either time bound."""
+    meta = SessionMetaIndex.build(reader, policy=policy)
+    out: Dict[str, Any] = {"privacy_scoped": True}
+    for key in ("chats", "contacts"):
+        fetch = getattr(reader, "list_" + key, None)
+        if callable(fetch):
+            out[key] = sum(
+                not is_session_excluded(policy, str(item.get("username") or ""), meta)
+                for item in _paginate_reader_items(fetch, label=key)
+            )
+    total = visible_shards = 0
+    first = last = None
+    try:
+        shards = reader.shards
+        with shards.pinned():
+            sources = list(shards.iter_shard_connections())
+            if (sources and not shards.inventory_complete()) or len(sources) != len(shards.discover_shards()):
+                raise ValueError("Incomplete shard inventory")
+            for label, db in sources:
+                before = total
+                for (table,) in db.execute("SELECT name FROM main.sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
+                    if is_session_excluded(policy, table, meta):
+                        continue
+                    name = table.replace('"', '""')
+                    for rid, count, lo, hi in db.execute(
+                        f'SELECT real_sender_id, COUNT(*), MIN(CASE WHEN create_time>0 THEN create_time END), '
+                        f'MAX(create_time) FROM main."{name}" GROUP BY real_sender_id'
+                    ):
+                        actor, display = reader.sender.resolve(label, rid or 0)
+                        if (not actor or actor.isdecimal()) and (policy.excluded_contacts or policy.excluded_tags):
+                            raise ValueError("Unresolved sender")
+                        if policy.filter_message({"sender_wxid": actor, "sender": display},
+                                                 meta.meta_map, _name_index=meta.name_index) is None:
+                            continue
+                        total += count
+                        if lo:
+                            first = min(first or lo, lo)
+                            last = max(last or hi, hi)
+                visible_shards += int(total > before)
+    except (AttributeError, OSError, sqlite3.Error, TypeError, ValueError):
+        return {**out, "messages_omitted": True, "time_span_omitted": True,
+                "note": "Exact visible message count and time span could not be verified."}
+    out.update(messages=total, shard_count=visible_shards)
+    if first is not None:
+        out.update({"from": first, "to": last})
+    else:
+        out.update(time_span_omitted=True, note="No visible message timestamps.")
+    return out
 
 
 def filter_dossier_payload(
