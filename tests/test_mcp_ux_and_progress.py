@@ -200,8 +200,8 @@ def test_core_server_annotations_instructions_and_schema_hygiene(tmp_path: Path)
 
         full_tools = asyncio.run(full_server.list_tools())
         core_tools = asyncio.run(core_server.list_tools())
-        assert len(full_tools) == 50
-        assert len(core_tools) == 40
+        assert len(full_tools) == 52
+        assert len(core_tools) == 42
 
         by_name = {tool.name: tool for tool in full_tools}
         assert set(by_name.keys()) == set(TOOL_REQUIRED.keys())
@@ -484,7 +484,7 @@ async def test_progress_emission_with_fake_context_and_real_mcp_session(tmp_path
 
                 listed = await client.list_tools()
                 listed_map = {t.name: t for t in listed.tools}
-                assert len(listed_map) == 50
+                assert len(listed_map) == 52
                 assert listed_map["wechat_core_relationships"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_search_all"].annotations == READ_ONLY_LOCAL
                 assert listed_map["wechat_core_send_text"].annotations == EXTERNAL_ACTION
@@ -588,7 +588,7 @@ async def test_cooperative_cancellation_stops_worker_and_search_all(
 def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
     """Every one of the 50 main tools maps to exactly one atomic toolset; presets stay in sync."""
     all_main_tools = set(TOOL_REQUIRED.keys())
-    assert len(all_main_tools) == 50
+    assert len(all_main_tools) == 52
 
     seen: set[str] = set()
     for group_name, members in TOOLSETS.items():
@@ -603,7 +603,7 @@ def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
 
     # Exact counts per atomic toolset
     expected_group_counts = {
-        "read": 13,
+        "read": 15,
         "search": 3,
         "favorites": 1,
         "moments": 4,
@@ -622,8 +622,8 @@ def test_toolset_registry_100_percent_coverage_and_disjoint_partition() -> None:
         "default": 10,
         "social": 5,
         "ops": 4,
-        "core": 40,
-        "all": 50,
+        "core": 42,
+        "all": 52,
     }
     assert {k: len(v) for k, v in TOOLSET_PRESETS.items()} == expected_preset_counts
     for preset_name, members in TOOLSET_PRESETS.items():
@@ -690,8 +690,8 @@ def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) ->
         admin_ro_tools = asyncio.run(admin_ro_server.list_tools())
         media_ro_tools = asyncio.run(media_ro_server.list_tools())
 
-        assert len(full_tools) == 50
-        assert len(core_tools) == 40
+        assert len(full_tools) == 52
+        assert len(core_tools) == 42
 
         # minimal + read-only: <= 10 tools and >= 75% serialized payload reduction vs --core-only
         assert len(minimal_tools) == 7
@@ -709,12 +709,12 @@ def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) ->
 
         # Composable read,search
         assert {t.name for t in read_search_tools} == (TOOLSETS["read"] | TOOLSETS["search"])
-        assert len(read_search_tools) == 16
+        assert len(read_search_tools) == 18
 
         # Fail-closed --read-only across all, outbound, admin, media
         assert all_ro_server.instructions == READ_ONLY_SERVER_INSTRUCTIONS
         assert full_server.instructions == CORE_SERVER_INSTRUCTIONS
-        assert len(all_ro_tools) == 34
+        assert len(all_ro_tools) == 36
         assert all(t.annotations is not None and t.annotations.readOnlyHint is True for t in all_ro_tools)
 
         forbidden_writes = {
@@ -773,8 +773,8 @@ def test_toolsets_and_fail_closed_read_only_on_fastmcp_server(tmp_path: Path) ->
             assert compact_prop.get("default") is False, f"{tool_name} compact default drifted"
 
         # resolve_allowed_tools respects core_only intersection and rejects 0-tool combinations
-        assert len(resolve_allowed_tools("all", core_only=True)) == 40
-        assert len(resolve_allowed_tools("all", core_only=True, read_only=True)) == 27
+        assert len(resolve_allowed_tools("all", core_only=True)) == 42
+        assert len(resolve_allowed_tools("all", core_only=True, read_only=True)) == 29
         with pytest.raises(ValueError, match="enables zero tools"):
             resolve_allowed_tools("legacy", core_only=True)
     finally:
@@ -794,7 +794,7 @@ def test_mcp_read_only_env_fallback_and_validation(tmp_path: Path, monkeypatch: 
 
         srv = create_mcp_server(config=cfg, reader=reader)
         tools = asyncio.run(srv.list_tools())
-        assert len(tools) == 34
+        assert len(tools) == 36
         assert all(t.annotations is not None and t.annotations.readOnlyHint is True for t in tools)
 
         monkeypatch.setenv("CHATVAULT_MCP_READ_ONLY", "garbage")

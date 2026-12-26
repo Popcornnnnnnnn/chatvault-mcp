@@ -87,6 +87,8 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "wechat_core_dossier": READ_ONLY_LOCAL,
     "wechat_core_relationships": READ_ONLY_LOCAL,
     "wechat_core_favorites": READ_ONLY_LOCAL,
+    "wechat_core_solitaires": READ_ONLY_LOCAL,
+    "wechat_core_friend_requests": READ_ONLY_LOCAL,
     "wechat_core_timeline": READ_ONLY_LOCAL,
     "wechat_core_recalls": READ_ONLY_LOCAL,
     "wechat_core_recall_stats": READ_ONLY_LOCAL,
@@ -205,6 +207,8 @@ TOOLSETS: dict[str, frozenset[str]] = {
             "wechat_core_unread",
             "wechat_core_dossier",
             "wechat_core_relationships",
+            "wechat_core_solitaires",
+            "wechat_core_friend_requests",
             "wechat_core_timeline",
         }
     ),

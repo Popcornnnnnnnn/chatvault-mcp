@@ -270,7 +270,7 @@ async def test_legacy_sse_enforces_host_origin_routes_and_bearer_auth(tmp_path: 
             async with ClientSession(*streams) as sdk:
                 await sdk.initialize()
                 tools = await sdk.list_tools()
-                assert len(tools.tools) == 50
+                assert len(tools.tools) == 52
                 res = await sdk.call_tool("wechat_core_health", {})
                 assert not res.isError
                 payload = json.loads(res.content[0].text)
@@ -339,7 +339,7 @@ async def test_legacy_sse_insecure_no_auth_warns_and_keeps_host_origin_checks(tm
         # Unauthenticated SSE client succeeds
         async with sse_client(base_url + "/sse") as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
-            assert len((await sdk.list_tools()).tools) == 50
+            assert len((await sdk.list_tools()).tools) == 52
             res = await sdk.call_tool("wechat_core_health", {})
             assert not res.isError
 
@@ -395,7 +395,7 @@ async def test_single_account_streamable_http_end_to_end_and_security(tmp_path: 
                     await sdk.initialize()
                     assert get_sid()
                     tools = await sdk.list_tools()
-                    assert len(tools.tools) == 50
+                    assert len(tools.tools) == 52
                     res = await sdk.call_tool("wechat_core_stats", {})
                     assert not res.isError
                     stats = json.loads(res.content[0].text)
@@ -547,7 +547,7 @@ async def test_serve_all_live_wires_rest_and_secured_sse(tmp_path: Path) -> None
             headers={"Authorization": f"Bearer {mcp_token}"},
         ) as streams, ClientSession(*streams) as sdk:
             await sdk.initialize()
-            assert len((await sdk.list_tools()).tools) == 50
+            assert len((await sdk.list_tools()).tools) == 52
 
     log_text = log.read_text(errors="replace")
     assert "deprecated" in log_text.lower()
