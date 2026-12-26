@@ -226,3 +226,96 @@ def test_favorites_strip_wechat_cdn_keys_fragments_and_keep_out_of_index(tmp_pat
     idx.index_favorites(fav_reader)
     for leaked in ("CDNKEY123", "PT456", "WK789", "FK012", "CS345", "FRAGSECRET"):
         assert idx.search(leaked)["total"] == 0
+
+
+def test_favorites_preserves_image_dataitem_ignores_link_zero_duration_and_resolves_name2id(
+    tmp_path: Path,
+):
+    fav_dir = tmp_path / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+
+    image_xml = (
+        "<favitem type='2'>"
+        "<datalist><dataitem datatype='2'>"
+        "<fullmd5>aabbccdd11223344</fullmd5>"
+        "<fullsize>45678</fullsize>"
+        "</dataitem></datalist>"
+        "</favitem>"
+    )
+    link_zero_dur_xml = (
+        "<favitem type='5'>"
+        "<title>Shared Engineering Post</title>"
+        "<weburlitem><appmsgshareitem><duration>0</duration></appmsgshareitem></weburlitem>"
+        "<datalist><dataitem datatype='5'>"
+        "<datatitle>Shared Engineering Post</datatitle>"
+        "<datadesc>Article summary</datadesc>"
+        "<stream_weburl>https://example.com/article</stream_weburl>"
+        "</dataitem></datalist>"
+        "</favitem>"
+    )
+    note_video_xml = (
+        "<favitem type='18'>"
+        "<datalist>"
+        "<dataitem datatype='8'><datafmt>pdf</datafmt><fullmd5>1111</fullmd5><fullsize>1024</fullsize></dataitem>"
+        "<dataitem datatype='4'><datafmt>mp4</datafmt><fullmd5>2222</fullmd5><fullsize>9999</fullsize><duration>78</duration></dataitem>"
+        "</datalist>"
+        "</favitem>"
+    )
+
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name TEXT);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(7, 'wxid_from_n2i');")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(8, 'room_n2i@chatroom');")
+        db.execute(
+            """
+            CREATE TABLE fav_db_item(
+                local_id INT PRIMARY KEY,
+                server_id INT,
+                type INT,
+                update_time INT,
+                content TEXT,
+                source_id TEXT,
+                fromusr TEXT,
+                fromusr_id INT,
+                realchatname TEXT,
+                realchatname_id INT,
+                star INT
+            );
+            """
+        )
+        db.execute(
+            "INSERT INTO fav_db_item VALUES(1, 501, 2, 1710000100, ?, 's1', '', 7, '', 8, 0);",
+            (image_xml,),
+        )
+        db.execute(
+            "INSERT INTO fav_db_item VALUES(2, 502, 5, 1710000200, ?, 's2', 'wxid_alice', 0, '', 0, 0);",
+            (link_zero_dur_xml,),
+        )
+        db.execute(
+            "INSERT INTO fav_db_item VALUES(3, 503, 18, 1710000300, ?, 's3', 'wxid_alice', 0, '', 0, 0);",
+            (note_video_xml,),
+        )
+        db.commit()
+
+    fav_reader = FavoritesReader(tmp_path)
+    items = {it["local_id"]: it for it in fav_reader.list_favorites(limit=10)["favorites"]}
+
+    # Image dataitem without datatitle/datadesc/datafmt must not be dropped, and Name2Id resolves sender/chat
+    img = items[1]
+    assert len(img["items"]) == 1
+    assert img["items"][0]["data_type"] == "2"
+    assert img["items"][0]["full_md5"] == "aabbccdd11223344"
+    assert img["items"][0]["file_size"] == 45678
+    assert img["from_user"] == "wxid_from_n2i"
+    assert img["chat"] == "room_n2i@chatroom"
+
+    # Link with boilerplate <appmsgshareitem><duration>0</duration> must not report duration=0
+    link = items[2]
+    assert link["duration"] is None
+
+    # Note with video dataitem preserves duration=78 and per-item metadata
+    note = items[3]
+    assert note["duration"] == 78
+    assert len(note["items"]) == 2
+    assert note["items"][0]["data_type"] == "8" and note["items"][0]["file_size"] == 1024
+    assert note["items"][1]["data_type"] == "4" and note["items"][1]["duration"] == 78

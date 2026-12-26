@@ -50,3 +50,60 @@ def test_sniff_image():
     assert sns_crypto.sniff_image(b"\x89PNG\r\n\x1a\n") == "png"
     assert sns_crypto.sniff_image(b"RIFF\x00\x00\x00\x00WEBP") == "webp"
     assert sns_crypto.sniff_image(b"not-an-image") is None
+
+
+def _build_v2_dat(plain: bytes, aes_key: bytes, xor_key: int, aes_size: int = 32) -> bytes:
+    from Crypto.Cipher import AES
+
+    from chatvault_mcp.db.media_crypto import V2_MAGIC
+
+    head = plain[:aes_size]
+    pad = 16 - (len(head) % 16)
+    enc_head = AES.new(aes_key, AES.MODE_ECB).encrypt(head + bytes([pad]) * pad)
+    tail = plain[aes_size:]
+    enc_tail = bytes(b ^ xor_key for b in tail)
+    header = V2_MAGIC + struct.pack("<II", len(head), len(tail)) + b"\x00"
+    return header + enc_head + enc_tail
+
+
+def test_decode_sns_cache_image_handles_24b_trailer_and_eoi_collision():
+    import hashlib
+
+    import pytest
+
+    from chatvault_mcp.db.media_crypto import ImageKeyRequiredError
+
+    aes_key = b"0123456789abcdef"
+    xor_key = 0x5A
+
+    # Find a synthetic JPEG body whose MD5 ends in two bytes that satisfy
+    # (b0 ^ 0xFF) == (b1 ^ 0xD9) with a DIFFERENT byte than xor_key (reproducing
+    # the 1-in-256 tail XOR false-positive bug on WeChat's 24-byte JPEG trailer).
+    jpeg_body = b""
+    digest = b""
+    for nonce in range(10000):
+        cand = b"\xff\xd8\xff\xe0" + f"synthetic-jpeg-body-{nonce:05d}".encode() + b"\xff\xd9"
+        md5_bytes = hashlib.md5(cand).digest()
+        # After XORing with xor_key, tail[-2] ^ 0xFF == tail[-1] ^ 0xD9 iff md5[-2]^0xFF == md5[-1]^0xD9
+        if (md5_bytes[-2] ^ 0xFF) == (md5_bytes[-1] ^ 0xD9) and (md5_bytes[-2] ^ 0xFF) != 0:
+            jpeg_body = cand
+            digest = md5_bytes
+            break
+    assert jpeg_body, "Failed to construct colliding synthetic MD5 fixture"
+
+    plain_with_trailer = jpeg_body + b"\x5c\x8a\xa9\xc0\x00\x00\x00\x00" + digest
+    v2_blob = _build_v2_dat(plain_with_trailer, aes_key=aes_key, xor_key=xor_key, aes_size=16)
+
+    # Must decode bit-exactly both with and without explicit xor_key
+    dec_auto, ext_auto = sns_crypto.decode_sns_cache_image(v2_blob, aes_key=aes_key, xor_key=None)
+    assert ext_auto == "jpg"
+    assert dec_auto == plain_with_trailer
+
+    dec_explicit, ext_explicit = sns_crypto.decode_sns_cache_image(
+        v2_blob, aes_key=aes_key, xor_key=xor_key
+    )
+    assert ext_explicit == "jpg"
+    assert dec_explicit == plain_with_trailer
+
+    with pytest.raises(ImageKeyRequiredError):
+        sns_crypto.decode_sns_cache_image(v2_blob, aes_key=None, xor_key=xor_key)

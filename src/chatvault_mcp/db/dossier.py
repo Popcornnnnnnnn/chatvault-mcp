@@ -24,10 +24,12 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
+from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import _strip_sensitive_url
-from chatvault_mcp.db.timeline import load_contact_tags
 from chatvault_mcp.privacy import PrivacyPolicy
+from chatvault_mcp.privacy_scope import SessionMetaIndex
 
 logger = logging.getLogger("chatvault_mcp.db.dossier")
 
@@ -80,7 +82,7 @@ def _extract_media_title(content: Any, msg_type: int) -> str:
     idx = raw.find("<")
     if idx >= 0:
         try:
-            root = ET.fromstring(raw[idx:])
+            root = safe_xml_fromstring(raw[idx:], max_bytes=512 * 1024)
             title = (
                 root.findtext(".//appmsg/title")
                 or root.findtext(".//title")
@@ -89,7 +91,7 @@ def _extract_media_title(content: Any, msg_type: int) -> str:
             ).strip()
             if title:
                 return title[:160]
-        except (ET.ParseError, ValueError, RecursionError):
+        except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
             pass
     return _MEDIA_LABEL_BY_TYPE.get(msg_type, raw[:120])
 
@@ -195,33 +197,21 @@ class DossierBuilder:
     def _build_privacy_lookup(
         self,
     ) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]]:
-        """Build cached contact tag and metadata maps for dossier privacy enforcement."""
+        """Build fail-closed contact tag and metadata maps for dossier privacy enforcement."""
         if self.privacy_policy is None or self.privacy_policy.is_empty:
             return {}, {}
-        contact_db = getattr(self.reader, "contact_db", None)
-        tags_by_user: Dict[str, Tuple[str, ...]] = (
-            load_contact_tags(contact_db) if isinstance(contact_db, Path) else {}
+        meta_index = SessionMetaIndex.build(
+            self.reader, include_chats=True, policy=self.privacy_policy
         )
+        tags_by_user: Dict[str, Tuple[str, ...]] = {}
         meta_by_user: Dict[str, Dict[str, Any]] = {}
-        list_contacts = getattr(self.reader, "list_contacts", None)
-        if callable(list_contacts):
-            try:
-                offset = 0
-                for _ in range(20):
-                    try:
-                        batch = list_contacts(limit=500, offset=offset)
-                    except TypeError:
-                        batch = list_contacts(limit=500) if offset == 0 else []
-                    if not batch:
-                        break
-                    for row in batch:
-                        if isinstance(row, dict) and row.get("username"):
-                            meta_by_user[str(row["username"])] = row
-                    if len(batch) < 500:
-                        break
-                    offset += len(batch)
-            except Exception as exc:
-                logger.debug("list_contacts metadata lookup failed in dossier: %s", exc)
+        for uname, row in meta_index.meta_map.items():
+            if not uname:
+                continue
+            meta_by_user[uname] = dict(row)
+            row_tags = row.get("tags")
+            if row_tags:
+                tags_by_user[uname] = tuple(str(t) for t in row_tags if str(t).strip())
         return tags_by_user, meta_by_user
 
     def _is_excluded(
@@ -575,19 +565,6 @@ class DossierBuilder:
         get_messages = getattr(self.reader, "get_messages", None)
         if not callable(get_messages):
             return []
-        try:
-            page = get_messages(
-                username,
-                limit=max_messages,
-                offset=0,
-                since_time=since_ts,
-                latest=True,
-                include_total=False,
-            )
-            raw_msgs = page.get("messages") if isinstance(page, dict) else []
-            return [m for m in (raw_msgs or []) if isinstance(m, dict)]
-        except TypeError:
-            pass
         probe = get_messages(username, limit=1, offset=0, since_time=since_ts)
         total = _safe_int(probe.get("total") if isinstance(probe, dict) else 0, 0)
         if total <= 0:
@@ -648,27 +625,13 @@ class DossierBuilder:
             name_index = self.privacy_policy.build_name_meta_index(filter_meta_map)
 
         # 1. Direct Messages (chronological tail up to max_messages)
-        dm_total_in_window = 0
-        chrono_msgs: List[Dict[str, Any]] = []
-        get_messages = getattr(self.reader, "get_messages", None)
-        if callable(get_messages):
-            try:
-                dm_page = get_messages(
-                    username, limit=max_messages, offset=0, since_time=since_ts, latest=True
-                )
-                if isinstance(dm_page, dict):
-                    dm_total_in_window = _safe_int(dm_page.get("total"), 0)
-                    chrono_msgs = [
-                        m for m in (dm_page.get("messages") or []) if isinstance(m, dict)
-                    ]
-            except TypeError:
-                probe_all = get_messages(username, limit=1, offset=0, since_time=since_ts)
-                dm_total_in_window = _safe_int(
-                    probe_all.get("total") if isinstance(probe_all, dict) else 0, 0
-                )
-                chrono_msgs = self._fetch_recent_messages(
-                    username, max_messages=max_messages, since_ts=since_ts
-                )
+        probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
+            username, limit=1, offset=0, since_time=since_ts
+        )
+        dm_total_in_window = _safe_int(probe_all.get("total") if isinstance(probe_all, dict) else 0, 0)
+        chrono_msgs = self._fetch_recent_messages(
+            username, max_messages=max_messages, since_ts=since_ts
+        )
         if self.privacy_policy is not None and not self.privacy_policy.is_empty:
             chrono_msgs = [
                 fm

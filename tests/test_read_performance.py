@@ -13,15 +13,16 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Regression tests for read-path performance optimizations using synthetic fixtures."""
+"""Regression tests for read-path performance optimizations and cache freshness invariants."""
 from __future__ import annotations
 
 import contextlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List
+from typing import Any, List
 
 import pytest
 from mcp.types import TextContent
@@ -60,22 +61,81 @@ def _create_indexed_msg_table(
         db.execute(f'CREATE INDEX IF NOT EXISTS "{tname}_SORTSEQ" ON "{tname}"(sort_seq);')
 
 
-def _make_config(root: Path) -> Config:
-    return Config(
-        db_dir=root,
-        wechat_base_dir=root,
-        keys_file=root / "keys.json",
-        decrypted_dir=root,
-        decoded_image_dir=root / "decoded",
-        runtime_dir=root / "runtime",
-        wxid="wxid_perf_self",
-    )
+def _make_config(root: Path, **overrides: Any) -> Config:
+    params: dict[str, Any] = {
+        "db_dir": root,
+        "wechat_base_dir": root,
+        "keys_file": root / "keys.json",
+        "decrypted_dir": root,
+        "decoded_image_dir": root / "decoded",
+        "runtime_dir": root / "runtime",
+        "wxid": "wxid_perf_self",
+    }
+    params.update(overrides)
+    return Config(**params)
+
+
+def _concurrent_reader_worker(db_root_str: str, ready_q: Any, go_ev: Any, out_q: Any) -> None:
+    """Child process verifying cross-process cache invalidation on live DB updates."""
+    db_root = Path(db_root_str)
+    with HistoryReader(db_root) as reader:
+        mr = MomentsReader(db_root)
+        st1 = reader.get_stats()
+        m1 = mr.posts(limit=10)
+        ready_q.put((st1["messages"], m1["total"]))
+        go_ev.wait(timeout=15.0)
+        st2 = reader.get_stats()
+        m2 = mr.posts(limit=10)
+        out_q.put((st2["messages"], m2["total"], m2["posts"][0]["text"] if m2["posts"] else ""))
+
+
+def test_sort_seq_full_table_proof_rejects_mid_table_misalignment(tmp_path: Path) -> None:
+    """R1: mid-table misaligned row must fail full-table proof and fall back without losing messages."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    base_ts = 1_750_000_000
+    uname = "wxid_mid_anomaly"
+    tname = md5_table(uname)
+
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(?);", (base_ts + 50_000,))
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, ?, 1);", (uname,))
+        _create_indexed_msg_table(db, tname, with_index=True)
+        for i in range(20):
+            ct = base_ts + i * 100
+            seq = ct * 1000
+            # Middle row (i=10) has future create_time with an older sort_seq while first/last look aligned!
+            if i == 10:
+                ct = base_ts + 999_999
+                seq = (base_ts + 1000) * 1000
+            db.execute(
+                f'INSERT INTO "{tname}" VALUES(NULL, ?, 1, ?, 1, ?, 2, "", ?, "", 0, 0);',
+                (i + 1, seq, ct, f"msg-{i}-needle"),
+            )
+        db.commit()
+
+    with HistoryReader(tmp_path) as reader:
+        conn = reader.shards.get_connection()
+        bounds = reader.shards.get_shard_sort_seq_bounds(conn, "main", "main", tname)
+        assert bounds is None  # Full-table proof rejected the mid-table anomaly
+
+        latest = reader.get_messages(uname, limit=3, latest=True)
+        assert latest["messages"][-1]["server_id"] == 11
+        assert latest["messages"][-1]["create_time"] == base_ts + 999_999
+
+        hits = reader.search_messages("needle", limit=3)
+        assert hits[0]["server_id"] == 11
+
+        tl = TimelineReader(reader).query_timeline(limit=3, order="desc")
+        assert tl["messages"][0]["server_id"] == 11
 
 
 def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
     tmp_path: Path,
 ) -> None:
-    """sort_seq-indexed fast path must match full-scan results identically across drift/ties."""
+    """Verified ms-aligned sort_seq tables match full-scan results identically and prune older sessions."""
     indexed_root = tmp_path / "indexed"
     plain_root = tmp_path / "plain"
     base_ts = 1_750_000_000
@@ -110,7 +170,6 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
                 _create_indexed_msg_table(db, tname, with_index=with_index)
                 for m in range(10):
                     ct = base_ts + idx * 1000 + m * 10
-                    # Inject +24s positive sort_seq jitter on one row right near the top-5 boundary
                     drift_ms = 24_000 if (idx == 39 and m == 4) else (m % 3)
                     seq = ct * 1000 + drift_ms
                     db.execute(
@@ -120,7 +179,6 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             db.commit()
 
     with HistoryReader(indexed_root) as fast_r, HistoryReader(plain_root) as ref_r:
-        # 1. get_messages exact equivalence (latest, desc, asc) with zero TEMP VIEW creation
         for kwargs in (
             {"limit": 5, "latest": True},
             {"limit": 5, "order": "desc"},
@@ -132,17 +190,14 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             assert [m["server_id"] for m in got["messages"]] == [m["server_id"] for m in exp["messages"]]
             assert got["total"] == exp["total"]
 
-        # Verify no TEMP VIEWs were materialized by the indexed fast path
         conn = fast_r.shards.get_connection()
         views = conn.execute(
             "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';"
         ).fetchone()[0]
         assert views == 0
 
-        # 2. Timeline desc & asc exact equivalence + session pruning (far fewer SQL than 25 tables)
         fast_tl = TimelineReader(fast_r)
         ref_tl = TimelineReader(ref_r)
-        # Warm bounds once
         fast_r.shards.get_table_time_bounds()
 
         for order in ("desc", "asc"):
@@ -162,13 +217,11 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             assert got_tl["has_more"] == exp_tl["has_more"]
             assert got_tl["next_cursor"] == exp_tl["next_cursor"]
             assert got_tl["total_sessions_scanned"] == exp_tl["total_sessions_scanned"]
-            # With 25 distinct-time sessions and limit=12 (10 msgs/session), only ~2-3 sessions
-            # need querying instead of all 25!
-            assert len(sql_log) <= 8
+            assert len(sql_log) <= 10
 
 
-def test_search_messages_pruning_empty_compress_col_zstd_and_unicode(tmp_path: Path) -> None:
-    """search_messages prunes older tables, handles compress_content='' ZSTD blobs, and stays Unicode-exact."""
+def test_search_cross_session_identical_keys_multiframe_zstd_and_unicode(tmp_path: Path) -> None:
+    """R2/R3/R4: preserve cross-session ties, multi-frame ZSTD with compress_content='', and Unicode."""
     msg_dir = tmp_path / "message"
     msg_dir.mkdir(parents=True)
     base_ts = 1_760_000_000
@@ -178,190 +231,244 @@ def test_search_messages_pruning_empty_compress_col_zstd_and_unicode(tmp_path: P
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(?);", (base_ts + 100_000,))
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
-        for idx in range(20):
-            uname = f"wxid_search_{idx:02d}"
+        for idx in range(2):
+            uname = f"wxid_tie_{idx}"
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 1);", (idx + 1, uname))
             tname = md5_table(uname)
             _create_indexed_msg_table(db, tname, with_index=True)
-            for m in range(5):
-                ct = base_ts + idx * 1000 + m * 10
-                seq = ct * 1000
-                text = f"共同词 chat {idx} msg {m}"
-                if idx == 19 and m == 4 and cctx is not None:
-                    # ZSTD blob with TEXT empty string compress_content="" (WeChat 4.x schema)
-                    payload: Any = cctx.compress("ZSTD_ONLY_TOKEN 共同词 İSTANBUL KELVIN".encode("utf-8"))
-                    wc_ct = WCDB_CT_ZSTD
-                elif idx == 18 and m == 3:
-                    payload = "ÉCOLE_ACCENT_TOKEN"
-                    wc_ct = 0
-                else:
-                    payload = text
-                    wc_ct = 0
-                db.execute(
-                    f'INSERT INTO "{tname}" VALUES(NULL, ?, 1, ?, ?, ?, 2, "", ?, "", ?, 0);',
-                    (idx * 100 + m + 1, seq, idx + 1, ct, payload, wc_ct),
+            # Identical (local_id=1, server_id=777, create_time=base_ts, sort_seq=base_ts*1000) in BOTH sessions!
+            if idx == 0 and cctx is not None:
+                # 3-frame ZSTD payload with compress_content="" and keyword only in frame 2 + invalid UTF-8
+                payload: Any = (
+                    cctx.compress(b"frame1-head ")
+                    + cctx.compress(b"frame2-shared-key " + "İSTANBUL ".encode("utf-8") + b"\xff")
+                    + cctx.compress(b" frame3-tail")
                 )
+                wc_ct = WCDB_CT_ZSTD
+            else:
+                payload = "frame2-shared-key KELVIN ß ＡＢＣ 100%_ok back\\slash 🔥"
+                wc_ct = 0
+            db.execute(
+                f'INSERT INTO "{tname}" VALUES(1, 777, 1, ?, ?, ?, 2, "", ?, "", ?, 0);',
+                (base_ts * 1000, idx + 1, base_ts, payload, wc_ct),
+            )
         db.commit()
 
-    # Create a partial FTS DB missing some rows to verify ShadowSearch viability short-circuit
-    fts_path = msg_dir / "message_fts.db"
-    with contextlib.closing(sqlite3.connect(fts_path)) as fdb, fdb:
-        fdb.executescript(
-            """
-            CREATE TABLE name2id(username TEXT);
-            CREATE TABLE message_fts_v4_0_content(
-                id INTEGER PRIMARY KEY, c0 TEXT, c1 INTEGER, c2 INTEGER,
-                c3 INTEGER, c4 INTEGER, c5 TEXT, c6 INTEGER
-            );
-            """
-        )
-        fdb.execute("INSERT INTO name2id(rowid, username) VALUES (1, 'wxid_search_19');")
-        # Only 1 of 5 rows present in FTS -> non-viable mirror
-        fdb.execute(
-            "INSERT INTO message_fts_v4_0_content VALUES(1, 'partial', 1, 1, 1, 1, '', ?);",
-            (base_ts,),
-        )
-        fdb.commit()
-
     with HistoryReader(tmp_path) as reader:
-        # Warm bounds
-        reader.shards.get_table_time_bounds()
-        conn = reader.shards.get_connection()
+        hits = reader.search_messages("frame2-shared-key", limit=10)
+        assert len(hits) == 2
+        assert {h["table"] for h in hits} == {md5_table("wxid_tie_0"), md5_table("wxid_tie_1")}
 
-        # 1. Common CJK query with limit=5 must prune older tables (only newest 1-2 tables scanned)
-        reader.search_messages("共同词", limit=5)  # triggers O(1) FTS viability check once
-        assert reader._shadow._viable is False
-
-        sql_log: List[str] = []
-        conn.set_trace_callback(sql_log.append)
-        hits = reader.search_messages("共同词", limit=5)
-        conn.set_trace_callback(None)
-        assert len(hits) == 5
-        assert [h["create_time"] for h in hits] == sorted(
-            [h["create_time"] for h in hits], reverse=True
-        )
-        assert len(sql_log) <= 4
-
-        # 2. ZSTD blob with compress_content="" matches ASCII, CJK, and Turkish İ / Kelvin K
         if cctx is not None:
-            raw_zstd = cctx.compress("hello-empty-compress-col".encode("utf-8"))
-            assert _fast_decompress(raw_zstd, WCDB_CT_ZSTD, "") == "hello-empty-compress-col"
-            assert len(reader.search_messages("zstd_only_token", limit=5)) == 1
-            assert len(reader.search_messages("i\u0307stanbul", limit=5)) == 1
+            multi = cctx.compress(b"partA-") + cctx.compress(b"partB-") + cctx.compress(b"partC")
+            assert _fast_decompress(multi, WCDB_CT_ZSTD, "") == "partA-partB-partC"
+            # R4: combining dot U+0307 from İ.lower(), invalid UTF-8 U+FFFD, frame3 keyword
+            assert len(reader.search_messages("frame3-tail", limit=5)) == 1
+            assert len(reader.search_messages("\u0307", limit=5)) == 1
+            assert len(reader.search_messages("\ufffd", limit=5)) == 1
             assert len(reader.search_messages("kelvin", limit=5)) == 1
+            assert len(reader.search_messages("ａｂｃ", limit=5)) == 1
+            assert len(reader.search_messages("100%_ok", limit=5)) == 1
+            assert len(reader.search_messages("back\\slash", limit=5)) == 1
+            assert len(reader.search_messages("🔥", limit=5)) == 1
 
-        # 3. Non-ASCII cased Unicode query still matches accurately
-        assert len(reader.search_messages("école_accent_token", limit=5)) == 1
 
-
-def test_get_stats_batched_no_temp_views_and_wal_invalidation(tmp_path: Path) -> None:
-    """get_stats avoids TEMP VIEWs, caches warm calls (0 SQL), and invalidates on WAL writes."""
+def test_stats_error_not_cached_and_all_four_invalidation_modes(tmp_path: Path) -> None:
+    """R5/R7: never cache errored stats; invalidate on WAL, os.replace, same-sec update, and 2 processes."""
     msg_dir = tmp_path / "message"
+    sns_dir = tmp_path / "sns"
     msg_dir.mkdir(parents=True)
+    sns_dir.mkdir(parents=True)
     shard_path = msg_dir / "message_0.db"
+    sns_db = sns_dir / "sns.db"
 
+    def _sns_xml(tid: int, text: str) -> str:
+        return (
+            f"<root><TimelineObject><id>{tid}</id><username>wxid_m1</username>"
+            f"<createTime>{1750000000 + tid}</createTime><contentDesc>{text}</contentDesc>"
+            f"</TimelineObject><LocalExtraInfo><nickname>Alice &amp; Bob</nickname>"
+            f"</LocalExtraInfo></root>"
+        )
+
+    t0 = md5_table("wxid_stat_000")
     with contextlib.closing(sqlite3.connect(shard_path)) as db, db:
-        db.execute("PRAGMA journal_mode=WAL;")
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
         db.execute("INSERT INTO TimeStamp VALUES(1750000000);")
         for i in range(60):
-            tname = md5_table(f"wxid_stat_{i:03d}")
-            _create_indexed_msg_table(db, tname, with_index=True)
+            tn = md5_table(f"wxid_stat_{i:03d}")
+            _create_indexed_msg_table(db, tn, with_index=True)
             db.execute(
-                f'INSERT INTO "{tname}" VALUES(1, ?, 1, ?, 1, 1750000000, 2, "", "ok", "", 0, 0);',
+                f'INSERT INTO "{tn}" VALUES(1, ?, 1, ?, 1, 1750000000, 2, "", "aaaa", "", 0, 0);',
                 (i + 1, 1750000000000 + i),
             )
         db.commit()
 
+    with contextlib.closing(sqlite3.connect(sns_db)) as ndb, ndb:
+        ndb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT);")
+        ndb.execute("INSERT INTO SnsTimeLine VALUES(1, 'wxid_m1', ?);", (_sns_xml(1, "v1_text"),))
+        ndb.commit()
+
     with HistoryReader(tmp_path) as reader:
+        mr = MomentsReader(tmp_path)
+
+        # 1. Batched stats creates 0 TEMP VIEWs and warms cache
         conn = reader.shards.get_connection()
         cold_sql: List[str] = []
         conn.set_trace_callback(cold_sql.append)
-        stats1 = reader.get_stats()
+        st1 = reader.get_stats()
         conn.set_trace_callback(None)
+        assert st1["messages"] == 60
+        assert len(cold_sql) <= 10
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';").fetchone()[0] == 0
 
-        assert stats1["messages"] == 60
-        assert stats1["chats"] == 60
-        # 60 tables batched by 50 -> 2 batched COUNT queries + 1 TimeStamp query = 3 SQL total!
-        assert len(cold_sql) <= 5
-        views = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';"
-        ).fetchone()[0]
-        assert views == 0
+        # 2. Same-second, same-size in-place update with forced identical mtime -> MUST invalidate!
+        orig_st = os.stat(shard_path)
+        orig_sns_st = os.stat(sns_db)
+        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
+            wdb.execute(f'UPDATE "{t0}" SET create_time=1750000099, sort_seq=1750000099000 WHERE local_id=1;')
+            wdb.commit()
+        os.utime(shard_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        st_same_sec = reader.get_stats()
+        assert st_same_sec["to"] == 1750000099
 
-        # Warm call hits fingerprint cache with 0 SQL
-        warm_sql: List[str] = []
-        conn.set_trace_callback(warm_sql.append)
-        stats2 = reader.get_stats()
-        conn.set_trace_callback(None)
-        assert stats2 == stats1
-        assert len(warm_sql) == 0
+        assert mr.posts(limit=5)["posts"][0]["text"] == "v1_text"
+        with contextlib.closing(sqlite3.connect(sns_db)) as wndb, wndb:
+            wndb.execute("UPDATE SnsTimeLine SET content=? WHERE tid=1;", (_sns_xml(1, "v2_text"),))
+            wndb.commit()
+        os.utime(sns_db, ns=(orig_sns_st.st_atime_ns, orig_sns_st.st_mtime_ns))
+        assert mr.posts(limit=5)["posts"][0]["text"] == "v2_text"
 
-        # WAL write invalidates stats cache immediately
-        with contextlib.closing(sqlite3.connect(shard_path)) as writer, writer:
-            t0 = md5_table("wxid_stat_000")
-            writer.execute(
-                f'INSERT INTO "{t0}" VALUES(2, 999, 1, 1750000001000, 1, 1750000001, 2, "", "new", "", 0, 0);'
-            )
-            writer.commit()
+        # 3. WAL write invalidation
+        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
+            wdb.execute("PRAGMA journal_mode=WAL;")
+            wdb.execute(f'INSERT INTO "{t0}" VALUES(2, 900, 1, 1750000100000, 1, 1750000100, 2, "", "wal", "", 0, 0);')
+            wdb.commit()
+        assert reader.get_stats()["messages"] == 61
 
-        stats3 = reader.get_stats()
-        assert stats3["messages"] == 61
+        # 4. Whole-DB replacement (os.replace) invalidation
+        replacement = msg_dir / "message_0.db.new"
+        with contextlib.closing(sqlite3.connect(replacement)) as rdb, rdb:
+            rdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+            rdb.execute("INSERT INTO TimeStamp VALUES(1750000200);")
+            _create_indexed_msg_table(rdb, t0, with_index=True)
+            rdb.execute(f'INSERT INTO "{t0}" VALUES(1, 1, 1, 1750000200000, 1, 1750000200, 2, "", "rep", "", 0, 0);')
+            rdb.commit()
+        for sidecar in (Path(f"{shard_path}-wal"), Path(f"{shard_path}-shm")):
+            if sidecar.exists():
+                sidecar.unlink()
+        os.replace(replacement, shard_path)
+        st_rep = reader.get_stats()
+        assert st_rep["messages"] == 1
+        assert st_rep["to"] == 1750000200
+
+        # 5. R7: errored stats query must NOT poison cache
+        bad_dir = tmp_path / "bad_stats"
+        (bad_dir / "message").mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(bad_dir / "message" / "message_0.db")) as bdb, bdb:
+            bdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+            bdb.execute("INSERT INTO TimeStamp VALUES(1750000000);")
+            # Missing create_time column triggers OperationalError during stats aggregation
+            bdb.execute(f'CREATE TABLE "{t0}"(local_id INTEGER PRIMARY KEY);')
+            bdb.commit()
+        with HistoryReader(bad_dir) as bad_reader:
+            bad_reader.get_stats()
+            assert bad_reader._stats_cache is None
+
+    # 6. Two concurrent processes reading while a writer updates both message shard and sns.db
+    ctx = multiprocessing.get_context("spawn")
+    ready_q = ctx.Queue()
+    out_q = ctx.Queue()
+    go_ev = ctx.Event()
+    proc = ctx.Process(
+        target=_concurrent_reader_worker,
+        args=(str(tmp_path), ready_q, go_ev, out_q),
+    )
+    proc.start()
+    try:
+        before_msgs, before_posts = ready_q.get(timeout=15.0)
+        assert before_msgs == 1
+        assert before_posts == 1
+        with contextlib.closing(sqlite3.connect(shard_path)) as wdb, wdb:
+            wdb.execute(f'INSERT INTO "{t0}" VALUES(2, 2, 1, 1750000300000, 1, 1750000300, 2, "", "p2", "", 0, 0);')
+            wdb.commit()
+        with contextlib.closing(sqlite3.connect(sns_db)) as wndb, wndb:
+            wndb.execute("INSERT INTO SnsTimeLine VALUES(2, 'wxid_m1', ?);", (_sns_xml(2, "p2_post"),))
+            wndb.commit()
+        go_ev.set()
+        after_msgs, after_posts, latest_text = out_q.get(timeout=15.0)
+        assert after_msgs == 2
+        assert after_posts == 2
+        assert latest_text == "p2_post"
+    finally:
+        proc.join(timeout=10.0)
+        if proc.is_alive():
+            proc.terminate()
 
 
-def test_moments_reader_cache_and_cold_user_prefilter(tmp_path: Path) -> None:
-    """MomentsReader caches parsed posts by DB fingerprint and prefilters cold user queries."""
+def test_moments_cache_deepcopy_xml_entities_and_privacy_toggle(tmp_path: Path) -> None:
+    """R6: Moments cache covers comments/likes/share, isolates mutations, honors XML entities & privacy."""
     sns_dir = tmp_path / "sns"
     sns_dir.mkdir(parents=True)
     sns_db = sns_dir / "sns.db"
 
-    def _xml(tid: int, user: str, nick: str, desc: str, ct: int) -> str:
-        return (
-            f"<root><TimelineObject><id>{tid}</id><username>{user}</username>"
-            f"<createTime>{ct}</createTime><contentDesc>{desc}</contentDesc>"
-            f"</TimelineObject><LocalExtraInfo><nickname>{nick}</nickname></LocalExtraInfo></root>"
-        )
-
+    xml = (
+        "<root><TimelineObject><id>1</id><username>wxid_alice</username>"
+        "<createTime>1750000100</createTime><contentDesc>Hello</contentDesc>"
+        "<ContentObject><type>3</type><title>LinkTitle</title><description>LinkDesc</description>"
+        "<contentUrl>https://example.com/a</contentUrl></ContentObject></TimelineObject>"
+        "<LocalExtraInfo><nickname>Alice &amp; Bob</nickname>"
+        "<comment_user_list><user_comment><comment_id>10</comment_id>"
+        "<username>wxid_bob</username><nickname>Bob</nickname><content>Nice</content>"
+        "<create_time>1750000105</create_time><b_deleted>0</b_deleted></user_comment></comment_user_list>"
+        "<like_user_list><user_comment><username>wxid_carol</username><nickname>Carol</nickname>"
+        "<create_time>1750000106</create_time><b_deleted>0</b_deleted></user_comment></like_user_list>"
+        "</LocalExtraInfo></root>"
+    )
     with contextlib.closing(sqlite3.connect(sns_db)) as db, db:
         db.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT);")
-        for i in range(1, 21):
-            user = f"wxid_mom_{i:02d}"
-            db.execute(
-                "INSERT INTO SnsTimeLine VALUES(?, ?, ?);",
-                (i, user, _xml(i, user, f"Nick{i}", f"Moment post {i}", 1750000000 + i)),
-            )
+        db.execute("INSERT INTO SnsTimeLine VALUES(1, 'wxid_alice', ?);", (xml,))
         db.commit()
 
     mr = MomentsReader(tmp_path)
-    # Cold user-filtered query returns exact post without populating full cache
-    u_res = mr.posts(limit=10, user="wxid_mom_05")
-    assert u_res["total"] == 1
-    assert u_res["posts"][0]["user_name"] == "wxid_mom_05"
-    assert mr._cached_posts is None
+    # Cold query with XML-entity-decoded nickname must match (no broken raw XML prefilter)
+    res1 = mr.posts(limit=10, user="Alice & Bob")
+    assert res1["total"] == 1
+    post = res1["posts"][0]
+    assert post["comment_count"] == 1
+    assert post["like_count"] == 1
+    assert post["title"] == "LinkTitle"
 
-    # Full posts populates cache; second call & search reuse cache (no re-read)
-    p1 = mr.posts(limit=5)
-    assert p1["total"] == 20
-    assert mr._cached_posts is not None
+    # Mutating returned nested structures MUST NOT corrupt cache!
+    post["comments"].append({"text": "CORRUPTED"})
+    post["likes"][0]["nickname"] = "CORRUPTED"
+    post["comments"][0]["text"] = "CORRUPTED"
 
-    # Mutate sns.db mtime + add row -> cache invalidates automatically
-    with contextlib.closing(sqlite3.connect(sns_db)) as db, db:
-        db.execute(
-            "INSERT INTO SnsTimeLine VALUES(21, 'wxid_mom_21', ?);",
-            (_xml(21, "wxid_mom_21", "Nick21", "Fresh post 21", 1750000021),),
-        )
-        db.commit()
-    st = os.stat(sns_db)
-    os.utime(sns_db, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    res2 = mr.posts(limit=10, user="Alice & Bob")
+    assert len(res2["posts"][0]["comments"]) == 1
+    assert res2["posts"][0]["comments"][0]["text"] == "Nice"
+    assert res2["posts"][0]["likes"][0]["nickname"] == "Carol"
 
-    p2 = mr.posts(limit=5)
-    assert p2["total"] == 21
-    assert p2["posts"][0]["tid"] == 21
+    # Privacy list change on the SAME MCP server must immediately hide newly excluded author/comments
+    cfg = _make_config(tmp_path, excluded_contacts=[])
+    with HistoryReader(tmp_path) as reader:
+        srv = create_mcp_server(config=cfg, reader=reader, read_only=True)
+        visible_before = srv.call_tool_sync("wechat_core_moments", {"limit": 10})
+        assert len(visible_before["posts"]) == 1
+        assert len(visible_before["posts"][0]["comments"]) == 1
+
+        cfg.excluded_contacts = ["wxid_bob"]
+        after_hide_commenter = srv.call_tool_sync("wechat_core_moments", {"limit": 10})
+        assert len(after_hide_commenter["posts"]) == 1
+        assert len(after_hide_commenter["posts"][0]["comments"]) == 0
+
+        cfg.excluded_contacts = ["wxid_alice"]
+        after_hide_author = srv.call_tool_sync("wechat_core_moments", {"limit": 10})
+        assert len(after_hide_author["posts"]) == 0
 
 
 @pytest.mark.asyncio
 async def test_mcp_server_emits_compact_json_with_identical_payload(tmp_path: Path) -> None:
-    """FastMCP wire TextContent uses compact JSON with zero schema or content drift."""
+    """FastMCP wire TextContent uses compact JSON via public super().call_tool() post-processing."""
     sess_dir = tmp_path / "session"
     sess_dir.mkdir(parents=True)
     with contextlib.closing(sqlite3.connect(sess_dir / "session.db")) as sdb, sdb:

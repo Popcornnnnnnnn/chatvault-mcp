@@ -16,37 +16,90 @@ env:
   UV_PYTHON_PREFERENCE: system
 
 jobs:
-  test-macos:
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        # 3.11 and 3.12 run daily in ci-scheduled.yml so pull requests only take two macOS runners.
-        python-version: ["3.10", "3.13"]
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs-only: ${{ steps.diff.outputs.docs-only }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
         with:
-          python-version: ${{ matrix.python-version }}
+          fetch-depth: 2
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Compare the tested merge tree with its base. Pushes and unknown bases run
+          # everything. READMEs, skills and contract docs are test inputs.
+          if [[ -n "$BASE" ]] && files="$(git diff --name-only --no-renames "$BASE" HEAD)" &&
+             [[ -n "$files" ]] && ! grep -Fxvq \
+               -e CHANGELOG.md -e CONTRIBUTING.md -e SECURITY.md \
+               -e docs/ARCHITECTURE.md -e docs/DECISIONS.md -e docs/FEASIBILITY.md \
+               -e docs/PROGRESS.md -e docs/ROADMAP.md <<<"$files"
+          then
+            echo "docs-only=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+  macos-suite:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.10
+            3.13
+      - uses: astral-sh/setup-uv@v7
+        id: uv
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-          cache-suffix: "macos-${{ matrix.python-version }}"
+          cache-suffix: macos-3.10-3.13
 
-      - name: Install dependencies (with dev and media extras)
-        run: uv sync --locked --python ${{ matrix.python-version }} --extra dev --extra media
+      - name: Run full pytest suite on Python 3.10
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-310
+        run: |
+          uv sync --locked --python 3.10 --extra dev --extra media
+          uv run --no-sync --python 3.10 pytest -n auto -q
 
-      - name: Run full pytest suite (including blank-HOME E2E and sanitization)
-        run: uv run --no-sync pytest -n auto -q
+      - name: Run full pytest suite on Python 3.13
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-313
+        run: |
+          uv sync --locked --python 3.13 --extra dev --extra media
+          uv run --no-sync --python 3.13 pytest -n auto -q
+
+  # Preserve both required contexts. A missing, cancelled or failed suite must
+  # never turn into a skipped (and therefore mergeable) required check.
+  test-macos:
+    needs: [changes, macos-suite]
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - name: Verify combined macOS result
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
+          SUITE: ${{ needs.macos-suite.result }}
+        run: |
+          test "$CHANGES" = success
+          if [[ "$DOCS_ONLY" == true ]]; then
+            test "$SUITE" = skipped
+          else
+            test "$SUITE" = success
+          fi
 
   test-linux:
+    needs: changes
+    if: needs.changes.outputs.docs-only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -68,15 +121,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -86,7 +139,7 @@ jobs:
         run: uvx ruff check src tests
 
       - name: Run sanitization and license compliance checks
-        run: uv run --no-project --python 3.12 --with pytest pytest --noconftest -o addopts="" -q tests/test_sanitization.py
+        run: uv run --no-project --python 3.12 --with pytest --with pytest-asyncio pytest --noconftest -o addopts="" -q tests/test_sanitization.py
 
       - name: Build wheel and sdist
         run: |
@@ -123,28 +176,38 @@ jobs:
           ' "$SMOKE_DIR/demo.json"
 
   test-windows:
+    needs: changes
+    if: always()
     runs-on: windows-latest
     steps:
+      - name: Require a completed change check
+        shell: bash
+        env:
+          CHANGES: ${{ needs.changes.result }}
+        run: test "$CHANGES" = success
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           cache-suffix: "windows-3.12"
 
       - name: Install dependencies (with dev extra)
+        if: needs.changes.outputs.docs-only != 'true'
         shell: pwsh
         run: uv sync --locked --python 3.12 --extra dev
 
       - name: Run pytest suite on Windows
+        if: needs.changes.outputs.docs-only != 'true'
         shell: pwsh
         env:
           PYTHONUTF8: "1"

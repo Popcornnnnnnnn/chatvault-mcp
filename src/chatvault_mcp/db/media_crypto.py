@@ -77,6 +77,10 @@ class MediaDecodeError(ValueError):
     """Raised when a local media container cannot be decoded safely."""
 
 
+class UnsupportedWXGFError(MediaDecodeError):
+    """The local image needs a WXGF decoder or another cached variant."""
+
+
 class ImageKeyRequiredError(MediaDecodeError):
     """Raised when V1/V2 DAT decoding needs a key that is missing or cannot be inferred."""
 

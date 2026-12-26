@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import io
 import logging
+import threading
 from typing import Any, Optional, Tuple
 import zlib
 
@@ -136,8 +137,22 @@ def _validate_zstd_frames_bounded(
             raise zstandard.ZstdError("Unexpected trailing data after zstandard frame")
 
 
-def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
-    dctx = zstandard.ZstdDecompressor()
+_ZSTD_THREAD_LOCAL = threading.local()
+
+
+def _get_thread_zstd() -> Optional["zstandard.ZstdDecompressor"]:
+    if zstandard is None:
+        return None
+    dctx = getattr(_ZSTD_THREAD_LOCAL, "dctx", None)
+    if dctx is None:
+        dctx = zstandard.ZstdDecompressor()
+        _ZSTD_THREAD_LOCAL.dctx = dctx
+    return dctx
+
+
+def _decompress_zstd_stream_bounded(
+    dctx: "zstandard.ZstdDecompressor", payload: bytes, cap: int
+) -> Tuple[bytes, bool]:
     chunks: list[bytes] = []
     total = 0
     truncated = False
@@ -156,6 +171,35 @@ def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
         _validate_zstd_frames_bounded(dctx, payload, cap)
         return b"".join(chunks), False
     return b"".join(chunks)[:cap], True
+
+
+def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
+    dctx = _get_thread_zstd()
+    if dctx is None:
+        raise RuntimeError("zstandard unavailable")
+    # Single-pass bounded multi-frame path when frame header declares content_size <= cap.
+    remaining = payload
+    chunks: list[bytes] = []
+    total = 0
+    while remaining:
+        params = zstandard.get_frame_parameters(remaining)
+        cs = params.content_size
+        if cs == zstandard.CONTENTSIZE_UNKNOWN or cs < 0 or cs > cap - total:
+            return _decompress_zstd_stream_bounded(dctx, payload, cap)
+        dobj = dctx.decompressobj()
+        out = dobj.decompress(remaining)
+        if not dobj.eof:
+            raise zstandard.ZstdError("Incomplete zstandard frame")
+        if total + len(out) > cap:
+            return _decompress_zstd_stream_bounded(dctx, payload, cap)
+        chunks.append(out)
+        total += len(out)
+        remaining = dobj.unused_data
+        if remaining and not remaining.startswith(ZSTD_MAGIC):
+            raise zstandard.ZstdError("Unexpected trailing data after zstandard frame")
+    if not chunks:
+        return b"", False
+    return (chunks[0] if len(chunks) == 1 else b"".join(chunks)), False
 
 
 def decompress_content(

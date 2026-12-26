@@ -72,50 +72,20 @@ class ShadowSearch:
                 state.append((source, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
         return tuple(state)
 
-    def _check_viability(
-        self,
-        db: sqlite3.Connection,
-        sample_table_counts: dict[str, int] | None = None,
-    ) -> bool:
-        """Cheap O(1) check whether message_fts.db mirrors full Msg_* tables."""
-        tables = [
-            name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            if re.fullmatch(r"message_fts_v4_[0-9]+_content", name)
-        ]
-        if not tables or len(tables) > 64:
+    def needs_viability_check(self, paths: list[Path]) -> bool:
+        """Return True if FTS viability has not yet been evaluated for the current snapshot."""
+        if not self.path.is_file():
             return False
-        self._tables = tables
-        if not sample_table_counts:
-            return True
-        try:
-            name_to_sid = {
-                md5_table(name): i
-                for i, name in db.execute("SELECT rowid, username FROM name2id")
-                if isinstance(name, str) and name
-            }
-        except sqlite3.Error:
+        state = self._snapshot(paths)
+        if not state:
             return False
-        checked = 0
-        matched = 0
-        for tname, expected_cnt in sample_table_counts.items():
-            if expected_cnt <= 0:
-                continue
-            sid = name_to_sid.get(tname)
-            checked += 1
-            if sid is None:
-                continue
-            fts_cnt = 0
-            for tbl in tables:
-                row = db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone()
-                fts_cnt += int(row[0] or 0) if row else 0
-            if fts_cnt == expected_cnt:
-                matched += 1
-        # If none of the sampled large tables match FTS row counts (e.g. WeChat 4.x omits
-        # media/sticker/system rows from FTS), skip expensive full-archive SHA256 verification.
-        return checked == 0 or matched > 0
+        return self._viable is None or state != self._state
 
     def check_viable(self, paths: list[Path], sample_table_counts: dict[str, int]) -> bool:
-        """Return False quickly if FTS shadow tables cannot verify the current snapshot."""
+        """Cheap O(1) check whether FTS shadow tables can plausibly mirror Msg_* 1:1.
+
+        Returning False only skips shadow prefiltering and falls back to authoritative shards.
+        """
         try:
             state = self._snapshot(paths) if self.path.is_file() else ()
             if not state:
@@ -134,10 +104,40 @@ class ShadowSearch:
             with contextlib.closing(
                 sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)
             ) as db:
-                self._viable = self._check_viability(db, sample_table_counts)
-            if not self._viable:
-                self._verified = {}
-            return self._viable
+                tables = [
+                    name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                    if re.fullmatch(r"message_fts_v4_[0-9]+_content", name)
+                ]
+                if not tables or len(tables) > 64:
+                    self._viable = False
+                elif not sample_table_counts:
+                    self._viable = True
+                else:
+                    name_to_sid = {
+                        md5_table(name): i
+                        for i, name in db.execute("SELECT rowid, username FROM name2id")
+                        if isinstance(name, str) and name
+                    }
+                    checked = matched = 0
+                    for tname, expected_cnt in sample_table_counts.items():
+                        if expected_cnt <= 0:
+                            continue
+                        checked += 1
+                        sid = name_to_sid.get(tname)
+                        if sid is None:
+                            continue
+                        fts_cnt = sum(
+                            int((db.execute(f'SELECT COUNT(*) FROM "{tbl}" WHERE c4 = ?', (sid,)).fetchone() or (0,))[0] or 0)
+                            for tbl in tables
+                        )
+                        if fts_cnt == expected_cnt:
+                            matched += 1
+                    self._viable = checked == 0 or matched > 0
+                if self._viable:
+                    self._tables = tables
+                else:
+                    self._verified = {}
+            return bool(self._viable)
         except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
             self._viable = False
             self._verified = {}
@@ -201,15 +201,9 @@ class ShadowSearch:
                     return {}
                 hits: dict[str, set[int]] = {name: set() for name in self._verified.values()}
                 count = 0
-                if query == query.upper():
-                    pred_sql = "instr(c0, ?) > 0"
-                elif query.isascii() and "i" not in query and "k" not in query:
-                    pred_sql = "instr(lower(c0), ?) > 0"
-                else:
-                    pred_sql = "instr(normalized(c0), ?) > 0"
                 for table in self._tables:
                     for sid, lid in db.execute(
-                        f'SELECT c4, c1 FROM "{table}" WHERE {pred_sql}', (query,)
+                        f'SELECT c4, c1 FROM "{table}" WHERE instr(normalized(c0), ?)>0', (query,)
                     ):
                         name = self._verified.get(sid)
                         if name not in hits:

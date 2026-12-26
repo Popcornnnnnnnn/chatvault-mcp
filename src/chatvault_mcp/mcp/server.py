@@ -187,20 +187,10 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
 
 
 class _CompactJsonFastMCP(FastMCP):
-    """FastMCP subclass emitting compact JSON TextContent (zero pretty-print whitespace)."""
+    """FastMCP subclass emitting compact JSON TextContent via public call_tool post-processing."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        context = self.get_context()
-        raw = await self._tool_manager.call_tool(
-            name, arguments, context=context, convert_result=False
-        )
-        tool = self._tool_manager.get_tool(name)
-        if isinstance(raw, dict) and (tool is None or tool.fn_metadata.output_schema is None):
-            compact = json.dumps(
-                raw, ensure_ascii=False, separators=(",", ":"), default=str
-            )
-            return [mcp_types.TextContent(type="text", text=compact)]
-        result = tool.fn_metadata.convert_result(raw) if tool is not None else raw
+        result = await super().call_tool(name, arguments)
         if (
             isinstance(result, tuple)
             and len(result) == 2
@@ -213,6 +203,21 @@ class _CompactJsonFastMCP(FastMCP):
                 result[1], ensure_ascii=False, separators=(",", ":"), default=str
             )
             return ([mcp_types.TextContent(type="text", text=compact)], result[1])
+        if (
+            isinstance(result, list)
+            and len(result) == 1
+            and isinstance(result[0], mcp_types.TextContent)
+        ):
+            txt = result[0].text
+            if txt.startswith(("{\n", "[\n")):
+                try:
+                    parsed = json.loads(txt)
+                except ValueError:
+                    return result
+                compact = json.dumps(
+                    parsed, ensure_ascii=False, separators=(",", ":")
+                )
+                return [mcp_types.TextContent(type="text", text=compact)]
         return result
 
 
@@ -307,7 +312,7 @@ def create_mcp_server(
             else:
                 raise
         except Exception as e:
-            logger.warning("Could not auto-load config for HistoryReader: %s", e)
+            logger.warning("Could not auto-load config for HistoryReader: %s", redact_sensitive(str(e)))
 
     auto_sync_core: Optional[Callable[[], Any]] = None
     core_refresh_syncer: Optional[Callable[[], Any]] = None
@@ -374,6 +379,9 @@ def create_mcp_server(
         recall_dir if recall_dir is not None else Path("decrypted"),
         container_dir=config.wechat_base_dir if config else None,
         account_id=config.wxid if config else None,
+        image_aes_key=config.image_aes_key if config else None,
+        image_xor_key=config.image_xor_key if config else None,
+        keys_file=config.keys_file if config else None,
     )
     active_media = media_manager or MediaManager(
         reader=reader,
@@ -1052,29 +1060,46 @@ def create_mcp_server(
                 sessions = raw_sessions[:eff_limit]
             else:
                 meta_index = _build_session_meta_index(policy)
+                q_low = (query or "").strip().lower()
+
+                def _filter_sanitize_session(sess: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                    uname = str(sess.get("username") or "")
+                    if is_session_excluded(
+                        policy,
+                        uname,
+                        meta_index,
+                        extra_display=str(sess.get("display_name") or ""),
+                        extra_remark=str(sess.get("remark") or ""),
+                        extra_nick=str(sess.get("nick_name") or ""),
+                        extra_alias=str(sess.get("alias") or ""),
+                        extra_tags=sess.get("tags"),
+                        is_group=sess.get("is_group")
+                        if isinstance(sess.get("is_group"), bool)
+                        else None,
+                    ):
+                        return None
+                    sanitized = policy.sanitize_session(
+                        sess,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                    )
+                    if q_low and sanitized.get("summary") != sess.get("summary"):
+                        meta = meta_index.meta_map.get(uname) or {}
+                        visible_haystack = (
+                            uname,
+                            sanitized.get("display_name", ""),
+                            sess.get("remark") or meta.get("remark", ""),
+                            sess.get("nick_name") or meta.get("nick_name", ""),
+                            sess.get("alias") or meta.get("alias", ""),
+                            sanitized.get("summary", ""),
+                        )
+                        if not any(q_low in str(val).lower() for val in visible_haystack if val):
+                            return None
+                    return sanitized
+
                 paged = filter_transform_paged_items(
                     lambda lim, off: reader.list_chats(limit=lim, offset=off, **filter_kw),
-                    lambda sess: (
-                        policy.sanitize_session(
-                            sess,
-                            session_meta_map=meta_index.meta_map,
-                            _name_index=meta_index.name_index,
-                        )
-                        if not is_session_excluded(
-                            policy,
-                            str(sess.get("username") or ""),
-                            meta_index,
-                            extra_display=str(sess.get("display_name") or ""),
-                            extra_remark=str(sess.get("remark") or ""),
-                            extra_nick=str(sess.get("nick_name") or ""),
-                            extra_alias=str(sess.get("alias") or ""),
-                            extra_tags=sess.get("tags"),
-                            is_group=sess.get("is_group")
-                            if isinstance(sess.get("is_group"), bool)
-                            else None,
-                        )
-                        else None
-                    ),
+                    _filter_sanitize_session,
                     limit=eff_limit,
                     offset=eff_offset,
                 )
@@ -1452,7 +1477,7 @@ def create_mcp_server(
             elif exclude_noise:
                 visible_seen = 0
                 trailing_noise_count = 0
-                count_start = 0 if latest else parsed_offset
+                count_start = parsed_offset
                 count_end = count_start + eff_limit
 
                 def _transform_msg_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1492,14 +1517,14 @@ def create_mcp_server(
                         _fetch_desc_page,
                         _transform_msg_counting,
                         limit=eff_limit,
-                        offset=0,
+                        offset=parsed_offset,
                     )
                     messages = list(reversed(paged.items)) if order == "asc" else paged.items
                     has_more = paged.has_more
                     if not has_more:
                         filtered_noise_count += trailing_noise_count
                     next_cursor = None
-                    visible_total = len(messages)
+                    visible_total = parsed_offset + len(messages)
                     total_is_exact = not has_more
                 else:
                     paged = filter_transform_paged_items(
@@ -1516,33 +1541,64 @@ def create_mcp_server(
                     next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
             else:
                 if latest:
-                    fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
-                    res = reader.get_messages(
-                        session, limit=fetch_lim, offset=0, **base_kwargs
-                    )
-                    raw_messages = list(res.get("messages") or [])
-                    raw_total = int(res.get("total", len(raw_messages)))
-                    filtered = [
-                        fm
-                        for fm in (
-                            policy.filter_message(
-                                m,
-                                session_meta_map=meta_index.meta_map,
-                                _name_index=meta_index.name_index,
-                            )
-                            for m in raw_messages
+                    used_paged_desc = False
+                    if parsed_offset == 0:
+                        fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
+                        res = reader.get_messages(
+                            session, limit=fetch_lim, offset=0, **base_kwargs
                         )
-                        if fm is not None
-                    ]
-                    messages = (
-                        filtered[-eff_limit:]
-                        if order == "asc"
-                        else filtered[:eff_limit]
-                    )
-                    has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
-                    next_cursor = None
-                    visible_total = len(filtered)
-                    total_is_exact = raw_total <= len(raw_messages)
+                        raw_messages = list(res.get("messages") or [])
+                        raw_total = int(res.get("total", len(raw_messages)))
+                        filtered = [
+                            fm
+                            for fm in (
+                                policy.filter_message(
+                                    m,
+                                    session_meta_map=meta_index.meta_map,
+                                    _name_index=meta_index.name_index,
+                                )
+                                for m in raw_messages
+                            )
+                            if fm is not None
+                        ]
+                        if len(filtered) >= eff_limit or raw_total <= len(raw_messages):
+                            messages = (
+                                filtered[-eff_limit:]
+                                if order == "asc"
+                                else filtered[:eff_limit]
+                            )
+                            has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
+                            next_cursor = None
+                            visible_total = len(filtered)
+                            total_is_exact = raw_total <= len(raw_messages)
+                        else:
+                            used_paged_desc = True
+                    else:
+                        used_paged_desc = True
+
+                    if used_paged_desc:
+                        desc_kwargs = {
+                            k: v for k, v in base_kwargs.items() if k not in ("latest", "order")
+                        }
+                        desc_kwargs["order"] = "desc"
+
+                        def _fetch_priv_desc_page(lim: int, off: int) -> List[Dict[str, Any]]:
+                            page_res = reader.get_messages(
+                                session, limit=lim, offset=off, **desc_kwargs
+                            )
+                            return list(page_res.get("messages") or [])
+
+                        paged = filter_transform_paged_items(
+                            _fetch_priv_desc_page,
+                            _transform_msg_no_count,
+                            limit=eff_limit,
+                            offset=parsed_offset,
+                        )
+                        messages = list(reversed(paged.items)) if order == "asc" else paged.items
+                        has_more = paged.has_more
+                        next_cursor = None
+                        visible_total = parsed_offset + len(messages)
+                        total_is_exact = not has_more
                 else:
                     paged = filter_transform_paged_items(
                         _fetch_msg_page,
@@ -1554,6 +1610,14 @@ def create_mcp_server(
                     visible_total = parsed_offset + len(messages)
                     total_is_exact = not has_more
                     next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
+
+            # Record 1-based page positions of DB-backed rows before recall merge so
+            # max_chars cursor advancement accurately accounts for suppressed revoke tips
+            # and in-place restored DB rows without duplicating or skipping rows.
+            db_row_end_pos: Dict[Tuple[Any, Any], int] = {}
+            for _idx, _m in enumerate(messages):
+                if isinstance(_m, Mapping) and _m.get("local_id") is not None:
+                    db_row_end_pos[(_m.get("shard"), _m.get("local_id"))] = _idx + 1
 
             if include_recalls:
                 arch_path = _get_recall_archive_path()
@@ -1642,6 +1706,13 @@ def create_mcp_server(
                     transcribe_cmd=cmd_str,
                 )
 
+            def _is_db_backed(msg: Mapping[str, Any]) -> bool:
+                if msg.get("shard") == "recall_archive":
+                    return False
+                if msg.get("local_id") is not None and (msg.get("shard"), msg.get("local_id")) in db_row_end_pos:
+                    return True
+                return not msg.get("restored_from_recall")
+
             pre_budget_messages = messages
             messages, truncated, omitted_count = _apply_max_chars_budget(
                 messages, max_chars, keep_tail=(latest and order == "asc")
@@ -1650,13 +1721,13 @@ def create_mcp_server(
                 truncated
                 and not latest
                 and omitted_count > 0
-                and not any(not m.get("restored_from_recall") for m in messages)
+                and not any(_is_db_backed(m) for m in messages)
             ):
                 first_db_idx = next(
                     (
                         idx
                         for idx, m in enumerate(pre_budget_messages)
-                        if not m.get("restored_from_recall")
+                        if _is_db_backed(m)
                     ),
                     None,
                 )
@@ -1696,9 +1767,20 @@ def create_mcp_server(
             if truncated:
                 payload["truncated"] = True
                 payload["omitted_count"] = omitted_count
+                if omitted_count > 0:
+                    payload["has_more"] = True
                 if not latest and messages and omitted_count:
-                    consumed_db_rows = sum(
-                        1 for m in messages if not m.get("restored_from_recall")
+                    mapped_positions = [
+                        db_row_end_pos[(m.get("shard"), m.get("local_id"))]
+                        for m in messages
+                        if m.get("shard") != "recall_archive"
+                        and m.get("local_id") is not None
+                        and (m.get("shard"), m.get("local_id")) in db_row_end_pos
+                    ]
+                    consumed_db_rows = (
+                        max(mapped_positions)
+                        if mapped_positions
+                        else sum(1 for m in messages if _is_db_backed(m))
                     )
                     if consumed_db_rows > 0:
                         payload["has_more"] = True
@@ -1773,18 +1855,9 @@ def create_mcp_server(
             batch_size = min(1000, max(eff_max_msgs, 200))
 
             for _ in range(25):
-                try:
-                    page_res = reader.get_messages(
-                        session,
-                        limit=batch_size,
-                        offset=scan_offset,
-                        include_total=False,
-                        **fetch_kwargs,
-                    )
-                except TypeError:
-                    page_res = reader.get_messages(
-                        session, limit=batch_size, offset=scan_offset, **fetch_kwargs
-                    )
+                page_res = reader.get_messages(
+                    session, limit=batch_size, offset=scan_offset, **fetch_kwargs
+                )
                 raw_batch = list(page_res.get("messages") or [])
                 if not raw_batch:
                     break
@@ -1971,15 +2044,16 @@ def create_mcp_server(
                 res["media_enrichment"] = enrichment_summary
             anchor_index: Optional[int] = None
             for idx, msg in enumerate(messages):
-                if isinstance(msg, Mapping) and (
-                    msg.get("is_anchor") is True
-                    or (
-                        res.get("anchor_server_id") is not None
-                        and msg.get("server_id") == res.get("anchor_server_id")
-                    )
-                ):
+                if isinstance(msg, Mapping) and msg.get("is_anchor") is True:
                     anchor_index = idx
                     break
+            if anchor_index is None:
+                anchor_sid = res.get("anchor_server_id")
+                if isinstance(anchor_sid, int) and not isinstance(anchor_sid, bool) and anchor_sid > 0:
+                    for idx, msg in enumerate(messages):
+                        if isinstance(msg, Mapping) and msg.get("server_id") == anchor_sid:
+                            anchor_index = idx
+                            break
             res["messages"] = messages
             res["count"] = len(messages)
             res["anchor_index"] = anchor_index
@@ -2068,26 +2142,22 @@ def create_mcp_server(
                 item = dict(sess)
                 uname = str(item.get("username") or "")
                 if eff_preview > 0 and uname:
+                    fetch_preview = (
+                        eff_preview
+                        if policy.is_empty
+                        else min(1000, max(eff_preview * 4, 20))
+                    )
                     try:
                         mres = reader.get_messages(
-                            uname,
-                            limit=eff_preview,
-                            latest=True,
-                            compact=compact,
-                            include_total=False,
+                            uname, limit=fetch_preview, latest=True, compact=compact
                         )
                     except TypeError:
-                        try:
-                            mres = reader.get_messages(
-                                uname, limit=eff_preview, latest=True, compact=compact
-                            )
-                        except TypeError:
-                            mres = reader.get_messages(uname, limit=eff_preview)
+                        mres = reader.get_messages(uname, limit=fetch_preview)
                     recent = list(mres.get("messages") or []) if isinstance(mres, Mapping) else []
                     if not policy.is_empty and recent:
                         recent = policy.filter_messages(
                             recent, session_meta_map=meta_index.meta_map
-                        )
+                        )[-eff_preview:]
                     item["recent_messages"] = recent
                 enriched.append(item)
 
@@ -3184,6 +3254,46 @@ def create_mcp_server(
             scan_offset += len(posts_list)
         return None
 
+    def _scrub_moment_post(
+        policy: PrivacyPolicy,
+        post: Mapping[str, Any],
+        meta_index: Any,
+    ) -> Optional[Dict[str, Any]]:
+        if is_moment_author_excluded(policy, post, meta_index):
+            return None
+        cleaned = dict(post)
+        raw_comments = post.get("comments")
+        if isinstance(raw_comments, list):
+            visible_comments: List[Dict[str, Any]] = []
+            for comment in raw_comments:
+                if not isinstance(comment, Mapping):
+                    continue
+                if is_moment_author_excluded(policy, comment, meta_index):
+                    continue
+                c_copy = dict(comment)
+                reply_to = str(c_copy.get("reply_to") or "").strip()
+                if reply_to and is_target_excluded(
+                    policy, reply_to, meta_index, is_group=False
+                ):
+                    c_copy["reply_to"] = ""
+                    c_copy["reply_comment_id"] = ""
+                visible_comments.append(c_copy)
+            cleaned["comments"] = visible_comments
+            if "comment_count" in cleaned:
+                cleaned["comment_count"] = len(visible_comments)
+        raw_likes = post.get("likes")
+        if isinstance(raw_likes, list):
+            visible_likes = [
+                dict(like)
+                for like in raw_likes
+                if isinstance(like, Mapping)
+                and not is_moment_author_excluded(policy, like, meta_index)
+            ]
+            cleaned["likes"] = visible_likes
+            if "like_count" in cleaned:
+                cleaned["like_count"] = len(visible_likes)
+        return cleaned
+
     @_register_tool()
     def wechat_core_moments(
         limit: int = 20,
@@ -3232,9 +3342,9 @@ def create_mcp_server(
                     )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            paged = filter_transform_paged_items(
                 _fetch_moments_page,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                lambda p: _scrub_moment_post(policy, p, meta_index),
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
@@ -3298,9 +3408,9 @@ def create_mcp_server(
                     )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
 
-            paged = filter_paged_items(
+            paged = filter_transform_paged_items(
                 _fetch_moments_search,
-                lambda p: not is_moment_author_excluded(policy, p, meta_index),
+                lambda p: _scrub_moment_post(policy, p, meta_index),
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
@@ -3457,6 +3567,11 @@ def create_mcp_server(
                     if isinstance(media_item, Mapping):
                         _add_token(media_item.get("id"), post)
                         _add_token(media_item.get("md5"), post)
+                        _add_token(media_item.get("videomd5"), post)
+                        lp = media_item.get("live_photo")
+                        if isinstance(lp, Mapping):
+                            _add_token(lp.get("id"), post)
+                            _add_token(lp.get("md5"), post)
 
             known_users_by_token: Dict[str, List[str]] = {}
             candidate_users = set(meta_map.keys()) | {
@@ -3471,6 +3586,19 @@ def create_mcp_server(
 
             skipped_excluded = 0
             skipped_unattributable = 0
+            video_hash_posts: Dict[str, List[Mapping[str, Any]]] = {}
+
+            def _file_md5(path_obj: Path) -> Optional[str]:
+                try:
+                    if path_obj.is_symlink() or not path_obj.is_file():
+                        return None
+                    digest = hashlib.md5()
+                    with path_obj.open("rb") as fh:
+                        for chunk in iter(lambda: fh.read(65536), b""):
+                            digest.update(chunk)
+                    return digest.hexdigest().lower()
+                except OSError:
+                    return None
 
             def _allow_cache_item(item: Mapping[str, Any]) -> bool:
                 nonlocal skipped_excluded, skipped_unattributable
@@ -3481,9 +3609,31 @@ def create_mcp_server(
                     return False
                 p = Path(str(raw_path))
                 keys = {k for k in (p.name.lower(), p.stem.lower()) if k}
+                if len(p.parent.name) == 2 and len(p.stem) == 30:
+                    keys.add(f"{p.parent.name.lower()}{p.stem.lower()}")
                 matched_posts: List[Mapping[str, Any]] = []
                 for k in keys:
                     matched_posts.extend(token_to_posts.get(k, ()))
+                if not matched_posts and item.get("kind") == "video":
+                    fmd5 = _file_md5(p)
+                    if fmd5:
+                        matched_posts.extend(token_to_posts.get(fmd5, ()))
+                        if matched_posts:
+                            video_hash_posts[f"{p.parent.name.lower()}{p.stem.lower()}"] = list(
+                                matched_posts
+                            )
+                elif not matched_posts and item.get("kind") == "video_cover":
+                    pair_key = f"{p.parent.name.lower()}{p.stem.lower()}"
+                    paired = video_hash_posts.get(pair_key)
+                    if paired is None:
+                        sibling_mp4 = p.with_suffix(".mp4")
+                        fmd5 = _file_md5(sibling_mp4)
+                        if fmd5:
+                            paired = list(token_to_posts.get(fmd5, ()))
+                            if paired:
+                                video_hash_posts[pair_key] = paired
+                    if paired:
+                        matched_posts.extend(paired)
                 if matched_posts:
                     if any(
                         is_moment_author_excluded(policy, post, meta_index)
@@ -3646,7 +3796,7 @@ def create_mcp_server(
                 source_server_id=source_server_id,
                 verify_after_open=verify_after_open,
             )
-        return safe(_impl)
+        return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
 
     def _media_item_visible(
         policy: PrivacyPolicy,
@@ -4032,6 +4182,7 @@ def create_mcp_server(
                     "included": False,
                     "reason": str(exc),
                 }
+                out_res = _wrap_untrusted(out_res, source_session=session, ingest_toxic_flow=bool(ocr))
                 return [
                     mcp_types.TextContent(
                         type="text",
@@ -4367,6 +4518,7 @@ def create_mcp_server(
                 and res.get("status") == "awaiting_approval"
                 and not res.get("deduplicated")
                 and not str(res.get("result") or "").startswith("bridge_approval_required:")
+                and not (res.get("receipt") or {}).get("approval_id")
             ):
                 active_ledger = existing_ledger or _get_outbound_ledger(create=False)
                 res = await asyncio.to_thread(

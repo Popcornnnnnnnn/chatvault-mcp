@@ -23,6 +23,11 @@ from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CONNECTION_SERVER_INSTRUCTIONS, tool_annotation_for
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.server import create_mcp_server
+from chatvault_mcp.mcp.spotlighting import (
+    apply_spotlighting,
+    resolve_spotlighting_enabled,
+    resolve_spotlighting_mode,
+)
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded, is_target_excluded
 from chatvault_mcp.reply.receipts import account_scope
@@ -130,7 +135,11 @@ class Snapshot:
             {field: record[field] for field in ("username", "display_name", "match_type", "is_group")}
             for record in result["candidates"]
         ]
-        return {"schema": "wechat.core.v1", **result}
+        return apply_spotlighting(
+            {"schema": "wechat.core.v1", **result},
+            enabled=resolve_spotlighting_enabled(),
+            mode=resolve_spotlighting_mode(),
+        )
 
     def _sessions(
         self, conversations: list[str], *, limit: int = 50, offset: int = 0, unread_only: bool = False
@@ -155,14 +164,18 @@ class Snapshot:
                 is not None
             ]
         page = rows[offset : offset + limit]
-        return {
-            "schema": "wechat.core.v1",
-            "sessions": page,
-            "total": len(rows),
-            "count": len(page),
-            "offset": offset,
-            "has_more": offset + len(page) < len(rows),
-        }
+        return apply_spotlighting(
+            {
+                "schema": "wechat.core.v1",
+                "sessions": page,
+                "total": len(rows),
+                "count": len(page),
+                "offset": offset,
+                "has_more": offset + len(page) < len(rows),
+            },
+            enabled=resolve_spotlighting_enabled(),
+            mode=resolve_spotlighting_mode(),
+        )
 
     def _count(self, args: dict[str, Any]) -> dict[str, Any]:
         """Filter per-shard sender counts without decoding or paging history."""

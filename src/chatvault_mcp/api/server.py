@@ -24,11 +24,13 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.datastructures import Headers
+from starlette.responses import Response
 
 from chatvault_mcp import __version__
 from chatvault_mcp.config import Config, get_user_home, load_config
@@ -69,6 +71,95 @@ from chatvault_mcp.watcher.recall_merge import (
 logger = logging.getLogger("chatvault_mcp.api.server")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
+_LOOPBACK_HOST_RE = re.compile(
+    r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$",
+    re.IGNORECASE,
+)
+
+
+def _is_loopback_authority(host: str) -> bool:
+    m = _LOOPBACK_HOST_RE.fullmatch(host)
+    if not m:
+        return False
+    port_s = m.group(1)
+    if port_s is None:
+        return True
+    return 1 <= int(port_s) <= 65535
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    low = origin.lower()
+    if not low.startswith("http://"):
+        return False
+    authority = origin[7:]
+    if "/" in authority or "?" in authority or "#" in authority or "@" in authority:
+        return False
+    return _is_loopback_authority(authority)
+
+
+class _LoopbackGuardMiddleware:
+    """Enforce Host/Origin DNS-rebinding guards and Cache-Control: no-store on all HTTP responses."""
+
+    def __init__(self, app: Any, *, allowed_hosts: Optional[Sequence[str]] = None) -> None:
+        self.app = app
+        self._allowed_hosts: Optional[frozenset[str]] = (
+            frozenset(h.strip().lower() for h in allowed_hosts if h and h.strip())
+            if allowed_hosts is not None
+            else None
+        )
+        self._allowed_origins: Optional[frozenset[str]] = (
+            frozenset(f"http://{h}" for h in self._allowed_hosts)
+            if self._allowed_hosts is not None
+            else None
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        hosts = headers.getlist("host")
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (tuple, list)) and client else None
+        if len(hosts) != 1:
+            await Response(status_code=421, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return
+        host_val = hosts[0].strip()
+        host_low = host_val.lower()
+        if self._allowed_hosts is not None:
+            host_ok = host_low in self._allowed_hosts
+        else:
+            host_ok = _is_loopback_authority(host_val) or (
+                host_low == "testserver" and client_host == "testclient"
+            )
+        if not host_ok:
+            await Response(status_code=421, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return
+
+        origins = headers.getlist("origin")
+        if origins:
+            if len(origins) != 1:
+                await Response(status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+            origin_val = origins[0].strip()
+            if self._allowed_origins is not None:
+                origin_ok = origin_val.lower() in self._allowed_origins
+            else:
+                origin_ok = _is_loopback_origin(origin_val)
+            if not origin_ok:
+                await Response(status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+
+        async def _send_with_no_store(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                hdrs = list(message.get("headers", []))
+                if not any(k.lower() == b"cache-control" for k, _ in hdrs):
+                    hdrs.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": hdrs}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_no_store)
 
 
 def load_api_token(path: Path) -> str:
@@ -95,6 +186,7 @@ def create_api_app(
     reader: Optional[HistoryReader] = None,
     *,
     api_token: str | None = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
 ) -> FastAPI:
     """Create the authenticated REST query service."""
 
@@ -104,7 +196,7 @@ def create_api_app(
                 config = load_config()
                 reader = HistoryReader(config.decrypted_dir)
             except Exception as e:
-                logger.warning("Could not load config for HistoryReader: %s", e)
+                logger.warning("Could not load config for HistoryReader: %s", redact_sensitive(str(e)))
                 reader = HistoryReader(Path("decrypted"))
         else:
             reader = HistoryReader(config.decrypted_dir)
@@ -149,7 +241,11 @@ def create_api_app(
         version=__version__,
         dependencies=[Depends(require_token)],
         lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
+    app.add_middleware(_LoopbackGuardMiddleware, allowed_hosts=allowed_hosts)
 
     base_data_dir = Path(
         getattr(reader, "db_dir", None) or (config.decrypted_dir if config else "decrypted")
@@ -158,7 +254,12 @@ def create_api_app(
     multimodal_index = MultimodalIndex(base_data_dir)
     try:
         moments_reader = MomentsReader(
-            base_data_dir, container_dir=config.wechat_base_dir if config else None
+            base_data_dir,
+            container_dir=config.wechat_base_dir if config else None,
+            account_id=config.wxid if config else None,
+            image_aes_key=config.image_aes_key if config else None,
+            image_xor_key=config.image_xor_key if config else None,
+            keys_file=config.keys_file if config else None,
         )
     except Exception:
         moments_reader = None
@@ -188,6 +289,18 @@ def create_api_app(
         return JSONResponse(
             status_code=503,
             content={"detail": "Privacy metadata unavailable; request blocked fail-closed."},
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
+        logger.warning(
+            "Unhandled REST API error (%s): %s",
+            type(exc).__name__,
+            redact_sensitive(str(exc)),
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"},
         )
 
     def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
@@ -889,7 +1002,7 @@ def create_api_app(
                 redact=redact,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=redact_sensitive(str(exc))) from exc
 
     @app.get("/api/favorites")
     def favorites_endpoint(

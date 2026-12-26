@@ -805,3 +805,347 @@ def test_setup_wizard_optional_toolsets_and_read_only(tmp_path: Path) -> None:
         "triage",
         "--read-only",
     ]
+
+
+@pytest.mark.parametrize("client", ["cursor", "openclaw"])
+def test_repeat_write_preserves_original_backup_and_refuses_conflicts(tmp_path, client):
+    target = tmp_path / "client.json"
+    original = '{"other": true}\n'
+    target.write_text(original, encoding="utf-8")
+    first = write_client_config(client, config_path=target, command="custom", read_only=True)
+    saved = target.read_bytes()
+    backup = Path(first["backup_path"])
+    write_client_config(client, config_path=target, command="custom", read_only=True)
+    assert backup.read_text(encoding="utf-8") == original
+    assert target.read_bytes() == saved
+    with pytest.raises(ValueError, match="--print"):
+        write_client_config(client, config_path=target, command="custom")
+    assert backup.read_text(encoding="utf-8") == original
+    assert target.read_bytes() == saved
+    second = write_client_config(client, config_path=target, command="custom", demo=True)
+    assert Path(second["backup_path"]).read_bytes() == saved
+    assert backup.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_client_directory_permission_error_is_actionable(tmp_path, monkeypatch, interactive):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+
+    def denied(*args, **kwargs):
+        raise PermissionError("Permission denied")
+
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.private_output", denied)
+    args = ["--interactive"] if interactive else ["--client", "cursor", "--write"]
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "--config-path", str(target), *args], input="cursor\ny\ny\n")
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "Permission denied" in result.output and "--print" in result.output
+    assert not target.exists()
+
+
+def test_explicit_source_config_survives_client_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "source.json"
+    source.write_text("{}", encoding="utf-8")
+    runner = CliRunner()
+    printed = runner.invoke(main, ["--config", source.name, "setup", "--client", "cursor", "--print"])
+    entry = json.loads(printed.output)["mcpServers"]["wechat"]
+    assert entry["args"][-2:] == ["--config", str(source)]
+    target = tmp_path / "client.json"
+    saved = runner.invoke(main, [
+        "setup", "--client", "cursor", "--config", source.name, "--write", "--config-path", str(target),
+    ])
+    assert saved.exit_code == 0
+    assert json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["wechat"] == entry
+
+
+def test_custom_demo_directory_survives_client_restart(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    runner = CliRunner()
+    demo_dir = tmp_path / "demo space"
+    result = runner.invoke(main, ["demo", "--dir", demo_dir.name])
+    assert result.exit_code == 0 and result.output.count("--demo-dir") == 2
+    printed = runner.invoke(main, ["setup", "--client", "cursor", "--demo", "--demo-dir", demo_dir.name, "--print"])
+    args = json.loads(printed.output)["mcpServers"]["wechat-demo"]["args"]
+    assert args[-2:] == ["--demo-dir", str(demo_dir)]
+
+
+@pytest.mark.parametrize("args", [["--interactive"], ["--verify", "--json"], ["--json"]])
+def test_demo_onboarding_never_probes_live_account(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: pytest.fail("live doctor"))
+    runner = CliRunner()
+    assert runner.invoke(main, ["demo"]).exit_code == 0
+    result = runner.invoke(main, ["setup", "--demo", *args], input="skip\n")
+    assert result.exit_code == 0
+    assert "outbound bridge" not in result.output
+    if "--json" in args:
+        assert json.loads(result.output)["overall"] == "ok"
+
+
+@pytest.mark.parametrize("args", [["--demo-dir", "sandbox"], ["--demo", "--verify"]])
+def test_ambiguous_setup_flags_cannot_silently_skip_demo_or_write(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "--client", "cursor", "--write", "--config-path", str(target), *args])
+    assert result.exit_code == 2
+    assert not target.exists()
+
+
+def test_demo_safety_checks_before_startup_or_outbound_write(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.mcp.create_mcp_server", lambda *a, **kw: pytest.fail("live server"))
+    runner = CliRunner()
+    assert runner.invoke(main, ["mcp", "--demo-dir", str(tmp_path)]).exit_code == 2
+    assert runner.invoke(main, ["setup", "--demo", "--outbound"]).exit_code == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(("check", "status", "hint"), [
+    ("wechat_app", "warn", "Install the desktop app."),
+    ("full_disk_access", "warn", "Sign in once."),
+    ("full_disk_access", "fail", "Grant Full Disk Access."),
+])
+def test_onboarding_shows_doctor_reason_before_first_prompt(tmp_path, monkeypatch, check, status, hint):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    report = {"checks": [
+        {"id": check, "status": status, "summary": "Storage unavailable", "hint": hint},
+        {"id": "keys_file", "status": "warn"},
+        {"id": "decrypted_snapshots", "status": "warn"},
+    ]}
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: report)
+    target = tmp_path / "client.json"
+    result = CliRunner().invoke(main, ["setup", "-i", "--config-path", str(target)], input="")
+    assert result.exit_code == 1 and "Aborted" in result.output
+    assert hint in result.output and "--demo" in result.output
+    assert not target.exists()
+    assert hint in " ".join(build_onboarding_steps(report))
+
+
+@pytest.mark.parametrize(("command", "args"), [
+    ("/old/bin/chatvault-mcp", ["mcp", "--transport", "stdio"]),
+    ("wechat-mcp", ["mcp"]),
+    (r"C:\Old Tools\popcornnn-chatvault-mcp.exe", ["mcp"]),
+    ("popcornnn-wechat-mcp", ["mcp"]),
+    ("wrapper", [r"C:\Tools\WECHAT-MCP.EXE", "mcp"]),
+    ("wrapper", ["/old/bin/popcornnn-chatvault-mcp", "mcp"]),
+    ("/old/uvx", ["--from", "popcornnn-chatvault-mcp", "mcp"]),
+    (r"C:\Tools\uvx.exe", ["--from", "popcornnn-wechat-mcp==0.9.0", "mcp"]),
+])
+def test_update_090_server_preserves_user_fields_and_backup(tmp_path, monkeypatch, command, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.resolve_cli_command", lambda **kw: "/new/bin/chatvault-mcp")
+    target = tmp_path / "client.json"
+    extra = {"env": {"CUSTOM": "private-value"}, "disabled": True, "timeout": 12, "transport": "stdio"}
+    previous = {"command": command, "args": args, **extra}
+    original = json.dumps({"mcpServers": {"wechat": previous}, "title": "保留中文"}, ensure_ascii=False).encode()
+    target.write_bytes(original)
+    runner = CliRunner()
+    flags = ["setup", "--client", "cursor", "--write", "--config-path", str(target), "--read-only"]
+    result = runner.invoke(main, flags)
+    assert result.exit_code == 0
+    assert "command" in result.output and "args" in result.output
+    assert "private-value" not in result.output
+    assert (tmp_path / "client.json.bak").read_bytes() == original
+    saved = target.read_text(encoding="utf-8")
+    assert "保留中文" in saved
+    assert json.loads(saved)["mcpServers"]["wechat"] == {
+        "command": "/new/bin/chatvault-mcp", "args": ["mcp", "--transport", "stdio", "--read-only"], **extra,
+    }
+    repeat = runner.invoke(main, [*flags, "--json"])
+    assert repeat.exit_code == 0
+    assert json.loads(repeat.output)["backup_path"] is None and "private-value" not in repeat.output
+    assert not (tmp_path / "client.json.bak.1").exists()
+
+
+def test_update_only_args_openclaw(tmp_path):
+    target = tmp_path / "client.json"
+    write_client_config("openclaw", config_path=target, command="chatvault-mcp")
+    res = write_client_config("openclaw", config_path=target, command="chatvault-mcp", core_only=True)
+    assert res["changed_fields"] == ["args"]
+    assert "--core-only" in json.loads(target.read_text(encoding="utf-8"))["mcp"]["servers"]["wechat"]["args"]
+
+
+def test_client_merge_does_not_escape_sibling_chinese(tmp_path):
+    target = tmp_path / "client.json"
+    target.write_text('{"mcpServers":{"其他工具":{"command":"other"}}}', encoding="utf-8")
+    write_client_config("cursor", config_path=target)
+    assert "其他工具" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("command", ["other", "not-chatvault-mcp", "uvx"])
+def test_foreign_server_requires_explicit_replace(tmp_path, monkeypatch, command):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    target = tmp_path / "client.json"
+    old = {
+        "command": command,
+        "args": ["--from", "popcornnn-chatvault-mcp-other", "--cache=/tmp/chatvault-mcp"],
+        "env": {"CUSTOM": "private-value"},
+    }
+    original = json.dumps({"mcpServers": {"wechat": old, "other": {}}}).encode()
+    target.write_bytes(original)
+    flags = ["setup", "--client", "cursor", "--write", "--config-path", str(target)]
+    runner = CliRunner()
+    conflict = runner.invoke(main, flags)
+    assert conflict.exit_code == 1
+    assert str(target) in conflict.output and command in conflict.output and "--replace" in conflict.output
+    assert target.read_bytes() == original and not (tmp_path / "client.json.bak").exists()
+    error = runner.invoke(main, [*flags, "--json"])
+    assert error.exit_code == 1 and "--replace" in json.loads(error.output)["error"]
+    assert "private-value" not in error.output
+    replaced = runner.invoke(main, [*flags, "--replace", "--json"])
+    assert replaced.exit_code == 0
+    assert Path(json.loads(replaced.output)["backup_path"]).read_bytes() == original
+    saved = json.loads(target.read_bytes())["mcpServers"]
+    assert "other" in saved and "env" not in saved["wechat"]
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_interactive_foreign_server_shows_changes_and_continues(tmp_path, monkeypatch, approve):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+    target = tmp_path / "client.json"
+    original = b'{"mcpServers":{"wechat":{"command":"unrelated","env":{"CUSTOM":"private-value"}}}}'
+    target.write_bytes(original)
+    result = CliRunner().invoke(
+        main, ["setup", "-i", "--config-path", str(target)],
+        input="cursor\ny\ny\n" + ("y" if approve else "n") + "\nn\n",
+    )
+    assert result.exit_code == 0
+    assert "unrelated" in result.output and "command" in result.output and "args" in result.output
+    assert "private-value" not in result.output and "optional localhost outbound" in result.output
+    if approve:
+        assert target.read_bytes() != original
+        assert (tmp_path / "client.json.bak").read_bytes() == original
+    else:
+        assert '"mcpServers"' in result.output and target.read_bytes() == original
+        assert not (tmp_path / "client.json.bak").exists()
+
+
+def test_interactive_approval_does_not_cover_concurrent_edit(tmp_path, monkeypatch):
+    import click
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    target = tmp_path / "client.json"
+    target.write_bytes(b'{"mcpServers":{"wechat-demo":{"command":"first"}}}')
+    updated = b'{"mcpServers":{"wechat-demo":{"command":"second"}}}'
+    confirm = click.confirm
+
+    def edit_during_review(prompt, **kwargs):
+        if prompt.startswith("Replace") and target.read_bytes() != updated:
+            target.write_bytes(updated)
+        return confirm(prompt, **kwargs)
+
+    monkeypatch.setattr(click, "confirm", edit_during_review)
+    result = CliRunner().invoke(
+        main, ["setup", "-i", "--demo", "--config-path", str(target)], input="cursor\ny\ny\ny\nn\n",
+    )
+    assert result.exit_code == 0
+    assert "first" in result.output and "second" in result.output
+    assert target.read_bytes() == updated
+
+
+def test_client_lock_covers_read_and_both_writes(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from chatvault_mcp import setup_wizard as wizard
+    from chatvault_mcp.private_files import cross_process_file_lock, private_output
+
+    target = tmp_path / "client.json"
+    target.write_bytes(b"{}")
+    events = []
+    read_bytes = Path.read_bytes
+
+    @contextmanager
+    def locked(path):
+        assert path == target
+        with cross_process_file_lock(path):
+            events.append("lock")
+            yield
+            events.append("unlock")
+
+    def read(path):
+        if path == target:
+            events.append("read")
+        return read_bytes(path)
+
+    def write(path, *args, **kwargs):
+        events.append("write" if path == target else "backup")
+        return private_output(path, *args, **kwargs)
+
+    monkeypatch.setattr(wizard, "cross_process_file_lock", locked, raising=False)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(wizard, "private_output", write)
+    write_client_config("cursor", config_path=target)
+    assert events == ["lock", "read", "backup", "write", "unlock"]
+
+
+def test_backup_race_retries_exclusive_creation(tmp_path, monkeypatch):
+    from chatvault_mcp.private_files import private_output
+
+    target = tmp_path / "client.json"
+    target.write_bytes(b"{}")
+    first = tmp_path / "client.json.bak"
+
+    def race(path, *args, **kwargs):
+        if path == first:
+            first.write_bytes(b"other writer")
+        return private_output(path, *args, **kwargs)
+
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.private_output", race)
+    result = write_client_config("cursor", config_path=target)
+    assert first.read_bytes() == b"other writer"
+    assert Path(result["backup_path"]).read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("args", [[], ["--client", "invalid"], ["--client", "codex"]])
+def test_write_cli_errors_are_json(tmp_path, monkeypatch, args):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = CliRunner().invoke(main, ["setup", "--write", "--json", *args])
+    assert result.exit_code != 0 and json.loads(result.output)["error"]
+
+
+def test_write_jsonc_explains_comments(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    target = tmp_path / "client.json"
+    original = b'{ // comment\n "mcpServers": {} }'
+    target.write_bytes(original)
+    corrupt = CliRunner().invoke(main, ["setup", "--write", "--json", "--config-path", str(target), "--client", "cursor"])
+    assert corrupt.exit_code == 1 and "comments" in json.loads(corrupt.output)["error"]
+    assert target.read_bytes() == original
+
+
+def test_write_file_exists_is_not_permission_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def collision(*args, **kwargs):
+        raise FileExistsError()
+
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.write_client_config", collision)
+    error = CliRunner().invoke(main, ["setup", "--write", "--json", "--client", "cursor"])
+    message = json.loads(error.output)["error"].lower()
+    assert error.exit_code == 1 and "retry" in message and "permission" not in message
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_demo_schema_keeps_all_recommendation_and_doctor_fields(tmp_path, monkeypatch, verify):
+    from chatvault_mcp import __version__
+    from chatvault_mcp.setup_wizard import recommend_onboarding_path
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: pytest.fail("live doctor"))
+    args = ["setup", "--demo", "--json"] + (["--verify"] if verify else [])
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == (1 if verify else 0)
+    data = json.loads(result.output)
+    rec = data["recommendation"]
+    assert rec.keys() == recommend_onboarding_path({}).keys()
+    assert rec["wechat_version"] is None and not rec["key_commands"] and not rec["outbound_commands"]
+    if verify:
+        doctor = data["doctor"]
+        assert doctor["schema"] == "wechat.core.doctor.v1" and doctor["version"] == __version__
+        assert doctor["counts"] == {"ok": 0, "warn": 0, "fail": 0, "info": 0}
+        assert doctor["checks"] == []

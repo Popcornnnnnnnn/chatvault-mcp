@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the same message variant.
+- Default image derivation can use a lower-resolution local image when WXGF is unsupported. Explicit variants remain exact. OCR and Obsidian can retry images with no supported local variant.
+- **`doctor` no longer implies WeChat is closed when it hides its window:** WeChat 4.2.2 can drop its main window from the macOS window list. `doctor` now says window capture cannot be checked, lists the possible causes, and states that reading, syncing, and searching local chats are unaffected.
+- **Messages with trailing NUL bytes parse correctly:** Many quoted replies, links, files, mini programs and videos were stored with a trailing NUL that broke XML parsing. Quoted replies now link to the original message, videos show their sender, and stickers, pats, recalls, sign-up lists and group announcements get readable summaries.
+- **Setup protects existing MCP client configuration:** Reruns update ChatVault's own entries, keep custom fields and backups, and refuse unrelated same-named entries unless you pass `--replace`. `--config` is passed through, read-only folders give a clear error, and demo mode only checks synthetic data.
+- **Linux data discovery** finds localized Documents folders, home-folder and Flatpak data directories.
+
+### Changed
+- READMEs, docs and bundled skills match the current CLI, MCP, REST and configuration behavior, with a test that guards against drift. Windows and Linux still require you to bring your own key and have not been verified with a real client.
+- CI uses one macOS runner per run instead of two and Node.js 24 actions.
+
 ## [0.9.0] - 2026-12-26
 
 ### Added

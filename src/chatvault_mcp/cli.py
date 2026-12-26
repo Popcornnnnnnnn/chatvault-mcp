@@ -970,7 +970,7 @@ def _emit_insecure_no_auth_warning() -> None:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_CORE_ONLY"),
-    help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)",
+    help="Expose only wechat_core_* tools (omit legacy aliases)",
 )
 @click.option(
     "--toolsets",
@@ -1037,6 +1037,8 @@ def mcp(
     from chatvault_mcp.mcp import create_mcp_server
     from chatvault_mcp.mcp.metadata import is_read_only_tool, resolve_allowed_tools
 
+    if demo_dir and not demo:
+        raise click.UsageError("`--demo-dir` requires `--demo`.")
     if toolsets is not None:
         try:
             resolve_allowed_tools(toolsets, core_only=core_only, read_only=read_only)
@@ -2161,9 +2163,13 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
     bind_host = _loopback_api_host(bind_host)
-    app = create_api_app(cfg)
+    api_authority = f"[{bind_host}]:{bind_port}" if ":" in bind_host else f"{bind_host}:{bind_port}"
+    allowed_hosts = [api_authority]
+    if bind_host == "127.0.0.1":
+        allowed_hosts.append(f"localhost:{bind_port}")
+    app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
-    uvicorn.run(app, host=bind_host, port=bind_port)
+    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
 
 
 @main.command()
@@ -2260,7 +2266,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_CORE_ONLY"),
-    help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)",
+    help="Expose only wechat_core_* tools (omit legacy aliases)",
 )
 @click.option(
     "--toolsets",
@@ -2404,7 +2410,10 @@ def serve(
             if insecure_no_auth:
                 _emit_insecure_no_auth_warning()
 
-        api_app = create_api_app(cfg)
+        api_allowed_hosts = [api_authority]
+        if bind_host == "127.0.0.1":
+            api_allowed_hosts.append(f"localhost:{api_p}")
+        api_app = create_api_app(cfg, allowed_hosts=api_allowed_hosts)
         mcp_srv = create_mcp_server(
             cfg,
             core_only=core_only,
@@ -2415,7 +2424,14 @@ def serve(
         )
 
         api_thread = threading.Thread(
-            target=lambda: uvicorn.run(api_app, host=bind_host, port=api_p, log_level="warning"),
+            target=lambda: uvicorn.run(
+                api_app,
+                host=bind_host,
+                port=api_p,
+                log_level="warning",
+                proxy_headers=False,
+                ws="none",
+            ),
             daemon=True,
         )
         api_thread.start()
@@ -4039,6 +4055,8 @@ def doctor_cmd(
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -> None:
     """Create, inspect, or remove an isolated synthetic demo sandbox."""
+    import shlex
+
     from chatvault_mcp.demo import clean_demo_workspace, create_demo_workspace, default_demo_dir
 
     if clean:
@@ -4072,18 +4090,54 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
+    def quote(path: Path) -> str:
+        if sys.platform == "win32":
+            return "'" + str(path).replace("'", "''") + "'"  # PowerShell
+        return shlex.quote(str(path))
+
+    demo_args = f"--demo --demo-dir {quote(ws.root_dir)}" if demo_dir else "--demo"
     click.secho(f"Demo sandbox ready -> {ws.root_dir}", fg="green")
     click.echo(f"  Sessions: {', '.join(ws.sessions)}")
     click.echo(
         f"  Decrypted: {ws.decrypted_dir}\n"
-        f"  Try CLI:   chatvault-mcp dossier wxid_alice --db-dir {ws.decrypted_dir}\n"
-        f"             chatvault-mcp find Coffee --db-dir {ws.decrypted_dir}\n"
-        f"  Try MCP:   chatvault-mcp mcp --demo --core-only\n"
-        f"  Client:    chatvault-mcp setup --client claude-desktop --demo --print"
+        f"  Try CLI:   chatvault-mcp dossier wxid_alice --db-dir {quote(ws.decrypted_dir)}\n"
+        f"             chatvault-mcp find Coffee --db-dir {quote(ws.decrypted_dir)}\n"
+        f"  Try MCP:   chatvault-mcp mcp {demo_args} --core-only\n"
+        f"  Client:    chatvault-mcp setup --client claude-desktop {demo_args} --print"
     )
 
 
-@main.command("setup")
+class _SetupCommand(click.Command):
+    """Keep `setup --write --json` machine-readable even for Click validation errors."""
+
+    @staticmethod
+    def _json_error(exc: click.ClickException) -> None:
+        from chatvault_mcp.privacy import redact_sensitive
+
+        click.echo(json.dumps({
+            "schema": "wechat.core.error.v1", "ok": False, "error": redact_sensitive(exc.format_message()),
+        }, ensure_ascii=False))
+        raise click.exceptions.Exit(exc.exit_code) from exc
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        json_write = "--write" in args and "--json" in args
+        try:
+            return super().parse_args(ctx, args)
+        except click.ClickException as exc:
+            if json_write:
+                self._json_error(exc)
+            raise
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except click.ClickException as exc:
+            if ctx.params.get("do_write") and ctx.params.get("as_json"):
+                self._json_error(exc)
+            raise
+
+
+@main.command("setup", cls=_SetupCommand)
 @click.option(
     "--client",
     type=click.Choice(["claude-desktop", "cursor", "claude-code", "codex", "antigravity", "windsurf", "openclaw"]),
@@ -4104,7 +4158,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (39 core tools without legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only to omit legacy tool aliases")
 @click.option(
     "--toolsets",
     default=None,
@@ -4117,7 +4171,11 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
     help="Include --read-only in generated client config to disable all non-read-only tools",
 )
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
-@click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
+@click.option(
+    "--write", "do_write", is_flag=True, default=False,
+    help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
+)
+@click.option("--replace", is_flag=True, help="Allow --write to replace a different server with the same name")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
 @click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
 @click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
@@ -4137,7 +4195,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
     show_default=True,
     help="Local outbound human-approval guardrail mode",
 )
-@click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to chatvault-mcp config.json")
+@click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="ChatVault config used by setup and the generated non-demo stdio server")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def setup_cmd(
@@ -4152,6 +4210,7 @@ def setup_cmd(
     read_only: bool,
     print_only: bool,
     do_write: bool,
+    replace: bool,
     config_path: Optional[str],
     do_verify: bool,
     interactive: bool,
@@ -4168,11 +4227,13 @@ def setup_cmd(
     from chatvault_mcp.mcp.metadata import parse_toolsets
     from chatvault_mcp.privacy import redact_data, redact_sensitive
     from chatvault_mcp.setup_wizard import (
+        ClientConfigConflict,
         SUPPORTED_CLIENTS,
         build_client_snippet,
         build_onboarding_steps,
         detect_installed_clients,
         recommend_onboarding_path,
+        storage_hints,
         verify_setup_query,
         write_client_config,
         write_outbound_config,
@@ -4186,46 +4247,119 @@ def setup_cmd(
 
     resolved_cfg = _resolve_config_path(ctx, config_file)
 
+    if demo_dir and not demo:
+        raise click.UsageError("`--demo-dir` requires `--demo`.")
+    if demo and configure_outbound:
+        raise click.UsageError("`--demo` cannot configure a live outbound bridge. Omit `--outbound`.")
+    if do_verify and (do_write or print_only or configure_outbound):
+        raise click.UsageError("Run read-only `--verify` separately from `--write`, `--print` or `--outbound`.")
     if do_write and not client:
         raise click.UsageError("Specify `--client` when using `--write`.")
+    if replace and (not do_write or interactive):
+        raise click.UsageError("Use `--replace` only with non-interactive `--write`.")
     if print_only and not client:
         raise click.UsageError("Specify `--client` when using `--print`.")
     if interactive and (as_json or print_only):
         raise click.UsageError("`--interactive` cannot be combined with `--json` or `--print`.")
 
+    client_options: dict[str, Any] = dict(
+        config_file=resolved_cfg, demo=demo, demo_dir=demo_dir, core_only=core_only,
+        toolsets=toolsets, read_only=read_only, transport=transport, http_url=http_url,
+    )
+
+    def save_client(name: str) -> Optional[dict[str, Any]]:
+        approved = None
+        try:
+            while True:
+                try:
+                    return write_client_config(
+                        name, config_path=Path(config_path) if config_path else None,
+                        replace=replace, approved=approved, **client_options,
+                    )
+                except ClientConfigConflict as conflict:
+                    if not interactive:
+                        raise
+                    # Do not hold the file lock while the user reviews the change.
+                    click.echo(conflict.diff)
+                    if not click.confirm("Replace this server and save a backup?", default=False):
+                        return None
+                    approved = conflict
+        except (FileExistsError, TimeoutError) as exc:
+            raise click.ClickException(
+                f"Cannot update {name} config: another write is in progress or the file changed. "
+                "Review the current config and retry."
+            ) from exc
+        except OSError as exc:
+            reason = exc.strerror or str(exc) or type(exc).__name__
+            raise click.ClickException(
+                f"Cannot update {name} config: {redact_sensitive(reason)}. "
+                "Check file and directory permissions, choose a writable `--config-path`, "
+                "or use `--print` to merge manually."
+            ) from exc
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    def show_changes(result: dict[str, Any]) -> None:
+        if result["changed_fields"]:
+            click.echo(f"Changed fields: {', '.join(result['changed_fields'])}")
+        else:
+            click.echo("Already configured. No changes made.")
+        if result.get("backup_path"):
+            click.echo(f"Backup saved: {result['backup_path']}")
+
+    if interactive or do_verify or not (client or configure_outbound):
+        if demo:
+            demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
+            report = {
+                "schema": "wechat.core.doctor.v1", "version": __version__,
+                "overall": "ok" if demo_check["ok"] else "warn",
+                "counts": {"ok": 0, "warn": 0, "fail": 0, "info": 0},
+                "checks": [], "skipped": True,
+            }
+            rec = {
+                "wechat_version": None, "wechat_series": None,
+                "key_strategy": "demo", "key_reason": None, "key_commands": [],
+                "outbound_strategy": "disabled", "outbound_reason": None, "outbound_commands": [],
+                "ready_for_query": demo_check["ok"],
+            }
+        else:
+            report = run_doctor(config_file=resolved_cfg)
+            rec = recommend_onboarding_path(report)
+
     if interactive:
-        report = run_doctor(config_file=resolved_cfg)
-        rec = recommend_onboarding_path(report)
         by_id = {c.get("id"): c for c in report.get("checks", [])}
         click.secho("chatvault-mcp interactive setup wizard", fg="cyan", bold=True)
         click.echo("=" * 60)
-        click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
-        click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
-        click.echo(f"Outbound path  : {rec['outbound_strategy']} — {rec['outbound_reason']}")
+        if demo:
+            click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
+        else:
+            click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
+            click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
+            click.echo(f"Outbound path  : {rec['outbound_strategy']} — {rec['outbound_reason']}")
+            if not rec["ready_for_query"]:
+                for hint in storage_hints(report):
+                    click.echo(f"    {hint}")
+                click.echo("    Try synthetic data: `chatvault-mcp demo`, then `chatvault-mcp setup --demo -i`.")
 
         fda_status = by_id.get("full_disk_access", {}).get("status")
         keys_status = by_id.get("keys_file", {}).get("status")
         snaps_status = by_id.get("decrypted_snapshots", {}).get("status")
 
-        if fda_status in ("fail", "warn") and rec["key_strategy"] != "forward_zip":
-            click.echo(
-                "\n[1] Full Disk Access required:\n"
-                "    System Settings -> Privacy & Security -> Full Disk Access -> enable your terminal/IDE."
-            )
+        if fda_status == "fail" and rec["key_strategy"] != "forward_zip":
             if not click.confirm("Continue through onboarding checklist?", default=True):
-                return
+                raise click.Abort()
 
         if keys_status in ("fail", "warn"):
-            click.echo("\n[2] Recommended key / archive commands:")
+            click.echo("\nDatabase keys missing or not verified. Recommended next steps:")
             for cmd in rec["key_commands"]:
                 click.echo(f"    $ {cmd}")
         elif snaps_status in ("fail", "warn"):
-            click.echo("\n[2] Encryption keys exist, but decrypted snapshots need a sync.")
+            click.echo("\nEncryption keys exist, but decrypted snapshots need a sync.")
             if click.confirm("Run `chatvault-mcp sync` now?", default=True):
                 ctx.invoke(sync, force=False, refresh=False, db_dir=None, keys=None, output=None, config=resolved_cfg)
 
-        click.echo("\n[3] Read-only query verification...")
-        v_res = verify_setup_query(config_file=resolved_cfg, demo=demo, demo_dir=demo_dir)
+        click.echo("\nRead-only query verification...")
+        v_res = demo_check if demo else verify_setup_query(config_file=resolved_cfg)
         if v_res.get("ok"):
             click.secho(
                 f"    OK — source={v_res['source']}, sessions_found={v_res['sessions_found']}",
@@ -4236,50 +4370,33 @@ def setup_cmd(
 
         clients = detect_installed_clients()
         detected_names = [c["client"] for c in clients if c["installed"]]
-        default_client = detected_names[0] if detected_names else "claude-desktop"
+        default_client = client or (detected_names[0] if detected_names else "claude-desktop")
         chosen_client = click.prompt(
-            "\n[4] Choose MCP client to configure (or 'skip')",
+            "\nChoose MCP client to configure (or 'skip')",
             type=click.Choice([*SUPPORTED_CLIENTS, "skip"]),
             default=default_client,
         )
         if chosen_client != "skip":
-            use_core_only = click.confirm("Enable `--core-only` (39 tools, cleaner tool list)?", default=True)
+            client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
-                snip = build_client_snippet(
-                    chosen_client,
-                    demo=demo,
-                    core_only=use_core_only,
-                    toolsets=toolsets,
-                    read_only=read_only,
-                    demo_dir=demo_dir,
-                    transport=transport,
-                    http_url=http_url,
-                )
+                snip = build_client_snippet(chosen_client, **client_options)
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
             if snip["writable"] and click.confirm(
-                f"Write config to {config_path or snip['config_path']} (creates .bak)?", default=True
+                f"Write config to {config_path or snip['config_path']} (backs up changes)?", default=True
             ):
-                try:
-                    res = write_client_config(
-                        chosen_client,
-                        config_path=Path(config_path) if config_path else None,
-                        demo=demo,
-                        core_only=use_core_only,
-                        toolsets=toolsets,
-                        read_only=read_only,
-                        demo_dir=demo_dir,
-                        transport=transport,
-                        http_url=http_url,
-                    )
-                except ValueError as exc:
-                    raise click.ClickException(str(exc)) from exc
-                click.secho(f"    Wrote {res['config_path']}", fg="green")
+                res = save_client(chosen_client)
+                if res is None:
+                    click.echo("No changes made. Merge this snippet manually:")
+                    click.echo(snip["snippet"])
+                else:
+                    show_changes(res)
+                    click.secho(f"    Configured {res['config_path']}. Restart your MCP client.", fg="green")
             else:
                 click.echo(snip["snippet"])
 
-        if click.confirm(
-            "\n[5] Configure optional localhost outbound bridge (`config.json`, allowlist enabled)?",
+        if not demo and click.confirm(
+            "\nConfigure optional localhost outbound bridge (`config.json`, allowlist enabled)?",
             default=False,
         ):
             default_mode = "ilink" if rec["outbound_strategy"] == "ilink_bot" else "stage"
@@ -4340,9 +4457,7 @@ def setup_cmd(
         return
 
     if do_verify:
-        report = run_doctor(config_file=resolved_cfg)
-        rec = recommend_onboarding_path(report)
-        verify_res = verify_setup_query(config_file=resolved_cfg, demo=demo, demo_dir=demo_dir)
+        verify_res = demo_check if demo else verify_setup_query(config_file=resolved_cfg)
         payload = {
             "schema": "wechat.core.setup-verify.v1",
             "overall": report.get("overall", "warn"),
@@ -4359,6 +4474,8 @@ def setup_cmd(
             )
         else:
             click.secho(f"Verification failed: {verify_res.get('error')}", fg="red", err=True)
+            if not demo:
+                click.echo("Run `chatvault-mcp setup --interactive` for next steps or `chatvault-mcp demo` to try synthetic data.", err=True)
         if not verify_res.get("ok"):
             sys.exit(1)
         return
@@ -4395,57 +4512,26 @@ def setup_cmd(
 
     if client:
         if do_write:
-            try:
-                res = write_client_config(
-                    client,
-                    config_path=Path(config_path) if config_path else None,
-                    demo=demo,
-                    core_only=core_only,
-                    toolsets=toolsets,
-                    read_only=read_only,
-                    demo_dir=demo_dir,
-                    transport=transport,
-                    http_url=http_url,
-                )
-            except ValueError as exc:
-                raise click.ClickException(str(exc)) from exc
+            res = save_client(client)
+            assert res is not None  # Only an interactive user can decline replacement.
             if outbound_res is not None:
                 res["outbound"] = outbound_res
             if print_only:
-                snip = build_client_snippet(
-                    client,
-                    demo=demo,
-                    core_only=core_only,
-                    toolsets=toolsets,
-                    read_only=read_only,
-                    demo_dir=demo_dir,
-                    transport=transport,
-                    http_url=http_url,
-                )
+                snip = build_client_snippet(client, **client_options)
                 click.echo(snip["snippet"])
                 return
             if as_json:
                 click.echo(json.dumps(res, ensure_ascii=False, indent=2))
                 return
             click.secho(f"Configured `{res['server_name']}` in {res['config_path']}", fg="green")
-            if res.get("backup_path"):
-                click.echo(f"Backup saved: {res['backup_path']}")
+            show_changes(res)
             if outbound_res is not None:
                 click.secho(f"Saved outbound settings -> {outbound_res['config_path']}", fg="green")
             click.echo("Restart your MCP client to load the server.")
             return
 
         try:
-            snip = build_client_snippet(
-                client,
-                demo=demo,
-                core_only=core_only,
-                toolsets=toolsets,
-                read_only=read_only,
-                demo_dir=demo_dir,
-                transport=transport,
-                http_url=http_url,
-            )
+            snip = build_client_snippet(client, **client_options)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         if outbound_res is not None:
@@ -4463,10 +4549,12 @@ def setup_cmd(
         click.echo(snip["snippet"])
         return
 
-    report = run_doctor(config_file=resolved_cfg)
     clients = detect_installed_clients()
-    steps = build_onboarding_steps(report)
-    rec = recommend_onboarding_path(report)
+    if demo:
+        steps = [demo_check["error"]] if not demo_check["ok"] else []
+        steps.append("Connect the synthetic server with `chatvault-mcp setup --demo --interactive`.")
+    else:
+        steps = build_onboarding_steps(report)
     payload = {
         "schema": "wechat.core.setup.v1",
         "overall": report.get("overall", "warn"),
@@ -4479,9 +4567,10 @@ def setup_cmd(
         return
 
     click.echo(f"chatvault-mcp setup — environment status: {str(payload['overall']).upper()}")
-    click.echo(
-        f"WeChat series: {rec['wechat_series']} | Key path: {rec['key_strategy']} | Outbound: {rec['outbound_strategy']}"
-    )
+    if not demo:
+        click.echo(
+            f"WeChat series: {rec['wechat_series']} | Key path: {rec['key_strategy']} | Outbound: {rec['outbound_strategy']}"
+        )
     click.echo("=" * 60)
     click.echo("Next Steps:")
     for step in steps:
@@ -4492,6 +4581,10 @@ def setup_cmd(
         mode = "auto-write (--write)" if item["writable"] else "snippet (--print)"
         click.echo(f"  - {item['client']:<15} [{mark:<9}] {mode}")
     click.echo("\nExamples:")
+    if demo:
+        click.echo("  chatvault-mcp setup --demo --verify")
+        click.echo("  chatvault-mcp setup --client claude-desktop --demo --write")
+        return
     click.echo("  chatvault-mcp setup --interactive")
     click.echo("  chatvault-mcp setup --verify")
     click.echo("  chatvault-mcp setup --outbound --outbound-mode ilink")
@@ -4567,7 +4660,17 @@ def _resolve_cli_session_target(
     include_hidden: bool,
 ) -> tuple[Optional[str], Optional[str], Optional[bool], dict[str, dict[str, Any]]]:
     """Resolve an optional --session argument and fail closed if excluded by PrivacyPolicy."""
+    from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+    if not include_hidden and not policy.is_empty:
+        # Fail closed before reading sessions if contact/tag metadata cannot be loaded.
+        privacy_meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+    else:
+        privacy_meta = None
     all_sessions, meta_map = _build_cli_meta_map(reader, tl)
+    if privacy_meta is not None:
+        for k, v in privacy_meta.meta_map.items():
+            meta_map[k] = dict(v)
     if session_arg is None or not str(session_arg).strip():
         return None, None, None, meta_map
 
@@ -5702,6 +5805,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
+        pending_image_ids,
         sync_obsidian_vault,
     )
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
@@ -5751,12 +5855,22 @@ def _run_obsidian_incremental_cmd(
             if target_uname:
                 session_targets.append((target_uname, str(target_display or target_uname)))
         else:
+            from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+            privacy_meta = (
+                SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
+                if not effective_policy.is_empty
+                else None
+            )
             all_sessions = tl._collect_session_metadata()
             meta_map = {
                 str(s.get("username") or ""): s
                 for s in all_sessions
                 if s.get("username")
             }
+            if privacy_meta is not None:
+                for k, v in privacy_meta.meta_map.items():
+                    meta_map[k] = dict(v)
             visible_sessions = (
                 all_sessions
                 if include_hidden
@@ -5831,6 +5945,15 @@ def _run_obsidian_incremental_cmd(
 
             if has_more:
                 truncated = True
+            # A skipped image can precede the timeline watermark. Fetch only those
+            # rows for retry, preserving the requested range and sync privacy filter.
+            if with_media:
+                for image_id in pending_image_ids(stored_wm):
+                    image = reader.get_message_by_server_id(sid, image_id)
+                    if image and image.get("type") == 3:
+                        ts = int(image.get("create_time") or 0)
+                        if base_since <= ts < wm_since and (until_val is None or ts <= until_val):
+                            collected.append(image)
             sessions_messages[sid] = collected
             session_names[sid] = sdisplay
 
@@ -6465,6 +6588,7 @@ def triggers_check_cmd(
 ) -> None:
     """Evaluate read-only watch triggers once against decrypted messages."""
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError
     from chatvault_mcp.watcher.triggers import WatchTriggerEngine, load_trigger_rules
 
     cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
@@ -6487,8 +6611,8 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
-    except ValueError as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (ValueError, PrivacyMetadataError) as exc:
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()

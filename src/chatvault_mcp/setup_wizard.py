@@ -16,9 +16,10 @@
 """Client config snippet generator and safe merger (`chatvault-mcp setup`)."""
 from __future__ import annotations
 
+from itertools import count
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -34,7 +35,7 @@ from chatvault_mcp.config import (
     resolve_imported_archive_path,
 )
 from chatvault_mcp.mcp.metadata import parse_toolsets
-from chatvault_mcp.private_files import _reject_path_symlinks, open_private_input, private_output
+from chatvault_mcp.private_files import _reject_path_symlinks, cross_process_file_lock, open_private_input, private_output
 from chatvault_mcp.privacy import redact_sensitive
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -143,6 +144,7 @@ def build_client_snippet(
     client: str,
     *,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -214,7 +216,10 @@ def build_client_snippet(
         if demo:
             args.append("--demo")
             if demo_dir:
-                args.extend(["--demo-dir", str(demo_dir)])
+                args.extend(["--demo-dir", str(Path(demo_dir).expanduser().absolute())])
+        elif config_file:
+            # A GUI client usually starts the server from a different working directory.
+            args.extend(["--config", str(Path(config_file).expanduser().absolute())])
 
         entry = {"command": exe, "args": args}
 
@@ -246,11 +251,57 @@ def build_client_snippet(
     }
 
 
+_CLI_NAME = re.compile(r"(?:popcornnn-)?(?:chatvault|wechat)-mcp(?:\.exe)?", re.IGNORECASE)
+
+
+def _is_chatvault_server(entry: Dict[str, Any]) -> bool:
+    """Match complete executable names, including Windows paths on a non-Windows host."""
+    command = entry.get("command")
+    args = entry.get("args")
+    if not isinstance(args, list):
+        args = []
+    for token in (command, *args):
+        if not isinstance(token, str) or token.startswith("-") or "://" in token:
+            continue
+        if _CLI_NAME.fullmatch(PureWindowsPath(token).name):
+            return True
+    if isinstance(command, str) and PureWindowsPath(command).name.lower() in ("uvx", "uvx.exe"):
+        for i, arg in enumerate(args):
+            if arg == "--from" and i + 1 < len(args):
+                package = args[i + 1]
+            elif isinstance(arg, str) and arg.startswith("--from="):
+                package = arg.partition("=")[2]
+            else:
+                continue
+            return isinstance(package, str) and bool(re.fullmatch(
+                r"popcornnn-(?:chatvault|wechat)-mcp(?:\[.*\])?(?:[<>=!~].*)?", package, re.IGNORECASE
+            ))
+    return False
+
+
+class ClientConfigConflict(ValueError):
+    """Carry the reviewed entry across confirmation without printing env or argument values."""
+
+    def __init__(self, target: Path, name: str, previous: Any, entry: Dict[str, Any], fields: List[str]) -> None:
+        self.reviewed = (target, name, previous, entry)
+        old = previous.get("command") if isinstance(previous, dict) else None
+        old_command = old if isinstance(old, str) and old.isprintable() else "(none)"
+        self.diff = (
+            f"Server `{name}` in {target} belongs to another configuration.\n"
+            f"  command: {old_command} -> {entry.get('command') or '(none)'}\n"
+            f"  Fields to replace or remove: {', '.join(fields)}"
+        )
+        super().__init__(f"{self.diff}\nUse `--replace` to overwrite this entry or `--print` to merge manually.")
+
+
 def write_client_config(
     client: str,
     *,
     config_path: Optional[Path] = None,
     command: Optional[str] = None,
+    config_file: Optional[str] = None,
+    replace: bool = False,
+    approved: Optional[ClientConfigConflict] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -272,6 +323,7 @@ def write_client_config(
     info = build_client_snippet(
         client,
         command=command,
+        config_file=config_file,
         demo=demo,
         core_only=core_only,
         toolsets=toolsets,
@@ -284,23 +336,34 @@ def write_client_config(
         env=env,
     )
     target = (
-        Path(config_path).expanduser().resolve()
+        Path(config_path).expanduser().absolute()
         if config_path is not None
         else default_client_config_path(client, home=home, platform=platform, env=env)
     )
     assert target is not None
+    target = _reject_path_symlinks(target, check_leaf=True)
+    with cross_process_file_lock(target):
+        return _merge_client_config(target, info, replace=replace, approved=approved)
 
+
+def _merge_client_config(
+    target: Path, info: Dict[str, Any], *, replace: bool, approved: Optional[ClientConfigConflict],
+) -> Dict[str, Any]:
+    client = info["client"]
     data: Dict[str, Any] = {}
     backup_path: Optional[Path] = None
-    raw_text: Optional[str] = None
+    original: Optional[bytes] = None
     if target.exists():
         if not target.is_file():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
-        raw_text = target.read_text(encoding="utf-8")
+        original = target.read_bytes()
         try:
-            loaded = json.loads(raw_text)
+            loaded = json.loads(original.decode("utf-8"))
         except ValueError as exc:
-            raise ValueError(f"Refusing to overwrite corrupt JSON config: {target}") from exc
+            raise ValueError(
+                f"Refusing to overwrite corrupt JSON config: {target}. "
+                "JSONC comments are not supported. Use `--print` to merge manually."
+            ) from exc
         if not isinstance(loaded, dict):
             raise ValueError(f"Refusing to overwrite non-object JSON config: {target}")
         data = loaded
@@ -330,15 +393,41 @@ def write_client_config(
         elif not isinstance(servers, dict):
             raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
 
-    if raw_text is not None:
-        backup_path = target.with_name(target.name + ".bak")
-        with private_output(backup_path, "w") as bak:
-            bak.write(raw_text)
+    name = info["server_name"]
+    previous = servers.get(name)
+    old = previous if isinstance(previous, dict) else {}
+    entry = info["entry"]
+    managed = _is_chatvault_server(old)
+    if managed:
+        # Keep client-specific settings, but not obsolete launcher fields on transport changes.
+        entry = {**old, **entry}
+        if info["transport"] != "stdio":
+            for key in ("command", "args", "transport"):
+                if key not in info["entry"]:
+                    entry.pop(key, None)
+    changed = sorted(k for k in old.keys() | entry.keys() if k not in old or k not in entry or old[k] != entry[k])
+    if changed:
+        confirmed = approved is not None and approved.reviewed == (target, name, previous, entry)
+        if name in servers and not managed and not replace and not confirmed:
+            raise ClientConfigConflict(target, name, previous, entry, changed)
+        if original is not None:
+            # A previous setup (e.g. demo before live) may already own the first backup.
+            for index in count():
+                suffix = f".bak.{index}" if index else ".bak"
+                backup_path = target.with_name(target.name + suffix)
+                if os.path.lexists(backup_path):
+                    continue
+                try:
+                    with private_output(backup_path, replace=False) as bak:
+                        bak.write(original)
+                except FileExistsError:
+                    continue
+                break
 
-    servers[info["server_name"]] = info["entry"]
-    with private_output(target, "w") as out:
-        json.dump(data, out, indent=2)
-        out.write("\n")
+        servers[name] = entry
+        with private_output(target, "w", replace=original is not None) as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write("\n")
 
     return {
         "client": client,
@@ -346,6 +435,7 @@ def write_client_config(
         "transport": info["transport"],
         "config_path": str(target),
         "backup_path": str(backup_path) if backup_path else None,
+        "changed_fields": changed,
         "entry": info["entry"],
     }
 
@@ -741,19 +831,26 @@ def write_outbound_config(
     }
 
 
+def storage_hints(doctor_report: Dict[str, Any]) -> List[str]:
+    """Keep missing installation, sign-in and denied access distinct in setup."""
+    checks = _index_doctor_checks(doctor_report)
+    if checks.get("full_disk_access", {}).get("status") == "info":
+        return []  # macOS-specific checks are not applicable on other platforms.
+    hints = []
+    for name in ("wechat_app", "full_disk_access"):
+        check = checks.get(name, {})
+        if check.get("status") in ("fail", "warn") and check.get("hint"):
+            hints.append(f"{check.get('summary', '')} — {check['hint']}")
+    return hints
+
+
 def build_onboarding_steps(doctor_report: Dict[str, Any]) -> List[str]:
     """Build an ordered, plain-English onboarding checklist from a `run_doctor()` report."""
     by_id = _index_doctor_checks(doctor_report)
     rec = recommend_onboarding_path(doctor_report)
     if rec["key_strategy"] == "forward_zip" and by_id.get("imported_archive", {}).get("status") == "ok":
         return ["Search the imported conversations with wechat_core_imported_search or run chatvault-mcp setup --verify."]
-    raw_steps: List[str] = []
-
-    fda = by_id.get("full_disk_access", {})
-    if fda.get("status") in ("fail", "warn") and rec["key_strategy"] != "forward_zip":
-        raw_steps.append(
-            "Grant Full Disk Access to your terminal/IDE in System Settings -> Privacy & Security -> Full Disk Access (and sign into WeChat 4.x once)."
-        )
+    raw_steps = [] if rec["ready_for_query"] else storage_hints(doctor_report)
 
     keys = by_id.get("keys_file", {})
     if keys.get("status") in ("fail", "warn"):

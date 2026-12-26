@@ -1351,3 +1351,37 @@ def test_neutralizes_managed_markers_in_speaker_reply_and_merged_forward_labels(
     assert text2.count(MANAGED_START) == 1
     assert text2.count(MANAGED_END) == 1
     assert text2.index("Clean follow-up after spoofed labels") < text2.index("## User Footer")
+
+
+def test_cli_retries_wxgf_behind_watermark(tmp_path, monkeypatch):
+    from chatvault_mcp.db.media import MediaManager
+    from chatvault_mcp.db.media_crypto import UnsupportedWXGFError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    dec = _build_cli_sync_db(tmp_path / "db")
+    with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as db, db:
+        table = md5_table("wxid_alice")
+        db.execute(f'UPDATE "{table}" SET local_type=3, message_content=? WHERE server_id=1001', ("<msg><img/></msg>",))
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"db_dir": str(dec), "decrypted_dir": str(dec), "wxid": "wxid_self"}))
+    vault = tmp_path / "vault"
+    image = tmp_path / "sample.png"
+
+    def derive(self, resource_id, session, source_server_id):
+        if not image.exists():
+            raise UnsupportedWXGFError("WXGF")
+        return {"image_path": str(image)}
+
+    monkeypatch.setattr(MediaManager, "derive_image", derive)
+    args = ["export", "obsidian", "--incremental", "--with-media", "--config", str(cfg),
+            "--session", "wxid_alice", "--days", "0", "-o", str(vault), "--json"]
+    runner = CliRunner()
+    first = runner.invoke(main, args)
+    assert first.exit_code == 0, first.output
+    note = next(vault.glob("*.md"))
+    assert "pending-image:" in note.read_text()
+    image.write_bytes(b"synthetic")
+    second = runner.invoke(main, args)
+    assert second.exit_code == 0, second.output
+    assert "pending-image:" not in note.read_text()
+    assert note.read_text().count("attachments/") == 1

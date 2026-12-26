@@ -3,6 +3,7 @@
 # it under the terms of the GNU General Public License, version 3 or later.
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,7 @@ async def tool(sdk, method, **args):
     return data
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_stdio_is_explicit_and_never_advances_reveals_or_activates(tmp_path, binary):
     root = tmp_path / "alpha"
     init = cli("companion", "init-demo", "--profile", root, "--name", "alpha", "--with-desktop")

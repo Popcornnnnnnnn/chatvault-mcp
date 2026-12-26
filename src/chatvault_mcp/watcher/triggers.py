@@ -33,7 +33,9 @@ from chatvault_mcp.db.embeddings import _NoRedirectHandler, validate_loopback_em
 from chatvault_mcp.db.open_loops import message_mentions_self, resolve_self_names
 from chatvault_mcp.platform.notifier import send_notification
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
+from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 from chatvault_mcp.private_files import (
+    _make_private_directory,
     _reject_path_symlinks,
     cross_process_file_lock,
     open_private_input,
@@ -308,8 +310,8 @@ class WatchTriggerEngine:
             logger.info(
                 "Watch trigger %s matched [%s] %s: %s",
                 rule.name,
-                event["session_display_name"],
-                event["sender"],
+                redact_sensitive(str(event["session_display_name"])),
+                redact_sensitive(str(event["sender"])),
                 event["preview"],
             )
             return "logged"
@@ -318,7 +320,7 @@ class WatchTriggerEngine:
             assert rule.archive_path is not None
             arch = Path(rule.archive_path)
             _reject_path_symlinks(arch, check_leaf=True)
-            arch.parent.mkdir(parents=True, exist_ok=True)
+            _make_private_directory(arch.parent, None)
             _reject_path_symlinks(arch, check_leaf=True)
             raw_line = (json.dumps(dict(event), ensure_ascii=False) + "\n").encode("utf-8")
             fd = os.open(
@@ -394,8 +396,15 @@ class WatchTriggerEngine:
         seen_keys: List[str] = [str(x) for x in (state.get("seen_keys") or [])]
         seen_set = set(seen_keys)
 
+        has_policy = self.privacy_policy is not None and not self.privacy_policy.is_empty
+        meta_index = (
+            SessionMetaIndex.build(self.reader, include_chats=True, policy=self.privacy_policy)
+            if has_policy
+            else SessionMetaIndex.empty()
+        )
+
         raw_chats = self.reader.list_chats(
-            limit=self.session_limit * 2 if self.privacy_policy else self.session_limit
+            limit=self.session_limit * 2 if has_policy else self.session_limit
         )
         chats = [dict(c) for c in (raw_chats or []) if isinstance(c, Mapping)]
         if changed_sessions:
@@ -403,13 +412,41 @@ class WatchTriggerEngine:
             if wanted:
                 chats = [c for c in chats if str(c.get("username") or "").strip() in wanted]
 
-        meta_map = {
-            str(c.get("username") or "").strip(): c
-            for c in chats
-            if c.get("username")
-        }
-        if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-            chats = self.privacy_policy.filter_sessions(chats, meta_map)
+        if has_policy and self.privacy_policy is not None:
+            meta_map: Dict[str, Dict[str, Any]] = dict(meta_index.meta_map)
+            for c in chats:
+                u = str(c.get("username") or "").strip()
+                if u and u not in meta_map:
+                    meta_map[u] = c
+            chats = [
+                self.privacy_policy.sanitize_session(
+                    c,
+                    session_meta_map=meta_map,
+                    _name_index=meta_index.name_index,
+                )
+                for c in chats
+                if not is_session_excluded(
+                    self.privacy_policy,
+                    str(c.get("username") or "").strip(),
+                    meta_index,
+                    extra_display=str(c.get("display_name") or ""),
+                    extra_remark=str(c.get("remark") or ""),
+                    extra_nick=str(c.get("nick_name") or c.get("nickname") or ""),
+                    extra_alias=str(c.get("alias") or ""),
+                    extra_tags=(
+                        None
+                        if str(c.get("username") or "").strip() in meta_index.meta_map
+                        else c.get("tags")
+                    ),
+                    is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
+                )
+            ]
+        else:
+            meta_map = {
+                str(c.get("username") or "").strip(): c
+                for c in chats
+                if c.get("username")
+            }
         chats = chats[: self.session_limit]
 
         now_ts = int(time.time())
@@ -459,8 +496,8 @@ class WatchTriggerEngine:
 
         backfill_cutoff = (now_ts - self.backfill_seconds) if not initialized else 0
         name_index = (
-            self.privacy_policy.build_name_meta_index(meta_map)
-            if self.privacy_policy is not None and not self.privacy_policy.is_empty
+            meta_index.name_index
+            if has_policy
             else {}
         )
 
@@ -509,8 +546,12 @@ class WatchTriggerEngine:
                 continue
 
             raw_msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
-            if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-                raw_msgs = self.privacy_policy.filter_messages(raw_msgs, session_meta_map=meta_map)
+            if has_policy and self.privacy_policy is not None:
+                raw_msgs = self.privacy_policy.filter_messages(
+                    raw_msgs,
+                    session_meta_map=meta_map,
+                    name_index=name_index,
+                )
 
             high_ct, high_sid = prev_tuple
             for msg in raw_msgs:

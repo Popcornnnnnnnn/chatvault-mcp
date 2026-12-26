@@ -20,7 +20,7 @@ One-command plugin bundle for Claude Code and Antigravity.
 
 ## What This Plugin Installs
 
-- **MCP server (`wechat`, server ID kept for API compatibility)**: Runs `uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --transport stdio --core-only` (38 on-device Desktop Chat 4.x core tools).
+- **MCP server (`wechat`, server ID kept for API compatibility)**: Runs `uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --transport stdio --core-only` (40 on-device Desktop Chat 4.x core tools).
 - **Agent skills**:
   - `chatvault-mcp-setup`: Read-only environment probe and interactive onboarding guide.
   - `chatvault-mcp`: Daily workflows for search, timelines, dossiers, Favorites, Moments, exports, and privacy redaction.
