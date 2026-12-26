@@ -121,22 +121,6 @@ def legacy_zstd_truncated_variant(value: str, max_bytes: int = MAX_CONTENT_BYTES
     return None
 
 
-def legacy_truncated_contents(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> Tuple[str, ...]:
-    """Return exact v0.9.0 truncated variants for a full message exceeding *max_bytes*."""
-    cap = max(1, int(max_bytes))
-    raw = value.encode("utf-8", errors="replace")
-    if len(raw) <= cap:
-        return ()
-    prefix_raw = raw[:cap]
-    cut = _drop_incomplete_utf8_tail(prefix_raw)
-    canonical = truncate_utf8_bytes(raw, cap) + TRUNCATED_SUFFIX
-    if cut != prefix_raw:
-        zstd_var = prefix_raw.decode("utf-8", errors="replace") + TRUNCATED_SUFFIX
-        if zstd_var != canonical:
-            return (canonical, zstd_var)
-    return (canonical,)
-
-
 def _decompress_zlib_bounded(payload: bytes, cap: int, wbits: int) -> Tuple[bytes, bool]:
     dobj = zlib.decompressobj(wbits)
     out = dobj.decompress(payload, cap + 1)

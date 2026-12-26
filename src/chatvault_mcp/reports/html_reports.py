@@ -872,7 +872,10 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
                     "time": ts_val,
                 }
             ]
-        search_blob = " ".join([str(speaker), str(chat_name), str(kind), str(text)]).lower()
+        search_blob = " ".join(
+            [str(speaker), str(chat_name), str(kind), str(text)]
+            + [str(c.get("quote") or "") for c in cits if isinstance(c, dict)]
+        ).lower()
         loop_cards.append(
             f'<article class="item-card filterable-item" data-chat="{_esc(chat_kind)}" data-search="{_esc(search_blob)}">'
             '<div class="item-head">'

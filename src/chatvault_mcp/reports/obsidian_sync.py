@@ -32,7 +32,6 @@ from chatvault_mcp.db.message_format import (
     _safe_parse_xml,
     strip_group_sender_prefix,
 )
-from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES, legacy_truncated_contents
 from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
@@ -1403,62 +1402,12 @@ def sync_obsidian_vault(
         sorted_msgs = _sort_messages_for_sync(visible_msgs)
         stored_entry = sessions_state.get(sid)
         raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
-        upgraded_stored_ids: Optional[List[str]] = (
+        stored_ids: Optional[List[str]] = (
             [str(x) for x in raw_stored_ids if str(x)]
             if isinstance(raw_stored_ids, list)
             else None
         )
-        seen_last_second_ids: Optional[set[str]] = (
-            set(upgraded_stored_ids) if upgraded_stored_ids is not None else None
-        )
-        watermark_upgraded = False
-        # Old ID-less watermarks hashed terminal WCDB NUL or 256 KiB truncated content.
-        # Match each legacy hash one-to-one in message order and immediately upgrade it
-        # to the message's full canonical ID so later runs never re-enter legacy matching.
-        if upgraded_stored_ids and seen_last_second_ids and stored_entry is not None:
-            last_ts = _safe_int(stored_entry.get("last_create_time"), 0)
-            exact_matched_ids: set[str] = set()
-            for msg in sorted_msgs:
-                ts, server_id, local_id = _message_watermark(msg)
-                if server_id or local_id or ts != last_ts:
-                    continue
-                cid = _message_canonical_id(msg)
-                if cid in seen_last_second_ids:
-                    exact_matched_ids.add(cid)
-            available_legacy = {
-                key
-                for key in upgraded_stored_ids
-                if key.startswith("h:") and key not in exact_matched_ids
-            }
-            if available_legacy:
-                for msg in sorted_msgs:
-                    if not available_legacy:
-                        break
-                    ts, server_id, local_id = _message_watermark(msg)
-                    if server_id or local_id or ts != last_ts:
-                        continue
-                    cid = _message_canonical_id(msg)
-                    if cid in seen_last_second_ids:
-                        continue
-                    base_msg = binding_message(dict(msg), truncate_legacy=False)
-                    base_text = str(base_msg.get("content") or "")
-                    legacy_candidates = [dict(msg, content=_extract_msg_text(msg) + "\0")]
-                    for trunc_text in legacy_truncated_contents(base_text, MAX_CONTENT_BYTES):
-                        legacy_candidates.append(dict(base_msg, content=trunc_text))
-                    matched_legacy = next(
-                        (
-                            cand_id
-                            for cand in legacy_candidates
-                            if (cand_id := _message_canonical_id(cand)) in available_legacy
-                        ),
-                        None,
-                    )
-                    if matched_legacy is not None:
-                        available_legacy.remove(matched_legacy)
-                        seen_last_second_ids.discard(matched_legacy)
-                        seen_last_second_ids.add(cid)
-                        upgraded_stored_ids[upgraded_stored_ids.index(matched_legacy)] = cid
-                        watermark_upgraded = True
+        seen_last_second_ids = set(stored_ids) if stored_ids is not None else None
         new_msgs = [
             m
             for m in sorted_msgs
@@ -1505,10 +1454,6 @@ def sync_obsidian_vault(
                         repaired = original[:start] + body + original[end:]
 
         if not new_msgs and repaired is None:
-            if watermark_upgraded and stored_entry is not None and upgraded_stored_ids is not None:
-                stored_entry["last_second_ids"] = upgraded_stored_ids[-_MAX_LAST_SECOND_IDS:]
-                save_obsidian_watermark(wm_path, state)
-                state_dirty = True
             sessions_unchanged += 1
             if stored_entry is not None:
                 existing_name = str(stored_entry.get("filename") or "")
@@ -1618,8 +1563,8 @@ def sync_obsidian_vault(
             else (0, 0, 0)
         )
         if stored_entry is not None:
-            if upgraded_stored_ids is not None:
-                next_last_second_ids: List[str] = list(upgraded_stored_ids)
+            if stored_ids is not None:
+                next_last_second_ids: List[str] = list(stored_ids)
             else:
                 next_last_second_ids = []
                 prev_sid = _safe_int(stored_entry.get("last_server_id"), 0)
