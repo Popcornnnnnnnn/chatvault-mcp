@@ -20,7 +20,6 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence
 
@@ -29,21 +28,34 @@ from chatvault_mcp.voice.audio import (
     DEFAULT_FRAME_MS,
     EnergyVad,
     VirtualAudioSession,
+    call_temp_dir,
+    cleanup_stale_call_temp_dirs,
     normalize_pcm16,
     write_wav,
 )
 
 _URGENT_CUES = ("紧急", "很急", "急事", "马上", "立刻", "尽快", "需要尽快", "urgent", "asap", "emergency")
 _NOT_URGENT_CUES = ("不急", "不着急", "不用急", "没事", "不赶", "not urgent", "no hurry", "no rush")
+_SUMMARY_NOTE = "（原始转写，可能有误）"
+DEFAULT_CALL_LANGUAGE = "zh"
+DEFAULT_CALL_WHISPER_PROMPT = "请用简体中文转写。可能出现的词：机主、回电、快递、急事、电话号码。"
 _FALLBACK_ERROR_REPLY = "抱歉，我这边暂时有点问题，请稍等，机主稍后会联系您。"
 _REPEAT_REPLY = "抱歉，我没听清，请再说一遍。"
 
 
-def classify_urgency(text: str) -> bool:
+def urgency_status(text: str) -> str:
+    """Classify urgency as 'urgent', 'non_urgent', or 'uncertain'."""
     low = str(text or "").casefold()
     if any(cue in low for cue in _NOT_URGENT_CUES):
-        return False
-    return any(cue in low for cue in _URGENT_CUES) or "急" in low
+        return "non_urgent"
+    if any(cue in low for cue in _URGENT_CUES) or "急" in low:
+        return "urgent"
+    return "uncertain"
+
+
+def classify_urgency(text: str) -> bool:
+    """Treat explicit non-urgent as false; everything uncertain defaults to urgent."""
+    return urgency_status(text) != "non_urgent"
 
 
 @dataclass(frozen=True)
@@ -77,8 +89,15 @@ class ScriptedScreeningBrain:
         if not caller_utterances:
             return BrainReply("请说。", False)
         last = caller_utterances[-1]
-        urgent = classify_urgency(last)
-        summary = f"{'紧急' if urgent else '非紧急'}：{last}"
+        status = urgency_status(last)
+        urgent = status != "non_urgent"
+        if status == "non_urgent":
+            label = "非紧急"
+        elif status == "uncertain":
+            label = "紧急（未明确，按紧急处理）"
+        else:
+            label = "紧急"
+        summary = f"{label}：{last}{_SUMMARY_NOTE}"
         if urgent:
             return BrainReply("明白，是急事，我马上通知机主。", True, urgent=True, summary=summary)
         return BrainReply("好的，我记下了，会尽快转告机主。", True, urgent=False, summary=summary)
@@ -161,6 +180,7 @@ class VirtualAudioCallBackend:
         idle_timeout_seconds: float = 12.0,
         logger: Optional[Callable[[str], None]] = None,
         clock: Callable[[], float] = time.monotonic,
+        log_transcript: bool = False,
     ) -> None:
         self.session = session
         self.transcriber = transcriber
@@ -172,6 +192,7 @@ class VirtualAudioCallBackend:
         self.idle_timeout_seconds = max(1.0, float(idle_timeout_seconds))
         self.logger = logger or (lambda _msg: None)
         self.clock = clock
+        self.log_transcript = bool(log_transcript)
         self.transcript: List[dict[str, str]] = []
         self.caller_utterances: List[str] = []
         self.assistant_replies: List[str] = []
@@ -194,6 +215,7 @@ class VirtualAudioCallBackend:
 
     def accept_call(self) -> bool:
         started = self.clock()
+        cleanup_stale_call_temp_dirs()
         try:
             self.session.start()
         except Exception as exc:
@@ -226,16 +248,20 @@ class VirtualAudioCallBackend:
         started = self.clock()
         self.session.speak(clean)
         elapsed = self.clock() - started
-        if self._first_speak:
+        first = self._first_speak
+        if first:
             self._first_speak = False
             self._record_metric("disclosure_playback_seconds", elapsed)
         self.transcript.append({"role": "assistant", "text": clean})
         self.assistant_replies.append(clean)
-        self._log(f"[assistant] {clean}")
+        if self.log_transcript:
+            self._log(f"[assistant] {clean}")
+        else:
+            self._log("[assistant] disclosure spoken" if first else "[assistant] reply spoken")
 
     def _transcribe_pcm(self, pcm: bytes) -> str:
         loud = normalize_pcm16(pcm, target_peak=18000, max_gain=64.0)
-        with tempfile.TemporaryDirectory(prefix="chatvault-call-stt-") as tmp:
+        with call_temp_dir("stt") as tmp:
             wav_path = Path(tmp) / "utterance.wav"
             write_wav(wav_path, loud)
             text = self.transcriber.transcribe(wav_path)
@@ -264,15 +290,22 @@ class VirtualAudioCallBackend:
             return BrainReply(_FALLBACK_ERROR_REPLY, True, urgent=None, summary=None)
 
     def _finalize_summary(self, reply: Optional[BrainReply]) -> None:
-        if reply is not None and reply.summary:
-            self.summary_text = reply.summary
-        elif not self.caller_utterances:
-            self.summary_text = "未听到有效内容"
+        raw = "；".join(item.strip() for item in self.caller_utterances if item.strip())
+        if not raw:
+            self.summary_text = (reply.summary if reply is not None and reply.summary else "未听到有效内容")
+            return
+        if self.urgent is None:
+            self.urgent = classify_urgency(raw)
+        base = reply.summary.strip() if reply is not None and reply.summary else ""
+        if base:
+            summary = base
+            if raw not in summary:
+                summary = f"{summary}：{raw}"
         else:
-            text = "；".join(self.caller_utterances)
-            self.summary_text = f"{'紧急' if self.urgent else '非紧急'}：{text}"
-        if self.urgent is None and self.caller_utterances:
-            self.urgent = classify_urgency(" ".join(self.caller_utterances))
+            summary = f"{'紧急' if self.urgent else '非紧急'}：{raw}"
+        if _SUMMARY_NOTE not in summary:
+            summary = f"{summary}{_SUMMARY_NOTE}"
+        self.summary_text = summary[:600]
 
     def converse(self, disclosure: str, *, max_seconds: int) -> str:
         start = self.clock()
@@ -317,7 +350,10 @@ class VirtualAudioCallBackend:
                 empty_rounds = 0
                 self.caller_utterances.append(text)
                 self.transcript.append({"role": "caller", "text": text})
-                self._log(f"[caller] {text}")
+                if self.log_transcript:
+                    self._log(f"[caller] {text}")
+                else:
+                    self._log("[caller] transcript captured")
                 if self._first_speech_end_at is None:
                     self._first_speech_end_at = speech_end
                 t1 = self.clock()
@@ -364,6 +400,9 @@ __all__ = [
     "CallBrain",
     "CommandBrain",
     "ScriptedScreeningBrain",
+    "DEFAULT_CALL_LANGUAGE",
+    "DEFAULT_CALL_WHISPER_PROMPT",
     "VirtualAudioCallBackend",
     "classify_urgency",
+    "urgency_status",
 ]

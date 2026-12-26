@@ -441,11 +441,13 @@ class WhisperCliTranscriber:
         model_path: Optional[Union[str, Path]] = None,
         binary: Optional[str] = None,
         language: str = "auto",
+        prompt: str = "",
         timeout_seconds: int = 120,
     ) -> None:
         self.binary = binary or shutil.which("whisper-cli") or ""
         self.model_path = _discover_whisper_model(model_path)
         self.language = language or "auto"
+        self.prompt = " ".join(str(prompt or "").split())
         self.timeout_seconds = max(10, int(timeout_seconds))
 
     def available(self) -> bool:
@@ -467,18 +469,21 @@ class WhisperCliTranscriber:
         if not self.available() or not Path(wav_path).is_file():
             return ""
         try:
+            cmd = [
+                self.binary,
+                "-m",
+                str(self.model_path),
+                "-l",
+                self.language,
+                "-nt",
+                "-np",
+                "-f",
+                str(wav_path),
+            ]
+            if self.prompt:
+                cmd += ["--prompt", self.prompt]
             proc = subprocess.run(
-                [
-                    self.binary,
-                    "-m",
-                    str(self.model_path),
-                    "-l",
-                    self.language,
-                    "-nt",
-                    "-np",
-                    "-f",
-                    str(wav_path),
-                ],
+                cmd,
                 text=True,
                 capture_output=True,
                 timeout=self.timeout_seconds,
@@ -572,6 +577,8 @@ def select_transcriber(
     *,
     model_path: Optional[Union[str, Path]] = None,
     transcribe_cmd: Optional[str] = None,
+    language: str = "auto",
+    prompt: str = "",
 ) -> TranscriberBackend:
     """Pick configured CommandTranscriber or WhisperCliTranscriber, or NullTranscriber."""
     if transcribe_cmd and transcribe_cmd.strip():
@@ -579,7 +586,7 @@ def select_transcriber(
         if cmd.available():
             return cmd
         return NullTranscriber(cmd.reason())
-    whisper = WhisperCliTranscriber(model_path=model_path)
+    whisper = WhisperCliTranscriber(model_path=model_path, language=language, prompt=prompt)
     if whisper.available():
         return whisper
     return NullTranscriber(whisper.reason())

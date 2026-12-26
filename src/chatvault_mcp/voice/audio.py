@@ -40,6 +40,7 @@ PLAYBACK_SAMPLE_RATE = 48000
 DEFAULT_FRAME_MS = 60
 _AUDIO_STATE_SCHEMA = "chatvault.call_audio_route.v1"
 DEFAULT_AUDIO_STATE_PATH = Path.home() / ".cache" / "chatvault-mcp" / "call-assistant-audio-state.json"
+CALL_TEMP_ROOT = Path.home() / ".cache" / "chatvault-mcp" / "call-tmp"
 _RE_CAPTURE_DEVICE = re.compile(r"\]\s*\[(\d+)\]\s+(.*)$")
 _RE_PLAYBACK_DEVICE = re.compile(r"\[AudioToolbox[^\]]*\]\s*\[(\d+)\]\s+(.*)$")
 
@@ -226,12 +227,62 @@ def normalize_pcm16(pcm: bytes, *, target_peak: int = 18000, max_gain: float = 6
     return out.tobytes()
 
 
+def call_temp_root() -> Path:
+    root = CALL_TEMP_ROOT
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def cleanup_stale_call_temp_dirs(root: Optional[Path] = None) -> int:
+    """Remove per-pid call temp dirs whose owning process is gone."""
+    base = Path(root) if root is not None else CALL_TEMP_ROOT
+    if not base.is_dir():
+        return 0
+    removed = 0
+    for child in base.iterdir():
+        if not child.is_dir():
+            continue
+        match = re.match(r"^(\d+)-", child.name)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        if pid == os.getpid():
+            continue
+        alive = True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+        except OSError:
+            alive = False
+        if not alive:
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def call_temp_dir(prefix: str = "call") -> tempfile.TemporaryDirectory[str]:
+    base = call_temp_root()
+    cleanup_stale_call_temp_dirs(base)
+    return tempfile.TemporaryDirectory(prefix=f"{os.getpid()}-{prefix}-", dir=base)
+
+
 def write_wav(path: Path, pcm: bytes, *, sample_rate: int = CAPTURE_SAMPLE_RATE) -> None:
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm)
+    try:
+        Path(path).chmod(0o600)
+    except OSError:
+        pass
 
 
 class EnergyVad:
@@ -456,7 +507,7 @@ def speak_with_say(
     say_exe = say_bin or shutil.which("say") or "/usr/bin/say"
     exe = ffmpeg or ffmpeg_executable()
     timeout = max(15.0, len(content) * 0.6 + 8.0)
-    with tempfile.TemporaryDirectory(prefix="chatvault-call-tts-") as tmp:
+    with call_temp_dir("tts") as tmp:
         aiff = Path(tmp) / "speech.aiff"
         cmd = [say_exe]
         if voice:
@@ -469,6 +520,10 @@ def speak_with_say(
         if proc.returncode != 0 or not aiff.is_file() or aiff.stat().st_size == 0:
             detail = (proc.stderr or proc.stdout or "").strip()[:200]
             raise AudioPlaybackError(f"say failed ({proc.returncode}): {detail}")
+        try:
+            aiff.chmod(0o600)
+        except OSError:
+            pass
         play_cmd = [
             exe,
             "-hide_banner",
@@ -525,26 +580,107 @@ def _write_private_json(path: Path, payload: Dict[str, object]) -> None:
         raise
 
 
-def _restore_state_payload(data: Dict[str, object]) -> bool:
+def _process_identity(pid: int) -> Tuple[str, str]:
+    """Return (command, lstart) for a pid, or empty strings when unavailable."""
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command=", "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    if proc.returncode != 0:
+        return "", ""
+    line = proc.stdout.strip()
+    if not line:
+        return "", ""
+    # macOS `ps` appends lstart (Day Mon DD HH:MM:SS YYYY) after the command.
+    match = re.search(r"\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})$", line)
+    if not match:
+        return line, ""
+    return line[: match.start()].strip(), " ".join(match.group(1).split())
+
+
+def _kill_stale_capture(data: Dict[str, object]) -> None:
     stale_pid = data.get("capture_pid")
-    if stale_pid:
-        try:
-            os.kill(int(stale_pid), 15)
-        except (OSError, ValueError, TypeError):
-            pass
+    expected_lstart = str(data.get("capture_lstart") or "")
+    if not stale_pid or not expected_lstart:
+        return
+    try:
+        pid = int(stale_pid)
+    except (ValueError, TypeError):
+        return
+    command, lstart = _process_identity(pid)
+    if not lstart or lstart != expected_lstart:
+        return
+    low = command.casefold()
+    if "ffmpeg" not in low or "avfoundation" not in low:
+        return
+    device_index = data.get("capture_device_index")
+    if device_index is not None and f":{device_index}" not in command:
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+
+
+def _volume_state_for_restore(
+    playback_id: int,
+    previous: Dict[int, float],
+    applied: Dict[int, float],
+) -> Dict[int, float]:
+    target = {int(k): float(v) for k, v in previous.items()}
+    if not applied:
+        return target
+    try:
+        current = macos_audio.get_output_volume_state(playback_id)
+    except Exception:
+        current = {}
+    if not isinstance(current, dict):
+        return target
+    for key, applied_value in applied.items():
+        cur = current.get(int(key))
+        if cur is not None and abs(float(cur) - float(applied_value)) > 0.01:
+            target[int(key)] = float(cur)
+    return target
+
+
+def _restore_state_payload(data: Dict[str, object]) -> bool:
+    _kill_stale_capture(data)
     ok = True
     if data.get("defaults_switched"):
         prev_in = data.get("default_input")
         prev_out = data.get("default_output")
-        if prev_in:
-            ok = macos_audio.set_default_device("input", int(prev_in)) and ok
-        if prev_out:
-            ok = macos_audio.set_default_device("output", int(prev_out)) and ok
+        current_in = macos_audio.get_default_device("input")
+        current_out = macos_audio.get_default_device("output")
+        applied_in = data.get("default_input_applied")
+        applied_out = data.get("default_output_applied")
+        target_in = prev_in
+        if prev_in and applied_in and current_in not in (None, int(applied_in)):
+            target_in = current_in
+        target_out = prev_out
+        if prev_out and applied_out and current_out not in (None, int(applied_out)):
+            target_out = current_out
+        if target_in:
+            ok = macos_audio.set_default_device("input", int(target_in)) and ok
+        if target_out:
+            ok = macos_audio.set_default_device("output", int(target_out)) and ok
     playback_id = data.get("playback_device_id")
     raw_volume = data.get("playback_volume")
+    raw_applied = data.get("playback_volume_applied")
     if playback_id and isinstance(raw_volume, dict) and raw_volume:
         volume_state = {int(k): float(v) for k, v in raw_volume.items()}
-        ok = macos_audio.restore_output_volume_state(int(playback_id), volume_state) and ok
+        applied_state = (
+            {int(k): float(v) for k, v in raw_applied.items()}
+            if isinstance(raw_applied, dict)
+            else {}
+        )
+        target = _volume_state_for_restore(int(playback_id), volume_state, applied_state)
+        ok = macos_audio.restore_output_volume_state(int(playback_id), target) and ok
     return ok
 
 
@@ -596,17 +732,19 @@ class VirtualAudioSession:
     ) -> None:
         self.capture_device = capture_device
         self.playback_device = playback_device
-        self.ffmpeg = ffmpeg or ffmpeg_executable()
+        self.ffmpeg = ffmpeg or ""
         self.tts_voice = tts_voice
         self.switch_defaults = bool(switch_defaults)
         self.state_path = Path(state_path) if state_path is not None else None
-        self._capture_factory = capture_factory or (lambda dev: CaptureStream(dev, ffmpeg=self.ffmpeg))
+        self._capture_factory = capture_factory or (
+            lambda dev: CaptureStream(dev, ffmpeg=self.ffmpeg or None)
+        )
         self._speaker = speaker or (
             lambda text: speak_with_say(
                 text,
                 playback_device=self.playback_device,
                 voice=self.tts_voice,
-                ffmpeg=self.ffmpeg,
+                ffmpeg=self.ffmpeg or None,
             )
         )
         self._use_coreaudio = sys.platform == "darwin" if use_coreaudio is None else bool(use_coreaudio)
@@ -614,9 +752,12 @@ class VirtualAudioSession:
         self._playback_id: Optional[int] = None
         self._capture_id: Optional[int] = None
         self._volume_state: Dict[int, float] = {}
+        self._volume_applied: Dict[int, float] = {}
         self._prev_default_input: Optional[int] = None
         self._prev_default_output: Optional[int] = None
         self._defaults_switched = False
+        self._applied_default_input: Optional[int] = None
+        self._applied_default_output: Optional[int] = None
         self._started = False
         self._journal_payload: Optional[Dict[str, object]] = None
         self.warnings: List[str] = []
@@ -666,14 +807,22 @@ class VirtualAudioSession:
                     self.warnings.append(f"playback device {self.playback_device.name!r} not found in CoreAudio")
                 persist_state = bool(self._volume_state) or bool(self.switch_defaults)
                 if persist_state:
+                    self._volume_applied = {key: 1.0 for key in self._volume_state}
+                    self._applied_default_input = self._playback_id if self.switch_defaults else None
+                    self._applied_default_output = self._capture_id if self.switch_defaults else None
                     self._journal_payload = {
                         "schema": _AUDIO_STATE_SCHEMA,
                         "pid": os.getpid(),
                         "playback_device_id": self._playback_id,
                         "playback_volume": {str(k): v for k, v in self._volume_state.items()},
+                        "playback_volume_applied": {
+                            str(k): v for k, v in self._volume_applied.items()
+                        },
                         "defaults_switched": bool(self.switch_defaults),
                         "default_input": self._prev_default_input,
                         "default_output": self._prev_default_output,
+                        "default_input_applied": self._applied_default_input,
+                        "default_output_applied": self._applied_default_output,
                         "capture_device_id": self._capture_id,
                     }
                     self._save_state(self._journal_payload)
@@ -689,7 +838,13 @@ class VirtualAudioSession:
             stream = self._capture_factory(self.capture_device)
             self._capture = stream.start()
             if self._journal_payload is not None:
-                self._journal_payload["capture_pid"] = getattr(self._capture, "pid", None)
+                capture_pid = getattr(self._capture, "pid", None)
+                self._journal_payload["capture_pid"] = capture_pid
+                self._journal_payload["capture_device_index"] = self.capture_device.index
+                if capture_pid:
+                    _, lstart = _process_identity(int(capture_pid))
+                    if lstart:
+                        self._journal_payload["capture_lstart"] = lstart
                 self._save_state(self._journal_payload)
             self._started = True
         except BaseException:
@@ -745,17 +900,37 @@ class VirtualAudioSession:
         restored_ok = True
         if self._use_coreaudio:
             if self._defaults_switched:
-                if self._prev_default_input is not None:
-                    restored_ok = macos_audio.set_default_device("input", self._prev_default_input) and restored_ok
-                if self._prev_default_output is not None:
-                    restored_ok = macos_audio.set_default_device("output", self._prev_default_output) and restored_ok
+                current_in = macos_audio.get_default_device("input")
+                current_out = macos_audio.get_default_device("output")
+                target_in = self._prev_default_input
+                if (
+                    self._prev_default_input is not None
+                    and self._applied_default_input is not None
+                    and current_in not in (None, self._applied_default_input)
+                ):
+                    target_in = current_in
+                target_out = self._prev_default_output
+                if (
+                    self._prev_default_output is not None
+                    and self._applied_default_output is not None
+                    and current_out not in (None, self._applied_default_output)
+                ):
+                    target_out = current_out
+                if target_in is not None:
+                    restored_ok = macos_audio.set_default_device("input", int(target_in)) and restored_ok
+                if target_out is not None:
+                    restored_ok = macos_audio.set_default_device("output", int(target_out)) and restored_ok
                 self._defaults_switched = False
             if self._playback_id is not None and self._volume_state:
+                target_volume = _volume_state_for_restore(
+                    self._playback_id, self._volume_state, self._volume_applied
+                )
                 restored_ok = (
-                    macos_audio.restore_output_volume_state(self._playback_id, self._volume_state)
+                    macos_audio.restore_output_volume_state(self._playback_id, target_volume)
                     and restored_ok
                 )
                 self._volume_state = {}
+                self._volume_applied = {}
             if restored_ok:
                 self._clear_state()
         self._journal_payload = None
@@ -768,13 +943,17 @@ __all__ = [
     "AudioDeviceError",
     "AudioPlaybackError",
     "CAPTURE_SAMPLE_RATE",
+    "CALL_TEMP_ROOT",
     "CaptureStream",
     "DEFAULT_AUDIO_STATE_PATH",
     "DEFAULT_FRAME_MS",
     "EnergyVad",
     "PLAYBACK_SAMPLE_RATE",
     "VirtualAudioSession",
+    "call_temp_dir",
+    "call_temp_root",
     "choose_playback_device",
+    "cleanup_stale_call_temp_dirs",
     "ffmpeg_executable",
     "list_capture_devices",
     "list_playback_devices",

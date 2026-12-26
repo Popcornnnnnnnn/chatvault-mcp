@@ -3173,9 +3173,19 @@ def calls_cmd(
 @click.option("--disclosure", default=None, help="Override the initial AI disclosure text")
 @click.option("--tts-voice", default="", help="macOS say voice name (full name from `say -v '?'`)")
 @click.option("--brain-cmd", default=None, help="External brain command: JSON on stdin, JSON {'reply','done'} or text on stdout")
-@click.option("--whisper-model", type=click.Path(dir_okay=False), default=None, help="Path to a local ggml whisper model")
+@click.option(
+    "--whisper-model",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help="Local ggml whisper model (recommended: ggml-large-v3-turbo-q5_0.bin)",
+)
 @click.option("--transcribe-cmd", default=None, help="Custom local STT command template receiving {wav}")
-@click.option("--language", default="auto", show_default=True, help="Whisper language code or auto")
+@click.option("--language", default="zh", show_default=True, help="Whisper language code or auto")
+@click.option(
+    "--whisper-prompt",
+    default=None,
+    help="Whisper initial prompt (default: simplified-Chinese call vocabulary hint)",
+)
 @click.option("--max-seconds", type=int, default=None, help="Screening budget in seconds (default: policy value or 120)")
 @click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
 @click.option("--vad-rms", type=float, default=250.0, show_default=True, help="Speech energy threshold (RMS)")
@@ -3183,6 +3193,7 @@ def calls_cmd(
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
 @click.option("--switch-defaults/--no-switch-defaults", default=False, show_default=True, help="Route system default input/output through the virtual devices and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
+@click.option("--log-transcript/--no-log-transcript", default=False, show_default=True, help="Include caller/assistant text in stderr logs")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def call_assistant_cmd(
@@ -3198,6 +3209,7 @@ def call_assistant_cmd(
     whisper_model: Optional[str],
     transcribe_cmd: Optional[str],
     language: str,
+    whisper_prompt: Optional[str],
     max_seconds: Optional[int],
     idle_timeout: float,
     vad_rms: float,
@@ -3205,6 +3217,7 @@ def call_assistant_cmd(
     wait_timeout: float,
     switch_defaults: bool,
     notify: bool,
+    log_transcript: bool,
     as_json: bool,
 ) -> None:
     """Human-answered call assistant using two virtual loopback devices (no UI automation)."""
@@ -3213,6 +3226,7 @@ def call_assistant_cmd(
     from chatvault_mcp.db.multimodal_index import CommandTranscriber, WhisperCliTranscriber
     from chatvault_mcp.platform.notifier import send_notification
     from chatvault_mcp.voice.assistant import (
+        DEFAULT_CALL_WHISPER_PROMPT,
         CommandBrain,
         ScriptedScreeningBrain,
         VirtualAudioCallBackend,
@@ -3295,10 +3309,15 @@ def call_assistant_cmd(
             "Pass --caller NAME[,NAME] for the allowlist checks, or use a policy JSON with allow_any=true explicitly."
         )
 
+    prompt = DEFAULT_CALL_WHISPER_PROMPT if whisper_prompt is None else whisper_prompt
     transcriber = (
         CommandTranscriber(transcribe_cmd)
         if transcribe_cmd and transcribe_cmd.strip()
-        else WhisperCliTranscriber(model_path=whisper_model, language=language)
+        else WhisperCliTranscriber(
+            model_path=whisper_model,
+            language=language,
+            prompt=prompt,
+        )
     )
     if not transcriber.available():
         hint = (
@@ -3334,6 +3353,7 @@ def call_assistant_cmd(
         vad_rms=vad_rms,
         idle_timeout_seconds=idle_timeout,
         logger=log,
+        log_transcript=log_transcript,
     )
     screener = VoiceCallScreener(active_policy, notifier=lambda reason: log(f"[notify] {reason}"))
     log(

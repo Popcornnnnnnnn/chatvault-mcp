@@ -18,6 +18,7 @@
 from array import array
 import json
 from pathlib import Path
+import stat
 import sys
 
 from chatvault_mcp.voice import macos_audio
@@ -27,6 +28,7 @@ from chatvault_mcp.voice.assistant import (
     ScriptedScreeningBrain,
     VirtualAudioCallBackend,
     classify_urgency,
+    urgency_status,
 )
 from chatvault_mcp.voice.audio import (
     AudioDevice,
@@ -185,17 +187,24 @@ def test_allow_any_policy_is_explicit_and_still_honors_block_and_human_lists():
 
 def test_scripted_brain_is_one_turn_with_urgency_and_summary():
     brain = ScriptedScreeningBrain()
-    normal = brain.respond(disclosure="d", caller_utterances=["明天下午开会，麻烦确认一下"], transcript=[])
+    normal = brain.respond(disclosure="d", caller_utterances=["不急，明天下午开会，麻烦确认一下"], transcript=[])
     assert normal.done and normal.urgent is False
     assert "转告" in normal.text
-    assert normal.summary == "非紧急：明天下午开会，麻烦确认一下"
+    assert normal.summary == "非紧急：不急，明天下午开会，麻烦确认一下（原始转写，可能有误）"
+    uncertain = brain.respond(disclosure="d", caller_utterances=["明天下午开会，麻烦确认一下"], transcript=[])
+    assert uncertain.done and uncertain.urgent is True
+    assert uncertain.summary == "紧急（未明确，按紧急处理）：明天下午开会，麻烦确认一下（原始转写，可能有误）"
     urgent = brain.respond(disclosure="d", caller_utterances=["很急，马上回电话"], transcript=[])
     assert urgent.done and urgent.urgent is True and "马上" in urgent.text
-    assert urgent.summary == "紧急：很急，马上回电话"
+    assert urgent.summary == "紧急：很急，马上回电话（原始转写，可能有误）"
     not_urgent = brain.respond(disclosure="d", caller_utterances=["不着急，晚点回我"], transcript=[])
     assert not_urgent.urgent is False
+    assert urgency_status("不急") == "non_urgent"
+    assert urgency_status("有急事") == "urgent"
+    assert urgency_status("明天开会") == "uncertain"
     assert classify_urgency("不急") is False
     assert classify_urgency("有急事") is True
+    assert classify_urgency("明天开会") is True
 
 
 def test_command_brain_json_plain_and_failure():
@@ -313,9 +322,10 @@ def test_backend_plan_a_one_turn_with_summary_metrics_and_transcript():
     assert backend.caller_utterances == ["很急，明天下午三点开会"]
     assert [m["role"] for m in backend.transcript] == ["assistant", "caller", "assistant"]
     assert backend.urgent is True
-    assert backend.summary_text == "紧急：很急，明天下午三点开会"
+    assert backend.summary_text == "紧急：很急，明天下午三点开会（原始转写，可能有误）"
     assert "Caller: 很急，明天下午三点开会" in outcome.transcript
-    assert any("[caller] 很急，明天下午三点开会" in line for line in logs)
+    assert any("[caller] transcript captured" in line for line in logs)
+    assert not any("很急，明天下午三点开会" in line for line in logs)
     for key in (
         "startup_seconds",
         "disclosure_playback_seconds",
@@ -408,6 +418,7 @@ def test_virtual_audio_session_restores_volume_and_defaults_on_failure(monkeypat
     session = VirtualAudioSession(
         capture_device=cap,
         playback_device=play,
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
         switch_defaults=True,
         capture_factory=factory,
         use_coreaudio=True,
@@ -442,6 +453,7 @@ def test_virtual_audio_session_restores_routes_when_capture_start_fails(monkeypa
     session = VirtualAudioSession(
         capture_device=AudioDevice(0, "BlackHole 2ch"),
         playback_device=AudioDevice(3, "BlackHole 16ch"),
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
         switch_defaults=True,
         capture_factory=failing_factory,
         use_coreaudio=True,
@@ -485,6 +497,7 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     killed = VirtualAudioSession(
         capture_device=AudioDevice(0, "BlackHole 2ch"),
         playback_device=AudioDevice(3, "BlackHole 16ch"),
+        ffmpeg=str(tmp_path / "fake-ffmpeg"),
         switch_defaults=True,
         capture_factory=factory,
         use_coreaudio=True,
@@ -495,6 +508,7 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     saved = json.loads(state_path.read_text(encoding="utf-8"))
     assert saved["default_input"] == 139 and saved["default_output"] == 117
     assert saved["playback_volume"] == {"0": 0.4375}
+    assert saved["playback_volume_applied"] == {"0": 1.0}
 
     # Next process recovers the pending state before recording new values.
     events.clear()
@@ -508,6 +522,206 @@ def test_pending_audio_state_recovers_after_simulated_kill(monkeypatch, tmp_path
     assert ("default", "output", 117) in events
     assert ("restore_vol", 100, {0: 0.4375}) in events
     assert not state_path.exists()
+
+
+def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, tmp_path):
+    events = []
+    state_path = tmp_path / "audio-state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema": "chatvault.call_audio_route.v1",
+                "pid": 123,
+                "playback_device_id": 100,
+                "playback_volume": {"0": 0.4375},
+                "playback_volume_applied": {"0": 1.0},
+                "defaults_switched": True,
+                "default_input": 139,
+                "default_output": 117,
+                "default_input_applied": 100,
+                "default_output_applied": 78,
+                "capture_device_id": 78,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev_id: {0: 1.0})
+    monkeypatch.setattr(
+        macos_audio,
+        "restore_output_volume_state",
+        lambda dev_id, state: events.append(("restore_vol", dev_id, state)) or True,
+    )
+    monkeypatch.setattr(
+        macos_audio,
+        "get_default_device",
+        lambda kind: 100 if kind == "input" else 78,
+    )
+    monkeypatch.setattr(
+        macos_audio,
+        "set_default_device",
+        lambda kind, dev_id: events.append(("default", kind, dev_id)) or True,
+    )
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(
+        audio_mod,
+        "ffmpeg_executable",
+        lambda: (_ for _ in ()).throw(AssertionError("ffmpeg must not be required to restore state")),
+    )
+    assert restore_pending_audio_state(state_path) is True
+    assert ("restore_vol", 100, {0: 0.4375}) in events
+    assert ("default", "input", 139) in events
+    assert ("default", "output", 117) in events
+    assert not state_path.exists()
+
+
+def test_pending_state_preserves_user_changed_volume_and_defaults(monkeypatch, tmp_path):
+    events = []
+    state_path = tmp_path / "audio-state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "schema": "chatvault.call_audio_route.v1",
+                "pid": 123,
+                "playback_device_id": 100,
+                "playback_volume": {"0": 0.4375},
+                "playback_volume_applied": {"0": 1.0},
+                "defaults_switched": True,
+                "default_input": 139,
+                "default_output": 117,
+                "default_input_applied": 100,
+                "default_output_applied": 78,
+                "capture_device_id": 78,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # User changed volume to 0.6 and default devices after the crash.
+    monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev_id: {0: 0.6})
+    monkeypatch.setattr(
+        macos_audio,
+        "restore_output_volume_state",
+        lambda dev_id, state: events.append(("restore_vol", dev_id, state)) or True,
+    )
+    monkeypatch.setattr(
+        macos_audio,
+        "get_default_device",
+        lambda kind: 55 if kind == "input" else 56,
+    )
+    monkeypatch.setattr(
+        macos_audio,
+        "set_default_device",
+        lambda kind, dev_id: events.append(("default", kind, dev_id)) or True,
+    )
+    assert restore_pending_audio_state(state_path) is True
+    assert ("restore_vol", 100, {0: 0.6}) in events
+    assert ("default", "input", 55) in events
+    assert ("default", "output", 56) in events
+
+
+def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    state_path = tmp_path / "audio-state.json"
+    payload = {
+        "schema": "chatvault.call_audio_route.v1",
+        "pid": 123,
+        "playback_device_id": 100,
+        "playback_volume": {"0": 0.4375},
+        "playback_volume_applied": {"0": 1.0},
+        "defaults_switched": False,
+        "capture_pid": 4242,
+        "capture_lstart": "Sat Dec 26 10:00:00 2026",
+        "capture_device_index": 0,
+    }
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev_id: {0: 1.0})
+    monkeypatch.setattr(macos_audio, "restore_output_volume_state", lambda dev_id, state: True)
+    killed = []
+    monkeypatch.setattr(audio_mod.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(
+        audio_mod,
+        "_process_identity",
+        lambda pid: ("/opt/homebrew/bin/ffmpeg -f avfoundation -i :0 ...", "Sat Dec 26 10:00:00 2026"),
+    )
+    assert restore_pending_audio_state(state_path) is True
+    assert killed == [4242]
+
+    # Reused pid with a different process/start time is not killed.
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
+    killed.clear()
+    monkeypatch.setattr(
+        audio_mod,
+        "_process_identity",
+        lambda pid: ("/opt/homebrew/bin/ffmpeg -f avfoundation -i :0 ...", "Sat Dec 26 10:05:00 2026"),
+    )
+    assert restore_pending_audio_state(state_path) is True
+    assert killed == []
+    state_path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(
+        audio_mod,
+        "_process_identity",
+        lambda pid: ("/usr/bin/python3 some-other-job", "Sat Dec 26 10:00:00 2026"),
+    )
+    assert restore_pending_audio_state(state_path) is True
+    assert killed == []
+
+
+def test_call_temp_workspace_is_private_and_stale_dirs_cleaned(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod, "CALL_TEMP_ROOT", tmp_path / "call-tmp")
+    stale = audio_mod.call_temp_root() / "999999-stt-old"
+    stale.mkdir(mode=0o700)
+    live = audio_mod.call_temp_root() / f"{audio_mod.os.getpid()}-stt-live"
+    live.mkdir(mode=0o700)
+    assert audio_mod.cleanup_stale_call_temp_dirs() == 1
+    assert not stale.exists() and live.exists()
+
+    seen = {}
+
+    class RecordingTranscriber:
+        def transcribe(self, wav_path):
+            seen["path"] = Path(wav_path)
+            seen["file_mode"] = stat.S_IMODE(wav_path.stat().st_mode)
+            seen["dir_mode"] = stat.S_IMODE(wav_path.parent.stat().st_mode)
+            return "原话"
+
+    backend = VirtualAudioCallBackend(
+        session=_FakeSession([]),
+        transcriber=RecordingTranscriber(),
+        brain=ScriptedScreeningBrain(),
+    )
+    assert backend._transcribe_pcm(_tone()) == "原话"
+    assert seen["file_mode"] == 0o600
+    assert seen["dir_mode"] == 0o700
+    assert not seen["path"].exists()
+    assert not seen["path"].parent.exists()
+
+
+def test_summary_preserves_raw_transcript_with_external_summary():
+    backend = VirtualAudioCallBackend(
+        session=_FakeSession([]),
+        transcriber=_FakeTranscriber([]),
+        brain=ScriptedScreeningBrain(),
+    )
+    backend.caller_utterances = ["原话可能有同音字"]
+    backend.urgent = False
+    backend._finalize_summary(BrainReply("ok", True, summary="自定义摘要"))
+    assert backend.summary_text == "自定义摘要：原话可能有同音字（原始转写，可能有误）"
+
+
+def test_backend_log_transcript_opt_in():
+    logs = []
+    backend = VirtualAudioCallBackend(
+        session=_FakeSession([]),
+        transcriber=_FakeTranscriber([]),
+        brain=ScriptedScreeningBrain(),
+        logger=logs.append,
+        log_transcript=True,
+    )
+    backend.speak("测试回复")
+    assert any("[assistant] 测试回复" in line for line in logs)
 
 
 def test_allow_any_default_is_closed():
@@ -529,6 +743,7 @@ def test_call_assistant_cli_requires_caller_when_allow_any_is_default_off(monkey
     import chatvault_mcp.voice.audio as audio_mod
     from chatvault_mcp.cli import main as cli_main
 
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(audio_mod, "list_capture_devices", lambda: [AudioDevice(0, "BlackHole 2ch")])
     monkeypatch.setattr(
         audio_mod,
@@ -549,3 +764,32 @@ def test_call_assistant_cli_requires_caller_when_allow_any_is_default_off(monkey
     )
     assert result.exit_code == 1
     assert "Pass --caller" in result.output
+
+
+def test_whisper_cli_prompt_is_passed_without_shell(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import chatvault_mcp.db.multimodal_index as multimodal
+
+    model = tmp_path / "ggml-test.bin"
+    model.write_bytes(b"x")
+    wav = tmp_path / "utterance.wav"
+    wav.write_bytes(b"x")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout="测试转写\n", stderr="")
+
+    monkeypatch.setattr(multimodal.subprocess, "run", fake_run)
+    transcriber = multimodal.WhisperCliTranscriber(
+        model_path=model,
+        binary=sys.executable,
+        language="zh",
+        prompt="请用简体中文转写。",
+    )
+    assert transcriber.available()
+    assert transcriber.transcribe(wav) == "测试转写"
+    assert calls and calls[0][0][-2:] == ["--prompt", "请用简体中文转写。"]
+    assert "-l" in calls[0][0] and calls[0][0][calls[0][0].index("-l") + 1] == "zh"
+    assert calls[0][1].get("shell") is not True
