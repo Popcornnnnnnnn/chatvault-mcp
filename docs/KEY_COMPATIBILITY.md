@@ -38,7 +38,7 @@ python tools/key_compat.py check --method lldb --notes "隔离配置实测" --wr
 | 方法 | 做什么 | SIP / root 情况 |
 | --- | --- | --- |
 | `lldb` | 通过 LLDB 附加微信进程，利用断点钩子或初始内存扫描捕获密钥，并用数据库 Page 1 HMAC 验证。 | 取决于签名、Hardened Runtime 与系统调试权限；SIP 可能阻止附加，是否可用以矩阵实测为准。 |
-| `vm` | 用纯 Python Mach VM API 扫描微信进程内存中的密钥候选并与数据库匹配。 | `task_for_pid` 通常需要 root 或相应调试权限；非 root 可能返回 `kern_return_t=5`。 |
+| `vm` | 扫描微信进程内存中的密钥候选并与数据库匹配：macOS 用纯 Python Mach VM API，Windows 用 ctypes 读取进程内存，Linux 读取 `/proc/<pid>/mem`。 | macOS `task_for_pid` 通常需要 root 或相应调试权限；Windows 一般用户进程权限；Linux `ptrace_scope=1` 下通常需 sudo 或 `cap_sys_ptrace` 助手。 |
 | `shadow` | 复制并临时启动 shadow WeChat，通过 LLDB 捕获 passphrase 后离线派生并验证各库密钥。 | 不需要放宽 SIP，但会启动 shadow 客户端且步骤较重。 |
 
 ## 当前矩阵
@@ -50,6 +50,9 @@ python tools/key_compat.py check --method lldb --notes "隔离配置实测" --wr
 | macOS 27.3.1 | 4.2.2 (270861) | `lldb` | pass | 2026-12-27 | 0.9.2 | 22/25 | 隔离全新配置 HMAC 22/22、核心库同步 7/7；另外 3 个未打开库无密钥。 |
 | macOS 27.3.1 | 4.2.2 (270861) | `vm` | unverified | - | - | - | 非 root 运行 task_for_pid 返回 kern_return_t=5；待以 root 权限验证。 |
 | macOS 27.3.1 | 4.2.2 (270861) | `shadow` | unverified | - | - | - | 尚未在本机实测。 |
+| Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `lldb` | unverified | - | - | - | Windows 不支持 LLDB；CLI --method lldb 返回明确错误。 |
+| Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `vm` | pass | 2026-12-27 | 0.9.2 | 19/19 | Windows 11 26200 ARM64 真机：keys --method vm 路由 ctypes 内存扫描，19/19 全库 HMAC verified；隔离配置 sync --core-only 3/3 成功。 |
+| Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `shadow` | unverified | - | - | - | Windows 尚未实现/实测 shadow。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `lldb` | pass | 2026-12-13 | - | 19/19 | 历史记录：lldb 已成功；docs/PROGRESS.md 记录 2026-12-13 在 4.2.1 (270604) 上提取并 HMAC 验证全部 19 个 SQLCipher 数据库；chatvault 版本未记录。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `vm` | unverified | - | - | - | 历史未记录。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `shadow` | unverified | - | - | - | 历史未记录。 |
