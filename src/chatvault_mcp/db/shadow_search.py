@@ -36,12 +36,18 @@ class Coverage:
 
     def __init__(self) -> None:
         self._hash = hashlib.sha256()
+        self.voice_ids: set[int] = set()
 
     def add(self, local_id: int, text: str) -> None:
         data = text.encode("utf-8")
         self._hash.update(local_id.to_bytes(8, "little", signed=True))
         self._hash.update(len(data).to_bytes(8, "little"))
         self._hash.update(data)
+
+    def include_voice(self, local_id: int) -> bool:
+        # The shadow only covers the body. Recheck cached voices against their actual rows.
+        self.voice_ids.add(local_id)
+        return len(self.voice_ids) <= _MAX_IDS_PER_CHAT
 
     def digest(self) -> bytes:
         return self._hash.digest()
@@ -51,7 +57,7 @@ class ShadowSearch:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._state: tuple = ()
-        self.shards: dict[str, bytes] = {}
+        self.shards: dict[str, Coverage] = {}
         self._verified: dict[int, str] | None = None
         self._tables: list[str] = []
 
@@ -101,7 +107,7 @@ class ShadowSearch:
             if sid not in checks:
                 checks[sid] = Coverage()
             checks[sid].add(lid, text)
-        return {sid: names[sid] for sid, check in checks.items() if self.shards[names[sid]] == check.digest()}
+        return {sid: names[sid] for sid, check in checks.items() if self.shards[names[sid]].digest() == check.digest()}
 
     def candidates(self, paths: list[Path], query: str) -> dict[str, set[int]]:
         """A missing table always means full scan, including on overflow or invalidation."""
@@ -121,8 +127,10 @@ class ShadowSearch:
                     self._verified = self._verify(db)
                 if not self._verified:
                     return {}
-                hits: dict[str, set[int]] = {name: set() for name in self._verified.values()}
-                count = 0
+                hits = {name: self.shards[name].voice_ids.copy() for name in self._verified.values()}
+                count = sum(map(len, hits.values()))
+                if count > _MAX_IDS:
+                    return {}
                 for table in self._tables:
                     for sid, lid in db.execute(
                         f'SELECT c4, c1 FROM "{table}" WHERE instr(normalized(c0), ?)>0', (query,)

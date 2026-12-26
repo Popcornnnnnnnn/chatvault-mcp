@@ -146,7 +146,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
 | `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 40 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
 | `CHATVAULT_MCP_TOOLSETS` | Unset (all/core) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`) |
-| `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Fail-closed filter exposing only `readOnlyHint=True` MCP tools (`34` full / `26` core) |
+| `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Same as `--read-only` (`34` full / `27` core). MCP tools may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`). Read-only demo tools write nothing. |
 | `CHATVAULT_MCP_DEMO` | `0` (`false`) | Start `chatvault-mcp mcp` against an isolated synthetic demo sandbox |
 | `CHATVAULT_MCP_SPOTLIGHTING` | `1` (`true`) | Frame untrusted chat content with Spotlighting metadata (`--spotlighting` / `--no-spotlighting`) |
 | `CHATVAULT_MCP_SPOTLIGHTING_MODE` | `envelope` | Spotlighting mode: `envelope` or `delimited` |
@@ -155,6 +155,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EMBED_PROVIDER` | `auto` | Embedding provider (`auto`, `ollama`, `openai`; `embed_provider`) |
 | `CHATVAULT_EMBED_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for local embedding calls (`embed_timeout_seconds`) |
 | `CHATVAULT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
+| `CHATVAULT_INCLUDE_BIZ_MESSAGES` | `0` (`false`) | Include service account messages in core sync, history, search, statistics, unread previews and the timeline. Set it for both the sync and reader processes |
 | `CHATVAULT_MCP_AUTO_SYNC` | `1` (`true`) | Automatically run core incremental sync (`sync_core_if_stale`) before MCP queries |
 | `CHATVAULT_MCP_AUTO_SYNC_INTERVAL` | `1.0` | Throttle interval (seconds) between MCP pre-query `sync_core_if_stale` checks |
 | `CHATVAULT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |

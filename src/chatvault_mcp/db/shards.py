@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import functools
 import hashlib
 import logging
 import os
@@ -24,13 +25,16 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
+from chatvault_mcp.env import include_biz_messages
 from chatvault_mcp.platform.fs import register_replace_suspender
+from chatvault_mcp.privacy import redact_sensitive
 
 logger = logging.getLogger("chatvault_mcp.db.shards")
 
 _EAGER_VIEW_THRESHOLD = 32
+_BIZ_OPTIONAL_COLUMNS = ("source", "compress_content", "WCDB_CT_message_content", "status", "sort_seq")
 _SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
 _BIZ_SHARD_NUM_RE = re.compile(r"biz_message_([0-9]+)\.db")
 
@@ -40,6 +44,45 @@ def md5_table(username: str) -> str:
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
 
+def discover_message_shards(directory: Path) -> List[Path]:
+    """Share file order and labels between SQLite views and sender resolution."""
+    include_biz = include_biz_messages()
+    candidates = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                biz = entry.name.startswith("biz_")
+                if biz and not include_biz:
+                    continue
+                match = (_BIZ_SHARD_NUM_RE if biz else _SHARD_NUM_RE).fullmatch(entry.name)
+                if match and entry.is_file(follow_symlinks=False):
+                    digits = match.group(1)
+                    candidates.append((biz, int(digits), len(digits), Path(entry.path)))
+    except FileNotFoundError:
+        return []
+    return [p for _, _, _, p in sorted(candidates)]
+
+
+class SnapshotUnstable(sqlite3.OperationalError):
+    """The databases were replaced during every attempt to read them."""
+
+
+def consistent_read(method):
+    """Run a multi-step read through its reader's ``read_consistently``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        reader = getattr(self, "reader", self)
+        if not hasattr(type(reader), "read_consistently"):
+            return method(self, *args, **kwargs)
+        # A rerun must see the same arguments, so one-shot iterators are stored first.
+        args = tuple(tuple(a) if isinstance(a, Iterator) else a for a in args)
+        kwargs = {k: tuple(v) if isinstance(v, Iterator) else v for k, v in kwargs.items()}
+        return reader.read_consistently(lambda: method(self, *args, **kwargs))
+
+    return wrapper
+
+
 def _shard_label(shard_path: Path, fallback_idx: int) -> str:
     m = _SHARD_NUM_RE.fullmatch(shard_path.name)
     if m:
@@ -47,8 +90,15 @@ def _shard_label(shard_path: Path, fallback_idx: int) -> str:
         return "main" if num == 0 else f"shard_{num}"
     bm = _BIZ_SHARD_NUM_RE.fullmatch(shard_path.name)
     if bm:
-        return f"biz_{int(bm.group(1))}"
+        return f"biz_{bm.group(1)}"
     return f"shard_{fallback_idx}"
+
+
+class TableStats(NamedTuple):
+    count: int
+    first: Optional[int]
+    last: Optional[int]
+    bounded: bool
 
 
 class ShardManager:
@@ -61,6 +111,8 @@ class ShardManager:
     def __init__(self, message_dir: Path | str):
         self.message_dir = Path(message_dir)
         self._lock = threading.RLock()
+        self._pins = 0
+        self._pin_fresh = False
         self._connection: Optional[sqlite3.Connection] = None
         self._shards: List[Path] = []
         self._shard_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
@@ -74,6 +126,8 @@ class ShardManager:
         self._overflow_tables: Optional[Dict[str, List[Tuple[str, sqlite3.Connection]]]] = None
         self._shard_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
         self._query_only_enabled: bool = False
+        self._stats_cache: Dict[str, TableStats] = {}
+        self._stats_version: tuple = ()
         register_replace_suspender(self, ShardManager.suspend_for_replace)
 
     @property
@@ -81,25 +135,25 @@ class ShardManager:
         """Thread synchronization lock for shared connection operations."""
         return self._lock
 
+    @contextmanager
+    def pinned(self) -> Iterator[None]:
+        """Hold the lock and keep one connection for a whole read.
+
+        A sync in another process can republish shards mid-scan. Without the pin, the next
+        lookup would close the connection that the running cursors still use.
+        """
+        with self._lock:
+            self._pins += 1
+            try:
+                yield
+            finally:
+                self._pins -= 1
+                if not self._pins:
+                    self._pin_fresh = False
+
     def discover_shards(self) -> List[Path]:
         """Discover sorted message_0..N.db and biz_message_0..N.db files."""
-        if not self.message_dir.exists():
-            return []
-
-        candidates: List[Tuple[int, int, Path]] = []
-        for p in self.message_dir.iterdir():
-            if p.is_symlink():
-                continue
-            m = _SHARD_NUM_RE.fullmatch(p.name)
-            if m:
-                candidates.append((0, int(m.group(1)), p))
-                continue
-            bm = _BIZ_SHARD_NUM_RE.fullmatch(p.name)
-            if bm:
-                candidates.append((1, int(bm.group(1)), p))
-
-        candidates.sort(key=lambda x: (x[0], x[1]))
-        return [p for _, _, p in candidates]
+        return discover_message_shards(self.message_dir)
 
     def _open_ro_shard(self, shard_path: Path) -> Optional[sqlite3.Connection]:
         """Open a standalone read-only connection to a single shard, skipping corrupted DBs."""
@@ -111,11 +165,19 @@ class ShardManager:
                 check_same_thread=False,
             )
             conn.row_factory = sqlite3.Row
+            if shard_path.name.startswith("biz_message_"):
+                # Standalone overflow readers do not use the attached union views.
+                for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Msg_*'"):
+                    table = '"' + name.replace('"', '""') + '"'
+                    present = {row[1].lower() for row in conn.execute(f"PRAGMA main.table_info({table})")}
+                    missing = [f"NULL AS {col}" for col in _BIZ_OPTIONAL_COLUMNS if col.lower() not in present]
+                    if missing:
+                        conn.execute(f'CREATE TEMP VIEW {table} AS SELECT *, {", ".join(missing)} FROM main.{table}')
             conn.execute("PRAGMA query_only = ON;")
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
             return conn
         except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
-            logger.warning("Skipping unreadable shard %s: %s", shard_path, e)
+            logger.warning("Skipping unreadable shard %s: %s", shard_path.name, redact_sensitive(str(e)))
             if conn is not None:
                 try:
                     conn.close()
@@ -140,10 +202,18 @@ class ShardManager:
         if not columns:
             raise sqlite3.DatabaseError("Incompatible message shard columns")
         projection = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
-        selects = [
-            f"""SELECT {projection}, '{self._shard_labels[s]}' AS _shard FROM {s}."{safe_tname}" """
-            for s in owner_schemas
-        ]
+        # A legacy shard must not remove an optional column from every other source.
+        optional = ["packed_info_data"]
+        if any(self._shard_labels[s].startswith("biz_") for s in owner_schemas):
+            optional += _BIZ_OPTIONAL_COLUMNS
+        optional = [col for col in dict.fromkeys(optional) if col.lower() not in common]
+        selects = []
+        for schema, layout in zip(owner_schemas, layouts):
+            fields = projection
+            present = {name.lower() for name in layout}
+            for col in optional:
+                fields += f", {col}" if col.lower() in present else f", NULL AS {col}"
+            selects.append(f"""SELECT {fields}, '{self._shard_labels[schema]}' AS _shard FROM {schema}."{safe_tname}" """)
         union_sql = " UNION ALL ".join(selects)
         if self._query_only_enabled:
             conn.execute("PRAGMA query_only = OFF;")
@@ -195,7 +265,7 @@ class ShardManager:
                     self._overflow_shards = list(shards[idx:])
                     break
                 if "file is not a database" in err_msg or "malformed" in err_msg or "corrupt" in err_msg:
-                    logger.warning("Skipping corrupted non-SQLite shard %s: %s", shard_path, e)
+                    logger.warning("Skipping corrupted non-SQLite shard %s: %s", shard_path.name, redact_sensitive(str(e)))
                     continue
                 raise
 
@@ -244,6 +314,8 @@ class ShardManager:
     def get_connection(self) -> sqlite3.Connection:
         """Get or initialize thread-safe pooled connection."""
         with self._lock:
+            if self._pin_fresh and self._connection is not None:
+                return self._connection
             current_shards = self.discover_shards()
             current_state = self._shard_fingerprints(current_shards)
             if (
@@ -253,7 +325,20 @@ class ShardManager:
             ):
                 self._close_internal()
                 self._connection = self._init_connection()
+            self._pin_fresh = self._pins > 0
             return self._connection
+
+    def connection_is_current(self) -> bool:
+        """Whether the open connection still reads the shard files now on disk."""
+        with self._lock:
+            return self._connection is not None and self._shard_state == self._shard_fingerprints(
+                self.discover_shards()
+            )
+
+    def pin_is_stale(self) -> bool:
+        """Whether this thread's own outer pin holds a connection to files since replaced."""
+        with self._lock:
+            return self._pins > 0 and self._connection is not None and not self.connection_is_current()
 
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""
@@ -410,6 +495,58 @@ class ShardManager:
                 return True
             return raw_name in self.get_overflow_tables()
 
+    def table_stats(self) -> Dict[str, TableStats]:
+        """Measure actual message times, independent of session metadata or sort_seq."""
+        with self._lock:
+            conn = self.get_connection()
+            overflow = self.get_overflow_tables()
+
+            def version() -> tuple:
+                # Connection-local counters also notice commits to WAL files.
+                try:
+                    return tuple(
+                        conn.execute(f"PRAGMA {schema}.data_version").fetchone()[0]
+                        for schema in self._attached_schemas
+                    ) + tuple(
+                        db.execute("PRAGMA data_version").fetchone()[0]
+                        for _, db in self._overflow_conns.values()
+                    )
+                except sqlite3.Error:
+                    return ()  # Unavailable version information disables reuse.
+
+            before = version()
+            if before and self._stats_version == before:
+                return self._stats_cache.copy()
+
+            stats = {}
+            complete = not self._inventory_incomplete
+            for name in self._table_shards.keys() | overflow.keys():
+                quoted = '"' + name.replace('"', '""') + '"'
+                sources = [(conn, f"{schema}.{quoted}") for schema in self._table_shards.get(name, ())]
+                sources.extend((db, quoted) for _, db in overflow.get(name, ()))
+                count, first, last, bounded = 0, None, None, True
+                for db, table in sources:
+                    try:
+                        size, lo, hi, valid = db.execute(
+                            "SELECT COUNT(*), MIN(CASE WHEN create_time > 0 THEN create_time END), "
+                            "MAX(CASE WHEN create_time > 0 THEN create_time END), "
+                            "COUNT(CASE WHEN typeof(create_time)='integer' AND create_time > 0 THEN 1 END) "
+                            f"FROM {table}"
+                        ).fetchone()
+                    except sqlite3.Error:
+                        complete = bounded = False
+                        continue
+                    count += size
+                    bounded = bounded and size == valid
+                    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                        first = lo if first is None else min(first, lo)
+                        last = hi if last is None else max(last, hi)
+                stats[name] = TableStats(count, first, last, bounded)
+
+            if complete and before and before == version():
+                self._stats_version, self._stats_cache = before, stats.copy()
+            return stats
+
     def _close_internal(self) -> None:
         """Internal close without acquiring lock (caller must hold lock)."""
         for _, oconn in self._overflow_conns.values():
@@ -418,6 +555,8 @@ class ShardManager:
             except Exception:
                 pass
         self._overflow_conns.clear()
+        self._stats_version = ()
+        self._stats_cache.clear()
 
         for _, sconn in self._shard_conns.values():
             try:

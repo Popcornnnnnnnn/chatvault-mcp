@@ -17,14 +17,28 @@
 from __future__ import annotations
 
 import contextlib
+import json
 from pathlib import Path
+import shutil
 import sqlite3
 
+from click.testing import CliRunner
+import pytest
+
+from chatvault_mcp.api.server import create_api_app
+from chatvault_mcp.cli import main
 from chatvault_mcp.config import Config
 from chatvault_mcp.crypto.sync import DatabaseCatalog, DatabaseCategory, SyncManager
 from chatvault_mcp.db.message_format import format_message_for_agent
 from chatvault_mcp.db.reader import HistoryReader
+from chatvault_mcp.db.relationships import RelationshipAnalyzer
 from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.db.timeline import TimelineReader
+from chatvault_mcp.mcp.server import create_mcp_server
+from chatvault_mcp.mcp.spotlighting import apply_spotlighting
+from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+from chatvault_mcp.privacy_scope import scoped_history_stats
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
 
 _PAY_TEMPLATE_XML = """<msg>
@@ -102,6 +116,13 @@ _MULTI_ARTICLE_XML = """<msg>
   </mmreader>
 </appmsg>
 </msg>"""
+
+
+@pytest.fixture(autouse=True)
+def enable_biz(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "1")
+    monkeypatch.setenv("CHATVAULT_MCP_AUTO_SYNC", "0")
 
 
 def _build_biz_env(tmp_path: Path) -> Path:
@@ -279,3 +300,301 @@ def test_sync_classifies_biz_message_as_core_message(tmp_path: Path):
     assert "message/message_0.db" in core_entries
     assert "message/biz_message_0.db" in core_entries
     assert "message/media_0.db" not in core_entries
+
+
+def test_biz_opt_in_and_relationships(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
+    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES")
+    with HistoryReader(root) as reader:
+        assert reader.get_stats()["messages"] == 1
+        assert reader.search_messages("Demo Print Shop") == []
+        assert "biz_0" not in reader.sender.snapshot_name2id()
+        assert DatabaseCatalog(root).scan()["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "1")
+    with HistoryReader(root) as reader:
+        assert reader.get_stats()["messages"] == 3
+        assert RelationshipAnalyzer(reader)._snapshot_shard_inventory()[1] == {md5_table("wxid_alice")}
+
+
+def test_biz_backfill_and_cache(tmp_path):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("DELETE FROM contact WHERE username='gh_news_demo'")
+    with HistoryReader(root) as reader:
+        assert reader.search_messages("Deep Dive")[0]["session"] == "gh_news_demo"
+        table_map = reader._table_to_session
+        with contextlib.closing(sqlite3.connect(root / "message/message_0.db")) as db, db:
+            db.execute("INSERT INTO Name2Id VALUES('not_a_session',0)")
+        assert reader.resolve_table_info(md5_table("not_a_session"))["session"] is None
+        assert reader._table_to_session is table_map
+        with contextlib.closing(sqlite3.connect(root / "message/biz_message_0.db")) as db, db:
+            db.execute("DELETE FROM Name2Id WHERE user_name='gh_news_demo'")
+        assert reader.resolve_table_info(md5_table("gh_news_demo"))["session"] is None
+
+
+@pytest.mark.parametrize("desc", [False, True])
+def test_biz_overflow_cursor_and_stats(tmp_path, desc):
+    root = _build_biz_env(tmp_path)
+    directory = root / "message"
+    for i in range(1, 13):
+        shutil.copyfile(directory / "biz_message_0.db", directory / f"biz_message_{i}.db")
+    with HistoryReader(root) as reader:
+        assert reader.shards.discover_shards()[-1].name == "biz_message_12.db"
+        assert reader.get_stats()["messages"] == 27
+        assert list(reader.shards.iter_overflow_connections())
+        expected = sorted((f"biz_{i}" for i in range(13)), reverse=desc)
+        assert [m["shard"] for m in reader.search_messages("Demo Print Shop", sender="Pay Service")] == sorted(expected, reverse=True)
+        timeline = TimelineReader(reader)
+        cursor = after = None
+        for label in expected:
+            page = timeline.query_timeline(session="gh_pay_demo", limit=1, order="desc" if desc else "asc", cursor=cursor)
+            assert [m["shard"] for m in page["messages"]] == [label]
+            cursor = page["next_cursor"]
+            batch, more = reader.fetch_message_keyset_batch("gh_pay_demo", limit=1, after_key=after, desc=desc)
+            assert batch[0][1]["shard"] == label
+            after = batch[0][0]
+        assert not cursor and not more
+        with contextlib.closing(sqlite3.connect(directory / "biz_message_12.db")) as db, db:
+            db.execute(f'DELETE FROM "{md5_table("gh_pay_demo")}"')
+        assert reader.get_stats()["messages"] == 26
+
+
+def test_card_limits_and_untrusted_fields():
+    long = _PAY_TEMPLATE_XML.replace("Demo Print Shop", "x" * 4000)
+    fmt = format_message_for_agent(long, 49, 5, max_chars=80)
+    assert len(fmt["text"]) <= 80 and "x" * 100 not in str(fmt)
+    assert "template_fields" not in format_message_for_agent(long[:-20], 49, 5)
+    template = format_message_for_agent(_PAY_TEMPLATE_XML.replace("Method", "test@example.org"), 49, 5)
+    article = format_message_for_agent(_MULTI_ARTICLE_XML.replace("Editor A", "test@example.org"), 49, 5)
+    for msg in (template, article):
+        clean, counts = redact_message(msg, redact_urls=True)
+        assert "test@example.org" not in str(clean) and counts["email"] >= 1
+        assert "https://" not in str(clean)
+        safe = apply_spotlighting(msg, mode="delimited")
+        assert "test@example.org" not in safe.get("template_fields", {}).get("fields", {})
+        assert "<<<UNTRUSTED_" in str(safe.get("articles") or safe["template_fields"]["lines"])
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_card_privacy_all_exits(tmp_path, monkeypatch, compact):
+    root = _build_biz_env(tmp_path)
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Demo Print Shop,Editor A")
+    with HistoryReader(root) as reader, authenticated_api_client(
+        create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    ) as client:
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        for session, token in (("gh_pay_demo", "Wallet"), ("gh_news_demo", "Deep Dive")):
+            assert reader.search_messages(token, compact=compact)
+            for query in (token, "nonexistent"):
+                resp = client.get("/api/search", params={"q": query, "compact": compact})
+                assert resp.status_code == 200 and resp.json() == []
+                result = mcp.call_tool_sync("wechat_core_search", {"query": query, "session": session, "compact": compact})
+                assert result["matches"] == 0 and not result["has_more"] and not result["results"]
+                global_result = mcp.call_tool_sync("wechat_core_search_all", {"query": query, "compact": compact})
+                assert global_result["matches"] == global_result["scanned"] == 0
+                assert not global_result["has_more"] and not global_result["results"]
+                args = ["find", query, "--db-dir", str(root), "--json"]
+                cli = CliRunner().invoke(main, args + (["--compact"] if compact else []))
+                assert cli.exit_code == 0 and json.loads(cli.output)["chats"] == []
+        policy = PrivacyPolicy.from_env_and_config()
+        assert scoped_history_stats(policy, reader)["messages"] == 1
+        assert TimelineReader(reader, policy).query_timeline()["count"] == 1
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "unrelated")
+        assert len(client.get("/api/search", params={"q": "Wallet", "compact": compact}).json()) == 1
+        assert mcp.call_tool_sync("wechat_core_search_all", {"query": "Wallet", "compact": compact})["matches"] == 1
+        cli = CliRunner().invoke(main, ["find", "Wallet", "--db-dir", str(root), "--json"] + (["--compact"] if compact else []))
+        assert len(json.loads(cli.output)["chats"]) == 1
+
+
+def test_unknown_biz_session_is_hidden(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("DELETE FROM contact WHERE username='gh_news_demo'")
+    with HistoryReader(root) as reader:
+        policy = PrivacyPolicy(excluded_contacts=("unrelated",))
+        assert reader.search_messages("Deep Dive")[0]["session"] == "gh_news_demo"
+        assert TimelineReader(reader, policy).query_timeline(query="Deep Dive")["count"] == 0
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "unrelated")
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        result = mcp.call_tool_sync("wechat_core_messages", {"session": "gh_news_demo"})
+        assert not result["session_found"] and not result["messages"]
+
+
+def test_service_pushes_do_not_persist_in_personal_index(tmp_path):
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+
+    root = _build_biz_env(tmp_path)
+    index = MultimodalIndex(root)
+    with HistoryReader(root) as reader:
+        assert index.index_chats(reader)["indexed"] == 1
+        assert index.search("ordinary")["results"]
+        assert not index.search("Merchant")["results"]
+
+
+def test_card_visibility_and_identity(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("UPDATE contact SET nick_name='Pay Service' WHERE username='wxid_alice'")
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_alice")
+    with HistoryReader(root) as reader:
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        args = {"session": "gh_pay_demo", "compact": True}
+        result = mcp.call_tool_sync("wechat_core_messages", args)
+        assert result["messages"][0]["template_fields"]["fields"]["Status"] == "Paid"
+        assert "template_fields" in result["spotlighting"]["untrusted_fields"]
+        small = mcp.call_tool_sync("wechat_core_messages", dict(args, max_chars=250))
+        assert "template_fields" not in small["messages"][0]
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Pay Service")
+        assert not mcp.call_tool_sync("wechat_core_messages", args)["messages"]
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "gh_demo_mini@app")
+        assert not mcp.call_tool_sync("wechat_core_messages", args)["messages"]
+
+
+def test_biz_only_and_watch(tmp_path):
+    from chatvault_mcp.watcher.kqueue import VnodeWatch
+
+    root = _build_biz_env(tmp_path)
+    (root / "message/message_0.db").unlink()
+    path = root / "message/biz_message_0.db"
+    with HistoryReader(root) as reader:
+        assert reader.shards.attached_labels() == ["biz_0"]
+        assert reader.get_messages("gh_pay_demo")["messages"][0]["sender"] == "Pay Service"
+    with VnodeWatch(root, auto_rescan=True) as watch:
+        assert path.resolve() in watch.watches
+
+
+def test_legacy_biz_layout_does_not_break_other_shards(tmp_path):
+    root = _build_biz_env(tmp_path)
+    folder = root / "message"
+    table = md5_table("gh_pay_demo")
+    for i in range(1, 13):
+        shutil.copyfile(folder / "biz_message_0.db", folder / f"biz_message_{i}.db")
+    for i in (1, 12):
+        with contextlib.closing(sqlite3.connect(folder / f"biz_message_{i}.db")) as db, db:
+            db.execute(f'ALTER TABLE "{table}" RENAME TO old')
+            db.execute(f'CREATE TABLE "{table}" AS SELECT local_id, server_id, local_type, sort_seq, '
+                       'real_sender_id, create_time, status, message_content FROM old')
+    with HistoryReader(root) as reader:
+        assert len(reader.get_messages("gh_pay_demo", compact=True)["messages"]) == 13
+        assert len(reader.search_messages("Demo Print Shop", compact=True)) == 13
+        assert scoped_history_stats(PrivacyPolicy(excluded_contacts=("unrelated",)), reader)["messages"] == 27
+
+
+@pytest.mark.parametrize("number", [0, 7])
+def test_regular_shares_keep_legacy_visibility_and_compact_fields(tmp_path, monkeypatch, number):
+    from chatvault_mcp.privacy_scope import filter_index_hit
+
+    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES")
+    monkeypatch.delenv("WECHAT_INCLUDE_BIZ_MESSAGES", raising=False)
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Weekly,Merchant")
+    root = _build_biz_env(tmp_path)
+    path = root / "message/message_0.db"
+    if number:
+        path = path.rename(root / f"message/message_{number}.db")
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        for i, xml in enumerate((_MULTI_ARTICLE_XML, _PAY_TEMPLATE_XML, _MULTI_ARTICLE_XML[:-12]), 2):
+            db.execute(
+                f'INSERT INTO "{md5_table("wxid_alice")}" VALUES(?, ?, ?, ?, 1, ?, 2, "", ?, NULL, 0, 0)',
+                (i, 1000 + i, (5 << 32) | 49, i, 1733300200 + i, xml),
+            )
+    with HistoryReader(root) as reader:
+        policy = PrivacyPolicy.from_env_and_config()
+        timeline = TimelineReader(reader, policy).query_timeline()
+        assert timeline["count"] == 4
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        request = {"session": "wxid_alice", "compact": True}
+        page = mcp.call_tool_sync("wechat_core_messages", request)
+        assert page["count"] == 4
+        assert page["messages"][1]["content"] == "[链接] Weekly Digest #1"
+        assert page["messages"][2]["content"].startswith("[链接] Payment Receipt")
+        for extra in ("articles", "template_fields", "Deep Dive", "Editor A", "Demo Print Shop"):
+            assert extra not in str(page["messages"])
+
+        def search(q):
+            return mcp.call_tool_sync("wechat_core_search", dict(request, query=q))
+
+        assert search("Weekly")["matches"] == 2
+        assert search("Deep Dive")["matches"] == search("Merchant")["matches"] == 0
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Alice")
+        assert not mcp.call_tool_sync("wechat_core_messages", request)["messages"]
+
+    label = f"shard_{number}" if number else "main"
+    hit = {"source_kind": "chat", "text": _MULTI_ARTICLE_XML, "metadata": {"shard": label, "type": 49}}
+    assert filter_index_hit(policy, hit, {}) is not None
+    assert filter_index_hit(policy, dict(hit, metadata={}), {}) is None
+
+
+@pytest.mark.parametrize("shard", [None, "", "recall_archive", "shard_bad", "biz_0"])
+def test_unverified_origin_still_checks_whole_card(shard):
+    policy = PrivacyPolicy(excluded_contacts=("Editor A",))
+    msg = {"shard": shard, "session": "visible", "sender_wxid": "visible", "type": 49}
+    meta = {"visible": {"username": "visible"}}
+    for raw in (_MULTI_ARTICLE_XML, _MULTI_ARTICLE_XML[:-12]):
+        assert policy.filter_message(dict(msg, content=raw), meta) is None
+        preview = format_message_for_agent(raw, 49, 5)
+        assert policy.filter_message(dict(msg, content=preview["text"]), meta) is None
+
+
+def test_regular_quote_uses_legacy_link_preview():
+    from html import escape
+
+    xml = (
+        "<msg><appmsg><type>57</type><title>Reply</title><refermsg><type>49</type>"
+        f"<displayname>Editor</displayname><content>{escape(_MULTI_ARTICLE_XML)}</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    preview = format_message_for_agent(xml, 49, 57, shard="main")
+    assert preview["quoted"]["content"] == "[链接] Weekly Digest #1"
+    assert "Deep Dive" not in preview["text"]
+
+
+def _app(subtype: int, inner: str) -> str:
+    return f"<msg><appmsg><title>card title</title><type>{subtype}</type>{inner}<mmreader/></appmsg></msg>"
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("subtype,inner,query,excluded,visible", [
+    (87, "<textannouncement>noticebody</textannouncement><announcement><![CDATA[<group_notice_item><dataitem datatype=\"1\">"
+         "<datadesc>noticebody</datadesc><sourcename>林</sourcename></dataitem></group_notice_item>]]></announcement>",
+     "noticebody", "wxid_lin", False),
+    (62, "<patinfo><fromusername>wxid_lin</fromusername><chatusername>gh_pay_demo</chatusername></patinfo>",
+     "card title", "wxid_lin", False),
+    (33, "<weappinfo><username>gh_app@app</username><pagepath>p?n=x</pagepath></weappinfo>", "card title", "wxid_lin", True),
+    (36, "<weappinfo><username>gh_app@app</username></weappinfo>", "card title", "gh_app@app", False),
+])
+def test_service_card_kinds_filter_the_same_raw_and_compact(
+    tmp_path, monkeypatch, compact, subtype, inner, query, excluded, visible,
+):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("INSERT INTO contact VALUES(4, 'wxid_lin', '', '', '林')")
+    with contextlib.closing(sqlite3.connect(root / "message/biz_message_0.db")) as db, db:
+        db.execute(f'UPDATE "{md5_table("gh_pay_demo")}" SET local_type=?, message_content=?',
+                   ((subtype << 32) | 49, _app(subtype, inner)))
+    with HistoryReader(root) as reader:
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        for hidden, expected in (("nobody", 1), (excluded, int(visible))):
+            monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", hidden)
+            result = mcp.call_tool_sync("wechat_core_messages", {"session": "gh_pay_demo", "compact": compact})
+            assert len(result["messages"]) == expected
+            if subtype != 62:
+                found = mcp.call_tool_sync("wechat_core_search_all", {"query": query, "compact": compact})
+                assert found["matches"] == expected
+
+
+def test_service_statistics_omit_hidden_payment_parties(tmp_path):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("INSERT INTO contact VALUES(4, 'wxid_lin', '', '', '林')")
+    with contextlib.closing(sqlite3.connect(root / "message/biz_message_0.db")) as db, db:
+        db.execute(f'UPDATE "{md5_table("gh_pay_demo")}" SET local_type=?, message_content=?, create_time=1733300001',
+                   ((2000 << 32) | 49, "<msg><appmsg><type>2000</type><wcpayinfo><feedesc>1</feedesc></wcpayinfo></appmsg></msg>"))
+    (root / "general").mkdir()
+    with contextlib.closing(sqlite3.connect(root / "general/general.db")) as db, db:
+        db.execute("CREATE TABLE transferTable(message_server_id INT, session_name TEXT, pay_receiver TEXT)")
+        db.execute("INSERT INTO transferTable VALUES(2001, 'gh_pay_demo', 'wxid_lin')")
+    with HistoryReader(root) as reader:
+        shown = scoped_history_stats(PrivacyPolicy(excluded_contacts=("nobody",)), reader)
+        hidden = scoped_history_stats(PrivacyPolicy(excluded_contacts=("wxid_lin",)), reader)
+        assert (shown["messages"], shown["from"]) == (3, 1733300001)
+        assert (hidden["messages"], hidden["from"]) == (2, 1733300100)

@@ -200,15 +200,15 @@ def preflight_send_policy(
         existing = ledger.get(clean_key)
         if existing is not None:
             existing_meta = _parse_row_meta(existing.get("metadata"))
-            same_retryable_failure = (
-                existing.get("state") == "failed"
+            same_deliverable_request = (
+                existing.get("state") in ("failed", "pending", "unwired")
                 and existing.get("target") == clean_target
                 and existing.get("body") == body
                 and not bool(existing_meta.get("draft_only"))
                 and (existing.get("account_scope") or "")
                 == account_scope(config.wxid if config else "")
             )
-            if not same_retryable_failure:
+            if not same_deliverable_request:
                 return policy, False, True
 
         qstate = ledger.queue_state()

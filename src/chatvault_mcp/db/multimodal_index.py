@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from chatvault_mcp.db.decompress import decompress_content
 from chatvault_mcp.db.embeddings import (
@@ -46,6 +46,7 @@ from chatvault_mcp.db.media_crypto import (
     ImageKeyRequiredError,
     MediaDecodeError,
 )
+from chatvault_mcp.db.packed import extract_voice_transcript, voice_column
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.private_files import prepare_private_database
@@ -184,6 +185,11 @@ class VisionOCRBackend:
         ):
             logger.debug("Rejecting unsafe Vision OCR cache dir: %s", cache_dir)
             return None
+        if stat.S_IMODE(st_dir.st_mode) & 0o077:
+            try:
+                os.chmod(cache_dir, 0o700)
+            except OSError:
+                pass
 
         # Verify existing target binary is a regular owner-owned executable (never a symlink)
         try:
@@ -229,7 +235,7 @@ class VisionOCRBackend:
                         self.swift_bin,
                     )
                     return None
-                os.chmod(bin_path, 0o755)
+                os.chmod(bin_path, 0o700)
                 if self._cache_dir is None:
                     from chatvault_mcp.maintenance.cache import install_vision
                     from chatvault_mcp.maintenance.common import MaintenanceError
@@ -431,6 +437,30 @@ def _discover_whisper_model(explicit_path: Optional[Union[str, Path]] = None) ->
     return None
 
 
+_BREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
+
+
+def _homebrew_whisper() -> str:
+    if sys.platform != "darwin":
+        return ""
+    for prefix in _BREW_PREFIXES:
+        try:
+            # Brew links bin/whisper-cli into its Cellar. Reject unrelated targets.
+            path = (prefix / "bin/whisper-cli").resolve(strict=True)
+            info = path.stat()
+            if (
+                path.is_relative_to(prefix)
+                and stat.S_ISREG(info.st_mode)
+                and info.st_uid in (0, os.geteuid())
+                and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                and os.access(path, os.X_OK)
+            ):
+                return str(path)
+        except (OSError, RuntimeError):
+            continue
+    return ""
+
+
 class WhisperCliTranscriber:
     """Local whisper.cpp CLI transcriber."""
 
@@ -444,7 +474,7 @@ class WhisperCliTranscriber:
         prompt: str = "",
         timeout_seconds: int = 120,
     ) -> None:
-        self.binary = binary or shutil.which("whisper-cli") or ""
+        self.binary = binary or shutil.which("whisper-cli") or _homebrew_whisper()
         self.model_path = _discover_whisper_model(model_path)
         self.language = language or "auto"
         self.prompt = " ".join(str(prompt or "").split())
@@ -639,6 +669,19 @@ def merge_ocr_attempt(source: str, attempt: str | None) -> str:
     return source
 
 
+_ENTRY_COLUMNS = """e.doc_key, e.source_kind, e.session, e.source_id, e.title, e.text,
+    e.created_at, e.indexed_at, e.backend, e.metadata_json"""
+_BRIEF_COLUMNS = """e.doc_key, e.source_kind, e.session, e.source_id, '' AS title, '' AS text,
+    e.created_at, e.indexed_at, '' AS backend, '' AS metadata_json"""
+# A favorite saved from a group belongs to both the group and its speaker.
+_SESSION_SQL = """(e.session = ? OR CASE WHEN e.source_kind = 'favorite' AND json_valid(e.metadata_json)
+    THEN NULLIF(?, '') IN (json_extract(e.metadata_json, '$.from_user'), json_extract(e.metadata_json, '$.chat')) END)"""
+
+
+class IndexReadError(sqlite3.Error):
+    """The index itself could not be read, as opposed to a chat or favorites database."""
+
+
 class MultimodalIndex:
     """Lazy private SQLite FTS5 trigram index stored in decrypted_dir/multimodal-index.sqlite."""
 
@@ -726,6 +769,20 @@ class MultimodalIndex:
         conn.execute("PRAGMA busy_timeout = 15000;")
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextlib.contextmanager
+    def snapshot(self, conn: Optional[sqlite3.Connection] = None) -> Iterator[sqlite3.Connection]:
+        """Keep several reads on one version of the index; an open snapshot is reused."""
+        if conn is not None:
+            yield conn
+            return
+        try:
+            own = self._connect_ro()
+        except sqlite3.Error as exc:
+            raise IndexReadError(str(exc)) from exc
+        with contextlib.closing(own):
+            own.execute("BEGIN")
+            yield own
 
     @staticmethod
     def _advance_cursor_monotonic(
@@ -980,7 +1037,7 @@ class MultimodalIndex:
             "created_at": r["created_at"],
             "indexed_at": r["indexed_at"],
             "backend": r["backend"],
-            "metadata": meta,
+            "metadata": meta if isinstance(meta, dict) else {},
         }
 
     def get_entries_by_keys(self, doc_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -991,26 +1048,25 @@ class MultimodalIndex:
         keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
         if not keys or not self.exists():
             return {}
-
-        out: Dict[str, Dict[str, Any]] = {}
         try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
-                    chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = conn.execute(
-                        f"""
-                        SELECT doc_key, source_kind, session, source_id, title,
-                               text, created_at, indexed_at, backend, metadata_json
-                        FROM index_entries
-                        WHERE doc_key IN ({placeholders});
-                        """,
-                        chunk,
-                    ).fetchall()
-                    for row in rows:
-                        out[str(row["doc_key"])] = self._row_to_entry(row)
+            with self.snapshot() as conn:
+                return self.read_entries(conn, keys)
         except sqlite3.Error as exc:
             logger.debug("Multimodal batch entry lookup failed: %s", exc)
+            return {}
+
+    def read_entries(self, conn: sqlite3.Connection, keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
+            chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = conn.execute(
+                    f"SELECT {_ENTRY_COLUMNS} FROM index_entries e WHERE e.doc_key IN ({placeholders});", chunk
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise IndexReadError(str(exc)) from exc
+            out.update((str(row["doc_key"]), self._row_to_entry(row)) for row in rows)
         return out
 
     def get_processed_statuses(self, doc_keys: Sequence[str]) -> Dict[str, str]:
@@ -1108,12 +1164,18 @@ class MultimodalIndex:
         query: str,
         *,
         kind: Optional[str] = None,
+        exclude_kinds: Optional[Sequence[str]] = None,
         session: Optional[str] = None,
         limit: int = 20,
         offset: int = 0,
+        brief: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
-        """Search indexed Favorites, OCR images, and voice transcripts cleanly."""
-        limit = max(1, min(int(limit), 200))
+        """Search indexed Favorites, OCR images, and voice transcripts cleanly.
+
+        ``brief`` returns every match without its title, text or metadata.
+        """
+        limit = 2**63 - 1 if brief else max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         raw_q = (query or "").strip()
         if not raw_q or not self.exists():
@@ -1137,13 +1199,17 @@ class MultimodalIndex:
         if kind:
             where.append("e.source_kind = ?")
             params.append(kind.strip())
+        if exclude_kinds:
+            excluded = [str(k).strip() for k in exclude_kinds if str(k).strip()]
+            if excluded:
+                where.append(f"e.source_kind NOT IN ({','.join('?' for _ in excluded)})")
+                params.extend(excluded)
         if session:
-            where.append("e.session = ?")
-            params.append(session.strip())
+            where.append(_SESSION_SQL)
+            params.extend([session.strip()] * 2)
 
         try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                conn.execute("BEGIN")
+            with self.snapshot(conn) as conn:
                 if use_fts:
                     fts_expr = " AND ".join('"' + t.replace('"', '""') + '"' for t in tokens)
                     # Older writers can leave duplicate and stale shadow rows.
@@ -1160,8 +1226,7 @@ class MultimodalIndex:
                     ).fetchone()[0]
                     rows = conn.execute(
                         f"""
-                        SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                               e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json
+                        SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}
                         FROM index_fts f
                         JOIN index_entries e ON e.doc_key = f.doc_key
                         WHERE index_fts MATCH ? AND {where_sql}
@@ -1189,8 +1254,7 @@ class MultimodalIndex:
                     ).fetchone()[0]
                     rows = conn.execute(
                         f"""
-                        SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                               e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json
+                        SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}
                         FROM index_entries e
                         {where_sql}
                         ORDER BY e.created_at DESC, e.indexed_at DESC, e.doc_key
@@ -1311,6 +1375,12 @@ class MultimodalIndex:
                             "url": item.get("url", ""),
                             "from_user": item.get("from_user", ""),
                             "from_name": item.get("from_name", ""),
+                            "chat": item.get("chat", ""),
+                            "chat_name": item.get("chat_name", ""),
+                            "source_from_users": list(item.get("_source_from_users") or ()),
+                            "source_chats": list(item.get("_source_chats") or ()),
+                            "has_nested_items": bool(item.get("items")),
+                            "sources_complete": True,
                         },
                     )
                     indexed += 1
@@ -1754,8 +1824,8 @@ class MultimodalIndex:
                     except sqlite3.Error:
                         pass
 
-        # Phase 1: discover target tables briefly under reader.shards._lock, then release.
-        with reader.shards._lock:
+        # Phase 1: discover target tables briefly under reader.shards.pinned(), then release.
+        with reader.shards.pinned():
             if not reader.shards.discover_shards():
                 return {"status": "ok", "tables": 0, "scanned": 0, "indexed": 0}
             if session:
@@ -1784,20 +1854,33 @@ class MultimodalIndex:
             chunk_limit: int,
             *,
             strict_cap: bool,
+            refresh_before: Optional[Tuple[int, int]],
         ) -> Tuple[List[Tuple[int, int, Tuple[Any, ...], Optional[str]]], bool]:
-            """Fetch one bounded chunk from shards under a short reader.shards._lock hold."""
+            """Fetch one bounded chunk from shards under a short reader.shards.pinned() hold."""
             safe_tname = tname.replace('"', '""')
-            where_sql = "WHERE (create_time > ?) OR (create_time = ? AND local_id > ?)"
+            # A later process may have service messages disabled. Keep these
+            # opt-in rows out of the persistent personal chat index and its cursors.
+            where_sql = "WHERE (create_time > ? OR (create_time = ? AND local_id > ?))"
             order_sql = "ORDER BY create_time ASC, local_id ASC"
             params = (after_ct, after_ct, after_lid, chunk_limit)
+            if refresh_before and (after_ct, after_lid) < refresh_before:
+                # Weixin fills or clears the cache in place, without advancing the message cursor.
+                where_sql = (
+                    "WHERE (create_time, local_id) > (?, ?) AND "
+                    "((local_type & 4294967295) = 34 OR (create_time, local_id) > (?, ?))"
+                )
+                params = (after_ct, after_lid, *refresh_before, chunk_limit)
 
-            with reader.shards._lock:
+            with reader.shards.pinned():
                 conn = reader.shards.get_connection()
                 attached_tables = set(reader.shards.list_chat_tables())
                 overflow_tables = reader.shards.get_overflow_tables()
-                overflow_entries = overflow_tables.get(tname, ())
+                overflow_entries = [
+                    (label, db) for label, db in overflow_tables.get(tname, ()) if not label.startswith("biz_")
+                ]
                 in_attached = tname in attached_tables and reader.shards.ensure_table_view(tname)
 
+                packed = voice_column(conn, f'"v_{safe_tname}"') if in_attached else "NULL"
                 if not overflow_entries and in_attached:
                     try:
                         cur = conn.cursor()
@@ -1806,9 +1889,9 @@ class MultimodalIndex:
                             f"""
                             SELECT local_id, server_id, local_type, create_time,
                                    message_content, compress_content, WCDB_CT_message_content,
-                                   _shard, real_sender_id
+                                   _shard, real_sender_id, {packed}
                             FROM "v_{safe_tname}"
-                            {where_sql}
+                            {where_sql} AND _shard NOT GLOB 'biz_*'
                             {order_sql} LIMIT ?;
                             """,
                             params,
@@ -1830,9 +1913,9 @@ class MultimodalIndex:
                             f"""
                             SELECT local_id, server_id, local_type, create_time,
                                    message_content, compress_content, WCDB_CT_message_content,
-                                   _shard, real_sender_id
+                                   _shard, real_sender_id, {packed}
                             FROM "v_{safe_tname}"
-                            {where_sql}
+                            {where_sql} AND _shard NOT GLOB 'biz_*'
                             {order_sql} LIMIT ?;
                             """,
                             params,
@@ -1855,7 +1938,7 @@ class MultimodalIndex:
                             f"""
                             SELECT local_id, server_id, local_type, create_time,
                                    message_content, compress_content, WCDB_CT_message_content,
-                                   NULL, real_sender_id
+                                   NULL, real_sender_id, {voice_column(oconn, f'"{safe_tname}"')}
                             FROM "{safe_tname}"
                             {where_sql}
                             {order_sql} LIMIT ?;
@@ -1886,6 +1969,19 @@ class MultimodalIndex:
                 has_more = (cut < len(merged)) or any_source_full
                 return merged[:cut], has_more
 
+        def _load_table_chunk(*args: Any, **kwargs: Any) -> Tuple[List[Tuple[Any, ...]], bool]:
+            """Fetch a chunk with its senders, which are only valid for the same shard version."""
+            rows, has_more = _fetch_table_chunk(*args, **kwargs)
+            loaded: List[Tuple[Any, ...]] = []
+            for ct, lid, r, forced_shard in rows:
+                shard_tag = forced_shard or r[7] or "main"
+                text = (decompress_content(r[4], r[6], r[5]) or "").strip()
+                if r[9] and (transcript := extract_voice_transcript(r[9])):
+                    text = f"{text}\n{transcript}".strip()
+                sender = reader.sender.resolve_message(shard_tag, r[8] or 0, r[2] or 0, text) if text else ("", "")
+                loaded.append((ct, lid, r, shard_tag, text, *sender))
+            return loaded, has_more
+
         scanned = 0
         indexed = 0
 
@@ -1895,7 +1991,9 @@ class MultimodalIndex:
                 break
 
             scope = f"chat:{tname}"
-            cur_ct, cur_lid = cursors.get(scope, (0, 0))
+            # A limited run is an append-only batch. A full update also reconciles older voice rows.
+            refresh_before = cursors.get(scope) if row_limit is None else None
+            cur_ct, cur_lid = (0, 0) if refresh_before else cursors.get(scope, (0, 0))
             sess_label = session or table_to_session.get(tname, tname)
 
             while True:
@@ -1904,30 +2002,27 @@ class MultimodalIndex:
                 remaining = (row_limit - scanned) if row_limit is not None else None
                 chunk_limit = min(batch_size, remaining) if remaining is not None else batch_size
 
-                chunk, has_more = _fetch_table_chunk(
-                    tname,
-                    cur_ct,
-                    cur_lid,
-                    chunk_limit,
-                    strict_cap=(remaining is not None),
+                chunk, has_more = reader.read_consistently(
+                    lambda: _load_table_chunk(
+                        tname,
+                        cur_ct,
+                        cur_lid,
+                        chunk_limit,
+                        strict_cap=(remaining is not None),
+                        refresh_before=refresh_before,
+                    )
                 )
                 if not chunk:
                     break
 
-                # Decompress and resolve senders outside both shard and index locks.
                 prepared_entries: List[Dict[str, Any]] = []
                 high_ct, high_lid = cur_ct, cur_lid
-                for ct, lid, r, forced_shard in chunk:
+                for ct, lid, r, shard_tag, text, sender_wxid, sender_name in chunk:
                     if row_limit is not None and scanned >= row_limit:
                         break
                     scanned += 1
                     sid = r[1]
-                    text = (decompress_content(r[4], r[6], r[5]) or "").strip()
-                    if text:
-                        shard_tag = forced_shard or r[7] or "main"
-                        sender_wxid, sender_name = reader.sender.resolve_message(
-                            shard_tag, r[8] or 0, r[2] or 0, text
-                        )
+                    if text or (r[2] or 0) & 0xFFFFFFFF == 34:
                         raw_type = r[2] or 0
                         base_type = (
                             raw_type & 0xFFFFFFFF
@@ -1953,6 +2048,7 @@ class MultimodalIndex:
                                     "sender": sender_name,
                                     "sender_wxid": sender_wxid,
                                     "type": base_type,
+                                    "sub_type": raw_type >> 32,
                                 },
                             }
                         )
@@ -1964,11 +2060,20 @@ class MultimodalIndex:
                     with self._lock:
                         with contextlib.closing(self._connect_rw()) as idx_conn:
                             for entry in prepared_entries:
+                                if refresh_before and entry["metadata"]["type"] == 34:
+                                    key = (entry["doc_key"],)
+                                    existing = idx_conn.execute(
+                                        "SELECT text, title, session, metadata_json FROM index_entries WHERE doc_key=?", key
+                                    ).fetchone()
+                                    if existing == (entry["text"], entry["title"], entry["session"],
+                                                    json.dumps(entry["metadata"], ensure_ascii=False)):
+                                        continue
+                                    idx_conn.execute("DELETE FROM index_embeddings WHERE doc_key=?", key)
                                 self._upsert_entry(idx_conn, **entry)
-                            if (high_ct, high_lid) > (cur_ct, cur_lid):
+                                indexed += 1
+                            if (high_ct, high_lid) > (refresh_before or (cur_ct, cur_lid)):
                                 self._advance_cursor_monotonic(idx_conn, scope, high_ct, high_lid)
                             idx_conn.commit()
-                    indexed += len(prepared_entries)
 
                 if (high_ct, high_lid) <= (cur_ct, cur_lid):
                     break
@@ -2123,9 +2228,11 @@ class MultimodalIndex:
         limit: int = 20,
         offset: int = 0,
         min_score: float = 0.15,
+        brief: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Perform dense cosine-similarity search against stored float32 embeddings."""
-        limit = max(1, min(int(limit), 200))
+        limit = 2**63 - 1 if brief else max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         raw_q = (query or "").strip()
         if not raw_q or not self.exists():
@@ -2149,63 +2256,11 @@ class MultimodalIndex:
             where.append("e.source_kind = ?")
             params.append(kind.strip())
         if session:
-            where.append("e.session = ?")
-            params.append(session.strip())
+            where.append(_SESSION_SQL)
+            params.extend([session.strip()] * 2)
         where_sql = "WHERE " + " AND ".join(where)
 
-        try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                tables = {
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table';"
-                    ).fetchall()
-                }
-                if "index_embeddings" not in tables or "index_entries" not in tables:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_table",
-                    }
-                cnt_row = conn.execute(
-                    f"SELECT COUNT(*) FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
-                    params,
-                ).fetchone()
-                if not cnt_row or int(cnt_row[0]) == 0:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_for_model",
-                    }
-                rows = conn.execute(
-                    f"""
-                    SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                           e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json,
-                           emb.dim, emb.vector
-                    FROM index_embeddings emb
-                    JOIN index_entries e ON e.doc_key = emb.doc_key
-                    {where_sql};
-                    """,
-                    params,
-                ).fetchall()
-        except sqlite3.Error as exc:
-            err = redact_sensitive(str(exc))
+        def _unavailable(reason: str, exc: Optional[Exception] = None) -> Dict[str, Any]:
             return {
                 "schema": "wechat.core.v1",
                 "available": False,
@@ -2217,56 +2272,54 @@ class MultimodalIndex:
                 "offset": offset,
                 "limit": limit,
                 "has_more": False,
-                "error": err,
-                "fallback_reason": "sqlite_error",
+                **({"error": redact_sensitive(str(exc))} if exc is not None else {}),
+                "fallback_reason": reason,
             }
 
-        try:
-            q_vecs = client.embed_texts([raw_q])
-            if not q_vecs or not q_vecs[0]:
-                raise ValueError("Empty query embedding returned")
-            q_norm = unpack_vector(pack_vector(q_vecs[0]))
-        except Exception as exc:
-            err = redact_sensitive(str(exc))
-            return {
-                "schema": "wechat.core.v1",
-                "available": False,
-                "mode": "semantic",
-                "model": client.model,
-                "query": query,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "error": err,
-                "fallback_reason": "embedding_request_failed",
-            }
-
-        q_dim = len(q_norm)
         scored: List[Tuple[float, int, int, str, Dict[str, Any]]] = []
         eff_min = float(min_score)
-        for row in rows:
-            if int(row["dim"]) != q_dim:
-                continue
-            try:
-                vec = unpack_vector(bytes(row["vector"]))
-            except ValueError:
-                continue
-            score = cosine_similarity_unit(q_norm, vec)
-            if score < eff_min:
-                continue
-            entry = self._row_to_entry(row)
-            entry["semantic_score"] = round(score, 4)
-            scored.append(
-                (
-                    score,
-                    int(row["created_at"] or 0),
-                    int(row["indexed_at"] or 0),
-                    str(row["doc_key"]),
-                    entry,
-                )
-            )
+        try:
+            with self.snapshot(conn) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';")}
+                if "index_embeddings" not in tables or "index_entries" not in tables:
+                    return _unavailable("no_embeddings_table")
+                source = f"FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql}"
+                if not conn.execute(f"SELECT EXISTS(SELECT 1 {source});", params).fetchone()[0]:
+                    return _unavailable("no_embeddings_for_model")
+                try:
+                    q_vecs = client.embed_texts([raw_q])
+                    if not q_vecs or not q_vecs[0]:
+                        raise ValueError("Empty query embedding returned")
+                    q_norm = unpack_vector(pack_vector(q_vecs[0]))
+                except Exception as exc:
+                    return _unavailable("embedding_request_failed", exc)
+                q_dim = len(q_norm)
+                # Score while reading, so the stored vectors never sit in memory together.
+                for row in conn.execute(
+                    f"SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}, emb.dim, emb.vector {source};", params
+                ):
+                    if int(row["dim"]) != q_dim:
+                        continue
+                    try:
+                        vec = unpack_vector(bytes(row["vector"]))
+                    except ValueError:
+                        continue
+                    score = cosine_similarity_unit(q_norm, vec)
+                    if score < eff_min:
+                        continue
+                    entry = self._row_to_entry(row)
+                    entry["semantic_score"] = round(score, 4)
+                    scored.append(
+                        (
+                            score,
+                            int(row["created_at"] or 0),
+                            int(row["indexed_at"] or 0),
+                            str(row["doc_key"]),
+                            entry,
+                        )
+                    )
+        except sqlite3.Error as exc:
+            return _unavailable("sqlite_error", exc)
 
         scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
         total = len(scored)

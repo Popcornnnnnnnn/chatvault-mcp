@@ -110,3 +110,125 @@ def test_favorites_combined_filters_and_exact_attachment_read(social):
         feed.attachment(LOGIN, "note", "9003", note["revision"] + 1, 0)
     with pytest.raises(ConnectionProblem, match="media_missing"):
         feed.attachment(LOGIN, "note", "9003", note["revision"], 2)
+
+
+def test_local_snapshot_parses_local_extra_comments_likes_and_poiname(registered):
+    root = registered.profile.snapshot() / "decrypted"
+    xml = (
+        "<SnsDataItem><TimelineObject>"
+        f"<id>8001</id><username>{ALICE}</username><createTime>1700000000</createTime>"
+        "<contentDesc>Hello</contentDesc>"
+        "<location latitude=\"31.23\" longitude=\"121.47\" poiName=\"Harbor Pier\"/>"
+        "</TimelineObject><LocalExtraInfo><tid>8001</tid><nickname>Alice</nickname>"
+        "<comment_user_list>"
+        f"<user_comment><comment_id>1</comment_id><comment_64id>501</comment_64id><username>{BOB}</username><content>Nice</content><b_deleted>0</b_deleted><ref_comment_64id>0</ref_comment_64id></user_comment>"
+        f"<user_comment><comment_id>2</comment_id><comment_64id>502</comment_64id><username>{ALICE}</username><content>Thx</content><b_deleted>0</b_deleted><ref_comment_64id>501</ref_comment_64id></user_comment>"
+        "</comment_user_list>"
+        "<like_user_list>"
+        f"<user_comment><username>{BOB}</username><b_deleted>0</b_deleted></user_comment>"
+        "</like_user_list>"
+        "</LocalExtraInfo></SnsDataItem>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute("UPDATE SnsTimeLine SET content=? WHERE tid=8001", (xml,))
+    feed = Feed(registered)
+    post = feed.post(LOGIN, "8001", include_location=True)
+    assert post["location"] == "Harbor Pier"
+    assert post["likes"] == [BOB]
+    assert [c["id"] for c in post["comments"]] == ["501", "502"]
+    assert post["comments"][1]["parent"] == "501"
+
+
+def test_local_snapshot_public_revision_ignores_hidden_likes_and_comments(registered, monkeypatch):
+    root = registered.profile.snapshot() / "decrypted"
+    base_xml = (
+        "<SnsDataItem><TimelineObject>"
+        f"<id>8001</id><username>{ALICE}</username><createTime>1700000000</createTime>"
+        "<contentDesc>Stable post</contentDesc>"
+        "</TimelineObject><LocalExtraInfo><tid>8001</tid><nickname>Alice</nickname>"
+        "<like_user_list>{likes}</like_user_list>"
+        "<comment_user_list>{comments}</comment_user_list>"
+        "</LocalExtraInfo></SnsDataItem>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute(
+            "UPDATE SnsTimeLine SET content=? WHERE tid=8001",
+            (base_xml.format(likes="", comments=""),),
+        )
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", BOB)
+    feed = Feed(registered)
+    before = feed.post(LOGIN, "8001")
+
+    # Hidden user BOB likes & comments -> public revision MUST NOT change!
+    hidden_like = f"<user_comment><username>{BOB}</username><b_deleted>0</b_deleted></user_comment>"
+    hidden_comment = (
+        f"<user_comment><comment_id>9</comment_id><comment_64id>901</comment_64id>"
+        f"<username>{BOB}</username><content>Hidden</content><b_deleted>0</b_deleted></user_comment>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute(
+            "UPDATE SnsTimeLine SET content=? WHERE tid=8001",
+            (base_xml.format(likes=hidden_like, comments=hidden_comment),),
+        )
+    after_hidden = feed.post(LOGIN, "8001")
+    assert after_hidden["likes"] == [] and after_hidden["comments"] == []
+    assert after_hidden["revision"] == before["revision"]
+
+    # Visible user ALICE likes -> public revision MUST change!
+    visible_like = f"<user_comment><username>{ALICE}</username><b_deleted>0</b_deleted></user_comment>"
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute(
+            "UPDATE SnsTimeLine SET content=? WHERE tid=8001",
+            (base_xml.format(likes=hidden_like + visible_like, comments=hidden_comment),),
+        )
+    after_visible = feed.post(LOGIN, "8001")
+    assert after_visible["likes"] == [ALICE]
+    assert after_visible["revision"] != before["revision"]
+
+
+def test_local_snapshot_favorites_uses_name2id_and_rejects_conflicting_hidden_source(
+    registered, monkeypatch
+):
+    root = registered.profile.snapshot() / "decrypted"
+    with closing(sqlite3.connect(root / "favorite/favorite.db")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS Name2Id(user_name TEXT);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(10, ?);", (ALICE,))
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(11, ?);", (BOB,))
+        cols = {r[1] for r in db.execute("PRAGMA table_info(fav_db_item)")}
+        if "fromusr_id" not in cols:
+            db.execute("ALTER TABLE fav_db_item ADD COLUMN fromusr_id INT DEFAULT 0;")
+        if "realchatname_id" not in cols:
+            db.execute("ALTER TABLE fav_db_item ADD COLUMN realchatname_id INT DEFAULT 0;")
+        # Fav 101: Name2Id -> ALICE (visible), XML -> BOB (hidden!) -> MUST be rejected!
+        db.execute(
+            "INSERT INTO fav_db_item(local_id,server_id,type,update_time,content,fromusr,fromusr_id) VALUES(101,101,1,100,?,'',10)",
+            (f"<favitem type='1'><title>Conflict Hidden XML</title><fromusr>{BOB}</fromusr></favitem>",),
+        )
+        # Fav 102: Name2Id -> BOB (hidden!), XML -> ALICE (visible) -> MUST be rejected!
+        db.execute(
+            "INSERT INTO fav_db_item(local_id,server_id,type,update_time,content,fromusr,fromusr_id) VALUES(102,102,1,101,?,'',11)",
+            (f"<favitem type='1'><title>Conflict Hidden N2I</title><fromusr>{ALICE}</fromusr></favitem>",),
+        )
+        # Fav 103: Name2Id -> ALICE only (no column, no XML fromusr) -> MUST resolve via Name2Id!
+        db.execute(
+            "INSERT INTO fav_db_item(local_id,server_id,type,update_time,content,fromusr,fromusr_id) VALUES(103,103,1,102,?,'',10)",
+            ("<favitem type='1'><title>Resolved N2I Clean</title></favitem>",),
+        )
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", BOB)
+    feed = Feed(registered)
+    titles = [row["title"] for row in feed.favorites(LOGIN)["items"]]
+    assert "Resolved N2I Clean" in titles
+    assert "Conflict Hidden XML" not in titles
+    assert "Conflict Hidden N2I" not in titles
+
+
+def test_local_snapshot_rejects_moment_with_entity_declarations(registered):
+    root = registered.profile.snapshot() / "decrypted"
+    xml = (
+        '<!DOCTYPE x [<!ENTITY a "expanded">]><SnsDataItem><TimelineObject>'
+        f"<id>8001</id><username>{ALICE}</username><createTime>1700000000</createTime>"
+        "<contentDesc>&a;</contentDesc></TimelineObject></SnsDataItem>"
+    )
+    with closing(sqlite3.connect(root / "sns/sns.db")) as db, db:
+        db.execute("UPDATE SnsTimeLine SET content=? WHERE tid=8001", (xml,))
+    assert "expanded" not in str(Feed(registered).timeline(LOGIN))

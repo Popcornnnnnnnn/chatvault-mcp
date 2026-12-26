@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "On-device Desktop Chat 4.x chat archive, SQLCipher 4 decryption, and retrieval MCP server and agent skills for macOS and Windows.",
-    "version": "0.9.0"
+    "version": "0.9.1"
   },
   "plugins": [
     {
       "name": "chatvault-mcp",
       "source": "./plugins/chatvault-mcp",
       "description": "On-device Desktop Chat 4.x chat archive & retrieval MCP server (via uvx) and bundled setup/workflow skills.",
-      "version": "0.9.0",
+      "version": "0.9.1",
       "license": "GPL-3.0-or-later",
       "homepage": "https://github.com/Popcornnnnnnnn/chatvault-mcp",
       "repository": "https://github.com/Popcornnnnnnnn/chatvault-mcp",

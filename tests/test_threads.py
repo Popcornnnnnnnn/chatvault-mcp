@@ -516,7 +516,7 @@ def test_exclude_noise_pagination_fullness_and_counts_mcp_rest_timeline(tmp_path
         )
         assert p1["count"] == 3
         assert p1["has_more"] is True
-        assert p1["next_cursor"] == "cursor_3"
+        assert isinstance(p1["next_cursor"], str) and p1["next_cursor"].startswith("mc1_")
         assert [m["content"] for m in p1["messages"]] == [
             "Signal message one",
             "Signal message two",

@@ -36,6 +36,7 @@
 | 模块 | 当前支持 | 前提与限制 |
 | --- | --- | --- |
 | **聊天、通讯录、朋友圈、收藏** | 多分片聊天记录、通讯录、群成员、回复串 `threads`、关系图谱 `crm`、收藏（`favorite.db`）、朋友圈（`sns.db` + ISAAC-64 缓存导出）、`timeline`、`dossier`、`open-loops`、只读通话记录 `calls` | macOS 需完全磁盘访问权限与 `keys.json` SQLCipher 4 密钥 |
+| **服务号（默认关闭）** | 在同步和读取进程中设置 `CHATVAULT_INCLUDE_BIZ_MESSAGES=1`，让核心同步、历史记录、搜索、统计、未读预览和时间线包含服务号通知。使用 compact 模式读取模板卡片和图文列表。 | 服务号推送不计入关系分析，也不写入持久化聊天索引。启用隐藏名单时，无法核实联系人的服务号会话会隐藏。 |
 | **防撤回** | 双信号本地归档（`chatvault-mcp recall`、防撤回 MCP 工具、`/api/recalls`），并在消息读取、上下文、时间线与导出中默认按原时间位置静默还原（`include_recalls=True`，可用 `--no-include-recalls` 关闭） | 需在撤回前运行 `chatvault-mcp recall` 监听归档；仅在 ChatVault MCP 查询、时间线与导出中还原，绝不触碰桌面客户端进程或原库 |
 | **密钥提取（`keys`）** | 4.0/4.1 活体 Mach VM 扫描（`--method vm`）、4.2+ 免 sudo LLDB 活体内存扫描（`-m lldb`，无需重启桌面客户端）、免关 SIP APFS 影子副本（`--shadow-bootstrap`）、BYOK 导入/探测（`--import`、`--discover-external`、`--passphrase-file`）、V2 `.dat` 图片密钥离线推导（`--image-keys-only`）、Page 1 HMAC 体检与 Keychain 盐轮换自愈 | 文件可读、开发者设置已启用，都不代表应用允许调试。遇到限制时请保留系统保护。用 `import-zip` 导入合并转发压缩包，并通过导入归档搜索工具检索，仅覆盖已导出的会话。 |
 | **实时同步、检索与导出** | `kqueue` 持续增量同步（`sync --watch`）、macOS LaunchAgent 守护（`daemon`）、MCP 查询前自动保鲜、FTS5 + 本地回环 Ollama/OpenAI 向量 RRF 混合检索、只读监听触发器、免关 SIP 合并转发 ZIP 导入（`import-zip`）、离线 HTML 报表（`report`）、Obsidian/HTML/CSV/JSONL 私有导出（`export`） | 向量检索仅限本地回环；Windows 上 `kqueue` 自动回退为轮询 |

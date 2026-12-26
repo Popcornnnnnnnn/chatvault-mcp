@@ -340,13 +340,7 @@ def _extract_recorditem(
 
 
 def _sanitize_pagepath(path: str) -> str:
-    raw = (path or "").strip()
-    if not raw:
-        return ""
-    if "?" not in raw:
-        return raw
-    base, _, _ = raw.partition("?")
-    return base
+    return (path or "").strip().partition("?")[0].partition("#")[0]
 
 
 def _classify_sysmsg(

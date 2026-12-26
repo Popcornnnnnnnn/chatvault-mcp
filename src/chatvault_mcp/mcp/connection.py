@@ -21,10 +21,23 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CONNECTION_SERVER_INSTRUCTIONS, tool_annotation_for
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.server import create_mcp_server
+from chatvault_mcp.mcp.spotlighting import (
+    apply_spotlighting,
+    resolve_spotlighting_enabled,
+    resolve_spotlighting_mode,
+)
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, is_session_excluded, is_target_excluded
+from chatvault_mcp.privacy_scope import (
+    PolicyProvider,
+    SessionMetaIndex,
+    filter_session,
+    is_session_excluded,
+    is_target_excluded,
+    resolve_visible_session,
+)
 from chatvault_mcp.reply.receipts import account_scope
 from chatvault_mcp.reply.receipts import server_id as parse_server_id
 
@@ -120,17 +133,17 @@ class Snapshot:
     def _resolve(self, conversations: list[str], query: str, limit: int) -> dict[str, Any]:
         assert self.reader is not None
         policy = self._privacy.get()
-        allowed = frozenset(conversations)
-        if not policy.is_empty:
-            index = SessionMetaIndex.build(self.reader, include_chats=True, policy=policy)
-            allowed = frozenset(name for name in allowed if not is_session_excluded(policy, name, index))
-        result = self.reader.resolve_session(query, limit, allowed_sessions=allowed)
+        result = resolve_visible_session(self.reader, policy, query, limit, allowed_sessions=frozenset(conversations))
         result.pop("query", None)
         result["candidates"] = [
             {field: record[field] for field in ("username", "display_name", "match_type", "is_group")}
             for record in result["candidates"]
         ]
-        return {"schema": "wechat.core.v1", **result}
+        return apply_spotlighting(
+            {"schema": "wechat.core.v1", **result},
+            enabled=resolve_spotlighting_enabled(),
+            mode=resolve_spotlighting_mode(),
+        )
 
     def _sessions(
         self, conversations: list[str], *, limit: int = 50, offset: int = 0, unread_only: bool = False
@@ -147,22 +160,22 @@ class Snapshot:
         rows = self.reader.list_chats(limit=128, allowed_sessions=allowed, unread_only=unread_only)
         if index is not None:
             rows = [
-                clean
-                for row in rows
-                if (
-                    clean := policy.sanitize_session(row, session_meta_map=index.meta_map, _name_index=index.name_index)
-                )
-                is not None
+                clean for row in rows
+                if (clean := filter_session(policy, row, index, require_visible_preview=unread_only)) is not None
             ]
         page = rows[offset : offset + limit]
-        return {
-            "schema": "wechat.core.v1",
-            "sessions": page,
-            "total": len(rows),
-            "count": len(page),
-            "offset": offset,
-            "has_more": offset + len(page) < len(rows),
-        }
+        return apply_spotlighting(
+            {
+                "schema": "wechat.core.v1",
+                "sessions": page,
+                "total": len(rows),
+                "count": len(page),
+                "offset": offset,
+                "has_more": offset + len(page) < len(rows),
+            },
+            enabled=resolve_spotlighting_enabled(),
+            mode=resolve_spotlighting_mode(),
+        )
 
     def _count(self, args: dict[str, Any]) -> dict[str, Any]:
         """Filter per-shard sender counts without decoding or paging history."""
@@ -186,7 +199,7 @@ class Snapshot:
             return (
                 policy.filter_message(
                     {"sender_wxid": actor, "sender": display},
-                    session_meta_map=index.meta_map,
+                    session=session, session_meta_map=index.meta_map,
                     _name_index=index.name_index,
                 )
                 is not None
@@ -254,6 +267,8 @@ class Snapshot:
                 current = (root / "decrypted").stat()
                 if self._identity != (current.st_dev, current.st_ino):
                     raise ConnectionProblem("snapshot_changed")
+                if result.get("code") == "invalid_cursor":
+                    return {**result, "error_type": "InvalidCursor"}
                 if result.get("error_type"):
                     return safe_error("Snapshot read failed", error_type="SnapshotUnavailable")
                 for message in result.get("messages", result.get("results", [])):
@@ -273,7 +288,7 @@ class Snapshot:
 
 def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, message_tools: bool = False) -> FastMCP:
     """A separate tool registry prevents prompts, aliases and global reads escaping a grant."""
-    server = FastMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
+    server = ChatVaultMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
 
     @server.tool(annotations=tool_annotation_for("wechat_core_health"))
     async def wechat_core_health() -> dict:

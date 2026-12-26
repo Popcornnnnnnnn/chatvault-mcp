@@ -112,3 +112,8 @@ def has_env_prefix(
         if key.startswith(expanded) and (not require_truthy or bool(val)):
             return True
     return False
+
+
+def include_biz_messages() -> bool:
+    """Service-account shards change global search, timeline and archive totals."""
+    return (get_env("CHATVAULT_INCLUDE_BIZ_MESSAGES") or "").strip().lower() in {"1", "true", "yes", "on"}

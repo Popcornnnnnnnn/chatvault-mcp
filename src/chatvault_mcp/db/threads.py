@@ -310,6 +310,7 @@ def _format_thread_message(
             base_type,
             sub_type,
             sender_wxid=sender_wxid or None,
+            shard=msg.get("shard"),
             max_chars=max(40, max_snippet_chars),
         )
         content_text = _bounded_snippet(fmt["text"], max_snippet_chars)

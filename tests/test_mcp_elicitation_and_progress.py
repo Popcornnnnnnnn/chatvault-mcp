@@ -67,10 +67,9 @@ class _FakeHttpResponse:
 
 
 def _extract_tool_json(call_res: Any) -> dict[str, Any]:
-    assert not call_res.isError, f"Unexpected MCP tool error: {call_res}"
-    if call_res.structuredContent is not None:
-        return dict(call_res.structuredContent)
-    return json.loads(call_res.content[0].text)
+    payload = call_res.structuredContent or json.loads(call_res.content[0].text)
+    assert call_res.isError == (payload.get("schema") == "wechat.core.error.v1")
+    return payload
 
 
 def _build_fixture(
@@ -239,6 +238,31 @@ async def _open_client_session(server: Any, *, elicitation_callback: Any = None)
             await c2s_send.aclose()
             await s2c_send.aclose()
             tg.cancel_scope.cancel()
+
+
+async def test_only_top_level_error_envelope_changes_the_wire_flag(tmp_path: Path) -> None:
+    from mcp.server.fastmcp import FastMCP
+
+    from chatvault_mcp.mcp.errors import safe_error
+
+    error = safe_error("Invalid cursor", error_type="ValueError", hint="Use next_cursor")
+    fixtures = [error, {"status": "draft"}, {"status": "awaiting_approval"}, {"quoted": error}]
+
+    def fixture(index: int) -> dict:
+        return fixtures[index]
+
+    baseline = FastMCP("baseline")
+    baseline.add_tool(fixture)
+    with contextlib.closing(HistoryReader(tmp_path)) as reader:
+        server = create_mcp_server(reader=reader)
+        server.add_tool(fixture)
+        async with _open_client_session(server) as client:
+            for i, expected in enumerate(fixtures):
+                reply = await client.call_tool("fixture", {"index": i})
+                original = await baseline.call_tool("fixture", {"index": i})
+                assert reply.isError == (i == 0)
+                assert reply.content[0].text == original[0].text
+                assert json.loads(reply.content[0].text) == expected
 
 
 def test_elicitation_schema_capability_and_prompt_helpers() -> None:

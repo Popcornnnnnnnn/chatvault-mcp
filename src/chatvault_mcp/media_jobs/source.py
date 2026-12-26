@@ -34,6 +34,7 @@ def describe(message: dict) -> dict:
         message["type"],
         message["sub_type"],
         sender_wxid=message["sender_wxid"],
+        shard=message.get("shard"),
         max_chars=max(1200, len(message["content"]) + 1),
     )
     return {

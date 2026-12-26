@@ -27,6 +27,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
+from chatvault_mcp.env import include_biz_messages
+
 logger = logging.getLogger("chatvault_mcp.watcher.kqueue")
 
 try:
@@ -292,9 +294,12 @@ class VnodeWatch:
 
             ordered_files: List[Path] = []
             seen_files: Set[Path] = set()
+            patterns = self.DB_PATTERNS
+            if include_biz_messages():
+                patterns += ("biz_message_[0-9]*.db", "biz_message_[0-9]*.db-wal")
             for scan_dir in dir_candidates:
                 dir_matches: List[Path] = []
-                for pattern in self.DB_PATTERNS:
+                for pattern in patterns:
                     try:
                         for match in scan_dir.glob(pattern):
                             if not match.is_symlink() and match not in seen_files:

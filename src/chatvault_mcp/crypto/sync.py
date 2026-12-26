@@ -57,6 +57,7 @@ from chatvault_mcp.crypto.decrypt import (
     verify_page1_hmac,
 )
 from chatvault_mcp.crypto.kdf import derive_db_key_from_passphrase
+from chatvault_mcp.env import include_biz_messages
 from chatvault_mcp.platform.fs import (
     _clonefile_apfs as _clonefile_apfs,
     clone_or_copy,
@@ -273,15 +274,21 @@ def is_sqlite_plaintext(path: Path) -> bool:
         return False
 
 
+def _is_core_message(filename: str) -> bool:
+    return bool(_CORE_MESSAGE_DB_RE.fullmatch(filename)) and (
+        not filename.startswith("biz_") or include_biz_messages()
+    )
+
+
 def _classify_database(rel_path: str, filename: str) -> DatabaseCategory:
     if rel_path == "session/session.db":
         return DatabaseCategory.CORE_SESSION
     if rel_path == "contact/contact.db":
         return DatabaseCategory.CORE_CONTACT
     if rel_path.startswith("message/"):
-        if _CORE_MESSAGE_DB_RE.fullmatch(filename):
+        if _is_core_message(filename):
             return DatabaseCategory.CORE_MESSAGE
-        if "media_" in filename:
+        if "media_" in filename or "biz_message_" in filename:
             return DatabaseCategory.MEDIA
     return DatabaseCategory.AUXILIARY
 
@@ -1487,7 +1494,7 @@ class SyncManager:
             try:
                 with os.scandir(msg_dir) as it:
                     for dirent in sorted(it, key=lambda d: d.name):
-                        if not _CORE_MESSAGE_DB_RE.fullmatch(dirent.name):
+                        if not _is_core_message(dirent.name):
                             continue
                         abs_p = Path(dirent.path)
                         st = _stat_regular_nofollow(abs_p)

@@ -182,7 +182,7 @@ def test_moments_cache_export_enforces_privacy_policy(
     assert res["privacy_filtered"] is True
     assert res["count"] == 2
     assert exported_names == {"media_alice.mp4", f"{alice_user_md5}.jpg"}
-    assert res["excluded_count"] == 2
+    assert "excluded_count" not in res
     assert res["skipped_unattributable"] == 1
 
     # Excluded and unattributable files must never be written to disk
@@ -408,7 +408,7 @@ def test_trigger_notify_returns_unsupported_on_non_darwin(
     rule = TriggerRule(name="urgent", keywords=("urgent",), action="notify")
     engine = WatchTriggerEngine(_DummyReader(), [rule], state_path=tmp_path / "state.json")
 
-    monkeypatch.setattr("chatvault_mcp.watcher.triggers.shutil.which", lambda _name: None)
+    monkeypatch.setattr("chatvault_mcp.platform.notifier.shutil.which", lambda _name: None)
     monkeypatch.setattr("chatvault_mcp.watcher.triggers.sys.platform", "win32")
 
     outcome = engine._dispatch_action(

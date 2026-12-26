@@ -360,3 +360,34 @@ def test_multimodal_index_batch_lookup_cold_start_and_chunking(tmp_path: Path):
     select_queries_chunked = [q for q in executed_sql if "FROM index_entries" in q]
     assert len(select_queries_chunked) == 2
     assert set(chunked.keys()) == {"image_ocr:wxid_alice:10", "voice:wxid_alice:20"}
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_whisper_homebrew_discovery(tmp_path, monkeypatch, platform):
+    from chatvault_mcp.db import multimodal_index as mm
+
+    if platform == "darwin" and mm.os.name != "posix":
+        pytest.skip("Homebrew requires POSIX permissions")
+    model = tmp_path / "model"
+    model.touch()
+    first, second = tmp_path.resolve() / "arm", tmp_path.resolve() / "intel"
+    for prefix in (first, second):
+        (prefix / "bin").mkdir(parents=True)
+    bad = first / "bin/whisper-cli"
+    bad.touch()
+    good = second / "bin/whisper-cli"
+    good.touch()
+    good.chmod(0o755)
+    monkeypatch.setattr(mm, "_BREW_PREFIXES", (first, second))
+    monkeypatch.setattr(mm.sys, "platform", platform)
+    monkeypatch.setattr(mm.shutil, "which", lambda _: None)
+    assert WhisperCliTranscriber(model).binary == (str(good) if platform == "darwin" else "")
+    if platform == "darwin":
+        bad.unlink()
+        bad.symlink_to(good)
+        assert WhisperCliTranscriber(model).binary == str(good)
+        good.chmod(0o777)
+        assert not WhisperCliTranscriber(model).available()
+    monkeypatch.setattr(mm.shutil, "which", lambda _: "on-path")
+    assert WhisperCliTranscriber(model).binary == "on-path"
+    assert WhisperCliTranscriber(model, binary="explicit").binary == "explicit"
