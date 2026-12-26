@@ -796,7 +796,8 @@ _REFRESH_CSS = """
   position: static; transform: none; min-height: 32px; padding: 4px 10px; box-shadow: none;
 }
 #steering #jump-latest[hidden] { display: inline-block; visibility: hidden; }
-.call-ended { position: sticky; top: 0; background: var(--bg); padding-block: 8px; }
+.topbar { padding-block: 8px; }
+.call-ended { position: sticky; top: 0; background: var(--bg); }
 """
 
 
@@ -827,6 +828,7 @@ _REFRESH_JS = """
   latest.addEventListener("click", jumpToLatest);
   window.addEventListener("scroll", updateJump);
   window.addEventListener("resize", updateJump);
+  new ResizeObserver(updateJump).observe(stream);
   jumpToLatest();
 
   async function refresh() {
