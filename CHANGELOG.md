@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the message.
+
 ## [0.9.0] - 2026-12-26
 
 ### Added

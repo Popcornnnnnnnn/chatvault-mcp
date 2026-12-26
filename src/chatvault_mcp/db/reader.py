@@ -1891,6 +1891,26 @@ class HistoryReader:
         message = result["messages"][0]
         return {"session": session, **{k: v for k, v in message.items() if k not in ("is_anchor", "ts", "status")}}
 
+    def media_packed_info(self, session: str, msg: Dict[str, Any]) -> bytes | None:
+        """Read optional metadata only for the selected media row, never for chat listings."""
+        table = md5_table(session)
+        with self.shards._lock:
+            try:
+                for label, conn in self.shards.iter_shard_connections():
+                    if label != msg.get("shard"):
+                        continue
+                    # Qualify main to bypass temporary union views on mixed schema archives.
+                    rows = conn.execute(
+                        f'SELECT packed_info_data FROM main."{table}" '
+                        'WHERE local_id=? AND server_id=? AND create_time=? AND (local_type & 4294967295)=? '
+                        "AND typeof(packed_info_data)='blob' AND length(packed_info_data)<=65536 LIMIT 2",
+                        (msg["local_id"], msg["server_id"], msg["create_time"], msg["type"]),
+                    ).fetchall()
+                    return rows[0][0] if len(rows) == 1 else None
+            except (sqlite3.Error, FileNotFoundError):
+                pass  # Older message tables have no packed_info_data.
+        return None
+
     def iter_media_messages(
         self,
         session: str = "",
