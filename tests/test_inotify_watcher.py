@@ -21,15 +21,26 @@ from pathlib import Path
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+import chatvault_mcp.watcher.kqueue as watcher_module
 from chatvault_mcp.watcher.kqueue import HAS_INOTIFY, VnodeFlags, VnodeWatch, WatcherEvent
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux") or not HAS_INOTIFY,
     reason="Linux inotify backend is unavailable",
 )
+
+
+def _inotify_watch_ids(fd: int) -> set[int]:
+    text = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+    return {
+        int(line.split()[1].split(":", 1)[1])
+        for line in text.splitlines()
+        if line.startswith("inotify wd:")
+    }
 
 
 def test_inotify_watches_nested_wal_and_detects_atomic_replace(tmp_path: Path) -> None:
@@ -104,3 +115,44 @@ def test_inotify_enforces_watch_cap_and_survives_delete(tmp_path: Path) -> None:
         watcher.close()
     assert watcher.handles == {}
     assert watcher.is_event_driven is False
+
+
+def test_inotify_move_self_removes_kernel_watch(tmp_path: Path) -> None:
+    watched = tmp_path / "message_0.db"
+    watched.write_bytes(b"db")
+    watcher = VnodeWatch(tmp_path, debounce_interval_ms=0, auto_rescan=True)
+    try:
+        resolved = watched.resolve()
+        wd = watcher._inotify_path_to_wd[resolved]
+        assert wd in _inotify_watch_ids(watcher._inotify_fd)
+
+        moved = tmp_path / "moved.db"
+        watched.rename(moved)
+        assert watcher.wait(timeout=2.0) is True
+        assert wd not in _inotify_watch_ids(watcher._inotify_fd)
+    finally:
+        watcher.close()
+
+
+def test_inotify_pipe_failure_closes_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    fake_lib = SimpleNamespace(inotify_init1=lambda _flags: read_fd)
+    monkeypatch.setattr(watcher_module, "_INOTIFY_LIBC", fake_lib)
+
+    def _fail_pipe() -> tuple[int, int]:
+        raise OSError("pipe failed")
+
+    monkeypatch.setattr(watcher_module.os, "pipe", _fail_pipe)
+    try:
+        watcher = VnodeWatch()
+        assert watcher._backend is None
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass

@@ -187,15 +187,18 @@ class VnodeWatch:
             try:
                 inotify_fd = _INOTIFY_LIBC.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
                 if inotify_fd >= 0:
-                    wake_r, wake_w = os.pipe()
+                    wake_r = wake_w = -1
                     try:
+                        wake_r, wake_w = os.pipe()
                         os.set_blocking(wake_r, False)
                         os.set_blocking(wake_w, False)
                         os.set_inheritable(wake_r, False)
                         os.set_inheritable(wake_w, False)
                     except Exception:
-                        os.close(wake_r)
-                        os.close(wake_w)
+                        if wake_r >= 0:
+                            os.close(wake_r)
+                        if wake_w >= 0:
+                            os.close(wake_w)
                         os.close(inotify_fd)
                         raise
                     self._inotify_fd = inotify_fd
@@ -593,7 +596,11 @@ class VnodeWatch:
                     if vflags or (mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED)):
                         changed = True
                         if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
-                            self._remove_inotify_path(path, wd, remove_kernel_watch=False)
+                            self._remove_inotify_path(
+                                path,
+                                wd,
+                                remove_kernel_watch=bool(mask & _IN_MOVE_SELF),
+                            )
                             if not path.exists() and not (vflags & VnodeFlags.NOTE_WRITE):
                                 vflags |= VnodeFlags.NOTE_DELETE
                         if vflags:

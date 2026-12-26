@@ -644,8 +644,9 @@ def _extract_webhook_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
             if key in webhook_cfg and webhook_cfg[key] is not None:
                 return webhook_cfg[key]
         for key in json_keys:
-            if key in json_cfg and json_cfg[key] is not None:
-                return json_cfg[key]
+            root_key = key if key.startswith("webhook_") else f"webhook_{key}"
+            if root_key in json_cfg and json_cfg[root_key] is not None:
+                return json_cfg[root_key]
         return default
 
     webhook_url = _validate_webhook_url(
