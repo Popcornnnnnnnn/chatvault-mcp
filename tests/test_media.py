@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import math
+import os
 from pathlib import Path
 import sqlite3
 import struct
@@ -1254,6 +1255,17 @@ def test_video_prefers_readable_variant_and_reports_oversized(tmp_path, monkeypa
     assert mgr.media_status("sample", "1")["media_bytes_available"]
     with pytest.raises(MediaDecodeError, match="maximum"):
         mgr.local_blob("sample", "1")
+
+
+@pytest.mark.parametrize("platform, same", [("win32", True), ("darwin", False), ("linux", False)])
+def test_stamp_ignores_windows_ctime(monkeypatch, platform, same):
+    """Python 3.12 on Windows reports creation time by path but change time by descriptor."""
+    from chatvault_mcp.db import media
+
+    by_path = os.stat_result((0o100600, 7, 3, 1, 0, 0, 10, 0, 0, 0), {"st_mtime_ns": 5, "st_ctime_ns": 1})
+    by_fd = os.stat_result((0o100600, 7, 3, 1, 0, 0, 10, 0, 0, 0), {"st_mtime_ns": 5, "st_ctime_ns": 2})
+    monkeypatch.setattr(media.sys, "platform", platform)
+    assert (media._stamp(by_path) == media._stamp(by_fd)) is same
 
 
 def test_repeated_missing_files_share_one_directory_and_hash_pass(tmp_path, monkeypatch):
