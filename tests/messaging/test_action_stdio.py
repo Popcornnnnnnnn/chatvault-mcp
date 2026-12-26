@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import sys
 from contextlib import asynccontextmanager, closing
 
 import pytest
@@ -52,6 +53,7 @@ async def run(sdk, name, **args):
     return data
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_dual_profiles_same_references_are_never_interchangeable(tmp_path, binary):
     roots = [tmp_path / "alpha", tmp_path / "bravo"]
@@ -136,6 +138,7 @@ def test_registered_profile_and_unconfigured_demo_cannot_use_sandbox(tmp_path, b
         assert not (owner.root / "action-sandbox").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_same_profile_two_mcp_processes_compete_for_one_request(tmp_path, binary):
     params = create(tmp_path / "alpha", "alpha", binary)
@@ -167,6 +170,9 @@ def test_process_exit_between_independent_commits(tmp_path, binary, sandbox, aft
     program = """
 import os,sys,json
 from pathlib import Path
+if os.name == "posix" and sys.platform != "darwin":
+    import chatvault_mcp.companion.client as _cc
+    _cc.executable_path = lambda p: Path(p).resolve(strict=True)
 from chatvault_mcp.companion.manager import ConnectionManager
 from chatvault_mcp.companion.profile import Profile
 from chatvault_mcp.mcp.connection import Snapshot

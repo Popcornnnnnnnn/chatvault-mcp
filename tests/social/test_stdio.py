@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import sqlite3
+import sys
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -71,6 +72,7 @@ async def catalog(sdk, count, expected):
     return social
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_registered_catalog_is_read_only_and_uses_only_bound_snapshot(registered, binary):
     profile = registered.profile
     entry = config(profile.root, binary, "--social-tools")
@@ -84,6 +86,7 @@ async def test_registered_catalog_is_read_only_and_uses_only_bound_snapshot(regi
     assert not (profile.root / "social").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_default_and_read_only_synthetic_tool_catalogs(tmp_path, binary):
     root = tmp_path / "alpha"
     initialize(root)
@@ -122,6 +125,7 @@ async def test_default_and_read_only_synthetic_tool_catalogs(tmp_path, binary):
             assert len(json.loads(z.read("manifest.json"))["posts"]) == 3
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_two_stdio_accounts_and_cross_catalog_compatibility(tmp_path, binary):
     alpha, bravo = tmp_path / "alpha", tmp_path / "bravo"
     initialize(alpha, together=True)
@@ -181,6 +185,7 @@ def test_reject_registered_sandbox_and_uninitialized_demo(registered, profile, b
             assert not (bound.root / "social").exists()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 async def test_every_change_kind_races_two_workers_and_survives_restart(tmp_path, binary):
     """Exercise the published schema, competing confirmations and durable receipt for each kind."""
     root = tmp_path / "alpha"

@@ -163,6 +163,9 @@ def test_readback_mismatch_remains_unknown_without_retry(social, monkeypatch):
 _CHILD = """
 import json,os,sys
 from pathlib import Path
+if os.name == "posix" and sys.platform != "darwin":
+    import chatvault_mcp.companion.client as _cc
+    _cc.executable_path = lambda p: Path(p).resolve(strict=True)
 from chatvault_mcp.companion.manager import ConnectionManager
 from chatvault_mcp.companion.profile import Profile
 from chatvault_mcp.mcp.connection import Snapshot

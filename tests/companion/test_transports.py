@@ -103,6 +103,7 @@ async def call(sdk, tool, **kwargs):
     return json.loads(result.content[0].text)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_cli_profile_config_is_executable_and_secret_free(tmp_path, profile, binary):
     args = ["companion", "client-config", "--profile", str(profile.root), "--companion", str(binary)]
@@ -238,6 +239,7 @@ async def test_http_auth_origin_rotation_and_session_ownership(tmp_path, profile
     assert session_id not in log.read_text()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_cancel_and_resume_over_streamable_http(tmp_path, profile, binary):
     with running(
@@ -295,6 +297,7 @@ def publish(profile, name="wxid_alice"):
     write_json(path, data, replace=True)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_two_subscribers_close_independently_and_revocation_stops_hints(tmp_path, profile, binary):
     updates = asyncio.Queue()
@@ -434,6 +437,7 @@ def test_bad_credential_file_rejected_without_mutation(profile, kind, tmp_path):
         assert file.stat().st_mode & 0o077
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only companion executable_path")
 @pytest.mark.asyncio
 async def test_two_running_accounts_with_identical_conversation_ids_and_distinct_data(tmp_path, profile, binary):
     import sqlite3

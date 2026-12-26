@@ -177,8 +177,8 @@ def test_unavailable_desktop_errors_are_bounded(sample, monkeypatch):
 
 @pytest.fixture
 def fixture_app(tmp_path):
-    if sys.platform != "darwin":
-        pytest.skip("Native owner executable checks require macOS")
+    if os.name != "posix":
+        pytest.skip("Owner executable checks require POSIX")
     helper = (tmp_path / "wechat-desk").resolve()
     info = {"product": "wechat-desk", "version": chatvault_mcp.__version__, "protocol": "1"}
     helper.write_text(f"""#!/bin/sh
@@ -211,6 +211,7 @@ def test_cli_needs_an_owner_selected_trusted_desktop(fixture_app, tmp_path):
         Survey(fixture_app)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Subprocess CLI enforces macOS-only executable_path")
 @pytest.mark.asyncio
 async def test_real_stdio_protocol_has_one_observation_and_no_control(fixture_app, tmp_path):
     env = isolated_env(tmp_path)
