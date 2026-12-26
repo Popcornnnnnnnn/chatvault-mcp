@@ -831,36 +831,28 @@ def is_target_excluded(
 
 
 def _is_chat_record_favorite(fav: Mapping[str, Any]) -> bool:
-    fav_type = fav.get("type")
-    type_name = str(fav.get("type_name") or "").strip().lower()
-    return fav_type in (14, 17) or type_name in ("chat_log", "chat_record")
+    return fav.get("type") in (14, 17) or str(fav.get("type_name") or "").strip().lower() in (
+        "chat_log",
+        "chat_record",
+    )
 
 
-def _favorite_item_has_source(node: Mapping[str, Any]) -> bool:
-    for key in (
-        "from_user",
-        "from_name",
-        "sender_wxid",
-        "sender",
-        "sender_name",
-        "author",
-        "source_name",
-        "chat",
-        "chat_name",
-        "session",
-    ):
-        if str(node.get(key) or "").strip():
-            return True
-    for list_key in (
-        "_source_from_users",
-        "source_from_users",
-        "_source_chats",
-        "source_chats",
-    ):
-        vals = node.get(list_key)
-        if isinstance(vals, (list, tuple)) and any(str(v or "").strip() for v in vals):
-            return True
-    return False
+def _node_source_ids_and_names(node: Mapping[str, Any]) -> Tuple[List[str], List[str], List[str]]:
+    person_ids, chat_ids = [], []
+    for raw in (*node.get("_source_person_ids", ()), *node.get("_source_from_users", ()),
+                *node.get("source_from_users", ()), node.get("from_user"), node.get("sender_wxid")):
+        if val := str(raw or "").strip():
+            (chat_ids if val.lower().endswith(("@chatroom", "@im.chatroom")) else person_ids).append(val)
+    for raw in (*node.get("_source_chats", ()), *node.get("source_chats", ()),
+                node.get("chat"), node.get("session")):
+        if val := str(raw or "").strip():
+            chat_ids.append(val)
+    names = [
+        val for raw in (*node.get("_source_names", ()), *(node.get(k) for k in (
+            "source_name", "from_name", "sender", "sender_name", "author", "chat_name")))
+        if (val := str(raw or "").strip())
+    ]
+    return person_ids, chat_ids, names
 
 
 def _favorite_node_excluded(
@@ -873,6 +865,9 @@ def _favorite_node_excluded(
 ) -> bool:
     if depth > 4:
         return False
+    node_tags = node.get("tags")
+    if node_tags and policy.is_excluded("", tags=node_tags):
+        return True
     chat_id = str(node.get("chat") or node.get("session") or "").strip()
     chat_name = str(node.get("chat_name") or "").strip()
     if chat_id:
@@ -930,8 +925,10 @@ def _favorite_node_excluded(
             for sub in nested_items:
                 if not isinstance(sub, Mapping):
                     continue
-                if str(sub.get("data_type") or "").strip() in ("14", "17") and not _favorite_item_has_source(sub):
-                    return True
+                if str(sub.get("data_type") or "").strip() in ("14", "17"):
+                    sub_persons, _, sub_names = _node_source_ids_and_names(sub)
+                    if not sub_persons and not sub_names:
+                        return True
                 if _favorite_node_excluded(policy, sub, meta, depth=depth + 1):
                     return True
     return False
@@ -953,6 +950,157 @@ def is_favorite_visible(
     )
 
 
+def _placeholder_favorite(fav: Mapping[str, Any]) -> Dict[str, Any]:
+    """Allowlist-only placeholder: carries only local_id, type, update_time, and placeholder text."""
+    from chatvault_mcp.privacy import _FORWARD_HIDDEN
+
+    return {
+        "local_id": fav.get("local_id", 0), "type": fav.get("type", 17),
+        "type_name": fav.get("type_name") or "chat_record", "update_time": fav.get("update_time", 0),
+        "title": _FORWARD_HIDDEN, "text": _FORWARD_HIDDEN, "description": "", "url": "",
+        "tags": [], "source": "", "from_user": "", "from_name": "", "chat": "", "chat_name": "",
+        "starred": False, "data_format": "", "file_size": None, "duration": None,
+        "full_md5": "", "msg_id": "", "location": None, "items": [], "parse_error": False,
+        "redacted": True,
+    }
+
+
+def _chat_record_needs_placeholder(
+    policy: PrivacyPolicy,
+    fav: Mapping[str, Any],
+    meta: MetaSource,
+) -> bool:
+    from chatvault_mcp.privacy import _forward_needs_redaction, _unescape_bounded, strip_invisible_controls
+
+    meta_map, name_index, _ = _unwrap_meta(meta)
+    resolved_name_index = (
+        name_index if name_index is not None else policy.build_name_meta_index(meta_map)
+    )
+    sid = str(fav.get("chat") or fav.get("from_user") or "").strip()
+
+    def excluded(value: str, uid: str = "", room: str = "") -> bool:
+        name = strip_invisible_controls(_unescape_bounded(value)).strip()
+        clean_uid = strip_invisible_controls(_unescape_bounded(uid)).strip()
+        return policy._is_person_excluded(
+            clean_uid, name, meta_map, resolved_name_index, room or sid
+        )
+
+    def known_person(uid: str) -> bool:
+        entry = meta_map.get(uid)
+        return bool(entry and entry.get("is_contact", True) and not entry.get("is_group"))
+
+    raw_xml = fav.get("_raw_xml")
+    if isinstance(raw_xml, str) and raw_xml.strip():
+        return _forward_needs_redaction(
+            raw_xml,
+            excluded,
+            excluded_id=lambda uid: excluded("", uid),
+            is_favorite=True,
+            known_person=known_person,
+            room_excluded=lambda name, room: excluded(name, room=room),
+        )
+    raw_items = fav.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return True
+    for sub in raw_items:
+        if not isinstance(sub, Mapping):
+            return True
+        person_ids, chat_ids, name_vals = _node_source_ids_and_names(sub)
+        if any(excluded("", v) for v in chat_ids) or any(excluded("", v) for v in person_ids):
+            return True
+        identified = person_ids and any(known_person(v) for v in person_ids)
+        if not identified and (not name_vals or any(excluded(v) for v in name_vals)):
+            return True
+    return False
+
+
+def query_visible_favorites(
+    policy: PrivacyPolicy,
+    favorites_reader: Any,
+    meta: MetaSource,
+    *,
+    query: str = "",
+    type_filter: Optional[Any] = None,
+    tag: Optional[str] = None,
+    since: Optional[int] = None,
+    until: Optional[int] = None,
+    include_placeholders: bool = True,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Load favorites once, enforce privacy first, then filter type/tag/query on visible results."""
+    from chatvault_mcp.db.favorites import FavoritesReader
+
+    if favorites_reader is None or not favorites_reader.available():
+        return False, []
+    resolved_type = (
+        favorites_reader._resolve_type_filter(type_filter)
+        if type_filter is not None and type_filter != ""
+        else None
+    )
+    if type_filter is not None and type_filter != "" and resolved_type is None:
+        return True, []
+    avail, items = favorites_reader.query_all(since=since, until=until)
+    if not avail:
+        return False, []
+    needle = (query or "").strip()
+    tag_needle = (tag or "").strip().lower()
+    visible: List[Dict[str, Any]] = []
+    for item in items:
+        if needle and not FavoritesReader.matches_query(item, needle):
+            continue
+        cleaned = filter_favorite(policy, item, meta, query=needle)
+        if cleaned is None:
+            continue
+        is_ph = bool(cleaned.get("redacted"))
+        if is_ph and not include_placeholders:
+            continue
+        if resolved_type is not None and cleaned.get("type") != resolved_type:
+            continue
+        if tag_needle:
+            if is_ph or not any(tag_needle in str(t).lower() for t in (cleaned.get("tags") or ())):
+                continue
+        if needle and not FavoritesReader.matches_query(cleaned, needle):
+            continue
+        visible.append(cleaned)
+    return True, visible
+
+
+def favorite_to_index_hit(
+    fav: Mapping[str, Any],
+    query: str = "",
+    *,
+    base_hit: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a canonical index search hit strictly from a current visible favorite."""
+    lid = fav.get("local_id")
+    title = str(fav.get("title") or "").strip()
+    text = str(fav.get("text") or "").strip()
+    hit: Dict[str, Any] = {
+        "doc_key": f"fav:{lid}",
+        "source_kind": "favorite",
+        "session": str(fav.get("chat") or fav.get("from_user") or ""),
+        "source_id": str(lid),
+        "title": title,
+        "text": text,
+        "snippet": _build_visible_snippet(title, text, query),
+        "created_at": int(fav.get("update_time") or 0),
+        "backend": "favorite_xml",
+        "metadata": {
+            "type_name": fav.get("type_name"),
+            "tags": list(fav.get("tags") or ()),
+            "url": fav.get("url", ""),
+            "from_user": fav.get("from_user", ""),
+            "from_name": fav.get("from_name", ""),
+            "chat": fav.get("chat", ""),
+            "chat_name": fav.get("chat_name", ""),
+        },
+    }
+    if isinstance(base_hit, Mapping):
+        for k in ("score", "semantic_score", "rrf_score", "lexical_rank", "indexed_at"):
+            if k in base_hit:
+                hit[k] = base_hit[k]
+    return hit
+
+
 def filter_favorite(
     policy: PrivacyPolicy,
     fav: Mapping[str, Any],
@@ -960,14 +1108,10 @@ def filter_favorite(
     *,
     query: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Filter one favorite item, filter nested chat-record items, and scrub quoted replies."""
+    """Filter one favorite item; replace hidden chat-record favorites with a minimal placeholder."""
     if not isinstance(fav, Mapping):
         return None
-    from chatvault_mcp.db.favorites import (
-        FavoritesReader,
-        rebuild_favorite_summary_fields,
-        strip_internal_favorite_fields,
-    )
+    from chatvault_mcp.db.favorites import FavoritesReader, strip_internal_favorite_fields
 
     if policy.is_empty:
         return strip_internal_favorite_fields(dict(fav))
@@ -978,139 +1122,40 @@ def filter_favorite(
     ):
         return None
 
+    if is_chat_record and _chat_record_needs_placeholder(policy, fav, meta):
+        if query and query.strip():
+            return None
+        return _placeholder_favorite(fav)
+
     meta_map, name_index, _ = _unwrap_meta(meta)
     resolved_name_index = (
         name_index if name_index is not None else policy.build_name_meta_index(meta_map)
     )
-    out = dict(fav)
+    out = strip_internal_favorite_fields(dict(fav))
     content_modified = False
-
-    if is_chat_record:
-        raw_items = fav.get("items")
-        kept_items: List[Dict[str, Any]] = []
-        if isinstance(raw_items, list):
-            for sub in raw_items:
-                if not isinstance(sub, Mapping):
-                    content_modified = True
-                    continue
-                if not _favorite_item_has_source(sub):
-                    # Unresolvable inner source with active privacy policy -> hide inner item.
-                    content_modified = True
-                    continue
-                if _favorite_node_excluded(policy, sub, meta, depth=1):
-                    content_modified = True
-                    continue
-                clean_sub = strip_internal_favorite_fields(dict(sub))
-                for fld in ("description", "title"):
-                    val = clean_sub.get(fld)
-                    if isinstance(val, str) and "<refermsg" in val.lower():
-                        cleaned_sub_msg = policy.filter_message(
-                            {"content": val},
-                            session_meta_map=meta_map,
-                            _name_index=resolved_name_index,
-                        )
-                        if cleaned_sub_msg is None:
-                            clean_sub = {}
-                            content_modified = True
-                            break
-                        new_val = cleaned_sub_msg.get("content", val)
-                        if new_val != val:
-                            content_modified = True
-                        clean_sub[fld] = new_val
-                if clean_sub:
-                    kept_items.append(clean_sub)
-        else:
-            content_modified = True
-        out["items"] = kept_items
-        # Always rebuild summary fields from top-level titles + kept items, dropping raw
-        # top-level <desc> previews which may quote hidden/unattributed inner items.
-        prev_desc = out.get("description")
-        prev_text = out.get("text")
-        out = rebuild_favorite_summary_fields(out, drop_top_descs=True)
-        if out.get("description") != prev_desc or out.get("text") != prev_text:
-            content_modified = True
-
-    out = strip_internal_favorite_fields(out)
 
     # Scrub quoted reply or embedded <refermsg> from excluded authors across text fields.
     quoted_obj = out.get("quoted")
-    has_refermsg = any(
-        isinstance(out.get(fld), str) and "<refermsg" in str(out.get(fld)).lower()
-        for fld in ("content", "text", "description")
-    )
-    if isinstance(quoted_obj, Mapping) or has_refermsg:
+    is_quoted = isinstance(quoted_obj, Mapping)
+    if is_quoted or any(isinstance(out.get(f), str) and "<refermsg" in out[f].lower() for f in ("content", "text", "description")):
         should_pop_quoted = False
-        for fld in ("content", "text", "description"):
-            val = out.get(fld)
-            if not isinstance(val, str):
-                continue
-            probe: Dict[str, Any] = {"content": val}
-            if isinstance(quoted_obj, Mapping):
-                probe["quoted"] = quoted_obj
-            cleaned = policy.filter_message(
-                probe,
-                session_meta_map=meta_map,
-                _name_index=resolved_name_index,
-            )
+        fields = [f for f in ("content", "text", "description") if isinstance(out.get(f), str)]
+        for fld in fields or ([None] if is_quoted else []):
+            val = out[fld] if fld else ""
+            probe = {"content": val, **({"quoted": quoted_obj} if is_quoted else {})}
+            cleaned = policy.filter_message(probe, session_meta_map=meta_map, _name_index=resolved_name_index)
             if cleaned is None:
                 return None
-            new_val = cleaned.get("content", val)
-            if new_val != val:
+            if fld and cleaned.get("content", val) != val:
+                out[fld] = cleaned["content"]
                 content_modified = True
-            out[fld] = new_val
-            if isinstance(quoted_obj, Mapping) and "quoted" not in cleaned:
-                should_pop_quoted = True
-        if isinstance(quoted_obj, Mapping) and not should_pop_quoted:
-            probe = {"content": "", "quoted": quoted_obj}
-            cleaned = policy.filter_message(
-                probe,
-                session_meta_map=meta_map,
-                _name_index=resolved_name_index,
-            )
-            if cleaned is None:
-                return None
-            if "quoted" not in cleaned:
+            if is_quoted and "quoted" not in cleaned:
                 should_pop_quoted = True
         if should_pop_quoted:
             out.pop("quoted", None)
             content_modified = True
     if content_modified and query and query.strip() and not FavoritesReader.matches_query(out, query):
         return None
-    return out
-
-
-def filter_favorites_payload(
-    policy: PrivacyPolicy,
-    payload: Dict[str, Any],
-    meta: MetaSource,
-    *,
-    query: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Filter a favorites response envelope cleanly without mutating the input."""
-    if not isinstance(payload, Mapping) or not isinstance(payload.get("favorites"), list):
-        return dict(payload) if isinstance(payload, Mapping) else payload
-    eff_query = query if query is not None else (
-        str(payload.get("query")) if isinstance(payload.get("query"), str) else None
-    )
-    if policy.is_empty:
-        from chatvault_mcp.db.favorites import strip_internal_favorite_fields
-
-        out = dict(payload)
-        out["favorites"] = [
-            strip_internal_favorite_fields(dict(fav)) if isinstance(fav, Mapping) else fav
-            for fav in payload["favorites"]
-        ]
-        return out
-    filtered: List[Dict[str, Any]] = []
-    for fav in payload["favorites"]:
-        cleaned = filter_favorite(policy, fav, meta, query=eff_query)
-        if cleaned is not None:
-            filtered.append(cleaned)
-    out = dict(payload)
-    out["favorites"] = filtered
-    out["total"] = len(filtered)
-    if "count" in out:
-        out["count"] = len(filtered)
     return out
 
 
@@ -1525,14 +1570,34 @@ def filter_moment_post(
     return cleaned
 
 
+def _load_live_favorite(
+    local_id: int, favorites_reader: Optional[Any], favorites_cache: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    if favorites_reader is None:
+        return None
+    if favorites_cache is not None:
+        if "__items__" not in favorites_cache:
+            avail, items = favorites_reader.query_all() if hasattr(favorites_reader, "query_all") else (False, [])
+            favorites_cache["__items__"] = {int(i["local_id"]): i for i in items if i.get("local_id") is not None} if avail else None
+        return (favorites_cache["__items__"] or {}).get(local_id)
+    return favorites_reader.get_by_local_id(local_id) if hasattr(favorites_reader, "get_by_local_id") else None
+
+
+def _build_visible_snippet(title: str, text: str, query: str) -> str:
+    body = (text or title or "").strip()
+    if not body:
+        return ""
+    needle = (query or "").strip().lower()
+    pos = body.lower().find(needle) if needle else -1
+    return body[max(0, pos - 40) : min(len(body), pos + len(needle) + 80)] if pos >= 0 else body[:160]
+
+
 def _index_source_visible(
     policy: PrivacyPolicy,
     hit: Mapping[str, Any],
     meta: MetaSource,
-    *,
-    favorites_reader: Optional[Any] = None,
 ) -> bool:
-    """Return True when a multimodal index search hit is permitted by policy."""
+    """Check non-favorite index hit source visibility (favorites are always verified live)."""
     if policy.is_empty:
         return True
     meta_map, name_index, _ = _unwrap_meta(meta)
@@ -1558,55 +1623,6 @@ def _index_source_visible(
         disp = str(hit.get(disp_key) or hit_meta.get(disp_key) or "").strip()
         if disp and sess not in meta_map and is_target_excluded(policy, disp, meta):
             return False
-    if str(hit.get("source_kind") or "").strip().lower() == "favorite":
-        fav_probe: Dict[str, Any] = {
-            "chat": hit_meta.get("chat") or sess,
-            "chat_name": hit_meta.get("chat_name") or "",
-            "from_user": hit_meta.get("from_user") or "",
-            "from_name": hit_meta.get("from_name") or "",
-            "source_from_users": list(
-                hit_meta.get("source_from_users")
-                or hit_meta.get("_source_from_users")
-                or ()
-            ),
-            "source_chats": list(
-                hit_meta.get("source_chats")
-                or hit_meta.get("_source_chats")
-                or ()
-            ),
-        }
-        if not is_favorite_visible(policy, fav_probe, meta):
-            return False
-        needs_live_verify = (
-            not hit_meta.get("sources_complete")
-            or bool(hit_meta.get("has_nested_items"))
-            or str(hit_meta.get("type_name") or "").strip().lower()
-            in ("chat_log", "chat_record")
-        )
-        if needs_live_verify:
-            raw_sid = str(hit.get("source_id") or "").strip()
-            backend = str(hit.get("backend") or "").strip().lower()
-            is_live_fav_row = backend == "favorite_xml" or raw_sid.isdigit()
-            if is_live_fav_row:
-                if (
-                    favorites_reader is None
-                    or not hasattr(favorites_reader, "get_by_local_id")
-                    or not raw_sid.isdigit()
-                ):
-                    return False
-                live_fav = favorites_reader.get_by_local_id(int(raw_sid))
-                if live_fav is None:
-                    return False
-                cleaned_fav = filter_favorite(policy, live_fav, meta)
-                if cleaned_fav is None:
-                    return False
-                if _is_chat_record_favorite(live_fav) and (
-                    len(cleaned_fav.get("items") or ())
-                    < len(live_fav.get("items") or ())
-                    or cleaned_fav.get("text") != live_fav.get("text")
-                ):
-                    # Indexed FTS text/snippet still holds filtered/unattributed inner items.
-                    return False
     return True
 
 
@@ -1617,18 +1633,39 @@ def filter_index_hit(
     query: str = "",
     *,
     favorites_reader: Optional[Any] = None,
+    favorites_cache: Optional[Dict[str, Any]] = None,
+    semantic: bool = False,
     verified_sources: Optional[dict[tuple[str, str], int]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Recheck stored chat XML at read time, even for indexes built without a policy."""
+    """Recheck stored chat XML, derived media, and semantic Favorites; lexical favorites bypass index."""
     if policy.is_empty:
         return dict(hit)
+    if str(hit.get("source_kind") or "").strip().lower() == "favorite":
+        if not semantic:
+            return None
+        raw_sid = str(hit.get("source_id") or "").strip()
+        if not raw_sid.isdigit():
+            return None
+        live_fav = _load_live_favorite(int(raw_sid), favorites_reader, favorites_cache)
+        if live_fav is None:
+            return None
+        visible_fav = filter_favorite(policy, live_fav, meta)
+        if visible_fav is None or visible_fav.get("redacted"):
+            return None
+        vis_title = str(visible_fav.get("title") or "").strip()
+        vis_text = str(visible_fav.get("text") or "").strip()
+        if (
+            vis_title != str(hit.get("title") or "").strip()
+            or vis_text != str(hit.get("text") or "").strip()
+        ):
+            return None
+        return favorite_to_index_hit(visible_fav, query, base_hit=hit)
+
     if hit.get("source_kind") in _DERIVED_MEDIA:
         key = (hit.get("session"), str(hit.get("source_id")))
         if not verified_sources or verified_sources.get(key) != _DERIVED_MEDIA[hit["source_kind"]]:
             return None
-    if not _index_source_visible(
-        policy, hit, meta, favorites_reader=favorites_reader
-    ):
+    if not _index_source_visible(policy, hit, meta):
         return None
     out = dict(hit)
     if hit.get("source_kind") == "chat":
@@ -1654,8 +1691,15 @@ _DERIVED_MEDIA = {"image_ocr": 3, "voice": 34, "file": 49}
 
 
 def filter_index_batch(
-    policy: PrivacyPolicy, reader: Any, hits: list, meta: SessionMetaIndex, query: str = "",
-    *, favorites_reader: Any = None,
+    policy: PrivacyPolicy,
+    reader: Any,
+    hits: list,
+    meta: MetaSource,
+    query: str = "",
+    *,
+    favorites_reader: Any = None,
+    favorites_cache: Optional[Dict[str, Any]] = None,
+    semantic: bool = False,
 ) -> list:
     """Keep raw page positions (None for hidden hits) so pagination advances by source rows."""
     if policy.is_empty:
@@ -1681,9 +1725,115 @@ def filter_index_batch(
                 verified[key] = row["type"]
             seen.add(key)
     return [
-        filter_index_hit(policy, hit, meta, query, favorites_reader=favorites_reader, verified_sources=verified)
+        filter_index_hit(
+            policy,
+            hit,
+            meta,
+            query,
+            favorites_reader=favorites_reader,
+            favorites_cache=favorites_cache,
+            semantic=semantic,
+            verified_sources=verified,
+        )
         for hit in hits
     ]
+
+
+def search_scoped_index(
+    policy: PrivacyPolicy,
+    index: Any,
+    favorites_reader: Any,
+    meta: MetaSource,
+    query: str,
+    *,
+    reader: Any = None,
+    mode: str = "lexical",
+    kind: Optional[str] = None,
+    session: Optional[str] = None,
+    limit: int = 20,
+    offset: int = 0,
+    embed_client: Optional[Any] = None,
+    visible_favorites: Optional[List[Dict[str, Any]]] = None,
+    check_cancelled: Optional[Callable[[], None]] = None,
+) -> Dict[str, Any]:
+    """Unified privacy-scoped index search shared by REST API, MCP, and CLI."""
+    base = {"schema": "wechat.core.v1", "mode": mode, "query": query, "offset": offset, "limit": limit}
+    if session and is_target_excluded(policy, session, meta):
+        return {**base, "available": index.exists(), "results": [], "total": 0, "has_more": False, "excluded": True}
+    is_sem = mode != "lexical"
+    live_favs = (not is_sem) and (kind is None or kind == "favorite")
+    if live_favs and not index.exists():
+        return {**base, "available": False, "results": [], "total": 0, "has_more": False}
+
+    fav_hits: List[Dict[str, Any]] = []
+    if live_favs:
+        vis_favs = visible_favorites
+        if vis_favs is None:
+            _, vis_favs = query_visible_favorites(policy, favorites_reader, meta, query=query, include_placeholders=False)
+        if session:
+            vis_favs = [f for f in vis_favs if session in (f.get("chat"), f.get("from_user"))]
+        fav_hits = [favorite_to_index_hit(f, query) for f in vis_favs]
+        if kind == "favorite":
+            page = fav_hits[offset : offset + limit]
+            return {**base, "available": True, "results": page, "total": len(fav_hits), "has_more": (offset + len(page)) < len(fav_hits)}
+
+    envelope_box: Dict[str, Any] = {}
+    exclude_kinds = ("favorite",) if live_favs else None
+    fav_cache: Dict[str, Any] = {}
+
+    def _fetch(lim: int, off: int) -> List[Dict[str, Any]]:
+        if check_cancelled is not None:
+            check_cancelled()
+        try:
+            raw = (
+                index.search(query, kind=kind, exclude_kinds=exclude_kinds, session=session, limit=lim, offset=off)
+                if not is_sem
+                else index.search_hybrid(query, client=embed_client, mode=mode, kind=kind, session=session, limit=lim, offset=off)
+            )
+        except TypeError:
+            if off > 0:
+                return []
+            raw = index.search(query, limit=lim) if not is_sem else index.search_hybrid(query, client=embed_client, mode=mode, limit=lim)
+        if isinstance(raw, Mapping):
+            if not envelope_box:
+                envelope_box.update(raw)
+            return filter_index_batch(
+                policy,
+                reader,
+                list(raw.get("results") or []),
+                meta,
+                query,
+                favorites_reader=favorites_reader,
+                favorites_cache=fav_cache,
+                semantic=is_sem,
+            )
+        return []
+
+    merge_favs = bool(fav_hits)
+    paged = filter_transform_paged_items(
+        _fetch,
+        lambda hit: hit,
+        limit=(min(1000, offset + limit) if merge_favs else limit),
+        offset=(0 if merge_favs else offset),
+        max_batch=200,
+        count_total=True,
+    )
+    out = {**(envelope_box if envelope_box else {"available": index.exists()}), **base}
+    if merge_favs:
+        combined = paged.items + fav_hits
+        if paged.items:
+            combined.sort(key=lambda r: int(r.get("created_at") or 0), reverse=True)
+        out["results"] = combined[offset : offset + limit]
+        out["has_more"] = (offset + len(out["results"])) < (paged.total + len(fav_hits)) or (not paged.total_is_exact)
+    else:
+        out["results"] = paged.items
+        out["has_more"] = paged.has_more
+    if paged.total_is_exact:
+        out["total"] = paged.total + len(fav_hits)
+    else:
+        out.pop("total", None)
+        out["total_omitted"] = True
+    return out
 
 
 def scoped_recall_stats(
@@ -1726,7 +1876,12 @@ def scoped_recall_stats(
     }
 
 
-def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex, reader: Any) -> Dict[str, Any]:
+def scoped_index_stats(
+    policy: PrivacyPolicy,
+    index: Any,
+    meta: SessionMetaIndex,
+    reader: Any = None,
+) -> Dict[str, Any]:
     if policy.is_empty:
         return index.stats()
     exists = index.exists()
@@ -1750,7 +1905,8 @@ def scoped_index_stats(policy: PrivacyPolicy, index: Any, meta: SessionMetaIndex
                     "note": "Visible index coverage could not be verified."}
     return {
         **result, "total": sum(by_kind.values()), "by_kind": by_kind, "last_indexed_at": last,
-        "embeddings_omitted": True, "note": "Stored vectors may include text removed by the current policy.",
+        "embeddings_omitted": True, "favorites_omitted": True,
+        "note": "Stored vectors and favorite counts are omitted under a hide list.",
     }
 
 

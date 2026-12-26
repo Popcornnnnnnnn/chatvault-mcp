@@ -2859,7 +2859,7 @@ def favorites_cmd(
         strip_internal_favorite_fields,
     )
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, query_visible_favorites
 
     eff_limit, eff_offset = normalize_favorites_pagination(limit, offset, max_limit=500)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
@@ -2887,14 +2887,14 @@ def favorites_cmd(
                     for fav in res["favorites"]
                 ]
         else:
-            available, all_items = fav_reader.query_all(
-                query=query, type_filter=fav_type, tag=tag
+            available, visible = query_visible_favorites(
+                policy,
+                fav_reader,
+                meta_index,
+                query=query,
+                type_filter=fav_type,
+                tag=tag,
             )
-            visible = [
-                cleaned
-                for fav in all_items
-                if (cleaned := filter_favorite(policy, fav, meta_index, query=query)) is not None
-            ]
             page = visible[eff_offset : eff_offset + eff_limit]
             res = {
                 "available": available,
@@ -3615,7 +3615,12 @@ def index_cmd(
     idx = MultimodalIndex(data_dir)
 
     def index_stats():
-        return scoped_index_stats(policy, idx, SessionMetaIndex.build(reader, policy=policy), reader)
+        return scoped_index_stats(
+            policy,
+            idx,
+            SessionMetaIndex.build(reader, policy=policy),
+            reader,
+        )
 
     if stats_only:
         summary = {"stats": index_stats()}
@@ -3752,11 +3757,11 @@ def find_cmd(
         excluded_search_sessions,
         PrivacyMetadataError,
         SessionMetaIndex,
-        filter_favorite,
-        filter_index_batch,
         is_session_excluded,
         is_target_excluded,
+        query_visible_favorites,
         resolve_meta_matches_by_name,
+        search_scoped_index,
     )
 
     since_ts = _parse_timestamp_arg(since, name="since")
@@ -3837,9 +3842,8 @@ def find_cmd(
 
         eff_mode = "hybrid" if (semantic and mode == "lexical") else mode
         idx_mode_info: dict[str, Any] = {"mode": eff_mode}
-        if eff_mode == "lexical":
-            idx_res = idx.search(query, kind=kind, session=target_session, limit=fetch_lim)
-        else:
+        embed_client = None
+        if eff_mode != "lexical":
             try:
                 embed_client = build_embedding_client(
                     cfg,
@@ -3849,46 +3853,67 @@ def find_cmd(
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
-            idx_res = idx.search_hybrid(
+        if not policy.is_empty:
+            _, vis_favs = (
+                query_visible_favorites(
+                    policy, fav_reader, meta_index, query=query, include_placeholders=False
+                )
+                if (not kind or kind == "favorite") and fav_reader.available()
+                else (False, [])
+            )
+            if target_session:
+                vis_favs = [
+                    f for f in vis_favs if target_session in (f.get("chat"), f.get("from_user"))
+                ]
+            idx_res = search_scoped_index(
+                policy,
+                idx,
+                fav_reader,
+                meta_index,
                 query,
-                client=embed_client,
+                reader=reader,
                 mode=eff_mode,
                 kind=kind,
                 session=target_session,
-                limit=fetch_lim,
+                limit=limit,
+                offset=0,
+                embed_client=embed_client,
+                visible_favorites=vis_favs,
             )
+            idx_hits = list(idx_res.get("results") or [])[:limit]
+            fav_hits = vis_favs[:limit]
+        else:
+            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+
+            idx_res = (
+                idx.search(query, kind=kind, session=target_session, limit=fetch_lim)
+                if eff_mode == "lexical"
+                else idx.search_hybrid(
+                    query,
+                    client=embed_client,
+                    mode=eff_mode,
+                    kind=kind,
+                    session=target_session,
+                    limit=fetch_lim,
+                )
+            )
+            raw_favs = (
+                fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
+                if (not kind or kind == "favorite") and fav_reader.available()
+                else []
+            )
+            idx_hits = list(idx_res.get("results") or [])[:limit]
+            fav_hits = [
+                strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
+                for fav in raw_favs[:limit]
+            ]
+        if eff_mode != "lexical":
             idx_mode_info = {
                 "mode": idx_res.get("mode", eff_mode),
                 "requested_mode": idx_res.get("requested_mode", eff_mode),
             }
             if idx_res.get("fallback_reason"):
                 idx_mode_info["fallback_reason"] = idx_res["fallback_reason"]
-        raw_idx = idx_res.get("results", [])
-        raw_favs = (
-            fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
-            if (not kind or kind == "favorite") and fav_reader.available()
-            else []
-        )
-        if not policy.is_empty:
-            idx_hits = [hit for hit in filter_index_batch(
-                policy, reader, raw_idx, meta_index, query, favorites_reader=fav_reader
-            ) if hit is not None][:limit]
-            fav_hits = [
-                cleaned
-                for cleaned in (
-                    filter_favorite(policy, fav, meta_index, query=query)
-                    for fav in raw_favs
-                )
-                if cleaned is not None
-            ][:limit]
-        else:
-            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
-
-            idx_hits = raw_idx[:limit]
-            fav_hits = [
-                strip_internal_favorite_fields(fav) if isinstance(fav, dict) else fav
-                for fav in raw_favs[:limit]
-            ]
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -5419,72 +5444,76 @@ def report_favorites_cmd(
 
         kept: list[dict[str, Any]] = []
         if available:
-            scan_offset = 0
-            batch_size = min(500, max(eff_limit * 2, 100))
-            for _ in range(25):
-                if query.strip():
-                    batch_res = fav_reader.search_favorites(
-                        query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                    )
-                else:
-                    batch_res = fav_reader.list_favorites(
-                        limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
-                    )
-                rows = list(batch_res.get("favorites") or [])
-                if not rows:
-                    break
-                for fav in rows:
-                    if not include_hidden:
-                        cur_policy = policy_provider.get()
-                        if not cur_policy.is_empty:
-                            if cached_meta_index is None:
-                                cached_meta_index = SessionMetaIndex(
-                                    meta_map,
-                                    name_index=cur_policy.build_name_meta_index(meta_map),
-                                )
-                            filtered_fav = filter_favorite(
-                                cur_policy, fav, cached_meta_index, query=query
+            resolved_type = (
+                fav_reader._resolve_type_filter(fav_type)
+                if fav_type is not None and fav_type != ""
+                else None
+            )
+            tag_needle = (tag or "").strip().lower()
+            if fav_type is not None and fav_type != "" and resolved_type is None:
+                all_rows: list[dict[str, Any]] = []
+            else:
+                _, all_rows = fav_reader.query_all(since=cutoff_ts or None)
+            for fav in all_rows:
+                if query.strip() and not FavoritesReader.matches_query(fav, query):
+                    continue
+                if not include_hidden:
+                    cur_policy = policy_provider.get()
+                    if not cur_policy.is_empty:
+                        if cached_meta_index is None:
+                            cached_meta_index = SessionMetaIndex(
+                                meta_map,
+                                name_index=cur_policy.build_name_meta_index(meta_map),
                             )
-                            if filtered_fav is None:
-                                continue
-                            fav = filtered_fav
-                    if target_uname and target_uname not in (
-                        str(fav.get("chat") or ""),
-                        str(fav.get("from_user") or ""),
-                    ):
-                        continue
-                    item_ts = int(fav.get("update_time") or fav.get("create_time") or 0)
-                    if cutoff_ts > 0 and item_ts > 0 and item_ts < cutoff_ts:
-                        continue
-                    from chatvault_mcp.db.favorites import strip_internal_favorite_fields
+                        filtered_fav = filter_favorite(
+                            cur_policy, fav, cached_meta_index, query=query
+                        )
+                        if filtered_fav is None:
+                            continue
+                        fav = filtered_fav
+                is_ph = bool(fav.get("redacted"))
+                if resolved_type is not None and fav.get("type") != resolved_type:
+                    continue
+                if tag_needle and (
+                    is_ph or not any(tag_needle in str(t).lower() for t in (fav.get("tags") or ()))
+                ):
+                    continue
+                if query.strip() and not FavoritesReader.matches_query(fav, query):
+                    continue
+                if target_uname and target_uname not in (
+                    str(fav.get("chat") or ""),
+                    str(fav.get("from_user") or ""),
+                ):
+                    continue
+                item_ts = int(fav.get("update_time") or fav.get("create_time") or 0)
+                if cutoff_ts > 0 and item_ts > 0 and item_ts < cutoff_ts:
+                    continue
+                from chatvault_mcp.db.favorites import strip_internal_favorite_fields
 
-                    clean_fav = strip_internal_favorite_fields(dict(fav))
-                    if redact:
-                        clean_fav, _ = redact_message(clean_fav)
-                        for fld in (
-                            "from_name",
-                            "chat_name",
-                            "source",
-                            "source_name",
-                            "title",
-                            "description",
-                            "snippet",
-                            "url",
-                            "items",
-                            "location",
-                            "inline_tags",
-                            "tags",
-                        ):
-                            if clean_fav.get(fld) is not None:
-                                clean_fav[fld] = _redact_favorite_value(
-                                    clean_fav[fld], redact_text
-                                )
-                    kept.append(clean_fav)
-                    if len(kept) >= eff_limit:
-                        break
-                if len(kept) >= eff_limit or len(rows) < batch_size:
+                clean_fav = strip_internal_favorite_fields(dict(fav))
+                if redact:
+                    clean_fav, _ = redact_message(clean_fav)
+                    for fld in (
+                        "from_name",
+                        "chat_name",
+                        "source",
+                        "source_name",
+                        "title",
+                        "description",
+                        "snippet",
+                        "url",
+                        "items",
+                        "location",
+                        "inline_tags",
+                        "tags",
+                    ):
+                        if clean_fav.get(fld) is not None:
+                            clean_fav[fld] = _redact_favorite_value(
+                                clean_fav[fld], redact_text
+                            )
+                kept.append(clean_fav)
+                if len(kept) >= eff_limit:
                     break
-                scan_offset += len(rows)
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:

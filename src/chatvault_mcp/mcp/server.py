@@ -108,16 +108,16 @@ from chatvault_mcp.privacy_scope import (
     SessionMetaIndex,
     filter_dossier_payload,
     filter_favorite,
-    filter_favorites_payload,
     filter_moment_post,
     filter_paged_items,
     filter_transform_paged_items,
-    filter_index_batch,
+    query_visible_favorites,
     filter_session,
     resolve_visible_session,
     scoped_history_stats,
     scoped_recall_stats,
     scoped_index_stats,
+    search_scoped_index,
     media_source_visible,
     visible_event_page,
     is_moment_author_excluded,
@@ -644,13 +644,6 @@ def create_mcp_server(
         if source is not None and source == _meta_source_fp():
             meta_index_cache = (key, built)
         return built
-
-    def _filter_favorites_response(res: Dict[str, Any]) -> Dict[str, Any]:
-        policy = _get_privacy_policy()
-        if not isinstance(res.get("favorites"), list):
-            return res
-        meta_index = _build_session_meta_index(policy) if not policy.is_empty else SessionMetaIndex.empty()
-        return filter_favorites_payload(policy, res, meta_index)
 
     def _parse_offset_cursor(cursor: Optional[str], offset: int) -> int:
         if cursor and offset > 0:
@@ -2107,6 +2100,80 @@ def create_mcp_server(
             )
         return safe_untrusted(_impl, ingest_toxic_flow=False)
 
+    def _query_visible_favorites(
+        *,
+        query: Optional[str] = None,
+        fav_type: Optional[str] = None,
+        tag: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> dict:
+        eff_limit, eff_offset = normalize_favorites_pagination(
+            limit, offset, max_limit=200
+        )
+        if not favorites_reader.available():
+            return {
+                "schema": "wechat.core.v1",
+                "available": False,
+                "query": query,
+                "favorites": [],
+                "count": 0,
+                "total": 0,
+                "limit": eff_limit,
+                "offset": eff_offset,
+                "has_more": False,
+                "freshness": int(time.time()),
+            }
+
+        policy = _get_privacy_policy()
+        if policy.is_empty:
+            if query and query.strip():
+                raw = favorites_reader.search_favorites(
+                    query, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
+                )
+            else:
+                raw = favorites_reader.list_favorites(
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
+                )
+            raw_favs = list(raw.get("favorites") or []) if isinstance(raw, Mapping) else []
+            favs = [
+                strip_internal_favorite_fields(dict(item))
+                if isinstance(item, Mapping)
+                else item
+                for item in raw_favs
+            ]
+            total_out = (
+                int(raw["total"])
+                if isinstance(raw, Mapping) and raw.get("total") is not None
+                else len(favs)
+            )
+            has_more = bool(raw.get("has_more")) if isinstance(raw, Mapping) else False
+        else:
+            meta_index = _build_session_meta_index(policy)
+            _, visible = query_visible_favorites(
+                policy,
+                favorites_reader,
+                meta_index,
+                query=query or "",
+                type_filter=fav_type,
+                tag=tag,
+            )
+            total_out = len(visible)
+            favs = visible[eff_offset : eff_offset + eff_limit]
+            has_more = (eff_offset + len(favs)) < total_out
+        return {
+            "schema": "wechat.core.v1",
+            "available": True,
+            "query": query,
+            "favorites": favs,
+            "count": len(favs),
+            "total": total_out,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": has_more,
+            "freshness": int(time.time()),
+        }
+
     @_register_tool()
     def wechat_core_favorites(
         query: Optional[str] = None,
@@ -2120,79 +2187,9 @@ def create_mcp_server(
         def _impl() -> dict:
             if refresh:
                 _refresh_reader()
-            eff_limit, eff_offset = normalize_favorites_pagination(
-                limit, offset, max_limit=200
+            return _query_visible_favorites(
+                query=query, fav_type=fav_type, tag=tag, limit=limit, offset=offset
             )
-            if not favorites_reader.available():
-                return {
-                    "schema": "wechat.core.v1",
-                    "available": False,
-                    "query": query,
-                    "favorites": [],
-                    "total": 0,
-                    "limit": eff_limit,
-                    "offset": eff_offset,
-                    "has_more": False,
-                    "freshness": int(time.time()),
-                }
-
-            raw_total_box: Dict[str, Optional[int]] = {"total": None}
-
-            def _fetch(lim: int, off: int) -> List[Dict[str, Any]]:
-                if query and query.strip():
-                    raw = favorites_reader.search_favorites(
-                        query, limit=lim, offset=off, type_filter=fav_type, tag=tag
-                    )
-                else:
-                    raw = favorites_reader.list_favorites(
-                        limit=lim, offset=off, type_filter=fav_type, tag=tag
-                    )
-                if isinstance(raw, Mapping):
-                    if raw.get("total") is not None and raw_total_box["total"] is None:
-                        raw_total_box["total"] = int(raw["total"])
-                    return list(raw.get("favorites") or [])
-                return []
-
-            policy = _get_privacy_policy()
-            if policy.is_empty:
-                fetched = _fetch(eff_limit + 1, eff_offset)
-                has_more = len(fetched) > eff_limit
-                favs = [
-                    strip_internal_favorite_fields(dict(item))
-                    if isinstance(item, Mapping)
-                    else item
-                    for item in fetched[:eff_limit]
-                ]
-                total_out = (
-                    raw_total_box["total"]
-                    if raw_total_box["total"] is not None
-                    else len(favs)
-                )
-            else:
-                meta_index = _build_session_meta_index(policy)
-                _, all_items = favorites_reader.query_all(
-                    query=query, type_filter=fav_type, tag=tag
-                )
-                visible = [
-                    cleaned
-                    for item in all_items
-                    if (cleaned := filter_favorite(policy, item, meta_index, query=query)) is not None
-                ]
-                total_out = len(visible)
-                favs = visible[eff_offset : eff_offset + eff_limit]
-                has_more = (eff_offset + len(favs)) < total_out
-            return {
-                "schema": "wechat.core.v1",
-                "available": True,
-                "query": query,
-                "favorites": favs,
-                "count": len(favs),
-                "total": total_out,
-                "limit": eff_limit,
-                "offset": eff_offset,
-                "has_more": has_more,
-                "freshness": int(time.time()),
-            }
         return safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True)
 
     @_register_tool()
@@ -2706,98 +2703,34 @@ def create_mcp_server(
                 check_cancelled()
                 embed_client = build_embedding_client(config) if semantic else None
 
-                def _run_idx_query(lim: int, off: int) -> Dict[str, Any]:
-                    if semantic:
-                        return multimodal_index.search_hybrid(
-                            query,
-                            client=embed_client,
-                            mode="hybrid",
-                            limit=lim,
-                            offset=off,
-                        )
-                    return multimodal_index.search(query, limit=lim, offset=off)
-
                 if policy.is_empty:
-                    idx_res = _run_idx_query(eff_limit, 0)
+                    idx_res = (
+                        multimodal_index.search_hybrid(query, client=embed_client, mode="hybrid", limit=eff_limit, offset=0)
+                        if semantic
+                        else multimodal_index.search(query, limit=eff_limit, offset=0)
+                    )
                     idx_hits = idx_res.get("results", [])
                     completed_steps += 1
                     check_cancelled()
-                    report_progress(
-                        completed_steps,
-                        total=total_steps,
-                        message="Searching Favorites...",
-                    )
+                    report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
                     fav_hits = [
                         strip_internal_favorite_fields(dict(f)) if isinstance(f, Mapping) else f
-                        for f in (
-                            favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", [])
-                            if favorites_reader.available()
-                            else []
-                        )
+                        for f in (favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", []) if favorites_reader.available() else [])
                     ]
                 else:
-                    idx_mode_seen: List[str] = []
-
-                    def _fetch_idx_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        check_cancelled()
-                        try:
-                            res_page = _run_idx_query(lim, off)
-                        except TypeError:
-                            if off > 0:
-                                return []
-                            res_page = _run_idx_query(lim, 0)
-                        if isinstance(res_page, dict) and res_page.get("mode"):
-                            idx_mode_seen.append(str(res_page["mode"]))
-                        return filter_index_batch(
-                            policy, reader, list(res_page.get("results", [])), meta_index, query,
-                            favorites_reader=favorites_reader,
-                        )
-
-                    def _fetch_fav_page(lim: int, off: int) -> List[Dict[str, Any]]:
-                        check_cancelled()
-                        if not favorites_reader.available():
-                            return []
-                        try:
-                            return list(
-                                favorites_reader.search_favorites(query, limit=lim, offset=off).get(
-                                    "favorites", []
-                                )
-                            )
-                        except TypeError:
-                            if off > 0:
-                                return []
-                            return list(
-                                favorites_reader.search_favorites(query, limit=lim).get(
-                                    "favorites", []
-                                )
-                            )
-
-                    idx_hits = filter_transform_paged_items(
-                        _fetch_idx_page,
-                        lambda hit: hit,
-                        limit=eff_limit,
-                        offset=0,
-                        max_batch=200,
-                    ).items
-                    idx_res = {"mode": idx_mode_seen[0] if idx_mode_seen else ("hybrid" if semantic else "lexical")}
+                    _, vis_favs = query_visible_favorites(
+                        policy, favorites_reader, meta_index, query=query, include_placeholders=False
+                    )
+                    idx_res = search_scoped_index(
+                        policy, multimodal_index, favorites_reader, meta_index, query,
+                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit, offset=0,
+                        embed_client=embed_client, visible_favorites=vis_favs, check_cancelled=check_cancelled,
+                    )
+                    idx_hits = list(idx_res.get("results") or [])
                     completed_steps += 1
                     check_cancelled()
-                    report_progress(
-                        completed_steps,
-                        total=total_steps,
-                        message="Searching Favorites...",
-                    )
-                    fav_hits = (
-                        filter_transform_paged_items(
-                            _fetch_fav_page,
-                            lambda f: filter_favorite(policy, f, meta_index, query=query),
-                            limit=eff_limit,
-                            offset=0,
-                            max_batch=500,
-                        ).items
-                        if favorites_reader.available()
-                        else []
-                    )
+                    report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
+                    fav_hits = vis_favs[:eff_limit]
                 payload["index_results"] = idx_hits
                 payload["index_matches"] = len(idx_hits)
                 if semantic:
@@ -3333,8 +3266,7 @@ def create_mcp_server(
                 meta_index = _build_session_meta_index(policy)
                 post = _find_moment_post_by_tid(tid)
                 if post is not None:
-                    filtered_post = filter_moment_post(policy, post, meta_index)
-                    if filtered_post is None:
+                    if is_moment_author_excluded(policy, post, meta_index):
                         return {
                             "schema": "wechat.core.v1",
                             "status": "excluded",
@@ -3349,15 +3281,15 @@ def create_mcp_server(
                         raw_candidates = [
                             m for m in raw_candidates if m.get("id") == media_id
                         ] or raw_candidates
-                    vis_candidates = [
-                        m for m in (filtered_post.get("media") or [])
-                        if isinstance(m, Mapping) and m.get("type") in ("image", "video")
-                    ]
-                    if media_id:
-                        vis_candidates = [
-                            m for m in vis_candidates if m.get("id") == media_id
-                        ] or vis_candidates
-                    if raw_candidates and not vis_candidates:
+                    selected = raw_candidates[0] if raw_candidates else None
+                    if (
+                        selected is not None
+                        and is_moment_finder_excluded(policy, post.get("finder"), meta_index)
+                        and (
+                            bool(selected.get("_from_finder"))
+                            or post.get("content_type") in (28, 34)
+                        )
+                    ):
                         return {
                             "schema": "wechat.core.v1",
                             "status": "excluded",
@@ -3462,73 +3394,108 @@ def create_mcp_server(
             check_cancelled()
             report_progress(1, total=3, message="Filtering Moments cache by privacy policy...")
 
-            token_to_posts: Dict[str, List[Mapping[str, Any]]] = {}
+            token_to_posts: Dict[str, set[str]] = {}
+            blocked_tokens: set[str] = set()
+            video_post_ids: set[str] = set()
+            parse_errors = 0
 
-            def _add_token(tok: Any, post_obj: Mapping[str, Any]) -> None:
-                s = str(tok or "").strip()
-                if not s:
-                    return
-                token_to_posts.setdefault(s.lower(), []).append(post_obj)
-
-            def _add_url_hashes(raw_url: Any, post_obj: Mapping[str, Any]) -> None:
+            def _url_hashes(raw_url: Any) -> List[str]:
                 u = str(raw_url or "").strip()
                 if not u:
-                    return
-                _add_token(hashlib.md5(u.encode("utf-8")).hexdigest(), post_obj)
+                    return []
+                out_h = [hashlib.md5(u.encode("utf-8")).hexdigest().lower()]
                 stripped = MomentsReader._strip_url_query(u)
                 if stripped and stripped != u:
-                    _add_token(hashlib.md5(stripped.encode("utf-8")).hexdigest(), post_obj)
+                    out_h.append(hashlib.md5(stripped.encode("utf-8")).hexdigest().lower())
+                return out_h
+
+            def _record_token(tok: Any, post_id: str, blocked: bool) -> None:
+                s = str(tok or "").strip().lower()
+                if not s:
+                    return
+                if blocked:
+                    blocked_tokens.add(s)
+                elif post_id:
+                    token_to_posts.setdefault(s, set()).add(post_id)
 
             for post in all_posts:
-                _add_token(post.get("id"), post)
-                if post.get("tid") is not None:
-                    _add_token(post.get("tid"), post)
-                for media_item in post.get("media") or ():
-                    if isinstance(media_item, Mapping):
-                        _add_token(media_item.get("id"), post)
-                        _add_token(media_item.get("md5"), post)
-                        _add_token(media_item.get("videomd5"), post)
-                        _add_url_hashes(media_item.get("url"), post)
-                        _add_url_hashes(media_item.get("thumb"), post)
+                try:
+                    author_blocked = is_moment_author_excluded(policy, post, meta_index)
+                    finder_blocked = is_moment_finder_excluded(policy, post.get("finder"), meta_index)
+                    ctype = post.get("content_type")
+                    pid = str(post.get("tid") if post.get("tid") is not None else (post.get("id") or "")).strip()
+                    _record_token(post.get("id"), pid, author_blocked)
+                    if post.get("tid") is not None:
+                        _record_token(post.get("tid"), pid, author_blocked)
+                    for media_item in post.get("media") or ():
+                        if not isinstance(media_item, Mapping):
+                            continue
+                        media_blocked = author_blocked or (
+                            finder_blocked and (bool(media_item.get("_from_finder")) or ctype in (28, 34))
+                        )
+                        if not media_blocked and pid and (
+                            str(media_item.get("type") or "").lower() == "video"
+                            or media_item.get("videomd5")
+                            or media_item.get("live_photo")
+                        ):
+                            video_post_ids.add(pid)
+                        for fld in ("id", "md5", "videomd5"):
+                            _record_token(media_item.get(fld), pid, media_blocked)
+                        for ufld in ("url", "thumb"):
+                            for h in _url_hashes(media_item.get(ufld)):
+                                _record_token(h, pid, media_blocked)
                         lp = media_item.get("live_photo")
                         if isinstance(lp, Mapping):
-                            _add_token(lp.get("id"), post)
-                            _add_token(lp.get("md5"), post)
-                            _add_url_hashes(lp.get("url"), post)
+                            for fld in ("id", "md5"):
+                                _record_token(lp.get(fld), pid, media_blocked)
+                            for ufld in ("url", "thumb"):
+                                for h in _url_hashes(lp.get(ufld)):
+                                    _record_token(h, pid, media_blocked)
+                    finder_obj = post.get("finder")
+                    if isinstance(finder_obj, Mapping):
+                        f_blocked = author_blocked or finder_blocked
+                        for ufld in ("cover_url", "url", "thumb"):
+                            for h in _url_hashes(finder_obj.get(ufld)):
+                                _record_token(h, pid, f_blocked)
+                except Exception:
+                    parse_errors += 1
 
             known_users_by_token: Dict[str, List[str]] = {}
-            candidate_users = set(meta_map.keys()) | {
+            for uname in set(meta_map.keys()) | {
                 str(p.get("user_name") or "").strip() for p in all_posts if p.get("user_name")
-            }
-            for uname in candidate_users:
+            }:
                 if not uname:
                     continue
                 known_users_by_token.setdefault(uname.lower(), []).append(uname)
                 uname_md5 = hashlib.md5(uname.encode("utf-8")).hexdigest().lower()
                 known_users_by_token.setdefault(uname_md5, []).append(uname)
 
-            skipped_excluded = 0
             skipped_unattributable = 0
-            sibling_md5_cache: Dict[str, Optional[str]] = {}
+            file_md5_cache: Dict[str, List[str]] = {}
 
-            def _file_md5(path_obj: Path) -> Optional[str]:
+            def _content_md5s(data: bytes) -> List[str]:
+                digests = [hashlib.md5(data).hexdigest().lower()]
+                if len(data) > 24:
+                    trimmed = hashlib.md5(data[:-24]).hexdigest().lower()
+                    if trimmed not in digests:
+                        digests.append(trimmed)
+                return digests
+
+            def _file_md5s(path_obj: Path) -> List[str]:
                 key = str(path_obj)
-                if key in sibling_md5_cache:
-                    return sibling_md5_cache[key]
+                if key in file_md5_cache:
+                    return file_md5_cache[key]
                 try:
                     if path_obj.is_symlink() or not path_obj.is_file():
-                        sibling_md5_cache[key] = None
-                        return None
-                    digest = hashlib.md5()
-                    with path_obj.open("rb") as fh:
-                        for chunk in iter(lambda: fh.read(65536), b""):
-                            digest.update(chunk)
-                    val = digest.hexdigest().lower()
-                    sibling_md5_cache[key] = val
-                    return val
+                        file_md5_cache[key] = []
+                        return []
+                    raw = path_obj.read_bytes()
+                    vals = _content_md5s(raw)
+                    file_md5_cache[key] = vals
+                    return vals
                 except OSError:
-                    sibling_md5_cache[key] = None
-                    return None
+                    file_md5_cache[key] = []
+                    return []
 
             def _filename_keys(path_obj: Path) -> set[str]:
                 keys = {k for k in (path_obj.name.lower(), path_obj.stem.lower()) if k}
@@ -3536,46 +3503,25 @@ def create_mcp_server(
                     keys.add(f"{path_obj.parent.name.lower()}{path_obj.stem.lower()}")
                 return keys
 
-            def _posts_for_keys(keys: set[str]) -> List[Mapping[str, Any]]:
-                out_posts: List[Mapping[str, Any]] = []
-                for k in keys:
-                    out_posts.extend(token_to_posts.get(k, ()))
-                return out_posts
-
-            def _post_identities(posts: List[Mapping[str, Any]]) -> set[str]:
-                ids: set[str] = set()
-                for post in posts:
-                    ident = post.get("tid") if post.get("tid") is not None else post.get("id")
-                    if ident is not None and str(ident).strip():
-                        ids.add(str(ident).strip())
-                return ids
-
-            def _is_post_blocked(post: Mapping[str, Any]) -> bool:
-                return is_moment_author_excluded(
-                    policy, post, meta_index
-                ) or is_moment_finder_excluded(policy, post.get("finder"), meta_index)
-
-            def _evaluate_evidence_groups(
-                groups: List[List[Mapping[str, Any]]],
-            ) -> Optional[bool]:
-                non_empty = [g for g in groups if g]
-                if not non_empty:
+            def _evaluate_key_groups(groups: List[Iterable[str]]) -> Optional[bool]:
+                matched_sets: List[set[str]] = []
+                for grp in groups:
+                    grp_keys = [k for k in grp if k]
+                    if any(k in blocked_tokens for k in grp_keys):
+                        return False
+                    pids: set[str] = set()
+                    for k in grp_keys:
+                        pids.update(token_to_posts.get(k, ()))
+                    if pids:
+                        matched_sets.append(pids)
+                if not matched_sets:
                     return None
-                all_matched = [post for g in non_empty for post in g]
-                if any(_is_post_blocked(post) for post in all_matched):
-                    return False
-                if len(non_empty) >= 2:
-                    id_sets = [_post_identities(g) for g in non_empty]
-                    if any(not s for s in id_sets):
-                        return None
-                    common = set.intersection(*id_sets)
-                    if not common:
-                        # Conflicting post attribution across filename vs content evidence -> fail closed.
-                        return None
+                if len(matched_sets) >= 2 and not set.intersection(*matched_sets):
+                    return None
                 return True
 
             def _allow_cache_item(item: Mapping[str, Any]) -> bool:
-                nonlocal skipped_excluded, skipped_unattributable
+                nonlocal skipped_unattributable
                 check_cancelled()
                 raw_path = item.get("path")
                 if not raw_path:
@@ -3585,117 +3531,75 @@ def create_mcp_server(
                 keys = _filename_keys(p)
                 kind = str(item.get("kind") or "")
                 source = str(item.get("source") or "")
-                posix_path = p.as_posix()
-                is_bkg = source == "bkg" or (not source and "business/sns/bkg" in posix_path)
+                is_bkg = source == "bkg" or (not source and "business/sns/bkg" in p.as_posix())
 
-                filename_posts = _posts_for_keys(keys)
                 if kind == "video":
-                    fmd5 = _file_md5(p)
-                    content_posts = list(token_to_posts.get(fmd5, ())) if fmd5 else []
-                    verdict = _evaluate_evidence_groups([filename_posts, content_posts])
-                    if verdict is True:
-                        return True
-                    if verdict is False:
-                        skipped_excluded += 1
-                        return False
-                    skipped_unattributable += 1
-                    return False
+                    verdict = _evaluate_key_groups([keys, _file_md5s(p)])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
 
                 if kind == "video_cover":
-                    # Pair strictly with the sibling .mp4 in the exact same directory.
                     sibling_mp4 = p.with_suffix(".mp4")
-                    sib_fn_posts: List[Mapping[str, Any]] = []
-                    sib_md5_posts: List[Mapping[str, Any]] = []
+                    sib_keys: Iterable[str] = ()
+                    sib_md5s: Iterable[str] = ()
                     if not sibling_mp4.is_symlink() and sibling_mp4.is_file():
-                        sib_fn_posts = _posts_for_keys(_filename_keys(sibling_mp4))
-                        sib_md5 = _file_md5(sibling_mp4)
-                        if sib_md5:
-                            sib_md5_posts = list(token_to_posts.get(sib_md5, ()))
-                    verdict = _evaluate_evidence_groups(
-                        [filename_posts, sib_fn_posts, sib_md5_posts]
-                    )
-                    if verdict is True:
-                        return True
-                    if verdict is False:
-                        skipped_excluded += 1
-                        return False
-                    skipped_unattributable += 1
-                    return False
+                        sib_keys = _filename_keys(sibling_mp4)
+                        sib_md5s = _file_md5s(sibling_mp4)
+                    verdict = _evaluate_key_groups([keys, sib_keys, sib_md5s])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
 
                 if not is_bkg:
-                    fmd5 = _file_md5(p) if not item.get("encrypted") else None
-                    content_posts = list(token_to_posts.get(fmd5, ())) if fmd5 else []
-                    if filename_posts or content_posts:
-                        verdict = _evaluate_evidence_groups([filename_posts, content_posts])
-                        if verdict is True:
-                            return True
-                        if verdict is False:
-                            skipped_excluded += 1
-                            return False
-                        skipped_unattributable += 1
+                    if any(k in blocked_tokens for k in keys):
                         return False
-                elif filename_posts:
-                    if any(_is_post_blocked(post) for post in filename_posts):
-                        skipped_excluded += 1
-                        return False
-                    return True
-
-                # Only profile background covers (business/sns/bkg) may be attributed by username.
-                if is_bkg:
-                    matched_users: List[str] = []
-                    for k in keys:
-                        matched_users.extend(known_users_by_token.get(k, ()))
-                    if matched_users:
-                        if any(
-                            is_session_excluded(policy, uname, meta_index, is_group=False)
-                            for uname in matched_users
-                        ):
-                            skipped_excluded += 1
-                            return False
+                    if item.get("encrypted"):
+                        # Encrypted Sns/Img files with unknown filenames are checked by content MD5 after decode.
                         return True
+                    verdict = _evaluate_key_groups([keys, _file_md5s(p)])
+                    if verdict is None:
+                        skipped_unattributable += 1
+                    return verdict is True
 
+                verdict = _evaluate_key_groups([keys])
+                if verdict is not None:
+                    return verdict is True
+                matched_users = [u for k in keys for u in known_users_by_token.get(k, ())]
+                if matched_users:
+                    return not any(
+                        is_session_excluded(policy, u, meta_index, is_group=False)
+                        for u in matched_users
+                    )
                 skipped_unattributable += 1
-                return False
-
-            def _post_has_video_media(post_obj: Mapping[str, Any]) -> bool:
-                for m in post_obj.get("media") or ():
-                    if isinstance(m, Mapping):
-                        if str(m.get("type") or "").lower() == "video" or m.get("videomd5") or m.get("live_photo"):
-                            return True
                 return False
 
             def _allow_decoded_payload(
                 item: Mapping[str, Any], decoded_bytes: bytes, actual_kind: str
             ) -> bool:
-                nonlocal skipped_excluded, skipped_unattributable
+                nonlocal skipped_unattributable
                 check_cancelled()
                 raw_path = item.get("path")
                 if not raw_path:
                     skipped_unattributable += 1
                     return False
-                p = Path(str(raw_path))
-                keys = _filename_keys(p)
-                filename_posts = _posts_for_keys(keys)
-                decoded_md5 = hashlib.md5(decoded_bytes).hexdigest().lower()
-                content_posts = list(token_to_posts.get(decoded_md5, ()))
-                if content_posts or actual_kind == "video":
-                    verdict = _evaluate_evidence_groups([filename_posts, content_posts])
-                    if verdict is False:
-                        skipped_excluded += 1
-                        return False
-                    if verdict is None:
+                keys = _filename_keys(Path(str(raw_path)))
+                decoded_keys = _content_md5s(decoded_bytes)
+                is_bkg = str(item.get("source") or "") == "bkg" or "business/sns/bkg" in Path(str(raw_path)).as_posix()
+                if is_bkg or str(item.get("kind") or "") == "video_cover":
+                    return not any(k in blocked_tokens for k in decoded_keys)
+                verdict = _evaluate_key_groups([keys, decoded_keys])
+                if verdict is False:
+                    return False
+                if verdict is None:
+                    skipped_unattributable += 1
+                    return False
+                if item.get("kind") != actual_kind and actual_kind == "video":
+                    content_pids = {pid for k in decoded_keys for pid in token_to_posts.get(k, ())}
+                    fn_pids = {pid for k in keys for pid in token_to_posts.get(k, ())}
+                    if not content_pids and fn_pids and not (fn_pids & video_post_ids):
                         skipped_unattributable += 1
                         return False
-                    if (
-                        item.get("kind") != actual_kind
-                        and actual_kind == "video"
-                        and not content_posts
-                        and filename_posts
-                        and not any(_post_has_video_media(post) for post in filename_posts)
-                    ):
-                        skipped_unattributable += 1
-                        return False
-                    return True
                 return True
 
             report_progress(2, total=3, message="Exporting visible cached Moments media...")
@@ -3719,6 +3623,8 @@ def create_mcp_server(
                 out_res = dict(res)
                 out_res["privacy_filtered"] = True
                 out_res["skipped_unattributable"] = skipped_unattributable
+                if parse_errors:
+                    out_res["parse_errors"] = parse_errors
                 return out_res
             return res
         return safe(_impl)
@@ -4840,7 +4746,7 @@ def create_mcp_server(
     )
     def resource_favorites() -> str:
         def _impl() -> dict:
-            return _filter_favorites_response(favorites_reader.list_favorites(limit=50))
+            return _query_visible_favorites(limit=50)
         return json.dumps(
             safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
             ensure_ascii=False,
@@ -4854,9 +4760,7 @@ def create_mcp_server(
     )
     def resource_favorites_search(query: str) -> str:
         def _impl() -> dict:
-            return _filter_favorites_response(
-                favorites_reader.search_favorites(unquote(query), limit=30)
-            )
+            return _query_visible_favorites(query=unquote(query), limit=30)
         return json.dumps(
             safe_untrusted(_impl, source_session="__favorites__", ingest_toxic_flow=True),
             ensure_ascii=False,
@@ -4871,7 +4775,12 @@ def create_mcp_server(
     def resource_index_stats() -> str:
         def _impl() -> dict:
             policy = _get_privacy_policy()
-            return scoped_index_stats(policy, multimodal_index, _build_session_meta_index(policy), reader)
+            return scoped_index_stats(
+                policy,
+                multimodal_index,
+                _build_session_meta_index(policy),
+                reader,
+            )
         return json.dumps(safe(_impl), ensure_ascii=False)
 
     def _build_open_loops_digest(days: int = 14) -> str:

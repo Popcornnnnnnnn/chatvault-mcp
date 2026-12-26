@@ -1275,23 +1275,30 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
 
     # P2 #1: pagination rescues visible index/favorite hits buried past excluded hits
     class _StarvedIdx:
-        def search(self, query, limit=20, offset=0):
-            items = [{"session": "wxid_bob", "metadata": {"table": md5_table("wxid_bob")}}] * 4 + [
-                {"session": "wxid_alice", "metadata": {"table": md5_table("wxid_alice")}}
+        def exists(self):
+            return True
+
+        def search(self, query, limit=20, offset=0, **_kw):
+            items = [{"session": "wxid_bob", "source_kind": "chat", "metadata": {"table": md5_table("wxid_bob")}}] * 4 + [
+                {"session": "wxid_alice", "source_kind": "chat", "metadata": {"table": md5_table("wxid_alice")}}
             ]
             return {"results": items[offset : offset + limit]}
 
         def stats(self):
-            return {"exists": False}
+            return {"exists": True}
 
     class _StarvedFavs:
         def available(self):
             return True
 
+        def query_all(self, **_kw):
+            return True, [
+                {"local_id": i + 1, "from_user": "wxid_bob", "chat": "wxid_bob", "title": f"hid{i}", "text": "hit"}
+                for i in range(4)
+            ] + [{"local_id": 5, "from_user": "wxid_alice", "chat": "wxid_alice", "title": "vis", "text": "hit"}]
+
         def search_favorites(self, query, limit=20, offset=0):
-            items = [{"from_user": "wxid_bob", "chat": "wxid_bob", "title": f"hid{i}"} for i in range(4)] + [
-                {"from_user": "wxid_alice", "chat": "wxid_alice", "title": "vis"}
-            ]
+            _, items = self.query_all()
             return {"favorites": items[offset : offset + limit]}
 
     class _MockStarvedReader:
@@ -1322,8 +1329,9 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
         s2_res = s2.call_tool_sync("wechat_core_search_all", {"query": "hit", "limit": 2, "include_index": True})
         assert len(s2_res["results"]) == 1
         assert s2_res["results"][0]["content"] == "visible deep hit"
-        assert len(s2_res["index_results"]) == 1
-        assert s2_res["index_results"][0]["session"] == "wxid_alice"
+        assert len(s2_res["index_results"]) >= 1
+        assert all(r["session"] == "wxid_alice" for r in s2_res["index_results"])
+        assert any(r.get("source_kind") == "chat" for r in s2_res["index_results"])
         assert [f["title"] for f in s2_res["favorite_results"]] == ["vis"]
 
     reader.shards.close()

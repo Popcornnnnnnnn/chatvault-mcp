@@ -688,8 +688,8 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
 
         ir = client.get("/api/index/search?q=quarterly&limit=10").json()
         titles = [r["title"] for r in ir["results"]]
-        assert "Visible plan note" in titles
-        assert "Confidential contact note" not in titles
+        # With a hide list, indexed favorites count only while the live favorite still exists.
+        assert titles == []
     finally:
         reader.shards.close()
 

@@ -1113,6 +1113,7 @@ class MultimodalIndex:
         query: str,
         *,
         kind: Optional[str] = None,
+        exclude_kinds: Optional[Sequence[str]] = None,
         session: Optional[str] = None,
         limit: int = 20,
         offset: int = 0,
@@ -1142,6 +1143,11 @@ class MultimodalIndex:
         if kind:
             where.append("e.source_kind = ?")
             params.append(kind.strip())
+        if exclude_kinds:
+            excluded = [str(k).strip() for k in exclude_kinds if str(k).strip()]
+            if excluded:
+                where.append(f"e.source_kind NOT IN ({','.join('?' for _ in excluded)})")
+                params.extend(excluded)
         if session:
             where.append("e.session = ?")
             params.append(session.strip())
