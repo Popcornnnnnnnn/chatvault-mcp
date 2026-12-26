@@ -1019,8 +1019,14 @@ def test_live_sqlcipher_real_cli_execution(tmp_path: Path, monkeypatch: pytest.M
     db_file = msg_dir / "message_0.db"
     key_hex = _sample_key_hex()
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "sqlite3").mkdir()
+    for rc in (tmp_path / ".sqliterc", tmp_path / "sqlite3" / "sqliterc"):
+        rc.write_text(".exit 42\n", encoding="utf-8")
+
     subprocess.run(
-        ["sqlcipher", "-batch", "-bail", str(db_file)],
+        ["sqlcipher", "-batch", "-bail", "-init", os.devnull, str(db_file)],
         input=(
             f"PRAGMA key = \"x'{key_hex}'\";\n"
             "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);\n"
@@ -1031,8 +1037,6 @@ def test_live_sqlcipher_real_cli_execution(tmp_path: Path, monkeypatch: pytest.M
         capture_output=True,
     )
 
-    monkeypatch.setenv("HOME", str(tmp_path))
-    (tmp_path / ".sqliterc").write_text(".quit 42\n", encoding="utf-8")
     pool = LiveSQLCipherPool(tmp_path, {"message/message_0.db": key_hex})
     assert pool.status()["backend"] == "sqlcipher_cli"
     rows = pool.query(
