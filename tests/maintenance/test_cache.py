@@ -26,6 +26,17 @@ def saved():
     return destination
 
 
+def test_first_refresh_creates_private_cache_with_group_writable_umask(home):
+    previous = os.umask(0o002)
+    try:
+        target = saved()
+    finally:
+        os.umask(previous)
+    assert target.stat().st_mode & 0o077 == 0
+    assert target.parent.stat().st_mode & 0o077 == 0
+    assert cache.inspect("release")["state"] == "ready"
+
+
 def compiled(monkeypatch):
     backend = VisionOCRBackend(swiftc_bin="/usr/bin/false")
 
@@ -89,6 +100,7 @@ def test_newer_or_replaced_cache_cannot_be_cleared_by_old_plan(home):
     plan = cache.review("release")
     fresh = target.with_suffix(".replacement")
     fresh.write_bytes(target.read_bytes())
+    fresh.chmod(0o600)
     os.replace(fresh, target)
     with pytest.raises(MaintenanceError, match="cache_changed"):
         cache.clear(plan, approved=True)

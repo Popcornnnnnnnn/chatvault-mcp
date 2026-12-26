@@ -998,6 +998,7 @@ def test_live_sqlcipher_cli_fallback_mocked(tmp_path: Path, monkeypatch: pytest.
     )
     assert rows == [{"local_id": 42, "content": "hello"}]
     assert "-readonly" in captured["argv"]
+    assert captured["argv"][captured["argv"].index("-init") + 1] == os.devnull
     assert "-json" in captured["argv"]
     # CLI runs against staged snapshot, not live db_file
     assert captured["argv"][-1] != str(db_file)
@@ -1030,6 +1031,8 @@ def test_live_sqlcipher_real_cli_execution(tmp_path: Path, monkeypatch: pytest.M
         capture_output=True,
     )
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".sqliterc").write_text(".quit 42\n", encoding="utf-8")
     pool = LiveSQLCipherPool(tmp_path, {"message/message_0.db": key_hex})
     assert pool.status()["backend"] == "sqlcipher_cli"
     rows = pool.query(

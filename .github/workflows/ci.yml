@@ -59,11 +59,10 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           cache-suffix: linux-3.12
-      - run: uv sync --locked --python 3.12 --extra dev
+      - run: sudo apt-get update && sudo apt-get install -y sqlcipher libopus0
+      - run: uv sync --locked --python 3.12 --extra dev --extra media
       - name: Run pytest on Linux
-        run: |
-          umask 077
-          uv run --no-sync pytest -n auto -q
+        run: uv run --no-sync pytest -n auto -q
 
   lint-and-packaging:
     runs-on: ubuntu-latest
