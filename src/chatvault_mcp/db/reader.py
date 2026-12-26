@@ -26,7 +26,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, TypeVar, Union
 
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
@@ -46,7 +46,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, md5_table, sort_seq_bound_ms, sqlite_file_fingerprint
+from chatvault_mcp.db.shards import ShardManager, consistent_read, md5_table, sort_seq_bound_ms, sqlite_file_fingerprint
 from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -89,6 +89,10 @@ def _fast_decode(
             except Exception:
                 return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
     return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
+
+
+_T = TypeVar("_T")
+_READ_ATTEMPTS = 4
 
 
 class _SourceText(str):
@@ -303,6 +307,7 @@ class HistoryReader:
         self._table_map_source_state: Tuple[Any, ...] = ()
         self._shadow = ShadowSearch(self.fts_db)
         self._stats_cache: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+        self._reading = threading.local()
 
     @staticmethod
     def _serialize_sync_result(sync_res: Any) -> Optional[Dict[str, Any]]:
@@ -337,6 +342,37 @@ class HistoryReader:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+    def read_consistently(self, read: Callable[[], _T]) -> _T:
+        """Rerun a read whose databases were replaced midway, so it never mixes two versions."""
+        if getattr(self._reading, "active", False):
+            return read()
+
+        def session_state() -> Tuple[int, ...]:
+            try:
+                st = os.stat(self.session_db)
+            except OSError:
+                return ()
+            return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+        self._reading.active = True
+        try:
+            for _ in range(_READ_ATTEMPTS):
+                self.sender.reload_if_changed()
+                before = self.sender._source_state, session_state()
+                try:
+                    result = read()
+                except sqlite3.Error:
+                    if before == (self.sender._compute_source_state(), session_state()):
+                        raise
+                    continue
+                if before == (self.sender._compute_source_state(), session_state()):
+                    if self.shards.pin_is_stale():
+                        break
+                    return result
+            raise sqlite3.OperationalError("Databases kept changing during the read. Try again.")
+        finally:
+            self._reading.active = False
 
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
@@ -482,6 +518,7 @@ class HistoryReader:
                         max_ts = int(row[2]) if max_ts is None else max(max_ts, int(row[2]))
         return total, min_ts, max_ts, all_ok
 
+    @consistent_read
     def get_stats(self) -> Dict[str, Any]:
         """Return aggregate statistics across chats, messages, and contacts."""
         with self.shards.pinned():
@@ -608,6 +645,47 @@ class HistoryReader:
     # Alias for legacy core protocol
     stats = get_stats
 
+    def _session_where_sql(
+        self,
+        *,
+        is_group: Optional[bool],
+        unread_only: bool,
+        since_time: Optional[int],
+        allowed_sessions: frozenset[str] | None = None,
+    ) -> Tuple[str, List[Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if allowed_sessions is not None:
+            placeholders = ", ".join("?" for _ in allowed_sessions)
+            clauses.append(f"username IN ({placeholders})")
+            params.extend(sorted(allowed_sessions))
+        if unread_only:
+            clauses.append("unread_count > 0")
+        if since_time is not None:
+            clauses.append("last_timestamp >= ?")
+            params.append(int(since_time))
+        if is_group is True:
+            clauses.append("username LIKE '%@chatroom'")
+        elif is_group is False:
+            clauses.append("username NOT LIKE '%@chatroom'")
+        return (("WHERE " + " AND ".join(clauses)) if clauses else ""), params
+
+    def _session_row_dict(self, r: sqlite3.Row, *, summary: Optional[str] = None) -> Dict[str, Any]:
+        uname = r["username"]
+        ts = r["last_timestamp"]
+        return {
+            "username": uname,
+            "display_name": self.sender.resolve_display_name(uname),
+            "is_group": uname.endswith("@chatroom") if uname else False,
+            "type": r["type"],
+            "unread_count": r["unread_count"],
+            "summary": r["summary"] if summary is None else summary,
+            "last_timestamp": ts,
+            "last_time": fmt_time(ts),
+            "last_msg_sender": r["last_msg_sender"],
+        }
+
+    @consistent_read
     def list_chats(
         self,
         limit: int = 100,
@@ -637,31 +715,16 @@ class HistoryReader:
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
-                        clauses: List[str] = []
-                        params: List[Any] = []
-                        if allowed_sessions is not None:
-                            placeholders = ", ".join("?" for _ in allowed_sessions)
-                            clauses.append(f"username IN ({placeholders})")
-                            params.extend(sorted(allowed_sessions))
-                        if unread_only:
-                            clauses.append("unread_count > 0")
-                        if since_time is not None:
-                            clauses.append("last_timestamp >= ?")
-                            params.append(int(since_time))
-                        if is_group is True:
-                            clauses.append("username LIKE '%@chatroom'")
-                        elif is_group is False:
-                            clauses.append("username NOT LIKE '%@chatroom'")
-
-                        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                        where_sql, params = self._session_where_sql(
+                            is_group=is_group,
+                            unread_only=unread_only,
+                            since_time=since_time,
+                            allowed_sessions=allowed_sessions,
+                        )
                         if q_low:
                             cur = db.execute(
-                                f"""
-                                SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender
-                                FROM SessionTable
-                                {where_sql}
-                                ORDER BY last_timestamp DESC, username ASC;
-                                """,
+                                f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                                f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
                                 params,
                             )
                             matched_seen = 0
@@ -673,64 +736,26 @@ class HistoryReader:
                                 info = contact_cache.get(uname, {})
                                 summary = r["summary"] or ""
                                 haystack = (
-                                    uname,
-                                    display,
-                                    info.get("remark", ""),
-                                    info.get("nick_name", ""),
-                                    info.get("alias", ""),
-                                    summary,
+                                    uname, display, info.get("remark", ""),
+                                    info.get("nick_name", ""), info.get("alias", ""), summary,
                                 )
                                 if not any(q_low in str(val).lower() for val in haystack if val):
                                     continue
                                 matched_seen += 1
                                 if matched_seen <= offset:
                                     continue
-                                ts = r["last_timestamp"]
-                                results.append(
-                                    {
-                                        "username": uname,
-                                        "display_name": display,
-                                        "is_group": uname.endswith("@chatroom"),
-                                        "type": r["type"],
-                                        "unread_count": r["unread_count"],
-                                        "summary": summary,
-                                        "last_timestamp": ts,
-                                        "last_time": fmt_time(ts),
-                                        "last_msg_sender": r["last_msg_sender"],
-                                    }
-                                )
+                                results.append(self._session_row_dict(r, summary=summary))
                                 if len(results) >= limit:
                                     break
                             return results
 
                         cur = db.execute(
-                            f"""
-                            SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender
-                            FROM SessionTable
-                            {where_sql}
-                            ORDER BY last_timestamp DESC, username ASC
-                            LIMIT ? OFFSET ?;
-                            """,
+                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC "
+                            f"LIMIT ? OFFSET ?;",
                             (*params, limit, offset),
                         )
-                        for r in cur.fetchall():
-                            uname = r["username"]
-                            display = self.sender.resolve_display_name(uname)
-                            ts = r["last_timestamp"]
-                            results.append(
-                                {
-                                    "username": uname,
-                                    "display_name": display,
-                                    "is_group": uname.endswith("@chatroom") if uname else False,
-                                    "type": r["type"],
-                                    "unread_count": r["unread_count"],
-                                    "summary": r["summary"],
-                                    "last_timestamp": ts,
-                                    "last_time": fmt_time(ts),
-                                    "last_msg_sender": r["last_msg_sender"],
-                                }
-                            )
-                        return results
+                        return [self._session_row_dict(r) for r in cur.fetchall()]
                 except Exception as e:
                     logger.debug("Error listing sessions from session.db: %s", e)
 
@@ -794,9 +819,52 @@ class HistoryReader:
 
             return results
 
+    def iter_chats_snapshot(
+        self,
+        *,
+        is_group: Optional[bool] = None,
+        unread_only: bool = False,
+        since_time: Optional[int] = None,
+        batch_size: int = 1000,
+    ) -> Iterator[List[Dict[str, Any]]]:
+        """Yield SessionTable rows in batches within one consistent SQLite read transaction."""
+        eff_batch = max(1, min(int(batch_size), 5000))
+        self.sender.reload_if_changed()
+        if self.session_db.exists():
+            where_sql, params = self._session_where_sql(
+                is_group=is_group, unread_only=unread_only, since_time=since_time
+            )
+            uri = f"{self.session_db.resolve().as_uri()}?mode=ro"
+            try:
+                with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+                    db.row_factory = sqlite3.Row
+                    db.execute("BEGIN DEFERRED;")
+                    try:
+                        cur = db.execute(
+                            f"SELECT username, type, unread_count, summary, last_timestamp, last_msg_sender "
+                            f"FROM SessionTable {where_sql} ORDER BY last_timestamp DESC, username ASC;",
+                            params,
+                        )
+                        while rows := cur.fetchmany(eff_batch):
+                            yield [self._session_row_dict(r) for r in rows]
+                    finally:
+                        with contextlib.suppress(sqlite3.Error):
+                            db.execute("ROLLBACK;")
+                return
+            except Exception as e:
+                logger.debug("Error streaming sessions from session.db: %s", e)
+
+        with self.shards.pinned():
+            fallback_rows = self.list_chats(
+                limit=1000, offset=0, is_group=is_group, unread_only=unread_only, since_time=since_time
+            )
+        if fallback_rows:
+            yield fallback_rows
+
     # Alias for legacy core protocol
     sessions = list_chats
 
+    @consistent_read
     def resolve_session(
         self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
     ) -> Dict[str, Any]:
@@ -1080,6 +1148,7 @@ class HistoryReader:
 
         return True, att_pred, ovf_preds, skip_shards
 
+    @consistent_read
     def count_messages(
         self,
         username: str,
@@ -1149,6 +1218,7 @@ class HistoryReader:
                             total += group[0]
         return total
 
+    @consistent_read
     def get_messages(
         self,
         username: str,
@@ -1425,6 +1495,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    @consistent_read
     def export_page(
         self, session: str, position: tuple | None, limit: int = 128
     ) -> tuple[list[dict[str, Any]], tuple | None]:
@@ -1456,6 +1527,7 @@ class HistoryReader:
         journals = [Path(str(path) + "-wal") for path in shards]
         return self.shards._shard_fingerprints([*shards, *journals])
 
+    @consistent_read
     def get_context(
         self,
         session: str,
@@ -1639,6 +1711,7 @@ class HistoryReader:
             hit["snippet"] = extract_match_snippet(content if base_type == 1 else fmt["text"], query)
         return hit
 
+    @consistent_read
     def search_messages(
         self,
         query: str,
@@ -1934,6 +2007,7 @@ class HistoryReader:
     search = search_messages
     search_all = search_messages
 
+    @consistent_read
     def list_contacts(
         self,
         query: str = "",
@@ -1994,6 +2068,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     contacts = list_contacts
 
+    @consistent_read
     def get_group_members(
         self,
         group: str,
@@ -2128,6 +2203,7 @@ class HistoryReader:
                 logger.debug("Error querying group members: %s", e)
                 return empty_result
 
+    @consistent_read
     def get_message_by_server_id(
         self, session: str, server_id: Union[int, str]
     ) -> Optional[Dict[str, Any]]:
@@ -2166,6 +2242,7 @@ class HistoryReader:
                 pass  # Older message tables have no packed_info_data.
         return None
 
+    @consistent_read
     def iter_media_messages(
         self,
         session: str = "",
@@ -2264,6 +2341,7 @@ class HistoryReader:
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
 
+    @consistent_read
     def fetch_message_keyset_batch(
         self,
         username: str,
@@ -2471,6 +2549,7 @@ class HistoryReader:
             paired = [(_row_key(item), msg) for item, msg in zip(page_tagged, messages)]
             return paired, has_more
 
+    @consistent_read
     def find_recall_db_rows(
         self,
         username: str,
@@ -2532,6 +2611,7 @@ class HistoryReader:
                                     "shard": shard_tag,
                                     "sender_wxid": swxid,
                                     "sender": sname,
+                                    "session": username,
                                 }
                             )
                     except sqlite3.OperationalError:
@@ -2543,7 +2623,7 @@ class HistoryReader:
                 for src_conn, tbl_expr, forced_shard, shard_col in sources:
                     try:
                         rows = src_conn.execute(
-                            f"SELECT local_id, server_id, local_type, sort_seq, create_time, "
+                            f"SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time, "
                             f"message_content, compress_content, WCDB_CT_message_content, {shard_col} "
                             f"FROM {tbl_expr} WHERE create_time IN ({ph}) AND (local_type & 0xFFFFFFFF) IN (10000, 10002);",
                             chunk,
@@ -2551,15 +2631,20 @@ class HistoryReader:
                         for r in rows:
                             raw_type = r[2] or 0
                             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+                            shard_tag = forced_shard or str(r[9] or "main")
+                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
                             tip_rows.append(
                                 {
                                     "local_id": int(r[0] or 0),
                                     "server_id": int(r[1] or 0),
                                     "type": base_type,
                                     "sort_seq": int(r[3] or 0),
-                                    "create_time": int(r[4] or 0),
-                                    "content": decomp_fn(r[5], r[7], r[6]),
-                                    "shard": forced_shard or str(r[8] or "main"),
+                                    "create_time": int(r[5] or 0),
+                                    "content": decomp_fn(r[6], r[8], r[7]),
+                                    "shard": shard_tag,
+                                    "sender_wxid": swxid,
+                                    "sender": sname,
+                                    "session": username,
                                 }
                             )
                     except sqlite3.OperationalError:

@@ -1897,6 +1897,17 @@ class MultimodalIndex:
                 has_more = (cut < len(merged)) or any_source_full
                 return merged[:cut], has_more
 
+        def _load_table_chunk(*args: Any, **kwargs: Any) -> Tuple[List[Tuple[Any, ...]], bool]:
+            """Fetch a chunk with its senders, which are only valid for the same shard version."""
+            rows, has_more = _fetch_table_chunk(*args, **kwargs)
+            loaded: List[Tuple[Any, ...]] = []
+            for ct, lid, r, forced_shard in rows:
+                shard_tag = forced_shard or r[7] or "main"
+                text = (decompress_content(r[4], r[6], r[5]) or "").strip()
+                sender = reader.sender.resolve_message(shard_tag, r[8] or 0, r[2] or 0, text) if text else ("", "")
+                loaded.append((ct, lid, r, shard_tag, text, *sender))
+            return loaded, has_more
+
         scanned = 0
         indexed = 0
 
@@ -1915,30 +1926,26 @@ class MultimodalIndex:
                 remaining = (row_limit - scanned) if row_limit is not None else None
                 chunk_limit = min(batch_size, remaining) if remaining is not None else batch_size
 
-                chunk, has_more = _fetch_table_chunk(
-                    tname,
-                    cur_ct,
-                    cur_lid,
-                    chunk_limit,
-                    strict_cap=(remaining is not None),
+                chunk, has_more = reader.read_consistently(
+                    lambda: _load_table_chunk(
+                        tname,
+                        cur_ct,
+                        cur_lid,
+                        chunk_limit,
+                        strict_cap=(remaining is not None),
+                    )
                 )
                 if not chunk:
                     break
 
-                # Decompress and resolve senders outside both shard and index locks.
                 prepared_entries: List[Dict[str, Any]] = []
                 high_ct, high_lid = cur_ct, cur_lid
-                for ct, lid, r, forced_shard in chunk:
+                for ct, lid, r, shard_tag, text, sender_wxid, sender_name in chunk:
                     if row_limit is not None and scanned >= row_limit:
                         break
                     scanned += 1
                     sid = r[1]
-                    text = (decompress_content(r[4], r[6], r[5]) or "").strip()
                     if text:
-                        shard_tag = forced_shard or r[7] or "main"
-                        sender_wxid, sender_name = reader.sender.resolve_message(
-                            shard_tag, r[8] or 0, r[2] or 0, text
-                        )
                         raw_type = r[2] or 0
                         base_type = (
                             raw_type & 0xFFFFFFFF

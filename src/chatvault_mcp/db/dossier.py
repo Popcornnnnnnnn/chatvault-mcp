@@ -29,6 +29,7 @@ import xml.parsers.expat as expat
 from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import sanitize_public_url
+from chatvault_mcp.db.shards import consistent_read
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
     SessionMetaIndex,
@@ -579,6 +580,7 @@ class DossierBuilder:
         raw_msgs = page.get("messages") if isinstance(page, dict) else []
         return [m for m in (raw_msgs or []) if isinstance(m, dict)]
 
+    @consistent_read
     def build(
         self,
         contact_query: str,
@@ -819,32 +821,25 @@ class DossierBuilder:
                             limit=15, chatroom=username, since=since_ts
                         )
                     )
+                from chatvault_mcp.watcher.recall_merge import (
+                    collect_known_usernames,
+                    filter_recall_dict,
+                )
+
+                known_u = collect_known_usernames(self.reader, filter_meta_map)
+                recall_db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
                 for rec in raw_recalls:
                     if not isinstance(rec, dict):
                         recalls_list.append(rec)
                         continue
-                    rec_chat = _coerce_text(
-                        rec.get("chatroom") or rec.get("chatroom_id") or rec.get("session")
-                    ).strip()
-                    rec_sender_wxid = _coerce_text(rec.get("sender_wxid")).strip()
-                    rec_sender_name = _coerce_text(rec.get("sender") or rec.get("sender_name")).strip()
-                    if (
-                        self._is_excluded(
-                            rec_chat, tags_by_user=tags_by_user, meta_by_user=meta_by_user
-                        )
-                        or self._is_person_excluded(
-                            rec_sender_wxid,
-                            rec_sender_name,
-                            tags_by_user=tags_by_user,
-                            meta_by_user=meta_by_user,
-                        )
-                    ):
-                        continue
                     if self.privacy_policy is not None and not self.privacy_policy.is_empty:
-                        filtered_rec = self.privacy_policy.filter_message(
+                        filtered_rec = filter_recall_dict(
                             rec,
-                            session_meta_map=filter_meta_map,
-                            _name_index=name_index,
+                            reader=self.reader,
+                            policy=self.privacy_policy,
+                            meta_index=filter_meta_map,
+                            known_usernames=known_u,
+                            db_cache=recall_db_cache,
                         )
                         if filtered_rec is None:
                             continue

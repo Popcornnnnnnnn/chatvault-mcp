@@ -67,7 +67,9 @@ from chatvault_mcp.privacy_scope import (
 from chatvault_mcp.private_files import open_private_input, private_output
 from chatvault_mcp.watcher.recall import RecallArchive, _safe_int
 from chatvault_mcp.watcher.recall_merge import (
+    collect_known_usernames,
     compute_page_window_bounds,
+    filter_recall_dict,
     load_recalls_readonly,
     merge_recalls_inline,
 )
@@ -706,6 +708,8 @@ def create_api_app(
                             m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                         )
                     ),
+                    reader=reader,
+                    known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                 )
                 if not policy.is_empty:
                     messages = policy.filter_messages(
@@ -881,6 +885,8 @@ def create_api_app(
                                 m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                             )
                         ),
+                        reader=reader,
+                        known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                     )
                     changed = True
 
@@ -1361,6 +1367,8 @@ def create_api_app(
                 "offset": offset,
             }
 
+        known_u = collect_known_usernames(reader, meta_index.meta_map)
+        db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
         paged = filter_transform_paged_items(
             lambda lim, off: arch.list_recalls(
                 limit=lim,
@@ -1369,7 +1377,14 @@ def create_api_app(
                 offset=off,
                 compact=True,
             ),
-            lambda rec: filter_recall(policy, rec, meta_index),
+            lambda rec: filter_recall_dict(
+                rec,
+                reader=reader,
+                policy=policy,
+                meta_index=meta_index,
+                known_usernames=known_u,
+                db_cache=db_cache,
+            ),
             limit=limit,
             offset=offset,
             max_batch=1000,

@@ -482,7 +482,7 @@ def test_index_is_not_verified_against_a_replaced_shard(tmp_path: Path) -> None:
                 shard,
                 f"UPDATE {md5_table(ALICE)} SET message_content = replace(message_content, '{ALICE_MARK}', 'freshnote')",
             )
-            assert reader.search_messages(ALICE_MARK, limit=50)
+            assert HistoryReader.search_messages.__wrapped__(reader, ALICE_MARK, limit=50)
         for _ in range(2):
             assert len(reader.search_messages("freshnote", limit=50)) == ALICE_COUNT
 

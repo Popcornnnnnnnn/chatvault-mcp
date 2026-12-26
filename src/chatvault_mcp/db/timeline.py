@@ -31,7 +31,7 @@ from chatvault_mcp.cursors import InvalidCursor
 from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES
 from chatvault_mcp.db.message_format import extract_reply_to_server_id
 from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, _fast_decode, fmt_time, resolve_source
-from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.shards import consistent_read, md5_table
 from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
 from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
@@ -584,6 +584,7 @@ class TimelineReader:
 
         return matched, scan_capped
 
+    @consistent_read
     def query_timeline(
         self,
         *,

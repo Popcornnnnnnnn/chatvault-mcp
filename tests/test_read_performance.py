@@ -739,16 +739,16 @@ def test_r8_mid_query_atomic_replace_never_poisons_bounds_or_stats(tmp_path: Pat
         res = r.get_messages("a", since_time=1750000005, latest=True)
         assert (res["count"], res["total"]) == (1, 1)
 
-    # 2. Mid-query replace inside pinned() during get_stats (without invalidate_caches)
+    # 2. Mid-query replace inside pinned() fails closed and never poisons stats cache
     _build(p, 1750000001)
     _build(q, 1750000007)
     with HistoryReader(tmp_path) as r:
         with r.shards.pinned():
             r.shards.get_connection()
             os.replace(q, p)
-            st_during = r.get_stats()
+            with pytest.raises(sqlite3.OperationalError):
+                r.get_stats()
         st_after = r.get_stats()
-        assert st_during["to"] == 1750000001
         assert st_after["to"] == 1750000007
 
         # Bounds mapping exposed by get_table_time_bounds() must be read-only

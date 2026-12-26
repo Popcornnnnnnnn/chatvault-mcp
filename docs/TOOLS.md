@@ -97,7 +97,7 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 | `wechat_core_reconcile` | `idempotency_key: str` (req), `refresh: bool = False`, `confirm: bool = False` | Optionally corroborates the outbound server ID in local history. A text candidate never establishes delivery. See [receipts](REPLY.md#operation-receipts). | `status`, `reconciliation.observation`, `state_confirmed_from_local_proof`, `confirmed_at`, safe record without body or metadata |
 | `wechat_core_queue_control` | `paused: bool` (req) | Persists paused/resumed state in the outbound SQLite ledger. | `paused: bool`, `counts` |
 
-> **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass `next_cursor` unchanged as `cursor` with the same filters and direction. Omit `offset` when using a cursor. Invalid page tokens return `code="invalid_cursor"`. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
+> **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass `next_cursor` unchanged as `cursor` with the same filters and direction. Omit `offset` when using a cursor. Invalid or stale page tokens return `code="invalid_cursor"`. In `wechat_core_messages`, cursors are opaque process-local encrypted tokens bound to the active session, filters, recall ownership state, and privacy hide list: they expire on server restart, become invalid if the hide list changes, and are not portable across worker processes (multi-process deployments must pin pagination requests to the same worker process, or omit `cursor` to restart). Cross-request pagination on `wechat_core_messages` and `wechat_core_sessions` follows live snapshot order, so new messages or session reordering between separate requests may shift items across pages. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
 Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 27 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
 
@@ -207,7 +207,8 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
 With a new state file, the first check records the engine startup second and returns
 `seeded: true`. Subsequent checks include that second. With `--backfill-seconds N`,
 the first check starts immediately at the startup second minus N, inclusive.
-The cutoff persists across restarts and applies to newly discovered chats.
+The initial cutoff applies to newly discovered chats. The state file retains
+each chat's cutoff across restarts, even when the chat is idle.
 
 Each check scans oldest first, normally handling up to 40 new messages per chat
 plus up to 40 due retries. It remembers completed messages over the latest 300
@@ -215,12 +216,12 @@ seconds to catch out-of-order arrivals. This window never extends the initial
 backfill. Future timestamps are delivered normally but cannot advance the
 window past the current clock. Invalid timestamps are skipped and counted in
 `skipped_invalid`. If the clock moves backwards, future cooldowns expire and
-retry deadlines more than 320 seconds ahead are rescheduled.
+each retry waits at most its current backoff interval from the new time.
 
 Under storage pressure the engine closes the oldest complete seconds first, so very
 late arrivals can be skipped. The engine reserves space for retries before
 dispatch. When pending retries or an unfinished second prevent compaction
-within 512 KiB, checks log a warning and return `deferred: true`. New rows
+within 8 MiB, checks log a warning and return `deferred: true`. New rows
 stay in the source for a later check while outstanding retries continue. If a
 single second alone exceeds the limit, it cannot drain without more space.
 A non-match or a message suppressed by cooldown is final, as in 0.9.0.
@@ -239,8 +240,9 @@ hidden conversation or removed rule abandons its pending actions.
 
 The engine remembers both server identity and shard-local identity (shard,
 local ID and timestamp). A server acknowledgement does not retrigger a local
-message. Before acknowledgement, copies in distinct shards with no server ID
-can trigger separately because local IDs are not unique across shards.
+message. Pending actions follow the merged identity. Before acknowledgement,
+copies in distinct shards with no server ID can trigger separately because local
+IDs are not unique across shards.
 
 Checks sharing a state file hold its lock through dispatch and checkpointing.
 A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
@@ -249,8 +251,10 @@ wall-clock deadline for an entire batch.
 
 When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
 old cursor second as completed because old and new rows within it cannot be
-distinguished. Later seconds are scanned normally. Corrupt or unknown state
-is renamed with a `.corrupt-<timestamp>` suffix. Removing state while a watcher
-is running also resets its cutoff to the current second. The engine logs a warning,
+distinguished. Later seconds are scanned normally.
+
+Corrupt or unknown state is renamed with a `.corrupt-<timestamp>` suffix.
+Removing state while a watcher is running also resets its cutoff to the
+current second. The engine logs a warning,
 returns it in `warning` and restarts at the current second without backfill.
 A dry run leaves the original file in place and sends nothing.

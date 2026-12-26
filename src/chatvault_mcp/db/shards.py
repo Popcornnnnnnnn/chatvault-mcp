@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 from contextlib import contextmanager
+import functools
 import hashlib
 import logging
 import os
@@ -67,6 +68,22 @@ def is_sort_seq_ms_aligned(create_time: object, sort_seq: object) -> bool:
 def md5_table(username: str) -> str:
     """Generate Msg_<hash> table name from talker username."""
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+
+
+def consistent_read(method):
+    """Run a multi-step read through its reader's ``read_consistently``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        reader = getattr(self, "reader", self)
+        if not hasattr(type(reader), "read_consistently"):
+            return method(self, *args, **kwargs)
+        # A rerun must see the same arguments, so one-shot iterators are stored first.
+        args = tuple(tuple(a) if isinstance(a, Iterator) else a for a in args)
+        kwargs = {k: tuple(v) if isinstance(v, Iterator) else v for k, v in kwargs.items()}
+        return reader.read_consistently(lambda: method(self, *args, **kwargs))
+
+    return wrapper
 
 
 def _shard_label(shard_path: Path, fallback_idx: int) -> str:
@@ -399,6 +416,11 @@ class ShardManager:
             return self._connection is not None and self._shard_state == self._shard_fingerprints(
                 self.discover_shards()
             )
+
+    def pin_is_stale(self) -> bool:
+        """Whether this thread's own outer pin holds a connection to files since replaced."""
+        with self._lock:
+            return self._pins > 0 and self._connection is not None and not self.connection_is_current()
 
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""
