@@ -58,6 +58,8 @@ class ShardManager:
     def __init__(self, message_dir: Path | str):
         self.message_dir = Path(message_dir)
         self._lock = threading.RLock()
+        self._pins = 0
+        self._pin_fresh = False
         self._connection: Optional[sqlite3.Connection] = None
         self._shards: List[Path] = []
         self._shard_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
@@ -77,6 +79,22 @@ class ShardManager:
     def lock(self) -> threading.RLock:
         """Thread synchronization lock for shared connection operations."""
         return self._lock
+
+    @contextmanager
+    def pinned(self) -> Iterator[None]:
+        """Hold the lock and keep one connection for a whole read.
+
+        A sync in another process can republish shards mid-scan. Without the pin, the next
+        lookup would close the connection that the running cursors still use.
+        """
+        with self._lock:
+            self._pins += 1
+            try:
+                yield
+            finally:
+                self._pins -= 1
+                if not self._pins:
+                    self._pin_fresh = False
 
     def discover_shards(self) -> List[Path]:
         """Discover sorted message_0.db ... message_N.db files."""
@@ -235,6 +253,8 @@ class ShardManager:
     def get_connection(self) -> sqlite3.Connection:
         """Get or initialize thread-safe pooled connection."""
         with self._lock:
+            if self._pin_fresh and self._connection is not None:
+                return self._connection
             current_shards = self.discover_shards()
             current_state = self._shard_fingerprints(current_shards)
             if (
@@ -244,6 +264,7 @@ class ShardManager:
             ):
                 self._close_internal()
                 self._connection = self._init_connection()
+            self._pin_fresh = self._pins > 0
             return self._connection
 
     def attached_schemas(self) -> List[str]:

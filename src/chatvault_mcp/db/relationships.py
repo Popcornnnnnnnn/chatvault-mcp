@@ -588,12 +588,12 @@ class RelationshipAnalyzer:
         Dict[str, Dict[str, List[int]]],
         Dict[str, Dict[int, str]],
     ]:
-        """Briefly acquire shards._lock to snapshot available Msg_ tables, then read Name2Id."""
+        """Briefly acquire shards.pinned() to snapshot available Msg_ tables, then read Name2Id."""
         shards = getattr(self.reader, "shards", None)
         if shards is None:
             return False, set(), {}, {}
 
-        with shards._lock:
+        with shards.pinned():
             discovered = shards.discover_shards()
             if not discovered:
                 return False, set(), {}, {}
@@ -629,7 +629,7 @@ class RelationshipAnalyzer:
         Mapping[str, str],
         Mapping[str, Sequence[Tuple[str, sqlite3.Connection]]],
     ]:
-        """Fetch live shard connection & table maps. Caller MUST hold ``self.reader.shards._lock``."""
+        """Fetch live shard connection & table maps. Caller MUST hold ``self.reader.shards.pinned()``."""
         shards = getattr(self.reader, "shards", None)
         if shards is None:
             return None, {}, {}, {}
@@ -1484,7 +1484,7 @@ class RelationshipAnalyzer:
         cutoff_30d: int,
         cutoff_90d: int,
     ) -> Dict[str, Dict[str, Any]]:
-        """Run full DM aggregation for `users`, releasing shards._lock between small batches."""
+        """Run full DM aggregation for `users`, releasing shards.pinned() between small batches."""
         dm_by_user: Dict[str, Dict[str, Any]] = {}
         need_sql: List[str] = []
         for u in users:

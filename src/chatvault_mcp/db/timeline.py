@@ -740,7 +740,7 @@ class TimelineReader:
                 had_error = True
                 sessions_errored = sessions_included
             else:
-                with shards._lock:
+                with shards.pinned():
                     discovered_shards = shards.discover_shards()
                     snapshot_at = _compute_snapshot_at(discovered_shards)
                     if not discovered_shards:

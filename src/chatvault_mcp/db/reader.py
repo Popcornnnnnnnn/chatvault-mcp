@@ -337,7 +337,7 @@ class HistoryReader:
 
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
-        with self.shards._lock:
+        with self.shards.pinned():
             self.shards.close()
             self.sender.reload()
             with self._lock:
@@ -453,7 +453,7 @@ class HistoryReader:
     def get_stats(self) -> Dict[str, Any]:
         """Return aggregate statistics across chats, messages, and contacts."""
         self.sender.reload_if_changed()
-        with self.shards._lock:
+        with self.shards.pinned():
             # 1. Contacts count
             contacts_count = 0
             if self.contact_db.exists():
@@ -596,7 +596,7 @@ class HistoryReader:
 
         results: List[Dict[str, Any]] = []
         self.sender.reload_if_changed()
-        with self.shards._lock:
+        with self.shards.pinned():
             if self.session_db.exists():
                 try:
                     with contextlib.closing(
@@ -784,7 +784,7 @@ class HistoryReader:
         needle_l = needle.lower()
 
         self.sender.reload_if_changed()
-        with self.shards._lock:
+        with self.shards.pinned():
             with self.sender._lock:
                 contact_cache = dict(self.sender._contact_cache)
 
@@ -1066,7 +1066,7 @@ class HistoryReader:
             self.sender.reload_if_changed()
         table = md5_table(username)
         total = 0
-        with self.shards.lock:
+        with self.shards.pinned():
             if not self.shards.inventory_complete():
                 raise sqlite3.DatabaseError("Incomplete snapshot")
             sources = [(db, f'"{table}"', label) for label, db in self.shards.get_overflow_tables().get(table, ())]
@@ -1143,7 +1143,7 @@ class HistoryReader:
             "username": username,
         }
 
-        with self.shards._lock:
+        with self.shards.pinned():
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
@@ -1352,7 +1352,7 @@ class HistoryReader:
             raise ValueError("Invalid export page size")
         table = md5_table(session)
         self.sender.reload_if_changed()
-        with self.shards.lock:
+        with self.shards.pinned():
             if not self.shards.inventory_complete():
                 raise sqlite3.DatabaseError("Incomplete snapshot")
             sources = [(db, f'"{table}"', tag, "NULL") for tag, db in self.shards.get_overflow_tables().get(table, ())]
@@ -1408,7 +1408,7 @@ class HistoryReader:
             "messages": [],
         }
 
-        with self.shards._lock:
+        with self.shards.pinned():
             revision = self.message_revision()
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
@@ -1554,7 +1554,7 @@ class HistoryReader:
             return []
         excluded_tables = {md5_table(s) for s in excluded_set}
 
-        with self.shards._lock:
+        with self.shards.pinned():
             try:
                 conn = self.shards.get_connection()
             except Exception:
@@ -1977,7 +1977,7 @@ class HistoryReader:
         if not {"local_id", "server_id", "create_time", "type", "shard"} <= msg.keys():
             return None
         table = md5_table(session)
-        with self.shards._lock:
+        with self.shards.pinned():
             try:
                 for label, conn in self.shards.iter_shard_connections():
                     if label != msg.get("shard"):
@@ -2010,7 +2010,7 @@ class HistoryReader:
 
         collected: List[Dict[str, Any]] = []
         decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
-        with self.shards._lock:
+        with self.shards.pinned():
             try:
                 conn = self.shards.get_connection()
             except Exception:

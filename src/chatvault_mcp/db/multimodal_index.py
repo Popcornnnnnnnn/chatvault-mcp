@@ -1759,8 +1759,8 @@ class MultimodalIndex:
                     except sqlite3.Error:
                         pass
 
-        # Phase 1: discover target tables briefly under reader.shards._lock, then release.
-        with reader.shards._lock:
+        # Phase 1: discover target tables briefly under reader.shards.pinned(), then release.
+        with reader.shards.pinned():
             if not reader.shards.discover_shards():
                 return {"status": "ok", "tables": 0, "scanned": 0, "indexed": 0}
             if session:
@@ -1790,13 +1790,13 @@ class MultimodalIndex:
             *,
             strict_cap: bool,
         ) -> Tuple[List[Tuple[int, int, Tuple[Any, ...], Optional[str]]], bool]:
-            """Fetch one bounded chunk from shards under a short reader.shards._lock hold."""
+            """Fetch one bounded chunk from shards under a short reader.shards.pinned() hold."""
             safe_tname = tname.replace('"', '""')
             where_sql = "WHERE (create_time > ?) OR (create_time = ? AND local_id > ?)"
             order_sql = "ORDER BY create_time ASC, local_id ASC"
             params = (after_ct, after_ct, after_lid, chunk_limit)
 
-            with reader.shards._lock:
+            with reader.shards.pinned():
                 conn = reader.shards.get_connection()
                 attached_tables = set(reader.shards.list_chat_tables())
                 overflow_tables = reader.shards.get_overflow_tables()
