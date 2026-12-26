@@ -846,13 +846,13 @@ def test_adv_mcp_messages_cursor_syntax_and_offset_conflict(tmp_path: Path) -> N
     assert res_malformed["error_type"] == "ValueError"
     assert "Invalid cursor format" in res_malformed["message"]
 
-    # Invalid cursor type
+    # Invalid cursor type -> unified short format error
     res_type = server.call_tool_sync(
         "wechat_core_messages", {"session": "user1", "cursor": {"nested": 1}}
     )
     assert res_type["schema"] == ERROR_SCHEMA
     assert res_type["error_type"] == "ValueError"
-    assert "Invalid cursor type" in res_type["message"]
+    assert "Invalid cursor format" in res_type["message"]
 
     # Mutual exclusion: cursor and offset > 0
     res_conflict = server.call_tool_sync(

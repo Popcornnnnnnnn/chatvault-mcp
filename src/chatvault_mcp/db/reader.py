@@ -2119,72 +2119,54 @@ class HistoryReader:
         type_: Optional[int] = None,
         sender: Optional[str] = None,
         desc: bool = False,
-        after_key: Optional[Tuple[int, int, int, str, int]] = None,
+        after_key: Optional[Tuple[int, int, int, int, int, str]] = None,
         initial_offset: int = 0,
         compact: bool = False,
-    ) -> Tuple[List[Tuple[Tuple[int, int, int, str, int], Dict[str, Any]]], bool]:
-        """Fetch one bounded keyset-ordered batch without COUNT(*) using (create_time, sort_seq, 0, shard, local_id)."""
-        eff_limit = max(1, min(int(limit), 1000))
+    ) -> Tuple[List[Tuple[Tuple[int, int, int, int, int, str], Dict[str, Any]]], bool]:
+        """Fetch one keyset-ordered batch without COUNT(*) using 0.9.0 DB order:
+        (create_time, sort_seq, 0, local_id, server_id, shard).
+        """
+        eff_limit = max(1, min(int(limit), 5000))
         eff_offset = max(0, int(initial_offset)) if after_key is None else 0
         self.sender.reload_if_changed()
         tname = md5_table(username)
         sender_raw = (sender or "").strip()
         sender_low = sender_raw.lower()
-        direction = "DESC" if desc else "ASC"
-        att_order = (
-            f"ORDER BY COALESCE(create_time, 0) {direction}, "
-            f"COALESCE(sort_seq, 0) {direction}, "
-            f"COALESCE(_shard, 'main') {direction}, "
-            f"COALESCE(local_id, 0) {direction}"
-        )
-        ov_order = (
-            f"ORDER BY COALESCE(create_time, 0) {direction}, "
-            f"COALESCE(sort_seq, 0) {direction}, "
-            f"COALESCE(local_id, 0) {direction}"
-        )
+        att_order = _message_order(desc, attached=True)
+        ov_order = _message_order(desc, attached=False)
 
-        def _row_key(item: Tuple[Any, str]) -> Tuple[int, int, int, str, int]:
+        def _row_key(item: Tuple[Any, str]) -> Tuple[int, int, int, int, int, str]:
             row, shard_tag = item
-            return (int(row[5] or 0), int(row[3] or 0), 0, str(shard_tag), int(row[0] or 0))
+            return (
+                int(row[5] or 0),
+                int(row[3] or 0),
+                0,
+                int(row[0] or 0),
+                int(row[1] or 0),
+                str(shard_tag),
+            )
 
         def _keyset_predicate(
-            key: Optional[Tuple[int, int, int, str, int]],
+            key: Optional[Tuple[int, int, int, int, int, str]],
             *,
             forced_shard: Optional[str],
         ) -> Tuple[Optional[str], List[Any]]:
             if key is None:
                 return None, []
-            c_ct, c_ss, c_src, c_sh, c_id = key
-            if not desc:
-                if c_src == 0:
-                    if forced_shard is None:
-                        return (
-                            "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), COALESCE(_shard, 'main'), COALESCE(local_id, 0)) > (?, ?, ?, ?)",
-                            [c_ct, c_ss, c_sh, c_id],
-                        )
-                    return (
-                        "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), ?, COALESCE(local_id, 0)) > (?, ?, ?, ?)",
-                        [forced_shard, c_ct, c_ss, c_sh, c_id],
-                    )
-                return ("(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) > (?, ?)", [c_ct, c_ss])
+            c_ct, c_ss, c_src, c_lid, c_sid, c_sh = key
             if c_src == 0:
-                if forced_shard is None:
-                    return (
-                        "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), COALESCE(_shard, 'main'), COALESCE(local_id, 0)) < (?, ?, ?, ?)",
-                        [c_ct, c_ss, c_sh, c_id],
-                    )
-                return (
-                    "(COALESCE(create_time, 0), COALESCE(sort_seq, 0), ?, COALESCE(local_id, 0)) < (?, ?, ?, ?)",
-                    [forced_shard, c_ct, c_ss, c_sh, c_id],
-                )
-            return ("(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) <= (?, ?)", [c_ct, c_ss])
+                op = "<" if desc else ">"
+                fields = ", ".join((*_ORDER_FIELDS, "COALESCE(_shard, 'main')" if forced_shard is None else "?"))
+                prefix = [] if forced_shard is None else [forced_shard]
+                return f"({fields}) {op} (?, ?, ?, ?, ?)", [*prefix, c_ct, c_ss, c_lid, c_sid, c_sh]
+            op = "<=" if desc else ">"
+            return f"(COALESCE(create_time, 0), COALESCE(sort_seq, 0)) {op} (?, ?)", [c_ct, c_ss]
 
         with self.shards._lock:
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
                 return [], False
-
             try:
                 conn = self.shards.get_connection()
             except Exception:
@@ -2212,93 +2194,86 @@ class HistoryReader:
                 )
 
             def _fetch_raw_window(
-                seek_key: Optional[Tuple[int, int, int, str, int]],
+                seek_key: Optional[Tuple[int, int, int, int, int, str]],
                 fetch_n: int,
                 *,
                 sql_offset: int = 0,
                 use_sender_pushdown: bool = True,
             ) -> List[Tuple[Any, str]]:
-                if not overflow_entries:
-                    if not in_attached or (use_sender_pushdown and "__attached__" in skip_shards):
-                        return []
+                def _run_src(
+                    src_conn: sqlite3.Connection,
+                    tbl_expr: str,
+                    forced_shard: Optional[str],
+                    extra_pred: Optional[Tuple[str, List[Any]]],
+                    lim_n: int,
+                    off_n: int,
+                ) -> List[Tuple[Any, str]]:
                     clauses = list(base_clauses)
                     params = list(base_params)
-                    if use_sender_pushdown and att_pred is not None:
-                        clauses.append(att_pred[0])
-                        params.extend(att_pred[1])
-                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=None)
+                    if extra_pred is not None:
+                        clauses.append(extra_pred[0])
+                        params.extend(extra_pred[1])
+                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=forced_shard)
                     if ks_sql:
                         clauses.append(ks_sql)
                         params.extend(ks_params)
                     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-                    rows = conn.execute(
+                    shard_col = "_shard" if forced_shard is None else "NULL AS _shard"
+                    ord_sql = att_order if forced_shard is None else ov_order
+                    lim_sql = "LIMIT ? OFFSET ?" if off_n else "LIMIT ?"
+                    lim_args = (lim_n, off_n) if off_n else (lim_n,)
+                    rows = src_conn.execute(
                         f"""
                         SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
                                create_time, status, source, message_content, compress_content,
-                               WCDB_CT_message_content, _shard
-                        FROM "v_{tname}"
+                               WCDB_CT_message_content, {shard_col}
+                        FROM {tbl_expr}
                         {where_sql}
-                        {att_order}
-                        LIMIT ? OFFSET ?;
+                        {ord_sql}
+                        {lim_sql};
                         """,
-                        (*params, fetch_n, sql_offset),
+                        (*params, *lim_args),
                     ).fetchall()
-                    return [(r, r[11] or "main") for r in rows]
+                    return [(r, forced_shard or r[11] or "main") for r in rows]
+
+                if not overflow_entries:
+                    if not in_attached or (use_sender_pushdown and "__attached__" in skip_shards):
+                        return []
+                    return _run_src(
+                        conn,
+                        f'"v_{tname}"',
+                        None,
+                        att_pred if use_sender_pushdown else None,
+                        fetch_n,
+                        sql_offset,
+                    )
 
                 pool: List[Tuple[Any, str]] = []
                 cap = sql_offset + fetch_n
                 if in_attached and not (use_sender_pushdown and "__attached__" in skip_shards):
-                    clauses = list(base_clauses)
-                    params = list(base_params)
-                    if use_sender_pushdown and att_pred is not None:
-                        clauses.append(att_pred[0])
-                        params.extend(att_pred[1])
-                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=None)
-                    if ks_sql:
-                        clauses.append(ks_sql)
-                        params.extend(ks_params)
-                    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-                    rows = conn.execute(
-                        f"""
-                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                               create_time, status, source, message_content, compress_content,
-                               WCDB_CT_message_content, _shard
-                        FROM "v_{tname}"
-                        {where_sql}
-                        {att_order}
-                        LIMIT ?;
-                        """,
-                        (*params, cap),
-                    ).fetchall()
-                    pool.extend((r, r[11] or "main") for r in rows)
-
+                    pool.extend(
+                        _run_src(
+                            conn,
+                            f'"v_{tname}"',
+                            None,
+                            att_pred if use_sender_pushdown else None,
+                            cap,
+                            0,
+                        )
+                    )
                 for shard_tag, oconn in overflow_entries:
                     if use_sender_pushdown and shard_tag in skip_shards:
                         continue
-                    clauses = list(base_clauses)
-                    params = list(base_params)
-                    if use_sender_pushdown and shard_tag in ovf_preds:
-                        clauses.append(ovf_preds[shard_tag][0])
-                        params.extend(ovf_preds[shard_tag][1])
-                    ks_sql, ks_params = _keyset_predicate(seek_key, forced_shard=shard_tag)
-                    if ks_sql:
-                        clauses.append(ks_sql)
-                        params.extend(ks_params)
-                    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-                    rows = oconn.execute(
-                        f"""
-                        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                               create_time, status, source, message_content, compress_content,
-                               WCDB_CT_message_content, NULL AS _shard
-                        FROM "{tname}"
-                        {where_sql}
-                        {ov_order}
-                        LIMIT ?;
-                        """,
-                        (*params, cap),
-                    ).fetchall()
-                    pool.extend((r, shard_tag) for r in rows)
-
+                    pool.extend(
+                        _run_src(
+                            oconn,
+                            f'"{tname}"',
+                            shard_tag,
+                            ovf_preds.get(shard_tag) if use_sender_pushdown else None,
+                            cap,
+                            0,
+                        )
+                    )
                 pool.sort(key=_row_key, reverse=desc)
                 return pool[sql_offset : sql_offset + fetch_n]
 
@@ -2345,43 +2320,50 @@ class HistoryReader:
         self,
         username: str,
         server_ids: Iterable[int],
-    ) -> Dict[int, List[Dict[str, Any]]]:
-        """Look up existing DB rows for recall server_ids across attached and overflow shards."""
+        *,
+        tip_timestamps: Iterable[int] = (),
+    ) -> Tuple[Dict[int, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+        """Look up existing DB rows for recall server_ids and revoke-tip rows at tip_timestamps."""
         unique_ids = sorted({int(sid) for sid in server_ids if isinstance(sid, int) and sid > 0})
-        if not unique_ids:
-            return {}
+        unique_ts = sorted({int(ts) for ts in tip_timestamps if isinstance(ts, int) and ts > 0})
+        if not unique_ids and not unique_ts:
+            return {}, []
         self.sender.reload_if_changed()
         tname = md5_table(username)
         found: Dict[int, List[Dict[str, Any]]] = {}
+        tip_rows: List[Dict[str, Any]] = []
 
         with self.shards._lock:
             in_attached = self.shards.table_exists(tname)
             overflow_entries = self.shards.get_overflow_tables().get(tname, ())
             if not in_attached and not overflow_entries:
-                return {}
+                return {}, []
             try:
                 conn = self.shards.get_connection()
             except Exception:
-                return {}
+                return {}, []
+
+            sources: List[Tuple[sqlite3.Connection, str, Optional[str], str]] = []
+            if in_attached:
+                sources.append((conn, f'"v_{tname}"', None, "_shard"))
+            for shard_tag, oconn in overflow_entries:
+                sources.append((oconn, f'"{tname}"', shard_tag, "NULL"))
 
             resolve_sender = self.sender.resolve
-            chunk_size = 500
-            for idx in range(0, len(unique_ids), chunk_size):
-                chunk = unique_ids[idx : idx + chunk_size]
-                placeholders = ", ".join("?" for _ in chunk)
-                if in_attached:
+            decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
+            for idx in range(0, len(unique_ids), 500):
+                chunk = unique_ids[idx : idx + 500]
+                ph = ", ".join("?" for _ in chunk)
+                for src_conn, tbl_expr, forced_shard, shard_col in sources:
                     try:
-                        rows = conn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time, _shard
-                            FROM "v_{tname}"
-                            WHERE server_id IN ({placeholders});
-                            """,
+                        rows = src_conn.execute(
+                            f"SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time, {shard_col} "
+                            f"FROM {tbl_expr} WHERE server_id IN ({ph});",
                             chunk,
                         ).fetchall()
                         for r in rows:
                             sid = int(r[1] or 0)
-                            shard_tag = str(r[6] or "main")
+                            shard_tag = forced_shard or str(r[6] or "main")
                             swxid, sname = resolve_sender(shard_tag, r[4] or 0)
                             raw_type = r[2] or 0
                             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
@@ -2399,33 +2381,36 @@ class HistoryReader:
                             )
                     except sqlite3.OperationalError:
                         pass
-                for shard_tag, oconn in overflow_entries:
+
+            for idx in range(0, len(unique_ts), 500):
+                chunk = unique_ts[idx : idx + 500]
+                ph = ", ".join("?" for _ in chunk)
+                for src_conn, tbl_expr, forced_shard, shard_col in sources:
                     try:
-                        rows = oconn.execute(
-                            f"""
-                            SELECT local_id, server_id, local_type, sort_seq, real_sender_id, create_time
-                            FROM "{tname}"
-                            WHERE server_id IN ({placeholders});
-                            """,
+                        rows = src_conn.execute(
+                            f"SELECT local_id, server_id, local_type, sort_seq, create_time, "
+                            f"message_content, compress_content, WCDB_CT_message_content, {shard_col} "
+                            f"FROM {tbl_expr} WHERE create_time IN ({ph}) AND (local_type & 0xFFFFFFFF) IN (10000, 10002);",
                             chunk,
                         ).fetchall()
                         for r in rows:
-                            sid = int(r[1] or 0)
-                            swxid, sname = resolve_sender(shard_tag, r[4] or 0)
                             raw_type = r[2] or 0
                             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
-                            found.setdefault(sid, []).append(
+                            tip_rows.append(
                                 {
                                     "local_id": int(r[0] or 0),
-                                    "server_id": sid,
+                                    "server_id": int(r[1] or 0),
                                     "type": base_type,
                                     "sort_seq": int(r[3] or 0),
-                                    "create_time": int(r[5] or 0),
-                                    "shard": shard_tag,
-                                    "sender_wxid": swxid,
-                                    "sender": sname,
+                                    "create_time": int(r[4] or 0),
+                                    "content": decomp_fn(r[5], r[7], r[6]),
+                                    "shard": forced_shard or str(r[8] or "main"),
                                 }
                             )
                     except sqlite3.OperationalError:
                         pass
-        return found
+
+        tip_rows.sort(
+            key=lambda m: (m["create_time"], m["sort_seq"], m["local_id"], m["server_id"], m["shard"])
+        )
+        return found, tip_rows

@@ -1132,7 +1132,6 @@ def test_known_leak_4_sessions_placeholder_search(hidden_mcp):
     assert PLACEHOLDER_GROUP not in returned_sessions
 
 
-@pytest.mark.xfail(strict=False, reason="MCP stats tracked separately from HTTP stats")
 def test_known_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp):
     base_stats = baseline_mcp.call_tool_sync("wechat_core_stats", {})
     hid_stats = hidden_mcp.call_tool_sync("wechat_core_stats", {})

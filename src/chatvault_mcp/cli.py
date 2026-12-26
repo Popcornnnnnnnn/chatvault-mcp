@@ -3101,6 +3101,11 @@ def timeline_cmd(
                 has_more=bool(res.get("has_more")),
                 prev_page_tail_ts=prev_tl_ts,
             )
+            meta_index = (
+                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                if (not include_hidden and not policy.is_empty)
+                else SessionMetaIndex.empty()
+            )
             merged = merge_recalls_inline(
                 tl_msgs,
                 effective_recalls,
@@ -3112,11 +3117,16 @@ def timeline_cmd(
                 sender=sender_only,
                 query=query,
                 timeline_sort=True,
-            )
-            meta_index = (
-                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-                if (not include_hidden and not policy.is_empty)
-                else SessionMetaIndex.empty()
+                filter_message_fn=(
+                    None
+                    if (include_hidden or policy.is_empty)
+                    else lambda m: policy.filter_message(
+                        m,
+                        session_meta_map=meta_index.meta_map,
+                        _name_index=meta_index.name_index,
+                        query=query,
+                    )
+                ),
             )
             for msg in merged:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -4078,6 +4088,11 @@ def context_cmd(
                         order="asc",
                         compact=not raw,
                         window_bounds=ctx_bounds,
+                        filter_message_fn=(
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                        ),
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
@@ -4932,6 +4947,11 @@ def _fetch_cli_messages(
                 compact=False,
                 since_time=max(0, eff_since) or None,
                 until_time=until_ts,
+                filter_message_fn=(
+                    None
+                    if (include_hidden or policy.is_empty)
+                    else lambda m: policy.filter_message(m, session_meta_map=meta_map)
+                ),
             )
             for msg in collected:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -6073,6 +6093,11 @@ def _run_obsidian_incremental_cmd(
                         compact=False,
                         since_time=sess_since or None,
                         until_time=until_val,
+                        filter_message_fn=(
+                            None
+                            if (include_hidden or effective_policy.is_empty)
+                            else lambda m: effective_policy.filter_message(m, session_meta_map=meta_map)
+                        ),
                     )
                     if len(collected) > eff_limit:
                         collected = collected[:eff_limit]

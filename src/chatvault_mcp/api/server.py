@@ -698,6 +698,13 @@ def create_api_app(
                     window_bounds=window_bounds,
                     sender=sender,
                     type_=type_,
+                    filter_message_fn=(
+                        None
+                        if policy.is_empty
+                        else lambda m: policy.filter_message(
+                            m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                        )
+                    ),
                 )
                 if not policy.is_empty:
                     messages = policy.filter_messages(
@@ -866,6 +873,13 @@ def create_api_app(
                         order="asc",
                         compact=compact,
                         window_bounds=ctx_bounds,
+                        filter_message_fn=(
+                            None
+                            if policy.is_empty
+                            else lambda m: policy.filter_message(
+                                m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
+                            )
+                        ),
                     )
                     changed = True
 
