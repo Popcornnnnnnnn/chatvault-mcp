@@ -607,19 +607,36 @@ def image_ocr_source(media_manager: Any, session: str, sid: str, derived: dict) 
     return variant
 
 
-def retry_empty_ocr(media_manager: Any, session: str, sid: str, source: str) -> bool:
-    """Retry a legacy empty result once, then only on a changed higher-ranked candidate."""
-    if not source:
-        return True
+def retry_empty_ocr(media_manager: Any, session: str, sid: str, source: str) -> str | None:
+    """Return the next attempt stamp, or None if this source was already tried."""
+    variant = source.partition(":")[0] or "unavailable"
     probe = getattr(media_manager, "image_ocr_source", None)
-    if not probe:
-        return False
-    variant = source.partition(":")[0]
+    if not probe or variant == "hd":
+        return None if source else variant
     try:
         current = probe(session, sid, variant)
     except (OSError, ValueError, sqlite3.Error):
-        return False
-    return current != variant and current != source
+        return None if source else variant
+    if not source:
+        return current
+    if current in (variant, source):
+        return None
+    # A shell and a GUI can see different decoders. Remember both attempts
+    # for this file generation instead of alternating between the two stamps.
+    prefix, _, capability = current.rpartition(":")
+    previous, _, tried = source.rpartition(":")
+    if prefix and previous == prefix:
+        if capability in tried.split(","):
+            return None
+        return source + "," + capability
+    return current
+
+
+def merge_ocr_attempt(source: str, attempt: str | None) -> str:
+    """Keep the full attempt history when OCR used the same fallback again."""
+    if attempt and source.partition(":")[0] == attempt.partition(":")[0]:
+        return attempt
+    return source
 
 
 class MultimodalIndex:
@@ -854,7 +871,8 @@ class MultimodalIndex:
             INSERT INTO processed_assets(doc_key, source_kind, processed_at, status, ocr_source)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(doc_key) DO UPDATE SET processed_at=excluded.processed_at, status=excluded.status,
-                ocr_source=excluded.ocr_source;
+                ocr_source=excluded.ocr_source
+            WHERE processed_assets.status != 'indexed';
             """,
             (doc_key, source_kind, int(time.time()), status, ocr_source),
         )
@@ -1055,6 +1073,19 @@ class MultimodalIndex:
             return True
         except (sqlite3.Error, OSError) as exc:
             logger.debug("Failed to persist derived media entry %s: %s", doc_key, exc)
+            return False
+
+    def claim_ocr_retry(self, key: str, source: str, attempt: str) -> bool:
+        """Reserve one retry before decoding, including for missing or unreadable files."""
+        try:
+            self._ensure_schema()
+            with self._lock, contextlib.closing(self._connect_rw()) as conn, conn:
+                return conn.execute(
+                    """UPDATE processed_assets SET ocr_source=?, processed_at=?
+                       WHERE doc_key=? AND status='empty_ocr' AND ocr_source=?""",
+                    (attempt, int(time.time()), key, source),
+                ).rowcount == 1
+        except (OSError, sqlite3.Error):
             return False
 
     def mark_media_processed(
@@ -1343,16 +1374,21 @@ class MultimodalIndex:
                 break
             sess = str(m.get("session") or "")
             sid = str(m.get("server_id") or m.get("local_id") or "")
+            attempt = None
             if doc_key in already:
                 status, source = already[doc_key]
-                if status != "empty_ocr" or not retry_empty_ocr(media_manager, sess, sid, source):
+                if status != "empty_ocr":
+                    continue
+                attempt = retry_empty_ocr(media_manager, sess, sid, source)
+                if not attempt or not self.claim_ocr_retry(doc_key, source, attempt):
                     continue
             scanned += 1
             try:
                 derived = media_manager.derive_image("default", sess, sid)
                 img_path = Path(derived.get("image_path") or derived.get("path") or "")
                 if img_path.is_file():
-                    pending_items.append((doc_key, m, img_path, image_ocr_source(media_manager, sess, sid, derived)))
+                    used = image_ocr_source(media_manager, sess, sid, derived)
+                    pending_items.append((doc_key, m, img_path, merge_ocr_attempt(used, attempt)))
                 else:
                     skipped_unavailable += 1
             except ImageKeyRequiredError:

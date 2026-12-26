@@ -43,6 +43,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 from chatvault_mcp.crypto.image_keys import derive_v2_image_keys
+from chatvault_mcp.db import wxgf
 from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
@@ -1451,21 +1452,42 @@ class MediaManager:
 
     def image_ocr_source(self, session: str, source_server_id: str, variant: str) -> str:
         """Fingerprint higher-ranked local candidates without decoding or publishing them."""
-        ranks = {"hd": 0, "standard": 1, "thumb": 2}
+        ranks = {"hd": 0, "standard": 1, "thumb": 2, "unavailable": 3}
         if not ranks.get(variant):
             return variant
         _, _, resources = self._resolve_message_and_resources(session, source_server_id)
         better = []
         for item in resources:
-            if item["exists_locally"] and ranks[item["variant"]] < ranks[variant]:
+            if not item["exists_locally"] or ranks.get(item.get("variant"), 3) >= ranks[variant]:
+                continue
+            try:
                 info = item["_path"].lstat()
-                better.append((item["variant"], info.st_size, info.st_mtime_ns))
+            except FileNotFoundError:
+                continue
+            better.append((item["variant"], info.st_size, info.st_mtime_ns, info.st_ino))
         if not better:
             return variant
-        # A previously unusable WXGF candidate may become readable after installation.
-        binary = shutil.which("ffmpeg")
-        stamp = (sorted(better), binary, os.stat(binary).st_mtime_ns if binary and os.path.isfile(binary) else 0)
-        return variant + ":" + hashlib.sha256(repr(stamp).encode()).hexdigest()
+
+        def stamp(path: Path | None) -> tuple[int, int] | None:
+            if path:
+                try:
+                    info = path.stat()
+                    return info.st_ino, info.st_mtime_ns
+                except OSError:
+                    pass
+            return None
+
+        # Keep file generation separate from process capabilities. Never read,
+        # derive or fingerprint actual key material during a cache probe.
+        binary = wxgf.find_ffmpeg_binary()
+        capability = (
+            binary, stamp(binary), stamp(self.keys_file),
+            bool(self.image_aes_key or get_env("CHATVAULT_IMAGE_AES_KEY")),
+            self.image_xor_key is not None or bool(get_env("CHATVAULT_IMAGE_XOR_KEY")),
+        )
+        files = hashlib.sha256(repr(sorted(better)).encode()).hexdigest()
+        decoder = hashlib.sha256(repr(capability).encode()).hexdigest()
+        return f"{variant}:{files}:{decoder}"
 
     def derive_image(
         self,

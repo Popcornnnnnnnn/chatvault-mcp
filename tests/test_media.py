@@ -840,10 +840,10 @@ def test_packed_image_selection(tmp_path, xml, packed):
     root = tmp_path / "msg" / "attach"
     other = root / hashlib.md5(b"other").hexdigest() / month / "Img"
     other.mkdir(parents=True)
-    outside = other / (stem + ("_h.dat" if xml == "a" else "_t.dat"))
+    outside = other / (stem + "_t.dat")
     outside.write_bytes(_make_jpeg())
     if xml == "a":
-        # A forwarded HD copy is usable only while this chat has no local variant.
+        # A global checksum match must not supply another chat's image.
         (tmp_path / "hardlink").mkdir()
         with contextlib.closing(sqlite3.connect(tmp_path / "hardlink" / "hardlink.db")) as db, db:
             db.execute("CREATE TABLE dir2id(username TEXT)")
@@ -855,7 +855,7 @@ def test_packed_image_selection(tmp_path, xml, packed):
                        (xml * 32, outside.name, outside.stat().st_size))
     img = root / hashlib.md5(session.encode()).hexdigest() / month / "Img"
     img.mkdir(parents=True)
-    thumb = img / (stem + "_t.dat")
+    thumb = img / outside.name
     with HistoryReader(tmp_path) as reader:
         mgr = MediaManager(reader, tmp_path, tmp_path / "exports", tmp_path / "decoded")
         thumb.symlink_to(outside)

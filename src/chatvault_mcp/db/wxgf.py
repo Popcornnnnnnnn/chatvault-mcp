@@ -24,18 +24,51 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 
 from chatvault_mcp.db.media_crypto import (
     MAX_MEDIA_BYTES,
     UnsupportedWXGFError,
     parse_image_format_and_dimensions,
 )
+from chatvault_mcp.env import get_env
 
 # Allow 48 MiB of raw pixels plus PNG scanlines and compression overhead.
 _MAX_RGB_PIXELS = 16 * 1024 * 1024
 _MAX_RGBA_PIXELS = 12 * 1024 * 1024
 _INVALID = "Unsupported or damaged WXGF still image."
-_INSTALL = "Install ffmpeg with HEVC decoding and PNG encoding on PATH."
+_INSTALL = "Install or upgrade ffmpeg with HEVC decoding and JPEG/PNG encoding, or set CHATVAULT_FFMPEG_PATH."
+_SLOTS = threading.BoundedSemaphore(3)
+_FFMPEG_PATHS = (
+    Path("/opt/homebrew/bin/ffmpeg"), Path("/usr/local/bin/ffmpeg"), Path("/usr/bin/ffmpeg"),
+    Path("/opt/homebrew/opt/ffmpeg/bin/ffmpeg"), Path("/usr/local/opt/ffmpeg/bin/ffmpeg"),
+) if os.name != "nt" else (Path("C:/ffmpeg/bin/ffmpeg.exe"), Path("C:/Program Files/ffmpeg/bin/ffmpeg.exe"))
+
+
+def find_ffmpeg_binary() -> Path | None:
+    """Also find Homebrew installations when launched outside a shell."""
+    override = os.environ.get("FFMPEG_PATH") or get_env("CHATVAULT_FFMPEG_PATH")
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return Path(override).resolve()
+    found = shutil.which("ffmpeg")
+    if found:
+        return Path(found).resolve()
+    for path in _FFMPEG_PATHS:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path.resolve()
+    return None
+
+
+def _decoder_error(diagnostic: bytes) -> UnsupportedWXGFError:
+    # Never surface arbitrary ffmpeg output to the caller or logs.
+    missing = (b"unrecognized option", b"option not found", b"unknown decoder", b"unknown encoder",
+               b"unknown input format", b"unknown output format", b"no such filter", b"not available",
+               b"decoder not found", b"encoder not found", b"decoder (codec hevc) not found",
+               b"no decoder", b"not supported", b"error parsing options", b"was not found")
+    lower = diagnostic.lower()
+    if any(marker in lower for marker in missing):
+        return UnsupportedWXGFError("Incompatible ffmpeg. " + _INSTALL)
+    return UnsupportedWXGFError(_INVALID)
 
 
 def _parse(data: bytes) -> tuple[int, int, bytes, bytes | None]:
@@ -119,46 +152,70 @@ def _parse(data: bytes) -> tuple[int, int, bytes, bytes | None]:
 
 
 def decode_wxgf(data: bytes) -> bytes:
+    if not _SLOTS.acquire(timeout=5):
+        raise UnsupportedWXGFError("WXGF decoder busy.")
+    try:
+        return _decode(data)
+    finally:
+        _SLOTS.release()
+
+
+def _decode(data: bytes) -> bytes:
     width, height, color, mask = _parse(data)
-    binary = shutil.which("ffmpeg")
+    binary = find_ffmpeg_binary()
     if not binary:
         raise UnsupportedWXGFError(_INSTALL)
     # Bound the HEVC decoder independently of the untrusted container dimensions.
     limit = _MAX_RGBA_PIXELS if mask else _MAX_RGB_PIXELS
     options = ["-threads", "1", "-max_pixels", str(limit), "-f", "hevc", "-noautorotate"]
-    cmd = [binary, "-nostdin", "-loglevel", "error", "-xerror", "-max_alloc", str(128 << 20),
+    cmd = [str(binary), "-nostdin", "-loglevel", "error", "-xerror", "-max_alloc", str(128 << 20),
            "-filter_threads", "1", "-filter_complex_threads", "1",
            *options, "-protocol_whitelist", "pipe", "-i", "pipe:0"]
-    # 4:2:0 planes round odd canvas dimensions up to even.
-    crop = f"crop=iw-{width % 2}:ih-{height % 2}:0:0:exact=1"
+    # 4:2:0 may pad an odd dimension. A 4:4:4 stream can be exact already.
+    w = f"iw-eq(iw,{width + 1})" if width % 2 else "iw"
+    h = f"ih-eq(ih,{height + 1})" if height % 2 else "ih"
+    crop = f"crop='{w}':'{h}':0:0:exact=1"
     try:
         with ExitStack() as stack:
             if mask:
                 directory = stack.enter_context(tempfile.TemporaryDirectory())
                 path = Path(directory) / "alpha.hevc"
-                with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as fh:
+                flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags, 0o600), "wb") as fh:
                     fh.write(mask)
                 cmd += [*options, "-protocol_whitelist", "file", "-i", str(path),
-                        "-filter_complex", f"[0:v]format=rgb24[c];[c][1:v]alphamerge,{crop}", "-pix_fmt", "rgba"]
+                        "-filter_complex", f"[0:v]format=rgb24[c];[c][1:v]alphamerge,{crop}", "-pix_fmt", "rgba",
+                        "-c:v", "png", "-compression_level", "2"]
             else:
-                cmd += ["-vf", f"format=rgb24,{crop}", "-pix_fmt", "rgb24"]
-            cmd += ["-map_metadata", "-1", "-frames:v", "1", "-threads", "1", "-c:v", "png",
-                    "-compression_level", "2", "-fs", str(MAX_MEDIA_BYTES), "-f", "image2pipe", "pipe:1"]
+                # Keep large even 4:2:0 photos compact. Use 4:4:4 for exact odd crops.
+                large = width * height > 8 * 1024 * 1024
+                pixels = "yuvj420p" if large and width % 2 == height % 2 == 0 else "yuvj444p"
+                cmd += ["-vf", f"format={pixels},{crop}", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", pixels]
+                # The optimized Huffman table can require a single allocation above 128 MiB.
+                if large:
+                    cmd += ["-huffman", "default"]
+            cmd += ["-map_metadata", "-1", "-frames:v", "1", "-threads", "1",
+                    "-fs", str(MAX_MEDIA_BYTES), "-f", "image2pipe", "pipe:1"]
             # -fs can overshoot by a complete packet. Never buffer arbitrary
             # child output in memory, even when the decoder fails.
             out = stack.enter_context(tempfile.TemporaryFile())
+            errors = stack.enter_context(tempfile.TemporaryFile())
             env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR") if k in os.environ}
             result = subprocess.run(
-                cmd, input=color, stdout=out, stderr=subprocess.DEVNULL, timeout=5, env=env,
+                cmd, input=color, stdout=out, stderr=errors, timeout=5, env=env,
             )
+            if result.returncode:
+                errors.seek(0)
+                raise _decoder_error(errors.read(4096))
             out.seek(0)
-            png = out.read(MAX_MEDIA_BYTES + 1) if not result.returncode else b""
+            image = out.read(MAX_MEDIA_BYTES + 1)
     except OSError:
         raise UnsupportedWXGFError("WXGF decoder unavailable. " + _INSTALL) from None
     except subprocess.TimeoutExpired:
         raise UnsupportedWXGFError("WXGF decoder timed out.") from None
-    if (not 33 <= len(png) <= MAX_MEDIA_BYTES
-            or not png.startswith(b"\x89PNG\r\n\x1a\n") or not png.endswith(b"IEND\xaeB\x60\x82")
-            or parse_image_format_and_dimensions(png) != ("PNG", width, height)):
-        raise UnsupportedWXGFError(_INVALID + " " + _INSTALL)
-    return png
+    fmt, start, end = (("PNG", b"\x89PNG\r\n\x1a\n", b"IEND\xaeB\x60\x82") if mask
+                       else ("JPEG", b"\xff\xd8\xff", b"\xff\xd9"))
+    if (not 33 <= len(image) <= MAX_MEDIA_BYTES or not image.startswith(start) or not image.endswith(end)
+            or parse_image_format_and_dimensions(image) != (fmt, width, height)):
+        raise UnsupportedWXGFError(_INVALID)
+    return image
