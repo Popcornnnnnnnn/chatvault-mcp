@@ -165,6 +165,21 @@ def create_reference_fastapi_app(db_dir: Path) -> FastAPI:
 # ---------------------------------------------------------------------------
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    """Only skip denied symlink setup in test bodies, never application errors."""
+    try:
+        return (yield)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            import traceback
+
+            frames = traceback.extract_tb(exc.__traceback__)
+            if len(frames) >= 2 and frames[-1].name == "symlink_to" and Path(frames[-2].filename) == item.path:
+                pytest.skip("Windows denied test symlink creation (WinError 1314)")
+        raise
+
+
 @pytest.fixture(autouse=True)
 def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent exported CHATVAULT_MCP_CORE_ONLY / CHATVAULT_MCP_DEMO from altering test defaults."""
