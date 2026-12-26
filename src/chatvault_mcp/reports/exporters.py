@@ -469,71 +469,76 @@ def export_obsidian_markdown(
 
     copied_media: List[str] = []
     attachments_dir = out_dir_resolved / "attachments"
-
-    for date_key, entries in grouped.items():
-        lines.append(f"## {date_key}")
-        lines.append("")
-        for idx, msg in entries:
-            ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
-            dt = _safe_dt_utc(ts)
-            hm = dt.strftime("%H:%M:%S") if dt is not None else (str(msg.get("time") or "--:--"))
-            speaker_raw = str(msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown")
-            speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
-            recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
-            parsed = _parse_rich_content(
-                msg,
-                redact=redact,
-                privacy_policy=privacy_policy,
-                session_meta_map=session_meta_map,
-            )
-            body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
-
-            if "\n" in body_text:
-                first_line, rest = body_text.split("\n", 1)
-                lines.append(f"- **{hm}** {speaker_link}{recalled_tag}: {first_line}")
-                for sub_line in rest.splitlines():
-                    lines.append(f"  {sub_line}")
-            else:
-                lines.append(f"- **{hm}** {speaker_link}{recalled_tag}: {body_text}")
-
-            if parsed["url"]:
-                lines.append(f"  - Link: {parsed['url']}")
-
-            if parsed["reply_to"]:
-                rt = parsed["reply_to"]
-                ref_link = f"[[{_safe_wikilink_label(rt['speaker'])}]]"
-                lines.append(f"> [!quote] Reply to {ref_link}")
-                for qline in (rt["quote"] or "").replace("\r\n", "\n").splitlines() or [""]:
-                    lines.append(f"> {qline}")
-
-            if parsed["merged_items"]:
-                mtitle = parsed["merged_title"] or "Merged Forward"
-                lines.append(f"> [!quote] Merged Forward: {mtitle}")
-                for item in parsed["merged_items"]:
-                    sp_link = f"[[{_safe_wikilink_label(item['speaker'])}]]"
-                    t_label = f"[{item['time']}] " if item["time"] else ""
-                    content_line = item["content"].replace("\r\n", " ").replace("\n", " ")
-                    lines.append(f"> - {t_label}{sp_link}: {content_line}")
-
-            if copy_media:
-                copied_name = _copy_safe_media_file(msg, attachments_dir, idx)
-                if copied_name:
-                    copied_media.append(copied_name)
-                    prefix = "!" if Path(copied_name).suffix.lower() in _IMAGE_EXTS else ""
-                    lines.append(f"  {prefix}[[attachments/{copied_name}]]")
-
-        lines.append("")
+    date_sections = list(grouped.keys())
+    msg_count = len(sorted_msgs)
+    sorted_msgs.clear()
 
     with private_output(md_path, "w") as out:
-        out.write("\n".join(lines))
+        out.write("\n".join(lines) + "\n")
+        lines.clear()
+        for date_key in date_sections:
+            entries = grouped.pop(date_key)
+            out.write(f"## {date_key}\n\n")
+            for idx, msg in entries:
+                ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
+                dt = _safe_dt_utc(ts)
+                hm = dt.strftime("%H:%M:%S") if dt is not None else (str(msg.get("time") or "--:--"))
+                speaker_raw = str(msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown")
+                speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
+                recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
+                parsed = _parse_rich_content(
+                    msg,
+                    redact=redact,
+                    privacy_policy=privacy_policy,
+                    session_meta_map=session_meta_map,
+                )
+                msg.pop("content", None)
+                body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
+
+                if "\n" in body_text:
+                    first_line, rest = body_text.split("\n", 1)
+                    out.write(f"- **{hm}** {speaker_link}{recalled_tag}: {first_line}\n")
+                    for sub_line in rest.splitlines():
+                        out.write(f"  {sub_line}\n")
+                else:
+                    out.write(f"- **{hm}** {speaker_link}{recalled_tag}: {body_text}\n")
+
+                if parsed["url"]:
+                    out.write(f"  - Link: {parsed['url']}\n")
+
+                if parsed["reply_to"]:
+                    rt = parsed["reply_to"]
+                    ref_link = f"[[{_safe_wikilink_label(rt['speaker'])}]]"
+                    out.write(f"> [!quote] Reply to {ref_link}\n")
+                    for qline in (rt["quote"] or "").replace("\r\n", "\n").splitlines() or [""]:
+                        out.write(f"> {qline}\n")
+
+                if parsed["merged_items"]:
+                    mtitle = parsed["merged_title"] or "Merged Forward"
+                    out.write(f"> [!quote] Merged Forward: {mtitle}\n")
+                    for item in parsed["merged_items"]:
+                        sp_link = f"[[{_safe_wikilink_label(item['speaker'])}]]"
+                        t_label = f"[{item['time']}] " if item["time"] else ""
+                        content_line = item["content"].replace("\r\n", " ").replace("\n", " ")
+                        out.write(f"> - {t_label}{sp_link}: {content_line}\n")
+
+                if copy_media:
+                    copied_name = _copy_safe_media_file(msg, attachments_dir, idx)
+                    if copied_name:
+                        copied_media.append(copied_name)
+                        prefix = "!" if Path(copied_name).suffix.lower() in _IMAGE_EXTS else ""
+                        out.write(f"  {prefix}[[attachments/{copied_name}]]\n")
+                parsed = {}
+
+            out.write("\n")
 
     return {
         "path": str(md_path),
         "filename": md_path.name,
         "title": session_name,
         "session": resolved_session,
-        "message_count": len(sorted_msgs),
-        "date_sections": list(grouped.keys()),
+        "message_count": msg_count,
+        "date_sections": date_sections,
         "copied_media": copied_media,
         "tags": tags_list,
     }
@@ -616,8 +621,11 @@ def export_offline_html_transcript(
 
     rows_html: List[str] = []
     safe_records: List[Dict[str, Any]] = []
+    total_msgs = len(sorted_msgs)
 
-    for idx, msg in enumerate(sorted_msgs, start=1):
+    for idx in range(total_msgs):
+        msg = sorted_msgs[idx]
+        sorted_msgs[idx] = {}
         is_self = _is_self_message(msg, self_label=self_label)
         side_cls = "self" if is_self else "other"
         speaker = str(
@@ -627,13 +635,14 @@ def export_offline_html_transcript(
         )
         ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
         time_str = str(msg.get("time") or _fmt_ts_utc(ts, "%Y-%m-%d %H:%M:%S"))
-        msg_id = _msg_id_label(msg, idx)
+        msg_id = _msg_id_label(msg, idx + 1)
         parsed = _parse_rich_content(
             msg,
             redact=redact,
             privacy_policy=privacy_policy,
             session_meta_map=session_meta_map,
         )
+        msg.pop("content", None)
 
         quote_html = ""
         if parsed["reply_to"]:
@@ -680,10 +689,10 @@ def export_offline_html_transcript(
         recalled_badge = '<span class="recalled-badge">Recalled</span>' if is_recalled else ""
 
         search_blob = " ".join(
-            [speaker, time_str, msg_id, parsed["text"]]
+            [speaker, time_str, msg_id, parsed["text"][:4096]]
             + (["recalled"] if is_recalled else [])
-            + [it["content"] for it in parsed["merged_items"]]
-        ).lower()
+            + [it["content"][:512] for it in parsed["merged_items"][:64]]
+        )[:8192].lower()
 
         rows_html.append(
             f'<div class="msg-row {side_cls}{recalled_cls} filterable-item" data-search="{_esc(search_blob)}">'
@@ -712,7 +721,9 @@ def export_offline_html_transcript(
         if is_recalled:
             record_item["recalled"] = True
         safe_records.append(record_item)
+        parsed = {}
 
+    sorted_msgs.clear()
     body_html = (
         '<section class="panel">'
         '<div class="chat-stream">'
@@ -720,15 +731,18 @@ def export_offline_html_transcript(
         + "</div>"
         "</section>"
     )
+    rows_html.clear()
 
     doc = _wrap_html_document(
         title=f"Transcript · {session_name}",
-        subtitle=f"{len(sorted_msgs)} messages · Offline standalone viewer",
+        subtitle=f"{total_msgs} messages · Offline standalone viewer",
         body_html=body_html,
         embedded_json_id="transcript-data",
         embedded_data={"session": session_name, "messages": safe_records},
         extra_css=_TRANSCRIPT_CSS,
     )
+    body_html = ""
+    safe_records.clear()
 
     with private_output(out_path, "w") as out:
         out.write(doc)

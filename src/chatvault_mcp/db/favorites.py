@@ -668,26 +668,10 @@ class FavoritesReader:
         """Search parsed text, titles, descriptions, tags, URLs, and senders in favorites."""
         limit = max(1, min(_safe_int(limit, 20) or 20, 500))
         offset = max(0, _safe_int(offset, 0) or 0)
-        needle = (query or "").strip().lower()
-        if not needle:
+        if not (query or "").strip():
             return self.list_favorites(limit=limit, offset=offset, type_filter=type_filter, tag=tag)
 
-        available, items = self._load_filtered_items(type_filter=type_filter, tag=tag)
-        matched: List[Dict[str, Any]] = []
-        for item in items:
-            haystack = "\n".join([
-                item.get("title", ""),
-                item.get("description", ""),
-                " ".join(item.get("tags", [])),
-                item.get("url", ""),
-                item.get("source", ""),
-                item.get("from_name", ""),
-                item.get("chat_name", ""),
-                item.get("text", ""),
-            ]).lower()
-            if needle in haystack:
-                matched.append(item)
-
+        available, matched = self.query_all(query=query, type_filter=type_filter, tag=tag)
         total = len(matched)
         page = matched[offset : offset + limit]
         return {
@@ -701,6 +685,41 @@ class FavoritesReader:
             "has_more": (offset + len(page)) < total,
             "freshness": int(time.time()),
         }
+
+    def query_all(
+        self,
+        query: str = "",
+        *,
+        type_filter: Optional[Union[int, str]] = None,
+        tag: Optional[str] = None,
+        since: Optional[int] = None,
+        until: Optional[int] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        """Load and filter all matching favorites in one pass (for privacy filtering + exact paging)."""
+        available, items = self._load_filtered_items(
+            type_filter=type_filter, tag=tag, since=since, until=until
+        )
+        needle = (query or "").strip().lower()
+        if not needle:
+            return available, items
+        matched = [
+            item
+            for item in items
+            if needle
+            in "\n".join(
+                [
+                    item.get("title", ""),
+                    item.get("description", ""),
+                    " ".join(item.get("tags", [])),
+                    item.get("url", ""),
+                    item.get("source", ""),
+                    item.get("from_name", ""),
+                    item.get("chat_name", ""),
+                    item.get("text", ""),
+                ]
+            ).lower()
+        ]
+        return available, matched
 
     def iter_all(self, batch_size: int = 200, *, for_export: bool = False) -> Iterator[Dict[str, Any]]:
         """Yield all favorite items in single pass for indexing."""

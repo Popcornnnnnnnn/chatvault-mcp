@@ -840,6 +840,7 @@ def _render_incremental_messages(
                 privacy_policy=privacy_policy,
                 session_meta_map=session_meta_map,
             )
+            parse_input.clear()
             body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
             if redact:
                 body_text = redact_text(body_text)[0]
@@ -936,6 +937,7 @@ def _render_incremental_messages(
                     lines.append("  > [!note] Voice Transcript")
                     for tline in safe_tr.replace("\r\n", "\n").splitlines():
                         lines.append(f"  > {tline}")
+            msg.pop("content", None)
 
     return "\n".join(lines), {
         "pending_images": pending_images,

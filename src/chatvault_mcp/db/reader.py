@@ -35,6 +35,7 @@ from chatvault_mcp.db.decompress import (
     _decode_content,
     clean_content,
     decompress_content,
+    truncate_utf8_bytes,
     zstandard,
 )
 from chatvault_mcp.db.message_format import (
@@ -67,21 +68,24 @@ def _fast_decompress(
     content: Any,
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,
+    max_bytes: int = MAX_CONTENT_BYTES,
 ) -> str:
-    return clean_content(_fast_decode(content, wc_ct, compress_col))
+    return clean_content(_fast_decode(content, wc_ct, compress_col, max_bytes=max_bytes))
 
 
 def _fast_decode(
     content: Any,
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,
+    max_bytes: int = MAX_CONTENT_BYTES,
 ) -> str:
     """Fast-path WCDB decompression reusing per-thread ZstdDecompressor."""
+    cap = max(1, int(max_bytes))
     if compress_col is None or compress_col == b"":
         if type(content) is str:
-            if len(content) * 4 <= MAX_CONTENT_BYTES:
+            if len(content) * 4 <= cap:
                 return content
-            return _decode_content(content, wc_ct, compress_col)
+            return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
         if content is None or content == b"":
             return ""
         if type(content) is bytes and (wc_ct == WCDB_CT_ZSTD or content.startswith(ZSTD_MAGIC)):
@@ -89,13 +93,13 @@ def _fast_decode(
             if dctx is None:
                 return "[Decompression Failed]"
             try:
-                decomp = dctx.decompress(content, max_output_size=MAX_CONTENT_BYTES + 1024)
-                if len(decomp) > MAX_CONTENT_BYTES:
-                    return decomp[:MAX_CONTENT_BYTES].decode("utf-8", errors="replace") + "... [TRUNCATED]"
+                decomp = dctx.decompress(content, max_output_size=cap + 1024)
+                if len(decomp) > cap:
+                    return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
                 return decomp.decode("utf-8", errors="replace")
             except Exception:
-                return _decode_content(content, wc_ct, compress_col)
-    return _decode_content(content, wc_ct, compress_col)
+                return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
+    return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
 
 
 class _SourceText(str):
@@ -136,16 +140,23 @@ def sanitized_source_text(original: str, cleaned: str) -> str:
 def binding_message(message: dict) -> dict:
     """Reconstruct v0.9.0 hash inputs only after visibility checks, never for display."""
     text = message.get("content")
-    if not isinstance(text, _SourceText):
-        return message
-    bound = dict(message, content=str(text) + "\0" * text.padding)
-    if message.get("sender_wxid") == text.displayed_sender[0]:
-        bound["sender_wxid"] = text.original_sender[0]
-        if message.get("sender") == text.displayed_sender[1]:
-            bound["sender"] = text.original_sender[1]
-    if text.padding and message.get("type") == 49:
-        # The old XML parser could not extract a reply ID from terminated XML.
-        bound.pop("reply_to_server_id", None)
+    bound = message
+    if isinstance(text, _SourceText):
+        bound = dict(message, content=str(text) + "\0" * text.padding)
+        if message.get("sender_wxid") == text.displayed_sender[0]:
+            bound["sender_wxid"] = text.original_sender[0]
+            if message.get("sender") == text.displayed_sender[1]:
+                bound["sender"] = text.original_sender[1]
+        if text.padding and message.get("type") == 49:
+            # The old XML parser could not extract a reply ID from terminated XML.
+            bound.pop("reply_to_server_id", None)
+    cur_content = bound.get("content")
+    if isinstance(cur_content, str) and len(cur_content) * 4 > MAX_CONTENT_BYTES:
+        encoded = cur_content.encode("utf-8", errors="replace")
+        if len(encoded) > MAX_CONTENT_BYTES:
+            if bound is message:
+                bound = dict(message)
+            bound["content"] = truncate_utf8_bytes(encoded, MAX_CONTENT_BYTES) + "... [TRUNCATED]"
     return bound
 
 
@@ -946,8 +957,9 @@ class HistoryReader:
         tagged_rows: List[Tuple[Any, str]],
         *,
         compact: bool = False,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        decomp_fn = _fast_decode if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
+        use_fast = decompress_content is _ORIG_DECOMPRESS_CONTENT
         messages: List[Dict[str, Any]] = []
         max_server_id = 0
         for r, shard_tag in tagged_rows:
@@ -955,7 +967,11 @@ class HistoryReader:
             if sid > max_server_id:
                 max_server_id = sid
 
-            decoded = decomp_fn(r[8], r[10], r[9])
+            decoded = (
+                _fast_decode(r[8], r[10], r[9], max_bytes=max_content_bytes)
+                if use_fast
+                else decompress_content(r[8], r[10], r[9], max_bytes=max_content_bytes)
+            )
 
             raw_type = r[2] or 0
             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
@@ -1137,6 +1153,7 @@ class HistoryReader:
         latest: bool = False,
         compact: bool = False,
         sender: Optional[str] = None,
+        max_content_bytes: int = MAX_CONTENT_BYTES,
     ) -> Dict[str, Any]:
         """Fetch messages for a conversation across all shards via TEMP VIEW union."""
         if order not in ("asc", "desc"):
@@ -1345,7 +1362,9 @@ class HistoryReader:
             if latest and order == "asc":
                 tagged_rows = list(reversed(tagged_rows))
 
-            messages, batch_max_sid = self._rows_to_messages(tagged_rows, compact=compact)
+            messages, batch_max_sid = self._rows_to_messages(
+                tagged_rows, compact=compact, max_content_bytes=max_content_bytes
+            )
             max_server_id = max(since_id, batch_max_sid)
 
             return {

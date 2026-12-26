@@ -1104,42 +1104,28 @@ def create_api_app(
             return res
 
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        envelope_box: Dict[str, Any] = {}
-
-        def _fetch_favs(lim: int, off: int) -> List[Dict[str, Any]]:
-            if q and q.strip():
-                raw = favorites_reader.search_favorites(
-                    q, limit=lim, offset=off, type_filter=fav_type, tag=tag
-                )
-            else:
-                raw = favorites_reader.list_favorites(
-                    limit=lim, offset=off, type_filter=fav_type, tag=tag
-                )
-            if isinstance(raw, Mapping):
-                if not envelope_box:
-                    envelope_box.update(raw)
-                favs = raw.get("favorites")
-                return list(favs) if isinstance(favs, list) else []
-            return []
-
-        paged = filter_transform_paged_items(
-            _fetch_favs,
-            lambda fav: filter_favorite(policy, fav, meta_index),
-            limit=limit,
-            offset=offset,
-            max_batch=500,
-            count_total=True,
+        available, all_items = favorites_reader.query_all(
+            query=(q or ""), type_filter=fav_type, tag=tag
         )
-        out = dict(envelope_box) if envelope_box else {
+        visible = [
+            cleaned
+            for fav in all_items
+            if (cleaned := filter_favorite(policy, fav, meta_index)) is not None
+        ]
+        total_visible = len(visible)
+        page = visible[offset : offset + limit]
+        out: Dict[str, Any] = {
             "schema": "wechat.core.v1",
-            "available": favorites_reader.available(),
+            "available": available,
+            "favorites": page,
+            "total": total_visible,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(page)) < total_visible,
             "freshness": int(time.time()),
         }
-        out["favorites"] = paged.items
-        out["total"] = paged.total
-        out["offset"] = offset
-        out["limit"] = limit
-        out["has_more"] = paged.has_more
+        if q and q.strip():
+            out["query"] = q
         return out
 
     @app.get("/api/index/stats")
