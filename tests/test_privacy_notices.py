@@ -39,6 +39,7 @@ META = {
     "wxid_hidden": {"username": "wxid_hidden", "nick_name": "Same Name", "group_aliases": [(ROOM, "Card Name")]},
     "wxid_twin": {"username": "wxid_twin", "nick_name": "Same Name", "remark": "Twin"},
     "wxid_alice": {"username": "wxid_alice", "nick_name": "Alice"},
+    "wxid_short": {"username": "wxid_short", "nick_name": "Name"},
 }
 
 
@@ -92,6 +93,8 @@ def _joined(uid: str, name: str) -> tuple[int, int, str]:
         ((10000, 0, '"Alice"修改了群名为“Same Name”'), True),
         ((10000, 0, 'Alice changed group name to "Same Name"'), True),
         (_pat("wxid_unknown", "wxid_twin", '"Same Name" 拍了拍 "Twin"'), False),
+        (_pat("wxid_unknown", "wxid_short", "Same Name 拍了拍 Name"), False),
+        (_pat("wxid_short", "wxid_unknown", "Name 拍了拍 Same Name"), False),
         ((1, 0, 'The log has <patinfo> and "Same Name"'), True),
     ],
 )
@@ -121,6 +124,8 @@ def test_group_notice_follows_its_participants(notice, visible: bool, compact: b
         ("群聊", '"Alice"邀请"Bob"加入了群聊', True),
         ("群聊", '"Alice"邀请"群聊"加入了群聊', False),
         ("、", "群聊参与人还有:Alice、Bob", True),
+        ("大Alice", "大Alice 拍了拍 Alice", False),
+        ("Alice", "Alice 拍了拍 大Alice", False),
     ],
 )
 def test_short_or_common_name_is_not_found_in_fixed_text(hidden: str, text: str, visible: bool):

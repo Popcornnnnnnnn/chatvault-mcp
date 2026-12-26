@@ -212,29 +212,26 @@ def _find_name(name: str, text: str) -> Optional[re.Match]:
     return re.search(before + re.escape(name) + after, text)
 
 
-def _names_hidden_person(text: str, hidden: Iterable[str], visible: Iterable[set[str]]) -> bool:
+def _names_hidden_person(text: str, hidden: set[str], visible: Iterable[set[str]]) -> bool:
     """Look for hidden names after each visible participant has accounted for one mention."""
-    quoted = []
+    known = hidden.union(*visible)
+    mentions = []
     for groups in _NOTICE_QUOTED_RE.findall(text):
         name = "".join(groups).strip()
-        known = name in hidden or any(name in names for names in visible)
-        quoted.extend([name] if known else (part.strip() for part in _NOTICE_LIST_RE.split(name)))
+        mentions.extend([name] if name in known else (part.strip() for part in _NOTICE_LIST_RE.split(name)))
     rest = _NOTICE_QUOTED_RE.sub('"', text)
+    # Longest first, so a short name cannot take part of a longer one.
+    for name in sorted(known, key=len, reverse=True):
+        while found := _find_name(name, rest):
+            mentions.append(name)
+            rest = rest[:found.start()] + '"' + rest[found.end():]
     for names in visible:
         # A name nobody hidden shares identifies this person best.
-        for name in sorted(names, key=lambda name: (name in hidden, -len(name))):
-            if name in quoted:
-                quoted.remove(name)
-                break
-            if found := _find_name(name, rest):
-                rest = rest[:found.start()] + '"' + rest[found.end():]
-                break
-    return any(
-        name in quoted
-        or _find_name(name, rest)
-        # Quotes or separators inside a name make splitting unreliable.
-        or len(name) > 1 and name in text and re.search('["“”「」、,]', name)
-        for name in hidden
+        if mine := min(names.intersection(mentions), key=lambda name: (name in hidden, -len(name)), default=None):
+            mentions.remove(mine)
+    # Quotes or separators inside a name make splitting unreliable.
+    return not hidden.isdisjoint(mentions) or any(
+        len(name) > 1 and name in text and re.search('["“”「」、,]', name) for name in hidden
     )
 
 
