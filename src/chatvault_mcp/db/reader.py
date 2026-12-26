@@ -26,7 +26,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar, Union
 
 from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
@@ -100,6 +100,10 @@ def _fast_decode(
             except Exception:
                 return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
     return _decode_content(content, wc_ct, compress_col, max_bytes=cap)
+
+
+_T = TypeVar("_T")
+_READ_ATTEMPTS = 4
 
 
 class _SourceText(str):
@@ -313,6 +317,7 @@ class HistoryReader:
         self._table_map_loaded = False
         self._table_map_source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
         self._shadow = ShadowSearch(self.fts_db)
+        self._reading = threading.local()
 
     @staticmethod
     def _serialize_sync_result(sync_res: Any) -> Optional[Dict[str, Any]]:
@@ -347,6 +352,37 @@ class HistoryReader:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
+
+    def read_consistently(self, read: Callable[[], _T]) -> _T:
+        """Rerun a read whose databases were replaced midway, so it never mixes two versions."""
+        if getattr(self._reading, "active", False):
+            return read()
+
+        def session_state() -> Tuple[int, ...]:
+            try:
+                st = os.stat(self.session_db)
+            except OSError:
+                return ()
+            return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+        self._reading.active = True
+        try:
+            for _ in range(_READ_ATTEMPTS):
+                self.sender.reload_if_changed()
+                before = self.sender._source_state, session_state()
+                try:
+                    result = read()
+                except sqlite3.Error:
+                    if before == (self.sender._compute_source_state(), session_state()):
+                        raise
+                    continue
+                if before == (self.sender._compute_source_state(), session_state()):
+                    if self.shards.pin_is_stale():
+                        break
+                    return result
+            raise sqlite3.OperationalError("Databases kept changing during the read. Try again.")
+        finally:
+            self._reading.active = False
 
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
@@ -602,6 +638,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     stats = get_stats
 
+    @consistent_read
     def list_chats(
         self,
         limit: int = 100,
@@ -791,6 +828,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     sessions = list_chats
 
+    @consistent_read
     def resolve_session(
         self, query: str, limit: int = 10, *, allowed_sessions: frozenset[str] | None = None
     ) -> Dict[str, Any]:
@@ -1810,6 +1848,7 @@ class HistoryReader:
     search = search_messages
     search_all = search_messages
 
+    @consistent_read
     def list_contacts(
         self,
         query: str = "",
@@ -1870,6 +1909,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     contacts = list_contacts
 
+    @consistent_read
     def get_group_members(
         self,
         group: str,

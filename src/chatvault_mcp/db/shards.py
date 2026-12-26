@@ -42,25 +42,17 @@ def md5_table(username: str) -> str:
 
 
 def consistent_read(method):
-    """Rerun a read when a sync replaced its files midway, so it never mixes two versions."""
+    """Run a multi-step read through its reader's ``read_consistently``."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        sender = getattr(getattr(self, "reader", self), "sender", None)
-        fingerprint = getattr(sender, "_compute_source_state", None)
-        if fingerprint is None:
+        reader = getattr(self, "reader", self)
+        if not hasattr(type(reader), "read_consistently"):
             return method(self, *args, **kwargs)
-        for _ in range(2):
-            before = fingerprint()
-            try:
-                result = method(self, *args, **kwargs)
-            except sqlite3.Error:
-                if fingerprint() == before:
-                    raise
-                continue
-            if fingerprint() == before:
-                return result
-        return method(self, *args, **kwargs)
+        # A rerun must see the same arguments, so one-shot iterators are stored first.
+        args = tuple(tuple(a) if isinstance(a, Iterator) else a for a in args)
+        kwargs = {k: tuple(v) if isinstance(v, Iterator) else v for k, v in kwargs.items()}
+        return reader.read_consistently(lambda: method(self, *args, **kwargs))
 
     return wrapper
 
@@ -298,6 +290,11 @@ class ShardManager:
             return self._connection is not None and self._shard_state == self._shard_fingerprints(
                 self.discover_shards()
             )
+
+    def pin_is_stale(self) -> bool:
+        """Whether this thread's own outer pin holds a connection to files since replaced."""
+        with self._lock:
+            return self._pins > 0 and self._connection is not None and not self.connection_is_current()
 
     def attached_schemas(self) -> List[str]:
         """Return schemas successfully attached to the primary pooled connection."""
