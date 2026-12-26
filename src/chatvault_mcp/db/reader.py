@@ -45,7 +45,7 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, md5_table
+from chatvault_mcp.db.shards import ShardManager, consistent_read, md5_table
 from chatvault_mcp.privacy import redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -463,6 +463,7 @@ class HistoryReader:
             "last_timestamp": 0,
         }
 
+    @consistent_read
     def get_stats(self) -> Dict[str, Any]:
         """Return aggregate statistics across chats, messages, and contacts."""
         self.sender.reload_if_changed()
@@ -1073,6 +1074,7 @@ class HistoryReader:
 
         return True, att_pred, ovf_preds, skip_shards
 
+    @consistent_read
     def count_messages(
         self,
         username: str,
@@ -1142,6 +1144,7 @@ class HistoryReader:
                             total += group[0]
         return total
 
+    @consistent_read
     def get_messages(
         self,
         username: str,
@@ -1382,6 +1385,7 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    @consistent_read
     def export_page(
         self, session: str, position: tuple | None, limit: int = 128
     ) -> tuple[list[dict[str, Any]], tuple | None]:
@@ -1413,6 +1417,7 @@ class HistoryReader:
         journals = [Path(str(path) + "-wal") for path in shards]
         return self.shards._shard_fingerprints([*shards, *journals])
 
+    @consistent_read
     def get_context(
         self,
         session: str,
@@ -1560,6 +1565,7 @@ class HistoryReader:
                 "messages": msgs,
             }
 
+    @consistent_read
     def search_messages(
         self,
         query: str,
@@ -1998,6 +2004,7 @@ class HistoryReader:
                 logger.debug("Error querying group members: %s", e)
                 return empty_result
 
+    @consistent_read
     def get_message_by_server_id(
         self, session: str, server_id: Union[int, str]
     ) -> Optional[Dict[str, Any]]:
@@ -2036,6 +2043,7 @@ class HistoryReader:
                 pass  # Older message tables have no packed_info_data.
         return None
 
+    @consistent_read
     def iter_media_messages(
         self,
         session: str = "",
@@ -2134,6 +2142,7 @@ class HistoryReader:
         collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
         return collected[:scan_cap]
 
+    @consistent_read
     def fetch_message_keyset_batch(
         self,
         username: str,
@@ -2341,6 +2350,7 @@ class HistoryReader:
             paired = [(_row_key(item), msg) for item, msg in zip(page_tagged, messages)]
             return paired, has_more
 
+    @consistent_read
     def find_recall_db_rows(
         self,
         username: str,

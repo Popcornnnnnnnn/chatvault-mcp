@@ -28,7 +28,7 @@ import unicodedata
 
 from chatvault_mcp.db.open_loops import canonical_self_wxids, extract_at_userlist
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
-from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.shards import consistent_read, md5_table
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
@@ -1610,6 +1610,7 @@ class RelationshipAnalyzer:
             "artifacts": dm["artifacts"],
         }
 
+    @consistent_read
     def analyze(
         self,
         *,

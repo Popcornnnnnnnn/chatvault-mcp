@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import functools
 import hashlib
 import logging
 import os
@@ -38,6 +39,30 @@ _SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
 def md5_table(username: str) -> str:
     """Generate Msg_<hash> table name from talker username."""
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+
+
+def consistent_read(method):
+    """Rerun a read when a sync replaced its files midway, so it never mixes two versions."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        sender = getattr(getattr(self, "reader", self), "sender", None)
+        fingerprint = getattr(sender, "_compute_source_state", None)
+        if fingerprint is None:
+            return method(self, *args, **kwargs)
+        for _ in range(2):
+            before = fingerprint()
+            try:
+                result = method(self, *args, **kwargs)
+            except sqlite3.Error:
+                if fingerprint() == before:
+                    raise
+                continue
+            if fingerprint() == before:
+                return result
+        return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _shard_label(shard_path: Path, fallback_idx: int) -> str:

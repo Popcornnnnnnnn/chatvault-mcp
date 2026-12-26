@@ -484,3 +484,102 @@ def test_reads_keep_one_snapshot_when_shards_are_republished(tmp_path: Path, mon
         monkeypatch.setattr(reader.shards, "get_overflow_tables", republish_then_lookup)
         assert run() == expected
         assert swaps
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["messages", "search"])
+def test_reads_never_pair_old_rows_with_new_sender_ids(multi_shard_environment: Path, monkeypatch, read: str):
+    """A rebuilt shard may renumber senders, so one read must not mix both versions."""
+    shard = multi_shard_environment / "message" / "message_0.db"
+    with HistoryReader(multi_shard_environment) as reader:
+        first = reader.search_messages("Msg", limit=1)[0]
+        session, sender = first["session"], first["sender_wxid"]
+
+        def run():
+            if read == "messages":
+                return [m["sender_wxid"] for m in reader.get_messages(session, limit=100)["messages"]]
+            return len(reader.search_messages("Msg", sender=sender, limit=100))
+
+        expected = run()
+        assert expected
+        staged = shard.with_name("staged")
+        shutil.copyfile(shard, staged)
+        with contextlib.closing(sqlite3.connect(staged)) as db, db:
+            db.execute("UPDATE Name2Id SET rowid = -rowid - 1000")
+            db.execute("UPDATE Name2Id SET rowid = -rowid")
+            for (table,) in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'Msg_%' AND type = 'table'").fetchall():
+                db.execute(f'UPDATE "{table}" SET real_sender_id = real_sender_id + 1000')
+        connect = reader.shards.get_connection
+
+        def republish_after_connect():
+            conn = connect()
+            if staged.exists():
+                os.replace(staged, shard)
+                reader.sender.reload()
+            return conn
+
+        monkeypatch.setattr(reader.shards, "get_connection", republish_after_connect)
+        assert run() == expected
+        assert not staged.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+@pytest.mark.parametrize("read", ["timeline", "relationships"])
+def test_multi_step_reads_return_one_complete_version(tmp_path: Path, monkeypatch, read: str):
+    """Swap shards before every step in turn. The result must match all-old or all-new data."""
+    from chatvault_mcp.db.relationships import RelationshipAnalyzer
+    from chatvault_mcp.db.timeline import TimelineReader
+    from tests.test_relationships import _build_crm_fixture
+
+    now = 1_760_000_000
+    root = _build_crm_fixture(tmp_path / "live", now)
+    msg_dir = root / "message"
+    old, new = tmp_path / "old", tmp_path / "new"
+    shutil.copytree(msg_dir, old)
+    shutil.copytree(msg_dir, new)
+    # The new version adds a conversation and empties every existing one.
+    for path in new.glob("message_*.db"):
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            tables = [t for (t,) in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'Msg_%' AND type = 'table'")]
+            if path.name == "message_0.db":
+                db.execute(f'CREATE TABLE {md5_table("wxid_new")} AS SELECT * FROM {md5_table("wxid_alice")}')
+            for table in tables:
+                db.execute(f'DELETE FROM "{table}"')
+
+    def publish(source: Path) -> None:
+        for path in sorted(source.glob("message_*.db")):
+            staged = msg_dir / "staged"
+            shutil.copyfile(path, staged)
+            os.replace(staged, msg_dir / path.name)
+
+    def run(reader):
+        if read == "timeline":
+            return [m["server_id"] for m in TimelineReader(reader).query_timeline(limit=200)["messages"]]
+        pair = ["wxid_alice", "wxid_bob"]
+        result = RelationshipAnalyzer(reader, self_wxid="wxid_self").analyze(between=pair, now_ts=now)
+        return {key: value for key, value in result.items() if key != "freshness"}
+
+    versions = []
+    for source in (new, old):
+        publish(source)
+        with HistoryReader(root) as reader:
+            versions.append(run(reader))
+    assert versions[0] != versions[1]
+
+    for step in range(1, 100):
+        publish(old)
+        with HistoryReader(root) as reader:
+            run(reader)
+            pinned, calls = reader.shards.pinned, []
+
+            def publish_at_step():
+                calls.append(1)
+                if len(calls) == step:
+                    publish(new)
+                return pinned()
+
+            monkeypatch.setattr(reader.shards, "pinned", publish_at_step)
+            assert run(reader) in versions, f"mixed versions at step {step}"
+            if len(calls) < step:
+                break
+    assert step > 1

@@ -281,8 +281,8 @@ def test_reader_shard_manager_and_sender_auto_invalidate_on_replace(tmp_path: Pa
     m2 = reader.get_messages(session_id, limit=50)
     assert len(m2["messages"]) == 20
     assert m2["messages"][-1]["content"] == "hello v2 #19"
-    # One freshness check, then one fingerprint on each side of the reload.
-    assert stat_calls <= 3, f"Expected O(1) stat checks per query, got {stat_calls}"
+    # A freshness check plus one fingerprint on each side of the reload and of the whole read.
+    assert stat_calls <= 5, f"Expected O(1) stat checks per query, got {stat_calls}"
     assert reader.list_contacts(query="Alice v2")[0]["nick_name"] == "Alice v2"
     assert reader.list_chats(limit=10)[0]["last_timestamp"] == 1730000290
 

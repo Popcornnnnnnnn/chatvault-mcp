@@ -77,7 +77,7 @@ class SenderResolver:
             self._contact_cache = new_contacts
             self._name2id_cache = new_name2id
             self._source_state = new_state
-            self._loaded = True
+            self._loaded = new_state == state
 
     def reload_if_changed(self) -> bool:
         """Reload contact/Name2Id caches only when disk files changed."""
