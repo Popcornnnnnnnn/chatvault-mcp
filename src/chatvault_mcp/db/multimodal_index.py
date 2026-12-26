@@ -1108,6 +1108,37 @@ class MultimodalIndex:
             logger.debug("Failed to mark media processed %s: %s", doc_key, exc)
             return False
 
+    @staticmethod
+    def _exclude_sessions_clause(
+        exclude_sessions: Optional[Sequence[str]], *, keep_favorites: bool = False
+    ) -> Tuple[Optional[str], List[str]]:
+        excl = list(dict.fromkeys(str(s).strip() for s in (exclude_sessions or ()) if str(s).strip()))[:500]
+        if not excl:
+            return None, []
+        ph = ",".join("?" for _ in excl)
+        clause = f"(e.source_kind = 'favorite' OR e.session NOT IN ({ph}))" if keep_favorites else f"e.session NOT IN ({ph})"
+        return clause, excl
+
+    def fetch_entries(self, doc_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """Hydrate full index entries for a bounded set of doc_keys."""
+        keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
+        if not keys or not self.exists():
+            return {}
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            with contextlib.closing(self._connect_ro()) as conn:
+                for i in range(0, len(keys), 500):
+                    chunk = keys[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for row in conn.execute(
+                        f"SELECT doc_key, source_kind, session, source_id, title, text, created_at, indexed_at, backend, metadata_json FROM index_entries WHERE doc_key IN ({ph});",
+                        chunk,
+                    ):
+                        out[str(row["doc_key"])] = self._row_to_entry(row)
+        except sqlite3.Error as exc:
+            logger.debug("Error hydrating index entries: %s", exc)
+        return out
+
     def search(
         self,
         query: str,
@@ -1115,8 +1146,10 @@ class MultimodalIndex:
         kind: Optional[str] = None,
         exclude_kinds: Optional[Sequence[str]] = None,
         session: Optional[str] = None,
+        exclude_sessions: Optional[Sequence[str]] = None,
         limit: int = 20,
         offset: int = 0,
+        candidate_only: bool = False,
     ) -> Dict[str, Any]:
         """Search indexed Favorites, OCR images, and voice transcripts cleanly."""
         limit = max(1, min(int(limit), 200))
@@ -1143,72 +1176,60 @@ class MultimodalIndex:
         if kind:
             where.append("e.source_kind = ?")
             params.append(kind.strip())
+        excluded_k: List[str] = []
         if exclude_kinds:
-            excluded = [str(k).strip() for k in exclude_kinds if str(k).strip()]
-            if excluded:
-                where.append(f"e.source_kind NOT IN ({','.join('?' for _ in excluded)})")
-                params.extend(excluded)
+            excluded_k = [str(k).strip() for k in exclude_kinds if str(k).strip()]
+            if excluded_k:
+                where.append(f"e.source_kind NOT IN ({','.join('?' for _ in excluded_k)})")
+                params.extend(excluded_k)
         if session:
             where.append("e.session = ?")
             params.append(session.strip())
+        if exclude_sessions:
+            clause, ex_params = self._exclude_sessions_clause(
+                exclude_sessions, keep_favorites="favorite" not in excluded_k
+            )
+            if clause:
+                where.append(clause)
+                params.extend(ex_params)
 
+        cols = (
+            "e.doc_key, e.source_kind, e.session, e.source_id, e.created_at, e.indexed_at"
+            if candidate_only
+            else "e.doc_key, e.source_kind, e.session, e.source_id, e.title, e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json"
+        )
         try:
             with contextlib.closing(self._connect_ro()) as conn:
                 conn.execute("BEGIN")
                 if use_fts:
                     fts_expr = " AND ".join('"' + t.replace('"', '""') + '"' for t in tokens)
-                    # Older writers can leave duplicate and stale shadow rows.
-                    # Keep reads read-only and filter before both count and pagination.
                     where_sql = " AND ".join(["f.title=e.title", "f.text=e.text", *where])
-                    total = conn.execute(
-                        f"""
-                        SELECT COUNT(DISTINCT e.doc_key)
-                        FROM index_fts f
-                        JOIN index_entries e ON e.doc_key = f.doc_key
-                        WHERE index_fts MATCH ? AND {where_sql};
-                        """,
-                        (fts_expr, *params),
-                    ).fetchone()[0]
-                    rows = conn.execute(
-                        f"""
-                        SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                               e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json
-                        FROM index_fts f
-                        JOIN index_entries e ON e.doc_key = f.doc_key
-                        WHERE index_fts MATCH ? AND {where_sql}
-                        GROUP BY e.doc_key
-                        ORDER BY e.created_at DESC, e.indexed_at DESC, e.doc_key
-                        LIMIT ? OFFSET ?;
-                        """,
-                        (fts_expr, *params, limit, offset),
-                    ).fetchall()
+                    from_where = f"FROM index_fts f JOIN index_entries e ON e.doc_key = f.doc_key WHERE index_fts MATCH ? AND {where_sql}"
+                    q_params: List[Any] = [fts_expr, *params]
+                    group_sql = "GROUP BY e.doc_key "
+                    count_expr = "COUNT(DISTINCT e.doc_key)"
                 else:
-                    like_clauses: List[str] = []
-                    like_params: List[Any] = []
-                    for tok in (tokens or [raw_q]):
-                        pat = f"%{_escape_like(tok)}%"
-                        like_clauses.append(
-                            "(e.title LIKE ? ESCAPE '\\' OR e.text LIKE ? ESCAPE '\\')"
-                        )
-                        like_params.extend([pat, pat])
-                    all_where = like_clauses + where
-                    where_sql = "WHERE " + " AND ".join(all_where)
-                    all_params = like_params + params
-                    total = conn.execute(
-                        f"SELECT COUNT(*) FROM index_entries e {where_sql};",
-                        all_params,
-                    ).fetchone()[0]
-                    rows = conn.execute(
-                        f"""
-                        SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                               e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json
-                        FROM index_entries e
-                        {where_sql}
-                        ORDER BY e.created_at DESC, e.indexed_at DESC, e.doc_key
-                        LIMIT ? OFFSET ?;
-                        """,
-                        (*all_params, limit, offset),
-                    ).fetchall()
+                    like_clauses = ["(e.title LIKE ? ESCAPE '\\' OR e.text LIKE ? ESCAPE '\\')" for _ in (tokens or [raw_q])]
+                    like_params = [f"%{_escape_like(tok)}%" for tok in (tokens or [raw_q]) for _ in range(2)]
+                    from_where = f"FROM index_entries e WHERE {' AND '.join(like_clauses + where)}"
+                    q_params = like_params + params
+                    group_sql = ""
+                    count_expr = "COUNT(*)"
+
+                order_sql = f"{group_sql}ORDER BY e.created_at DESC, e.indexed_at DESC, e.doc_key"
+                if candidate_only:
+                    cur = conn.execute(f"SELECT {cols} {from_where} {order_sql};", q_params)
+                    cands = [
+                        (str(r[0]), str(r[1]), str(r[2]), str(r[3]), int(r[4] or 0), int(r[5] or 0), None, None, None)
+                        for batch in iter(lambda: cur.fetchmany(1000), [])
+                        for r in batch
+                    ]
+                    return {
+                        "schema": "wechat.core.v1", "available": True, "mode": "lexical", "query": query,
+                        "results": cands, "total": len(cands), "offset": 0, "limit": len(cands), "has_more": False,
+                    }
+                total = conn.execute(f"SELECT {count_expr} {from_where};", q_params).fetchone()[0]
+                rows = conn.execute(f"SELECT {cols} {from_where} {order_sql} LIMIT ? OFFSET ?;", (*q_params, limit, offset)).fetchall()
         except sqlite3.Error as exc:
             logger.debug("Multimodal index search failed: %s", exc)
             return {
@@ -2144,9 +2165,11 @@ class MultimodalIndex:
         *,
         kind: Optional[str] = None,
         session: Optional[str] = None,
+        exclude_sessions: Optional[Sequence[str]] = None,
         limit: int = 20,
         offset: int = 0,
         min_score: float = 0.15,
+        candidate_only: bool = False,
     ) -> Dict[str, Any]:
         """Perform dense cosine-similarity search against stored float32 embeddings."""
         limit = max(1, min(int(limit), 200))
@@ -2175,101 +2198,79 @@ class MultimodalIndex:
         if session:
             where.append("e.session = ?")
             params.append(session.strip())
+        if exclude_sessions:
+            clause, ex_params = self._exclude_sessions_clause(exclude_sessions, keep_favorites=True)
+            if clause:
+                where.append(clause)
+                params.extend(ex_params)
         where_sql = "WHERE " + " AND ".join(where)
+
+        def _err_resp(reason: str, err: Optional[str] = None) -> Dict[str, Any]:
+            out = {
+                "schema": "wechat.core.v1", "available": False, "mode": "semantic",
+                "model": client.model, "query": query, "results": [], "total": 0,
+                "offset": offset, "limit": limit, "has_more": False, "fallback_reason": reason,
+            }
+            if err:
+                out["error"] = err
+            return out
 
         try:
             with contextlib.closing(self._connect_ro()) as conn:
-                tables = {
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table';"
-                    ).fetchall()
-                }
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()}
                 if "index_embeddings" not in tables or "index_entries" not in tables:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_table",
-                    }
+                    return _err_resp("no_embeddings_table")
                 cnt_row = conn.execute(
                     f"SELECT COUNT(*) FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
                     params,
                 ).fetchone()
                 if not cnt_row or int(cnt_row[0]) == 0:
+                    return _err_resp("no_embeddings_for_model")
+                try:
+                    q_vecs = client.embed_texts([raw_q])
+                    if not q_vecs or not q_vecs[0]:
+                        raise ValueError("Empty query embedding returned")
+                    q_norm = unpack_vector(pack_vector(q_vecs[0]))
+                except Exception as exc:
+                    return _err_resp("embedding_request_failed", redact_sensitive(str(exc)))
+
+                q_dim = len(q_norm)
+                eff_min = float(min_score)
+                if candidate_only:
+                    cur = conn.execute(
+                        f"SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.created_at, e.indexed_at, emb.dim, emb.vector "
+                        f"FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
+                        params,
+                    )
+                    scored_c: List[Tuple[float, int, int, str, str, str, str]] = []
+                    while batch := cur.fetchmany(1000):
+                        for r in batch:
+                            if int(r[6]) != q_dim:
+                                continue
+                            try:
+                                score = cosine_similarity_unit(q_norm, unpack_vector(bytes(r[7])))
+                            except ValueError:
+                                continue
+                            if score >= eff_min:
+                                scored_c.append((score, int(r[4] or 0), int(r[5] or 0), str(r[0]), str(r[1]), str(r[2]), str(r[3])))
+                    scored_c.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+                    cands = [(t[3], t[4], t[5], t[6], t[1], t[2], round(t[0], 4), None, None) for t in scored_c]
+                    del scored_c
                     return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_for_model",
+                        "schema": "wechat.core.v1", "available": True, "mode": "semantic", "model": client.model,
+                        "query": query, "results": cands, "total": len(cands), "offset": 0, "limit": len(cands), "has_more": False,
                     }
+
                 rows = conn.execute(
-                    f"""
-                    SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
-                           e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json,
-                           emb.dim, emb.vector
-                    FROM index_embeddings emb
-                    JOIN index_entries e ON e.doc_key = emb.doc_key
-                    {where_sql};
-                    """,
+                    f"SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title, e.text, e.created_at, "
+                    f"e.indexed_at, e.backend, e.metadata_json, emb.dim, emb.vector "
+                    f"FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
                     params,
                 ).fetchall()
         except sqlite3.Error as exc:
-            err = redact_sensitive(str(exc))
-            return {
-                "schema": "wechat.core.v1",
-                "available": False,
-                "mode": "semantic",
-                "model": client.model,
-                "query": query,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "error": err,
-                "fallback_reason": "sqlite_error",
-            }
+            return _err_resp("sqlite_error", redact_sensitive(str(exc)))
 
-        try:
-            q_vecs = client.embed_texts([raw_q])
-            if not q_vecs or not q_vecs[0]:
-                raise ValueError("Empty query embedding returned")
-            q_norm = unpack_vector(pack_vector(q_vecs[0]))
-        except Exception as exc:
-            err = redact_sensitive(str(exc))
-            return {
-                "schema": "wechat.core.v1",
-                "available": False,
-                "mode": "semantic",
-                "model": client.model,
-                "query": query,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "error": err,
-                "fallback_reason": "embedding_request_failed",
-            }
-
-        q_dim = len(q_norm)
         scored: List[Tuple[float, int, int, str, Dict[str, Any]]] = []
-        eff_min = float(min_score)
         for row in rows:
             if int(row["dim"]) != q_dim:
                 continue
@@ -2282,15 +2283,7 @@ class MultimodalIndex:
                 continue
             entry = self._row_to_entry(row)
             entry["semantic_score"] = round(score, 4)
-            scored.append(
-                (
-                    score,
-                    int(row["created_at"] or 0),
-                    int(row["indexed_at"] or 0),
-                    str(row["doc_key"]),
-                    entry,
-                )
-            )
+            scored.append((score, int(row["created_at"] or 0), int(row["indexed_at"] or 0), str(row["doc_key"]), entry))
 
         scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
         total = len(scored)
@@ -2316,38 +2309,30 @@ class MultimodalIndex:
         mode: str = "hybrid",
         kind: Optional[str] = None,
         session: Optional[str] = None,
+        exclude_sessions: Optional[Sequence[str]] = None,
         limit: int = 20,
         offset: int = 0,
         min_score: float = 0.15,
+        candidate_only: bool = False,
     ) -> Dict[str, Any]:
         """Search the multimodal index in lexical, semantic, or RRF hybrid mode."""
         norm_mode = (mode or "hybrid").strip().lower()
         if norm_mode == "lexical":
-            return self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+            return self.search(
+                query, kind=kind, session=session, exclude_sessions=exclude_sessions,
+                limit=limit, offset=offset, candidate_only=candidate_only,
+            )
 
         if norm_mode == "semantic":
             if client is None:
                 return {
-                    "schema": "wechat.core.v1",
-                    "available": False,
-                    "mode": "semantic",
-                    "requested_mode": "semantic",
-                    "query": query,
-                    "results": [],
-                    "total": 0,
-                    "offset": offset,
-                    "limit": limit,
-                    "has_more": False,
+                    "schema": "wechat.core.v1", "available": False, "mode": "semantic", "requested_mode": "semantic",
+                    "query": query, "results": [], "total": 0, "offset": offset, "limit": limit, "has_more": False,
                     "fallback_reason": "embedding_client_unconfigured",
                 }
             res = self.search_semantic(
-                query,
-                client,
-                kind=kind,
-                session=session,
-                limit=limit,
-                offset=offset,
-                min_score=min_score,
+                query, client, kind=kind, session=session, exclude_sessions=exclude_sessions,
+                limit=limit, offset=offset, min_score=min_score, candidate_only=candidate_only,
             )
             res["requested_mode"] = "semantic"
             return res
@@ -2362,7 +2347,11 @@ class MultimodalIndex:
             return res
 
         def _lexical_fallback(reason: str, err: Optional[str] = None) -> Dict[str, Any]:
-            fb = self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+            fb = (
+                {"schema": "wechat.core.v1", "available": self.exists(), "mode": "lexical", "query": query, "results": [], "total": 0, "offset": 0, "limit": 0, "has_more": False}
+                if candidate_only
+                else self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+            )
             fb["requested_mode"] = "hybrid"
             fb["fallback_reason"] = reason
             if err:
@@ -2373,21 +2362,51 @@ class MultimodalIndex:
             return _lexical_fallback("embedding_client_unconfigured")
 
         cand_limit = min(200, max(limit + offset, 50))
-        lex_res = self.search(query, kind=kind, session=session, limit=cand_limit, offset=0)
         sem_res = self.search_semantic(
-            query,
-            client,
-            kind=kind,
-            session=session,
-            limit=cand_limit,
-            offset=0,
-            min_score=min_score,
+            query, client, kind=kind, session=session, exclude_sessions=exclude_sessions,
+            limit=cand_limit, offset=0, min_score=min_score, candidate_only=candidate_only,
         )
         if not sem_res.get("available"):
             return _lexical_fallback(
                 str(sem_res.get("fallback_reason") or "semantic_unavailable"),
                 err=sem_res.get("error"),
             )
+        lex_res = self.search(
+            query, kind=kind, session=session, exclude_sessions=exclude_sessions,
+            limit=cand_limit, offset=0, candidate_only=candidate_only,
+        )
+
+        if candidate_only:
+            by_key_t: Dict[str, Tuple[Any, ...]] = {}
+            lex_rank_t: Dict[str, int] = {}
+            sem_score_t: Dict[str, float] = {}
+            lex_ids_t: List[str] = []
+            sem_ids_t: List[str] = []
+            for rank, item in enumerate(lex_res.get("results") or (), start=1):
+                dk = item[0]
+                lex_ids_t.append(dk)
+                lex_rank_t.setdefault(dk, rank)
+                by_key_t.setdefault(dk, item)
+            del lex_res
+            for item in sem_res.get("results") or ():
+                dk = item[0]
+                sem_ids_t.append(dk)
+                if item[6] is not None:
+                    sem_score_t[dk] = item[6]
+                by_key_t.setdefault(dk, item)
+            del sem_res
+            fused_t = rrf_fuse(lex_ids_t, sem_ids_t)
+            del lex_ids_t, sem_ids_t
+            combined_t = [
+                (*by_key_t[dk][:6], sem_score_t.get(dk), lex_rank_t.get(dk), round(score, 6))
+                for dk, score in fused_t
+            ]
+            del by_key_t, lex_rank_t, sem_score_t, fused_t
+            return {
+                "schema": "wechat.core.v1", "available": True, "mode": "hybrid", "requested_mode": "hybrid",
+                "model": client.model, "query": query, "results": combined_t,
+                "total": len(combined_t), "offset": 0, "limit": len(combined_t), "has_more": False,
+            }
 
         lex_items = list(lex_res.get("results") or [])
         sem_items = list(sem_res.get("results") or [])
