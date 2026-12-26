@@ -823,10 +823,10 @@ def test_nested_refermsg_zero_leak_across_raw_xml_and_compact_formatting() -> No
         "<displayname>SecretAlice</displayname>"
         "<content>TOP_SECRET_A_PAYLOAD</content></refermsg></appmsg></msg>"
     )
-    # Outer quote: C quoting B (WeChat HTML-escapes inner XML inside outer <refermsg><content>)
+    # Outer quote: C quoting B (WeChat sets refermsg <type>49</type> for quoted appmsg and HTML-escapes inner XML)
     outer_c_escaped = (
         "<msg><appmsg><type>57</type><title>Carol followup</title>"
-        "<refermsg><type>57</type><svrid>9002</svrid>"
+        "<refermsg><type>49</type><svrid>9002</svrid>"
         "<fromusr>1001@chatroom</fromusr><chatusr>wxid_visible_b</chatusr>"
         "<displayname>Bob</displayname>"
         f"<content>{_html.escape(inner_b_xml)}</content></refermsg></appmsg></msg>"

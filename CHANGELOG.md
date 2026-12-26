@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed & Fixed
 - **CI speed & test concurrency (#70):** Added PR workflow `concurrency` cancellation, `astral-sh/setup-uv@v6` caching, `pytest -n auto`, and macOS `max-parallel: 1`; fixed cyclic-GC `RLock` deadlock in `platform/fs.py`, xdist fixture locking, and `test_receipt_stdio.py` timing race.
-- **macOS Desktop Chat 4.2.2 (build 270861) pre-flight check:** Verified identical code signing/entitlements (`flags=0x10000(runtime)`), `doctor`/`setup_wizard` `4.2+` detection, and all 8 LLDB key-hook symbol resolutions on a live running 4.2.2 process.
+- **macOS Desktop Chat 4.2.2 (build 270861) pre-flight check:** Verified identical code signing/entitlements (`flags=0x10000(runtime)`), `doctor`/`setup_wizard` `4.2+` detection, and all 8 LLDB key-hook symbol resolutions on a live running 4.2.2 process. Post-login 4.2.2 key persistence, database schema checks, and incremental sync remain unverified until interactive login.
 - **Verification harness alignment:** Updated `.agents/skills/verify-chatvault-mcp` for the 50/40 MCP tool surface (`8/8` sandbox E2E features and `live-audit` passing).
 
 ## [0.8.1] - 2026-12-25
