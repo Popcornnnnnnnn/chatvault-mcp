@@ -787,9 +787,48 @@ _STEERING_JS = """
   validate();
 """
 
+_REFRESH_CSS = """
+#jump-latest {
+  position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .14); min-height: 40px; font-weight: 600; white-space: nowrap;
+}
+#steering #jump-latest {
+  position: static; transform: none; min-height: 32px; padding: 4px 10px; box-shadow: none;
+}
+#steering #jump-latest[hidden] { display: inline-block; visibility: hidden; }
+.call-ended { position: sticky; top: 0; background: var(--bg); padding-block: 8px; }
+"""
+
+
 _REFRESH_JS = """
   let updateStatus = null;
   let generation = 0;
+  const scroll = document.scrollingElement;
+  const stream = document.querySelector(".chat-stream");
+  const latest = document.createElement("button");
+  latest.type = "button";
+  latest.id = "jump-latest";
+  latest.className = "btn";
+  latest.textContent = root.lang === "zh-CN" ? "↓ 回到最新" : "↓ Jump to latest";
+  const guide = document.querySelector("#steering label");
+  if (guide) guide.after(latest);
+  else document.body.append(latest);
+
+  function atBottom() {
+    return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 3;
+  }
+  function jumpToLatest() {
+    scroll.scrollTop = scroll.scrollHeight;
+    latest.hidden = true;
+  }
+  function updateJump() {
+    latest.hidden = atBottom();
+  }
+  latest.addEventListener("click", jumpToLatest);
+  window.addEventListener("scroll", updateJump);
+  window.addEventListener("resize", updateJump);
+  jumpToLatest();
+
   async function refresh() {
     const current = generation;
     try {
@@ -798,18 +837,28 @@ _REFRESH_JS = """
       });
       if (!response.ok) throw new Error();
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      const scroll = document.scrollingElement;
-      const follow = scroll.scrollHeight - scroll.scrollTop - innerHeight < 120;
+      const follow = atBottom();
       for (const selector of ["title", "h1", ".subtitle"]) {
         document.querySelector(selector).textContent = page.querySelector(selector).textContent;
       }
-      const stream = document.querySelector(".chat-stream");
-      stream.replaceChildren(...page.querySelector(".chat-stream").childNodes);
+      // Turns keep their positions. Preserve selections in unchanged bubbles.
+      const rows = Array.from(page.querySelector(".chat-stream").children);
+      rows.forEach((row, i) => {
+        const old = stream.children[i];
+        if (!old) stream.append(row);
+        else {
+          if (old.classList.contains("hidden")) row.classList.add("hidden");
+          if (!old.isEqualNode(row)) old.replaceWith(row);
+        }
+      });
+      while (stream.children.length > rows.length) stream.lastElementChild.remove();
       items = Array.from(stream.querySelectorAll(".filterable-item"));
       applyFilters();
-      if (follow) scroll.scrollTop = scroll.scrollHeight;
       const ended = response.headers.get("X-Call-Ended") === "1";
       if (updateStatus && (ended || current === generation)) updateStatus(page);
+      if (ended) document.querySelector(".topbar").classList.add("call-ended");
+      if (follow) jumpToLatest();
+      else updateJump();
       if (ended) return;
     } catch (_) {
       if (updateStatus && current === generation) updateStatus(null);
@@ -838,6 +887,8 @@ def _wrap_html_document(
     theme = "切换主题" if chinese else "Toggle Theme"
     lang = "zh-CN" if chinese else "en"
     script = _INTERACTIVE_JS + (_REFRESH_JS if refresh else "")
+    if refresh:
+        extra_css += _REFRESH_CSS
     if steering_status is not None:
         extra_css += _STEERING_CSS
         body_html += _steering_html(steering_status, chinese)

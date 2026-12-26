@@ -272,7 +272,7 @@ With [an owner-selected agent file](CONFIG.md#call-agent), GPT-Live can use publ
 
 #### View and reopen calls
 
-Add `--view` to either engine to follow the conversation in your default browser. The assistant appears on the right. The local viewer uses a temporary private address on `127.0.0.1` and stops after serving the final page. Keep the tab open to read it. Viewing alone does not save a file.
+Add `--view` to either engine to follow the conversation in your default browser. The assistant appears on the right. The live view opens at the latest turn. Scroll up to read earlier messages, then use **Jump to latest** to resume following the conversation. The local viewer uses a temporary private address on `127.0.0.1` and stops after serving the final page. Keep the tab open to read it. Viewing alone does not save a file.
 
 Add `--save-transcript` to append text and metadata on this Mac during the call. Saving is off by default. [Configure a permanent preference or disable it for one call](CONFIG.md#local-call-transcripts). The CLI prints the saved ID (`transcript_id` with `--json`). Reopening uses the same viewer without accessing chat databases.
 
@@ -289,7 +289,7 @@ Replace `ID` with an ID from the list. The list includes metadata only. Adding `
 
 默认引擎为 `local`。可选的 `--engine openai-live` 支持边听边说，默认音色为 `bailin`，时限 240 秒。请先按当地规定告知来电人并取得必要的同意。回环设备中的音频将传给 OpenAI，费用约每分钟 0.05 美元。即使设置了 `store:false`，滥用监测数据仍可能保留最多 30 天。GPT-Live 要求能监测到稳定的双向音频。音频活动无法核实来电身份。Ctrl+C 只能停止 AI，请手动挂断。静音模式会等通话音频结束再恢复设备。若监测中断，请挂断后重新启动助手恢复设置。
 
-加 `--view` 可在默认浏览器实时查看双方对话，右侧为 AI。请勿分享本机临时网址。默认不保存逐字稿。加 `--save-transcript` 或设置 `CHATVAULT_SAVE_TRANSCRIPT=1` 后，文本和时间等信息只保存在本机，不保存音频。可用 `--no-save-transcript` 单次关闭。用 `chatvault-mcp calls --transcripts` 列出记录，加 `--open ID` 重看。
+加 `--view` 可在默认浏览器实时查看双方对话，右侧为 AI。实时窗口默认显示最新消息，上翻时保持阅读位置，点「回到最新」继续跟随对话。请勿分享本机临时网址。默认不保存逐字稿。加 `--save-transcript` 或设置 `CHATVAULT_SAVE_TRANSCRIPT=1` 后，文本和时间等信息只保存在本机，不保存音频。可用 `--no-save-transcript` 单次关闭。用 `chatvault-mcp calls --transcripts` 列出记录，加 `--open ID` 重看。
 
 ### Watch trigger delivery
 
