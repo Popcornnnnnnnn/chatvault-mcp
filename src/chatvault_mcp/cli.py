@@ -4093,7 +4093,37 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
     )
 
 
-@main.command("setup")
+class _SetupCommand(click.Command):
+    """Keep `setup --write --json` machine-readable even for Click validation errors."""
+
+    @staticmethod
+    def _json_error(exc: click.ClickException) -> None:
+        from chatvault_mcp.privacy import redact_sensitive
+
+        click.echo(json.dumps({
+            "schema": "wechat.core.error.v1", "ok": False, "error": redact_sensitive(exc.format_message()),
+        }, ensure_ascii=False))
+        raise click.exceptions.Exit(exc.exit_code) from exc
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        json_write = "--write" in args and "--json" in args
+        try:
+            return super().parse_args(ctx, args)
+        except click.ClickException as exc:
+            if json_write:
+                self._json_error(exc)
+            raise
+
+    def invoke(self, ctx: click.Context) -> Any:
+        try:
+            return super().invoke(ctx)
+        except click.ClickException as exc:
+            if ctx.params.get("do_write") and ctx.params.get("as_json"):
+                self._json_error(exc)
+            raise
+
+
+@main.command("setup", cls=_SetupCommand)
 @click.option(
     "--client",
     type=click.Choice(["claude-desktop", "cursor", "claude-code", "codex", "antigravity", "windsurf", "openclaw"]),
@@ -4129,8 +4159,9 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
-    help="Add to JSON config without replacing existing servers. For Codex and Claude Code use --print.",
+    help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
 )
+@click.option("--replace", is_flag=True, help="Allow --write to replace a different server with the same name")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
 @click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
 @click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
@@ -4165,6 +4196,7 @@ def setup_cmd(
     read_only: bool,
     print_only: bool,
     do_write: bool,
+    replace: bool,
     config_path: Optional[str],
     do_verify: bool,
     interactive: bool,
@@ -4181,6 +4213,7 @@ def setup_cmd(
     from chatvault_mcp.mcp.metadata import parse_toolsets
     from chatvault_mcp.privacy import redact_data, redact_sensitive
     from chatvault_mcp.setup_wizard import (
+        ClientConfigConflict,
         SUPPORTED_CLIENTS,
         build_client_snippet,
         build_onboarding_steps,
@@ -4208,6 +4241,8 @@ def setup_cmd(
         raise click.UsageError("Run read-only `--verify` separately from `--write`, `--print` or `--outbound`.")
     if do_write and not client:
         raise click.UsageError("Specify `--client` when using `--write`.")
+    if replace and (not do_write or interactive):
+        raise click.UsageError("Use `--replace` only with non-interactive `--write`.")
     if print_only and not client:
         raise click.UsageError("Specify `--client` when using `--print`.")
     if interactive and (as_json or print_only):
@@ -4218,11 +4253,28 @@ def setup_cmd(
         toolsets=toolsets, read_only=read_only, transport=transport, http_url=http_url,
     )
 
-    def save_client(name: str) -> dict[str, Any]:
+    def save_client(name: str) -> Optional[dict[str, Any]]:
+        approved = None
         try:
-            return write_client_config(
-                name, config_path=Path(config_path) if config_path else None, **client_options
-            )
+            while True:
+                try:
+                    return write_client_config(
+                        name, config_path=Path(config_path) if config_path else None,
+                        replace=replace, approved=approved, **client_options,
+                    )
+                except ClientConfigConflict as conflict:
+                    if not interactive:
+                        raise
+                    # Do not hold the file lock while the user reviews the change.
+                    click.echo(conflict.diff)
+                    if not click.confirm("Replace this server and save a backup?", default=False):
+                        return None
+                    approved = conflict
+        except (FileExistsError, TimeoutError) as exc:
+            raise click.ClickException(
+                f"Cannot update {name} config: another write is in progress or the file changed. "
+                "Review the current config and retry."
+            ) from exc
         except OSError as exc:
             reason = exc.strerror or str(exc) or type(exc).__name__
             raise click.ClickException(
@@ -4233,12 +4285,27 @@ def setup_cmd(
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
 
+    def show_changes(result: dict[str, Any]) -> None:
+        if result["changed_fields"]:
+            click.echo(f"Changed fields: {', '.join(result['changed_fields'])}")
+        else:
+            click.echo("Already configured. No changes made.")
+        if result.get("backup_path"):
+            click.echo(f"Backup saved: {result['backup_path']}")
+
     if interactive or do_verify or not (client or configure_outbound):
         if demo:
             demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
-            report = {"overall": "ok" if demo_check["ok"] else "warn", "checks": [], "skipped": True}
+            report = {
+                "schema": "wechat.core.doctor.v1", "version": __version__,
+                "overall": "ok" if demo_check["ok"] else "warn",
+                "counts": {"ok": 0, "warn": 0, "fail": 0, "info": 0},
+                "checks": [], "skipped": True,
+            }
             rec = {
-                "key_strategy": "demo", "outbound_strategy": "disabled",
+                "wechat_version": None, "wechat_series": None,
+                "key_strategy": "demo", "key_reason": None, "key_commands": [],
+                "outbound_strategy": "disabled", "outbound_reason": None, "outbound_commands": [],
                 "ready_for_query": demo_check["ok"],
             }
         else:
@@ -4305,7 +4372,12 @@ def setup_cmd(
                 f"Write config to {config_path or snip['config_path']} (backs up changes)?", default=True
             ):
                 res = save_client(chosen_client)
-                click.secho(f"    Configured {res['config_path']}. Restart your MCP client.", fg="green")
+                if res is None:
+                    click.echo("No changes made. Merge this snippet manually:")
+                    click.echo(snip["snippet"])
+                else:
+                    show_changes(res)
+                    click.secho(f"    Configured {res['config_path']}. Restart your MCP client.", fg="green")
             else:
                 click.echo(snip["snippet"])
 
@@ -4427,6 +4499,7 @@ def setup_cmd(
     if client:
         if do_write:
             res = save_client(client)
+            assert res is not None  # Only an interactive user can decline replacement.
             if outbound_res is not None:
                 res["outbound"] = outbound_res
             if print_only:
@@ -4437,8 +4510,7 @@ def setup_cmd(
                 click.echo(json.dumps(res, ensure_ascii=False, indent=2))
                 return
             click.secho(f"Configured `{res['server_name']}` in {res['config_path']}", fg="green")
-            if res.get("backup_path"):
-                click.echo(f"Backup saved: {res['backup_path']}")
+            show_changes(res)
             if outbound_res is not None:
                 click.secho(f"Saved outbound settings -> {outbound_res['config_path']}", fg="green")
             click.echo("Restart your MCP client to load the server.")
