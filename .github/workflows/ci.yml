@@ -46,6 +46,25 @@ jobs:
       - name: Run full pytest suite (including blank-HOME E2E and sanitization)
         run: uv run --no-sync pytest -n auto -q
 
+  test-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          cache-suffix: linux-3.12
+      - run: uv sync --locked --python 3.12 --extra dev
+      - name: Run pytest on Linux
+        run: |
+          umask 077
+          uv run --no-sync pytest -n auto -q
+
   lint-and-packaging:
     runs-on: ubuntu-latest
     steps:
