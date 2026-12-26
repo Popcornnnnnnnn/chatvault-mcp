@@ -25,6 +25,7 @@ from chatvault_mcp.companion.profile import (
     private_bytes,
 )
 from chatvault_mcp.db.media_crypto import MAX_MEDIA_BYTES
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.media_jobs.model import MediaKind, Reference
 from chatvault_mcp.messaging.assets import media_type
 from chatvault_mcp.messaging.model import digest
@@ -91,6 +92,7 @@ class BoundMessage(StrictRecord):
 
 
 def fingerprint(message: dict) -> str:
+    message = binding_message(message)
     return digest(
         message["session"],
         str(message["server_id"]),

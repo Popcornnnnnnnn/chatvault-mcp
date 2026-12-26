@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.messaging.model import digest
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.social.feed import describe_assets, read_asset
@@ -33,7 +34,7 @@ def history(view: Visible, session: str) -> dict:
         previous = cursor
         rows, cursor = source.page(session, cursor, size)
         for row in rows:
-            result.update(digest(row).encode())
+            result.update(digest(binding_message(row)).encode())
         count += len(rows)
         if cursor is None:
             break
@@ -58,7 +59,7 @@ def observe(view: Visible, evidence: dict) -> str:
     if evidence.get("history"):
         values.append(history(view, evidence["history"]))
     if evidence.get("anchor"):
-        values.append(view.scope.view.exact(*evidence["anchor"]))
+        values.append(binding_message(view.scope.view.exact(*evidence["anchor"])))
     return digest(view.check_actor(), evidence, values)
 
 

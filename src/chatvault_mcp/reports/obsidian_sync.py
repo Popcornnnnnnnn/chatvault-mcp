@@ -32,6 +32,7 @@ from chatvault_mcp.db.message_format import (
     _safe_parse_xml,
     strip_group_sender_prefix,
 )
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.private_files import (
     _make_private_directory,
@@ -252,6 +253,7 @@ def _message_canonical_id(msg: Mapping[str, Any]) -> str:
     lid = _safe_int(msg.get("local_id"), 0)
     if lid != 0:
         return f"l:{lid}"
+    msg = binding_message(dict(msg))
     ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
     payload = json.dumps(
         {

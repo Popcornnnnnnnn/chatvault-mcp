@@ -105,3 +105,71 @@ def test_mixed_optional_columns_and_null_sort_values_maintain_cursor_order(tmp_p
         assert end is None and first[0]["content"] == "text-1" and second[0]["content"] == "text-2"
         assert reader.count_messages(CHAT) == 2
         assert reader.get_message_by_server_id(CHAT, "102")["content"] == "text-2"
+
+
+def test_v090_source_fingerprints_survive_display_normalization(tmp_path):
+    import json
+    import zlib
+    from types import SimpleNamespace
+
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.db.reader import binding_message
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.mcp.spotlighting import apply_spotlighting
+    from chatvault_mcp.media_jobs.catalog import Blob, Offer, fingerprint
+    from chatvault_mcp.reports.obsidian_sync import _message_canonical_id
+    from chatvault_mcp.media_jobs.source import View
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from tests.messaging.test_history import CHAT, STAMP, TABLE, shard
+
+    # Frozen using v0.9.0 HistoryReader and catalog.fingerprint, before display normalization.
+    video_key = "5753c10f62aa44e5974994367482cc58bf8ef5123f5e856d4b7cc5343cd27495"
+    voice_key = "77400f9acc2e50ca61c41916799dff3ad14fc9e8c6f0168f08212364108018bb"
+    video = '<msg><videomsg fromusername="fixture-second"/></msg>\0\0'
+    voice = "<msg><voicemsg/></msg>\0"
+    shard(tmp_path, 0, [(1, 701, 43, 1, 1, STAMP, video), (2, 702, 34, 2, 2, STAMP, voice)])
+    path = tmp_path / "message/message_0.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE Name2Id SET user_name='' WHERE rowid=1")
+        db.execute(f'UPDATE "{TABLE}" SET compress_content=?,message_content=NULL WHERE local_id=2',
+                   (zlib.compress(voice.encode()),))
+    (tmp_path / "binding.json").write_text("{}")
+    routes = {CHAT: SimpleNamespace(stream="chat", instance=SimpleNamespace(grants=[]))}
+    offer = Offer(session=CHAT, source_id="701", fingerprint=video_key,
+                  asset=Blob(name="example.mp4", size=10, kind="video", sha256="a" * 64))
+    with HistoryReader(tmp_path) as reader:
+        view = View(reader, PrivacyPolicy(), None, routes)
+        row = view.exact(CHAT, "701")
+        assert row["sender_wxid"] == "fixture-second" and row["content"] == video.rstrip("\0")
+        assert "\\u0000" not in json.dumps(row)
+        offer.check(row)
+        server = create_mcp_server(reader=reader)
+        for name, args, legacy, watermark in [
+            ("context", dict(server_id=701, before=0, after=0), video, "h:59ad90f59042ac39"),
+            ("messages", dict(latest=True, limit=1), voice, "h:204a2239f4b395a3"),
+        ]:
+            response = server.call_tool_sync(
+                "wechat_core_" + name, dict(session=CHAT, compact=False, include_recalls=False, **args)
+            )
+            current = response["messages"][0]
+            expected = dict(current, content=legacy)
+            if name == "context":
+                expected.update(sender="", sender_wxid="")
+            assert binding_message(current) == expected
+            assert _message_canonical_id(dict(current, server_id=0, local_id=0)) == watermark
+        wrapped = apply_spotlighting(row, enabled=True, mode="delimited")
+        assert wrapped["content"] != row["content"]
+        assert binding_message(wrapped)["sender_wxid"] == ""
+        assert binding_message(wrapped)["content"] == wrapped["content"] + "\0\0"
+        assert fingerprint(view.exact(CHAT, "702")) == voice_key
+        assert [fingerprint(m) for m in view.page(CHAT, None)[0]] == [video_key, voice_key]
+        hidden = View(reader, PrivacyPolicy(excluded_contacts=("fixture-second",)), None, routes)
+        with pytest.raises(ConnectionProblem, match="source_unavailable"):
+            hidden.exact(CHAT, "701")
+        assert hidden.page(CHAT, None)[0] == []
+        with pytest.raises(ConnectionProblem, match="source_changed"):
+            offer.check(dict(row, content="edited"))
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(f'UPDATE "{TABLE}" SET message_content=? WHERE local_id=1', (video[:-1],))
+        with pytest.raises(ConnectionProblem, match="source_changed"):
+            offer.check(view.exact(CHAT, "701"))

@@ -32,6 +32,7 @@ from chatvault_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
     WCDB_CT_ZSTD,
     ZSTD_MAGIC,
+    _decode_content,
     clean_content,
     decompress_content,
     zstandard,
@@ -66,12 +67,20 @@ def _fast_decompress(
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,
 ) -> str:
+    return clean_content(_fast_decode(content, wc_ct, compress_col))
+
+
+def _fast_decode(
+    content: Any,
+    wc_ct: Optional[int] = None,
+    compress_col: Optional[bytes] = None,
+) -> str:
     """Fast-path WCDB decompression reusing per-thread ZstdDecompressor."""
     if compress_col is None or compress_col == b"":
         if type(content) is str:
             if len(content) * 4 <= MAX_CONTENT_BYTES:
-                return clean_content(content)
-            return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
+                return content
+            return _decode_content(content, wc_ct, compress_col)
         if content is None or content == b"":
             return ""
         if type(content) is bytes and (wc_ct == WCDB_CT_ZSTD or content.startswith(ZSTD_MAGIC)):
@@ -82,10 +91,62 @@ def _fast_decompress(
                 decomp = dctx.decompress(content, max_output_size=MAX_CONTENT_BYTES + 1024)
                 if len(decomp) > MAX_CONTENT_BYTES:
                     return decomp[:MAX_CONTENT_BYTES].decode("utf-8", errors="replace") + "... [TRUNCATED]"
-                return clean_content(decomp)
+                return decomp.decode("utf-8", errors="replace")
             except Exception:
-                return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
-    return _ORIG_DECOMPRESS_CONTENT(content, wc_ct, compress_col)
+                return _decode_content(content, wc_ct, compress_col)
+    return _decode_content(content, wc_ct, compress_col)
+
+
+class _SourceText(str):
+    """Carry non-serialized binding data through shallow copies of a visible message."""
+
+    padding: int
+    original_sender: tuple[str, str]
+    displayed_sender: tuple[str, str]
+
+
+def resolve_source(
+    resolver: SenderResolver, shard: str, sender_id: int, raw_type: int, decoded: str, *, compact: bool = False
+) -> tuple[str, str, str]:
+    text = clean_content(decoded)
+    original = resolver.resolve(shard, sender_id)
+    displayed = resolver.recover_message_sender(original, sender_id, raw_type, text)
+    if not compact and (decoded != text or original != displayed):
+        text = _SourceText(text)
+        text.padding = len(decoded) - len(text)
+        text.original_sender = original
+        text.displayed_sender = displayed
+    return displayed[0], displayed[1], text
+
+
+def sanitized_source_text(original: str, cleaned: str) -> str:
+    """Keep identity through MCP sanitization without retaining any removed text."""
+    if not isinstance(original, _SourceText):
+        return cleaned
+    if original == cleaned:
+        return original
+    result = _SourceText(cleaned)
+    result.original_sender = original.original_sender
+    result.displayed_sender = original.displayed_sender
+    result.padding = original.padding
+    return result
+
+
+def binding_message(message: dict) -> dict:
+    """Reconstruct v0.9.0 hash inputs only after visibility checks, never for display."""
+    text = message.get("content")
+    if not isinstance(text, _SourceText):
+        return message
+    bound = dict(message, content=str(text) + "\0" * text.padding)
+    if message.get("sender_wxid") == text.displayed_sender[0]:
+        bound["sender_wxid"] = text.original_sender[0]
+        if message.get("sender") == text.displayed_sender[1]:
+            bound["sender"] = text.original_sender[1]
+    if text.padding and message.get("type") == 49:
+        # The old XML parser could not extract a reply ID from terminated XML.
+        bound.pop("reply_to_server_id", None)
+    return bound
+
 
 MSG_TYPE_NAMES: Dict[int, str] = {
     1: "文本",
@@ -854,8 +915,7 @@ class HistoryReader:
         *,
         compact: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
-        resolve_sender = self.sender.resolve_message
+        decomp_fn = _fast_decode if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
         messages: List[Dict[str, Any]] = []
         max_server_id = 0
         for r, shard_tag in tagged_rows:
@@ -863,13 +923,15 @@ class HistoryReader:
             if sid > max_server_id:
                 max_server_id = sid
 
-            text = decomp_fn(r[8], r[10], r[9])
+            decoded = decomp_fn(r[8], r[10], r[9])
 
             raw_type = r[2] or 0
             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
             sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
 
-            sender_wxid, sender_name = resolve_sender(shard_tag, r[4] or 0, raw_type, text)
+            sender_wxid, sender_name, text = resolve_source(
+                self.sender, shard_tag, r[4] or 0, raw_type, decoded, compact=compact
+            )
 
             msg_dict: Dict[str, Any] = {
                 "local_id": r[0],
