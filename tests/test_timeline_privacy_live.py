@@ -998,6 +998,7 @@ def test_live_sqlcipher_cli_fallback_mocked(tmp_path: Path, monkeypatch: pytest.
     )
     assert rows == [{"local_id": 42, "content": "hello"}]
     assert "-readonly" in captured["argv"]
+    assert captured["argv"][captured["argv"].index("-init") + 1] == os.devnull
     assert "-json" in captured["argv"]
     # CLI runs against staged snapshot, not live db_file
     assert captured["argv"][-1] != str(db_file)
@@ -1018,8 +1019,14 @@ def test_live_sqlcipher_real_cli_execution(tmp_path: Path, monkeypatch: pytest.M
     db_file = msg_dir / "message_0.db"
     key_hex = _sample_key_hex()
 
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "sqlite3").mkdir()
+    for rc in (tmp_path / ".sqliterc", tmp_path / "sqlite3" / "sqliterc"):
+        rc.write_text(".exit 42\n", encoding="utf-8")
+
     subprocess.run(
-        ["sqlcipher", "-batch", "-bail", str(db_file)],
+        ["sqlcipher", "-batch", "-bail", "-init", os.devnull, str(db_file)],
         input=(
             f"PRAGMA key = \"x'{key_hex}'\";\n"
             "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);\n"

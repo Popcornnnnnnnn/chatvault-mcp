@@ -75,6 +75,7 @@ def test_fresh_and_stale_cache_behavior(tmp_path: Path) -> None:
     assert spawned == [cache_file]
 
     # Fresh cache with newer version prints notice and does not spawn
+    cache_file.touch(mode=0o600)
     cache_file.write_text(json.dumps({"checked_at": now - 60, "latest_version": "0.1.2"}), encoding="utf-8")
     err = _FakeTTYStream(True)
     spawned = []

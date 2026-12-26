@@ -47,13 +47,15 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 
 ### Platform and version matrix
 
+**Linux is experimental.** Ubuntu tests use synthetic databases. We have not verified a live account on the Linux desktop client. Signing in does not give ChatVault the database keys. Use `keys --import` only with an existing, authorized key file that matches the local databases. Without one, use `demo`.
+
 | Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 |
 | --- | --- | --- | --- | --- |
 | Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported | Supported (CI-tested) |
 | Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | LLDB / Shadow | BYOK import only (Phase 2 planned) |
 | Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | BYOK / manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present |
-| Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling fallback (no LaunchAgent) |
+| Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup |
 | Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel |
 | Outbound send | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink bridge |
 
@@ -70,6 +72,16 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 - **No arbitrary friend or group background send**: Official iLink Bot covers 1:1 bot chat and owner commands only.
 - **No native quote-reply or remote media download**: Quote-reply sending and remote original-media download explicitly return `NotImplementedError`.
 - **No cloud upload or telemetry**: All keys, decrypted snapshots, indexes, and exports stay local at `0600`/`0700`.
+
+### Background sync on Windows
+
+Tested with synthetic data only. Live desktop chat on Windows remains unverified. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
+
+Use a persistent Python installation with `pythonw.exe`. From a standard account, run
+`chatvault-mcp daemon task install --config "C:\ChatVault\config.json"`.
+The task starts immediately and at sign-in. A one-minute schedule restarts missing processes and ignores ticks while sync is running.
+Use `daemon task status --json` for process state, `daemon task stop` to disable automatic starts, and repeat install to resume.
+Use `daemon task uninstall` before changing configuration paths or removing Python. Add the same `--label` to each command for separate accounts.
 
 ## Multi-account isolation
 

@@ -901,6 +901,7 @@ def resolve_config(
     wxid: Optional[str] = None,
     keys_file: Optional[Union[Path, str]] = None,
     decrypted_dir: Optional[Union[Path, str]] = None,
+    runtime_dir: Optional[Union[Path, str]] = None,
 ) -> Config:
     """Resolve an already read document so preflight and startup use the same path rules."""
     dirs = get_app_dirs(home=get_user_home())
@@ -911,7 +912,7 @@ def resolve_config(
     # 1. Direct param or Env var CHATVAULT_DB_DIR (or legacy WECHAT_DB_DIR) or config file
     # Precedence: explicit db_dir/CHATVAULT_DB_DIR > explicit wxid/CHATVAULT_WXID > file db_dir > file wxid > discovery
     explicit_db = db_dir or get_env("CHATVAULT_DB_DIR")
-    explicit_wxid = wxid or get_env("CHATVAULT_WXID")
+    explicit_wxid = wxid if wxid is not None else get_env("CHATVAULT_WXID")
     env_db = explicit_db or (None if explicit_wxid else json_cfg.get("db_dir"))
     if env_db:
         p = Path(env_db).expanduser().resolve()
@@ -963,7 +964,7 @@ def resolve_config(
     resolved_img = Path(env_img or default_img).expanduser().resolve()
 
     default_runtime = dirs.runtime_dir
-    env_runtime = get_env("CHATVAULT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
+    env_runtime = runtime_dir or get_env("CHATVAULT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
     resolved_runtime = Path(env_runtime or default_runtime).expanduser().resolve()
 
     # API options

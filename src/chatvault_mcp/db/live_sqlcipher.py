@@ -627,7 +627,9 @@ class LiveSQLCipherPool:
                     "-readonly",
                     "-batch",
                     "-bail",
-                    "-noinit",
+                    # Older SQLCipher shells lack -noinit. Never load the user's .sqliterc.
+                    "-init",
+                    os.devnull,
                     "-json",
                     str(snap_db),
                 ],
