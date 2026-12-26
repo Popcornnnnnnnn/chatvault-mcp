@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-26
+
+This release fixes privacy leaks in the hide list. Upgrade if you use one.
+
+### Upgrading
+- Stop background sync and quit MCP clients first, then upgrade and restart them.
+- The first sync rebuilds each database once. An archive of 1.85 GiB took 9 to 15 seconds. Keep about 3 GiB of disk space free.
+- Some media jobs that were in progress need to be started again.
+- Getting the database key on a new WeChat 4.2.2 installation has not been verified. Existing keys keep working.
+
 ### Security
 - **The hide list now covers every read path:** 0.9.0 could still show content from hidden people in merged forwards, CLI favorites, Moments likes and comments, recalled messages, search hits, events, media listings, statistics and group notices such as pats, joins and invites. MCP, REST, CLI, exports, triggers and indexes now apply the same rules. A merged forward that includes a hidden person is replaced by a placeholder. With a hide list set, visible forwards lose their original title and summary, and a session preview is omitted when its last sender cannot be identified. Counts that could reveal hidden activity are omitted. A regression suite fails when a new output is added without a privacy check.
 - **Hide list changes apply without a restart.** If the configuration cannot be read or is invalid, reads are refused until it is fixed.
@@ -227,7 +237,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.7.0...v0.8.0
