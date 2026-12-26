@@ -46,6 +46,7 @@ from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
+    ImageKeyRequiredError,
     MediaDecodeError,
     UnsupportedWXGFError,
     decode_audio_to_wav,
@@ -57,6 +58,7 @@ from chatvault_mcp.db.media_output import MediaScope, publish_media
 from chatvault_mcp.db.opus_audio import OPUS_HEADER_BYTES, is_opus_raw_v1
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.wxgf import decode_wxgf
 
 logger = logging.getLogger("chatvault_mcp.db.media")
 
@@ -1415,8 +1417,28 @@ class MediaManager:
             aes_key=aes_key,
             xor_key=xor_key,
         )
+        if decoded_bytes.startswith(b"wxgf"):
+            decoded_bytes = decode_wxgf(decoded_bytes)
         fmt, width, height = parse_image_format_and_dimensions(decoded_bytes)
         return decoded_bytes, container, fmt, width, height
+
+    def image_ocr_source(self, session: str, source_server_id: str, variant: str) -> str:
+        """Fingerprint higher-ranked local candidates without decoding or publishing them."""
+        ranks = {"hd": 0, "standard": 1, "thumb": 2}
+        if not ranks.get(variant):
+            return variant
+        _, _, resources = self._resolve_message_and_resources(session, source_server_id)
+        better = []
+        for item in resources:
+            if item["exists_locally"] and ranks[item["variant"]] < ranks[variant]:
+                info = item["_path"].lstat()
+                better.append((item["variant"], info.st_size, info.st_mtime_ns))
+        if not better:
+            return variant
+        # A previously unusable WXGF candidate may become readable after installation.
+        binary = shutil.which("ffmpeg")
+        stamp = (sorted(better), binary, os.stat(binary).st_mtime_ns if binary and os.path.isfile(binary) else 0)
+        return variant + ":" + hashlib.sha256(repr(stamp).encode()).hexdigest()
 
     def derive_image(
         self,
@@ -1431,22 +1453,29 @@ class MediaManager:
                 f"Image message not found for session={session} server_id={source_server_id}"
             )
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
-        decoded_bytes, container, fmt, width, height = self._decode_image(chosen)
-        fallback = fmt == "WXGF"
-        if fallback:
+        warning = ""
+        try:
+            decoded_bytes, container, fmt, width, height = self._decode_image(chosen)
+        except UnsupportedWXGFError as exc:
+            missing_key = None
             if (resource_id or "").strip() in ("", "default", "primary"):
                 for other in resources:
                     if other is chosen or not other["exists_locally"]:
                         continue
                     try:
                         decoded_bytes, container, fmt, width, height = self._decode_image(other)
+                    except ImageKeyRequiredError as err:
+                        missing_key = err
+                        continue
                     except (MediaDecodeError, OSError):
                         continue
-                    if fmt != "WXGF":
-                        chosen = other
-                        break
-            if fmt == "WXGF":
-                raise UnsupportedWXGFError("Unsupported WXGF image. Use export_media to save the original bytes.")
+                    chosen = other
+                    warning = f"Fallback image may have lower resolution. {exc}"
+                    break
+            if not warning:
+                if missing_key:
+                    raise missing_key from None
+                raise UnsupportedWXGFError(f"WXGF unavailable. {exc} Use export_media to save the original bytes.") from None
         ext = _format_extension(fmt)
 
         stem = _safe_token(Path(chosen["file_name"]).stem or chosen["md5"] or "image", "image")
@@ -1460,7 +1489,7 @@ class MediaManager:
 
         return {
             "schema": "wechat.core.media.image-derivation.v1",
-            **({"fallback_from": "WXGF", "warning": "Fallback image may have lower resolution."} if fallback else {}),
+            **({"fallback_from": "WXGF", "warning": warning} if warning else {}),
             "image_path": str(dest),
             "format": fmt,
             "width": width,
