@@ -62,6 +62,7 @@ from chatvault_mcp.platform.fs import (
     clone_or_copy,
     clone_snapshot_fd,
     safe_replace,
+    suspend_replace_readers,
 )
 from chatvault_mcp.platform.secrets import load_saved_passphrase
 from chatvault_mcp.privacy import redact_sensitive
@@ -631,41 +632,84 @@ class _SnapshotChanged(RuntimeError):
     """The source changed while copying the database and WAL."""
 
 
-def _wal_tip(path: Path, st: Optional[os.stat_result]) -> Optional[dict]:
-    """Probe the last occupied frame of this generation, including preallocated WALs.
+@dataclass(frozen=True)
+class _WalState:
+    stat: Optional[os.stat_result]
+    salt: bytes = b""
+    occupied: int = 0
+    tip: Optional[dict] = None
 
-    Frame salts form a prefix under SQLite's append/restart protocol. This is
-    a change detector only. Replay still verifies checksums and commit markers.
-    """
+    def extends(self, prior: "_WalState") -> bool:
+        """Only an unchanged generation or append can cover a pre-copy base."""
+        if self.stat is None or prior.stat is None:
+            return self.stat is prior.stat
+        return (
+            self.stat.st_dev == prior.stat.st_dev
+            and self.stat.st_ino == prior.stat.st_ino
+            and self.salt == prior.salt
+            and self.stat.st_size >= prior.stat.st_size
+            and bool(self.stat.st_size) == bool(prior.stat.st_size)
+            and self.occupied >= prior.occupied
+            and bool(self.occupied) == bool(prior.occupied)
+            and (prior.tip is None or self.tip == prior.tip or (
+                self.tip is not None and self.tip["frames"] > prior.tip["frames"]
+            ))
+        )
+
+
+def _inspect_wal(path: Path) -> _WalState:
+    """Probe generation and commit boundary, leaving checksum validation to replay."""
     stride = PAGE_SZ + 24
-    if st is None or st.st_size < 32 + stride:
-        return None
-    with os.fdopen(os.open(path, _NOFOLLOW_FLAGS), "rb", buffering=0) as f:
+    if path.is_symlink():
+        raise OSError("Refusing symlink WAL")
+    try:
+        fd = os.open(path, _NOFOLLOW_FLAGS)
+    except FileNotFoundError:
+        return _WalState(None)
+    with os.fdopen(fd, "rb", buffering=0) as f:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("Refusing non-regular WAL")
+        if st.st_size < 32:
+            return _WalState(st)
         header = f.read(32)
         if len(header) != 32:
             raise _SnapshotChanged("WAL header changed")
+        salt = header[16:24]
+
+        def frame_header(index: int) -> bytes:
+            f.seek(32 + index * stride)
+            frame = f.read(24)
+            if len(frame) != 24:
+                raise _SnapshotChanged("WAL truncated during probe")
+            return frame
+
+        # Find the occupied prefix without scanning a preallocated file.
         lo, hi = 0, (st.st_size - 32) // stride
         last = b""
         while lo < hi:
             mid = (lo + hi) // 2
-            f.seek(32 + mid * stride)
-            frame = f.read(24)
-            if len(frame) != 24:
-                raise _SnapshotChanged("WAL truncated during probe")
-            if frame[:4] != bytes(4) and frame[8:16] == header[16:24]:
+            frame = frame_header(mid)
+            if frame[:4] != bytes(4) and frame[8:16] == salt:
                 last = frame
                 lo = mid + 1
             else:
                 hi = mid
+        # After a rollback, a short commit can overwrite the start of the
+        # spill while leaving its physical end and timestamp unchanged.
+        occupied = lo
+        while lo and last[4:8] == bytes(4):
+            lo -= 1
+            if lo:
+                last = frame_header(lo - 1)
         if not lo:
-            return None
-        # An in-flight write may already have installed the full frame header.
-        # Include a digest of its body so completion is visible on coarse clocks.
+            return _WalState(st, salt, occupied)
         f.seek(32 + (lo - 1) * stride + 24)
         body = f.read(PAGE_SZ)
         if len(body) != PAGE_SZ:
             raise _SnapshotChanged("WAL truncated during probe")
-        return {"salt": header[16:24].hex(), "frames": lo, "checksum": last[16:].hex(), "crc": zlib.crc32(body)}
+        tip = {"salt": salt.hex(), "frames": lo, "checksum": last[16:].hex(), "crc": zlib.crc32(body)}
+        return _WalState(st, salt, occupied, tip)
 
 
 def _base_changed(path: Path, before: os.stat_result) -> bool:
@@ -677,22 +721,18 @@ def _base_changed(path: Path, before: os.stat_result) -> bool:
     )
 
 
-def _capture_wal(src: Path, snap: Path) -> Tuple[Optional[os.stat_result], Optional[dict]]:
-    before = _stat_regular_nofollow(src)
-    try:
-        tip = _wal_tip(src, before)
-        copied = _copy_regular_snapshot(src, snap)
-        after = _stat_regular_nofollow(src)
-        if (
-            copied != (before is not None)
-            or _stat_fingerprint(before) != _stat_fingerprint(after)
-            or tip != _wal_tip(snap, before)
-            or tip != _wal_tip(src, after)
-        ):
-            raise _SnapshotChanged("WAL changed during copy")
-    except FileNotFoundError as exc:
-        raise _SnapshotChanged("WAL disappeared during copy") from exc
-    return before, tip
+def _capture_wal(src: Path, snap: Path, before: _WalState) -> None:
+    copied = _copy_regular_snapshot(src, snap)
+    after = _inspect_wal(src)
+    clone = _inspect_wal(snap)
+    if (
+        copied != (before.stat is not None)
+        or _stat_fingerprint(before.stat) != _stat_fingerprint(after.stat)
+        or not (before.salt == after.salt == clone.salt)
+        or not (before.occupied == after.occupied == clone.occupied)
+        or not (before.tip == after.tip == clone.tip)
+    ):
+        raise _SnapshotChanged("WAL changed during copy")
 
 
 def _sidecars(dst: Path) -> List[Path]:
@@ -705,13 +745,13 @@ def _publish(staged: Path, dst: Path) -> None:
     # A sharing violation leaves the old main file in place.
     if dst.is_symlink() or _syncstate_path(dst).is_symlink():
         raise OSError("Refusing symlink destination")
-    for side in _sidecars(dst):
-        if side.is_symlink():
-            raise OSError("Refusing symlink sidecar")
-        side.unlink(missing_ok=True)
-    # The receipt was fsynced in staging too. A crash between renames is
-    # detected by dst_fp, so an old receipt can never authorize a new base.
-    safe_replace(staged, dst)
+    with suspend_replace_readers(dst):
+        for side in _sidecars(dst):
+            if side.is_symlink():
+                raise OSError("Refusing symlink sidecar")
+            side.unlink(missing_ok=True)
+        safe_replace(staged, dst)
+    # A crash between renames is detected by dst_fp.
     safe_replace(_syncstate_path(staged), _syncstate_path(dst))
 
 
@@ -767,14 +807,10 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
             if state is None:
                 return True
             wal_path = Path(str(path) + "-wal")
-            try:
-                wal_st = wal_path.lstat()
-            except FileNotFoundError:
-                return state["wal_fp"] is not None
-            if not stat.S_ISREG(wal_st.st_mode):
-                return True
-            tip = _wal_tip(wal_path, wal_st)
-            return state["wal_tip"] != tip or (tip is not None and state["wal_fp"] != _stat_fingerprint(wal_st))
+            wal = _inspect_wal(wal_path)
+            return state["wal_tip"] != wal.tip or (
+                wal.tip is not None and state["wal_fp"] != _stat_fingerprint(wal.stat)
+            )
 
         dst_mtime = dst_st.st_mtime
         dst_mtime_ns = dst_st.st_mtime_ns
@@ -918,12 +954,13 @@ def _try_incremental_wal_sync(
     salt = bytes.fromhex(state["page1_salt_hex"])
 
     src_wal = Path(str(entry.abs_path) + "-wal")
-    wal_st = _stat_regular_nofollow(src_wal)
-    if wal_st is None or wal_st.st_size < PAGE_SZ + 56:
+    wal = _inspect_wal(src_wal)
+    wal_st, tip = wal.stat, wal.tip
+    if wal_st is None or not tip:
         return False
     snap_wal = tmp_dir / "inc.db-wal"
-    wal_st, tip = _capture_wal(src_wal, snap_wal)
-    if wal_st is None or not tip or _base_changed(entry.abs_path, st_before):
+    _capture_wal(src_wal, snap_wal, wal)
+    if _base_changed(entry.abs_path, st_before):
         return False
 
     # Never overlay a different or shortened generation on previously patched pages.
@@ -1095,24 +1132,32 @@ def sync_database_file(
                         if st_before is None:
                             raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
                         src_wal = Path(str(entry.abs_path) + "-wal")
-                        # Only the base must stay stable across BOTH copies.
-                        # Appends during a slow base copy belong to our snapshot.
+                        # A checkpoint can rewrite the base without a visible stat
+                        # change. Keep the pre-copy generation as a lower bound.
+                        anchor = _inspect_wal(src_wal)
                         if not _copy_regular_snapshot(entry.abs_path, snap_db):
                             raise FileNotFoundError("Source database missing")
                         while True:
+                            current = _inspect_wal(src_wal)
+                            if not current.extends(anchor):
+                                raise _SnapshotChanged("WAL generation changed during base copy")
                             try:
-                                wal_before, tip = _capture_wal(src_wal, snap_wal)
+                                _capture_wal(src_wal, snap_wal, current)
                                 break
                             except _SnapshotChanged:
-                                if _base_changed(entry.abs_path, st_before):
-                                    raise
-                                if attempt >= attempts:
+                                if attempt >= attempts or _base_changed(entry.abs_path, st_before):
                                     raise
                                 snap_wal.unlink(missing_ok=True)
                                 time.sleep(0.05 * attempt)
+                                # Detect reset now so the next attempt can recopy
+                                # the base within the same bounded retry budget.
+                                anchor = _inspect_wal(src_wal)
+                                if not anchor.extends(current):
+                                    raise
                                 attempt += 1
                         if _base_changed(entry.abs_path, st_before):
                             raise _SnapshotChanged("Source database changed during copy")
+                        wal_before, tip = current.stat, current.tip
 
                         # 2. Checkpoint WAL into snap_db
                         if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):

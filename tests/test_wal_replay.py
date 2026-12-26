@@ -849,3 +849,115 @@ def test_rebuild_after_old_wal_rollback_to_shorter_prefix(wal_pair):
     wal.write_bytes(_build_wal_bytes(frames[:1]).ljust(len(full), b"\0"))
     assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
     assert _counts(dst) == (1, 0)
+
+
+@pytest.mark.parametrize("change", ["reset", "retry", "passive", "replace", "shrink", "absent", "empty", "remove"])
+def test_frozen_clock_checkpoint_during_full_copy(wal_pair, monkeypatch, change):
+    entry, dst, key, wal, (first, second) = wal_pair
+    src = entry.abs_path
+    if change != "absent":
+        wal.write_bytes(b"" if change == "empty" else first)
+    if change == "shrink":
+        with wal.open("ab") as f:
+            f.write(bytes(PAGE_SZ + 24))
+    # An in-place checkpoint is invisible through stat on a coarse clock.
+    original_stat = sync._stat_regular_nofollow
+    frozen = original_stat(src)
+    monkeypatch.setattr(sync, "_stat_regular_nofollow", lambda p: frozen if p == src else original_stat(p))
+    monkeypatch.setattr(sync.time, "sleep", lambda _: None)
+    copy = sync._copy_regular_snapshot
+    calls = []
+
+    def racing_copy(source, target):
+        copied = copy(source, target)
+        calls.append(source)
+        trigger = wal if change == "retry" else src
+        if source == trigger and calls.count(trigger) == 1:
+            with src.open("r+b") as f:
+                f.seek(PAGE_SZ)
+                f.write(first[56:])
+            if change == "passive":
+                # A PASSIVE checkpoint leaves tx1 in the log. tx2 appends.
+                wal.write_bytes(_build_wal_bytes([(2, 3, first[56:]), (3, 3, second[56:])], salt=(1, 1)))
+            elif change == "remove":
+                wal.unlink()
+            elif change in {"replace", "shrink"}:
+                target_wal = wal.with_suffix(".new") if change == "replace" else wal
+                target_wal.write_bytes(_build_wal_bytes([(3, 3, second[56:])], salt=(1, 1)))
+                if change == "replace":
+                    target_wal.replace(wal)
+            else:
+                wal.write_bytes(second)
+        return copied
+
+    monkeypatch.setattr(sync, "_copy_regular_snapshot", racing_copy)
+    result = sync_database_file(entry, dst, key, max_retries=2)
+    assert result.status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, int(change != "remove"))
+    assert calls.count(src) == (1 if change == "passive" else 2)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_short_commit_overwrites_rolled_back_spill(wal_pair, committed):
+    entry, dst, key, wal, (first, second) = wal_pair
+    prefix = [(2, 3, first[56:])] if committed else []
+    if committed:
+        wal.write_bytes(_build_wal_bytes(prefix))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    spill = _build_wal_bytes(prefix + [(2, 0, first[56:])] * 8)
+    wal.write_bytes(spill)
+    stamp = wal.stat().st_mtime_ns
+    if not committed:
+        assert sync_database_file(entry, dst, key).status == SyncStatus.UP_TO_DATE
+    else:
+        # Record the physical tail, including the subsequently abandoned frames.
+        assert sync_database_file(entry, dst, key, force=True).status == SyncStatus.SYNCED
+    short = _build_wal_bytes(prefix + [(3, 3, second[56:])])
+    with wal.open("r+b") as f:
+        f.write(short)
+    os.utime(wal, ns=(stamp, stamp))
+    assert is_stale(entry, dst)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (int(committed), 1)
+
+
+def test_windows_suspends_readers_before_sidecar_cleanup(wal_pair, monkeypatch):
+    from chatvault_mcp.platform import fs
+
+    entry, dst, key, _, _ = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    side = Path(str(dst) + "-shm")
+    side.touch()
+    events = []
+
+    @contextlib.contextmanager
+    def suspend(owner, path):
+        if path != dst:
+            yield False
+            return
+        events.append("release")
+        yield True
+        events.append("resume")
+
+    fs.register_replace_suspender(entry, suspend)
+    unlink, replace = Path.unlink, os.replace
+
+    def checked_unlink(path, *args, **kwargs):
+        if path == side:
+            if "release" not in events:
+                raise PermissionError("sharing violation")
+            events.append("unlink")
+        return unlink(path, *args, **kwargs)
+
+    def checked_replace(src, target):
+        if target == dst:
+            events.append("replace")
+            if events.count("replace") == 1:
+                raise PermissionError("transient sharing violation")
+        return replace(src, target)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(Path, "unlink", checked_unlink)
+    monkeypatch.setattr(os, "replace", checked_replace)
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+    assert events == ["release", "unlink", "replace", "replace", "resume"]

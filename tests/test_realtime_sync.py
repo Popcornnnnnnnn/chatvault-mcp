@@ -528,6 +528,16 @@ def test_mcp_server_pre_query_auto_sync_and_explicit_sync_summary(
         state = _read_status_snapshot(status_file)
         assert state["source_busy"] == state["using_previous_snapshot"] == 1
 
+    with patch.object(SyncManager, "sync_core_if_stale", return_value=None):
+        throttled = server.call_tool_sync("wechat_core_stats", {})
+        assert throttled["sync_summary"]["source_busy"] == 1
+        throttled["sync_summary"]["source_busy"] = 99
+        again = server.call_tool_sync("wechat_core_stats", {})
+        assert again["sync_summary"]["source_busy"] == 1
+        with patch.object(SyncManager, "sync_all", return_value=SyncSummary(total=3, synced=3)):
+            server.call_tool_sync("wechat_core_sync_history", {})
+        assert "sync_summary" not in server.call_tool_sync("wechat_core_stats", {})
+
 
 def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
     key = b"\x66" * 32

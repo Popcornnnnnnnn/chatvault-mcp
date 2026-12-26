@@ -312,7 +312,10 @@ def create_mcp_server(
 
         def _explicit_syncer() -> Any:
             _release_reader_handles_win32()
-            return sync_manager.sync_all(force=False, failure_cooldown_seconds=0.0)
+            summary = sync_manager.sync_all(force=False, failure_cooldown_seconds=0.0)
+            if not summary.failed:
+                _record_busy(summary)
+            return summary
 
         def _core_refresh_syncer() -> Any:
             _release_reader_handles_win32()
@@ -474,7 +477,7 @@ def create_mcp_server(
                     "source_busy": summary.source_busy,
                     "using_previous_snapshot": summary.using_previous_snapshot,
                 }
-        busy_read.set(last_core_busy)
+        busy_read.set(dict(last_core_busy) if last_core_busy else None)
 
     def safe(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Wrap method in safe error envelope to redact personal info and prevent crashes."""
