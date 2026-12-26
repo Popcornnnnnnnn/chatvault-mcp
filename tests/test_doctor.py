@@ -528,7 +528,126 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
     assert "No visible on-screen WeChat standard window" in chk_none_visible["summary"]
     assert chk_none_visible["details"] == {"checked_windows": 0, "unsharable_windows": 0}
 
-    # Hidden from CGWindowList but visible via Accessibility (e.g. WeChat 4.2.2+ anti-screenshot).
+    # Screen locked -> indeterminate info (never concludes no visible window or hidden).
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.probe_window_sharing",
+        lambda _pid: WindowSharingObservation(
+            available=True,
+            checked_windows=0,
+            unsharable_windows=0,
+            screen_locked=True,
+            gui_session_available=True,
+        ),
+    )
+    chk_locked = _check_window_sharing(4242)
+    assert chk_locked["status"] == "info"
+    assert "locked" in chk_locked["summary"].lower()
+    assert "database reading" in (chk_locked.get("hint") or "").lower()
+    assert chk_locked["details"] == {
+        "checked_windows": 0,
+        "unsharable_windows": 0,
+        "sharing_disabled": None,
+        "hidden_from_window_list": None,
+        "indeterminate": True,
+        "screen_locked": True,
+        "gui_session_available": True,
+    }
+
+    # No active graphical session -> indeterminate info.
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.probe_window_sharing",
+        lambda _pid: WindowSharingObservation(
+            available=True,
+            checked_windows=0,
+            unsharable_windows=0,
+            screen_locked=False,
+            gui_session_available=False,
+        ),
+    )
+    chk_no_gui = _check_window_sharing(4242)
+    assert chk_no_gui["status"] == "info"
+    assert "graphical session" in chk_no_gui["summary"].lower()
+    assert chk_no_gui["details"]["indeterminate"] is True
+    assert chk_no_gui["details"]["gui_session_available"] is False
+
+    # AXWindows returned non-window entries (e.g. AXApplication) -> indeterminate info.
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.probe_window_sharing",
+        lambda _pid: WindowSharingObservation(
+            available=True,
+            checked_windows=0,
+            unsharable_windows=0,
+            ax_checked=True,
+            ax_trusted=True,
+            ax_indeterminate=True,
+        ),
+    )
+    chk_ax_indet = _check_window_sharing(4242)
+    assert chk_ax_indet["status"] == "info"
+    assert "Cannot determine" in chk_ax_indet["summary"]
+    assert chk_ax_indet["details"] == {
+        "checked_windows": 0,
+        "unsharable_windows": 0,
+        "sharing_disabled": None,
+        "hidden_from_window_list": None,
+        "indeterminate": True,
+        "ax_checked": True,
+        "ax_trusted": True,
+        "ax_indeterminate": True,
+    }
+
+    # Window on another Space (sharable) -> info with sharing_disabled=False.
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.probe_window_sharing",
+        lambda _pid: WindowSharingObservation(
+            available=True,
+            checked_windows=1,
+            unsharable_windows=0,
+            ax_checked=True,
+            ax_trusted=True,
+            ax_visible_windows=1,
+            hidden_from_window_list=False,
+            window_on_other_space=True,
+        ),
+    )
+    chk_other_space_ok = _check_window_sharing(4242)
+    assert chk_other_space_ok["status"] == "info"
+    assert "another Space" in chk_other_space_ok["summary"]
+    assert chk_other_space_ok["details"] == {
+        "checked_windows": 1,
+        "unsharable_windows": 0,
+        "sharing_disabled": False,
+        "hidden_from_window_list": False,
+        "window_on_other_space": True,
+        "ax_checked": True,
+        "ax_trusted": True,
+        "ax_visible_windows": 1,
+        "ax_minimized_windows": 0,
+    }
+
+    # Window on another Space with kCGWindowSharingState=0 -> warn with sharing_disabled=True.
+    monkeypatch.setattr(
+        "chatvault_mcp.doctor.probe_window_sharing",
+        lambda _pid: WindowSharingObservation(
+            available=True,
+            checked_windows=1,
+            unsharable_windows=1,
+            ax_checked=True,
+            ax_trusted=True,
+            ax_visible_windows=1,
+            hidden_from_window_list=False,
+            window_on_other_space=True,
+        ),
+    )
+    chk_other_space_blocked = _check_window_sharing(4242)
+    assert chk_other_space_blocked["status"] == "warn"
+    assert "another Space" in chk_other_space_blocked["summary"]
+    assert "NSWindowSharingNone" in chk_other_space_blocked["summary"]
+    assert chk_other_space_blocked["details"]["sharing_disabled"] is True
+    assert chk_other_space_blocked["details"]["window_on_other_space"] is True
+    assert chk_other_space_blocked["details"]["hidden_from_window_list"] is False
+
+    # Hidden from CGWindowList (including OptionAll) but visible via Accessibility.
     monkeypatch.setattr(
         "chatvault_mcp.doctor.probe_window_sharing",
         lambda _pid: WindowSharingObservation(
@@ -553,6 +672,7 @@ def test_doctor_window_sharing_check_states(monkeypatch: pytest.MonkeyPatch) -> 
         "unsharable_windows": 0,
         "sharing_disabled": True,
         "hidden_from_window_list": True,
+        "window_on_other_space": False,
         "ax_checked": True,
         "ax_trusted": True,
         "ax_visible_windows": 1,

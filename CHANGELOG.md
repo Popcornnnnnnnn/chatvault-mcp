@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **macOS `doctor` detection for capture-hidden Desktop Chat 4.2.2+ windows:** Added a read-only macOS Accessibility (`AXUIElement`) cross-check in `platform/window_sharing.py` when `CGWindowListCopyWindowInfo` returns no visible windows, accurately distinguishing capture-hidden standard windows from minimized/hidden windows or missing Accessibility permission (without prompting for permission or reading window titles/text), and clarified `doctor` summaries and hints that local database reading is unaffected while screenshot-based features are unavailable.
+- **macOS `doctor` detection for capture-hidden Desktop Chat 4.2.2+ windows:** Added read-only macOS session lock detection (`CGSessionCopyCurrentDictionary`), Accessibility (`AXUIElement`) cross-checking, and `kCGWindowListOptionAll` size matching in `platform/window_sharing.py` when on-screen `CGWindowListCopyWindowInfo` returns no visible windows — accurately distinguishing capture-hidden standard windows from other-Space windows, minimized/hidden windows, locked/headless sessions, non-window AX entries, or missing Accessibility permission (without prompting, waking/unlocking the screen, or reading window titles/text), and clarified `doctor` summaries and hints that local database reading is unaffected while screenshot-based features are unavailable.
 
 ### Documentation
 - **Homebrew 6.0+ third-party tap trust note:** Documented running `brew trust --formula popcornnnnnnnn/tap/chatvault-mcp` before `brew install` on Homebrew 6.0+ in `README.md` and `README_CN.md`.
