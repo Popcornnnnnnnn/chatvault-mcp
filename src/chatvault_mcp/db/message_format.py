@@ -237,6 +237,45 @@ def _clean_sysmsg(body: str, root: Optional[ET.Element]) -> str:
     return cleaned
 
 
+_TRANSFER_SUBTYPE_LABELS: Dict[int, str] = {
+    1: "待收款",
+    2: "转账中",
+    3: "已收款",
+    4: "已退还",
+    5: "待对方收款",
+    7: "已过期退还",
+    8: "已收款",
+}
+
+
+def _sanitize_weapp_pagepath(raw_path: str) -> str:
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned.split("?", 1)[0]
+
+
+def _summarize_forwarded_items(items: list[Dict[str, Any]], *, max_preview: int = 5) -> str:
+    snippets: list[str] = []
+    for it in items[:max_preview]:
+        sender = str(it.get("sender") or "").strip()
+        body = str(it.get("text") or it.get("title") or "").strip()
+        if not body:
+            tname = str(it.get("type_name") or "").strip()
+            body = f"[{tname}]" if tname else ""
+        body = " ".join(body.split())
+        if len(body) > 60:
+            body = body[:60] + "…"
+        if sender and body:
+            snippets.append(f"{sender}: {body}")
+        elif body:
+            snippets.append(body)
+    if not snippets:
+        return ""
+    more = f" 等共{len(items)}条" if len(items) > max_preview else f" (共{len(items)}条)"
+    return " / ".join(snippets) + more
+
+
 def _format_appmsg(
     body: str,
     root: Optional[ET.Element],
@@ -340,6 +379,9 @@ def _format_appmsg(
         }[app_type]
         candidates = [title, des]
         if app_type == 87:
+            text_ann = _findtext_any(appmsg, "textannouncement")
+            if text_ann:
+                candidates.insert(0, text_ann)
             record = _safe_parse_xml(_findtext_any(appmsg, "announcement"))
             if record is not None:
                 candidates.insert(0, _findtext_any(record, ".//dataitem[@datatype='1']/datadesc"))
@@ -357,11 +399,27 @@ def _format_appmsg(
                 continue
             detail = label
             break
-        return {
+        out: Dict[str, Any] = {
             "text": _truncate_text(f"{prefix} {detail}".strip(), max_chars),
             "kind": kind,
             "is_compact_summary": True,
         }
+        if app_type == 87:
+            ann_id = _findtext_any(appmsg, "announcement_id")
+            ann_meta: Dict[str, str] = {}
+            if detail:
+                ann_meta["text"] = detail
+            if ann_id:
+                ann_meta["announcement_id"] = ann_id
+            if ann_meta:
+                out["announcement"] = ann_meta
+        elif app_type == 62:
+            patinfo = appmsg.find("patinfo")
+            if patinfo is not None:
+                pat_suffix = _findtext_any(patinfo, "patsuffix")
+                if pat_suffix and not re.search(r"(?i)wxid_|@chatroom|\$\{|\{\{", pat_suffix):
+                    out["pat"] = {"suffix": pat_suffix}
+        return out
 
     # 2. File attachment
     if app_type == 6:
@@ -420,7 +478,11 @@ def _format_appmsg(
 
     # 4. Mini-program
     if app_type in (33, 36):
+        weapp = appmsg.find("weappinfo")
         app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
+        weapp_appid = _findtext_any(weapp, "appid") if weapp is not None else ""
+        weapp_pagepath = _sanitize_weapp_pagepath(_findtext_any(weapp, "pagepath") if weapp is not None else "")
+        weapp_username = _findtext_any(weapp, "username") if weapp is not None else ""
         label = title or des or "小程序"
         prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
         out = {
@@ -432,23 +494,49 @@ def _format_appmsg(
             out["title"] = title
         if app_name:
             out["app_name"] = app_name
+        mp_meta: Dict[str, str] = {}
+        if app_name:
+            mp_meta["app_name"] = app_name
+        if weapp_appid:
+            mp_meta["appid"] = weapp_appid
+        if weapp_pagepath:
+            mp_meta["pagepath"] = weapp_pagepath
+        if weapp_username:
+            mp_meta["username"] = weapp_username
+        if mp_meta:
+            out["mini_program"] = mp_meta
         return out
 
     # 5. Merged forward chat history
     if app_type == 19:
         label = title or "聊天记录"
-        summary = f" ({_truncate_text(' '.join(des.split()), 140)})" if des and des != label else ""
+        recorditem_el = appmsg.find("recorditem")
+        forwarded_items: list[Dict[str, Any]] = []
+        if recorditem_el is not None:
+            from chatvault_mcp.db.emoticons import _extract_recorditem
+
+            forwarded_items, _ = _extract_recorditem(recorditem_el)
+        if forwarded_items:
+            preview = _summarize_forwarded_items(forwarded_items)
+            text = f"[聊天记录] {label} — {preview}" if preview else f"[聊天记录] {label} (共{len(forwarded_items)}条)"
+        else:
+            summary = f" ({_truncate_text(' '.join(des.split()), 140)})" if des and des != label else ""
+            text = f"[聊天记录] {label}{summary}"
         out = {
-            "text": _truncate_text(f"[聊天记录] {label}{summary}", max_chars),
+            "text": _truncate_text(text, max_chars),
             "kind": "merged_forward",
             "is_compact_summary": True,
         }
         if title:
             out["title"] = title
+        if forwarded_items:
+            out["forwarded_items"] = forwarded_items
+            out["item_count"] = len(forwarded_items)
         return out
 
     # 6. Transfer / Red packet
     if app_type in (2000, 2001):
+        wcpay = appmsg.find("wcpayinfo")
         memo = _findtext_any(appmsg, "wcpayinfo/pay_memo")
         fee = _findtext_any(appmsg, "wcpayinfo/feedesc")
         detail = " ".join(dict.fromkeys(part for part in (memo, fee) if part)) or _findtext_any(
@@ -464,6 +552,50 @@ def _format_appmsg(
         }
         if detail:
             out["title"] = detail
+        if app_type == 2000 and wcpay is not None:
+            pay_sub_type = _optional_int(wcpay.findtext("paysubtype"))
+            status_label = _TRANSFER_SUBTYPE_LABELS.get(pay_sub_type, "") if pay_sub_type is not None else ""
+            transfer_id = _findtext_any(wcpay, "transferid")
+            tx_id = _findtext_any(wcpay, "transcationid")
+            transfer_meta: Dict[str, Any] = {}
+            if fee:
+                transfer_meta["amount"] = fee
+            if status_label:
+                transfer_meta["status"] = status_label
+            if pay_sub_type is not None:
+                transfer_meta["pay_sub_type"] = pay_sub_type
+            if memo:
+                transfer_meta["memo"] = memo
+            if transfer_id:
+                transfer_meta["transfer_id"] = transfer_id
+            if tx_id:
+                transfer_meta["transaction_id"] = tx_id
+            if transfer_meta:
+                out["transfer"] = transfer_meta
+        elif app_type == 2001 and wcpay is not None:
+            sender_title = _findtext_any(wcpay, "sendertitle")
+            receiver_title = _findtext_any(wcpay, "receivertitle")
+            sender_des = _findtext_any(wcpay, "senderdes")
+            receiver_des = _findtext_any(wcpay, "receiverdes")
+            scene_text = _findtext_any(wcpay, "scenetext")
+            pay_msg_id = _findtext_any(wcpay, "paymsgid")
+            greeting = receiver_title or sender_title or title or des
+            desc = receiver_des or sender_des or scene_text
+            rp_meta: Dict[str, Any] = {}
+            if greeting:
+                rp_meta["title"] = greeting
+            if sender_title:
+                rp_meta["sender_title"] = sender_title
+            if receiver_title:
+                rp_meta["receiver_title"] = receiver_title
+            if desc:
+                rp_meta["description"] = desc
+            if scene_text:
+                rp_meta["scene_text"] = scene_text
+            if pay_msg_id:
+                rp_meta["pay_msg_id"] = pay_msg_id
+            if rp_meta:
+                out["red_packet"] = rp_meta
         return out
 
     # 7. Fallback appmsg (Finder/Channels/Pat/Custom)
