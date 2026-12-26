@@ -1108,3 +1108,35 @@ def test_wrapped_opus_derivation_preserves_source(tmp_path, monkeypatch):
 
     monkeypatch.setattr("chatvault_mcp.db.media.decode_audio_to_wav", decode)
     mgr.derive_audio("default", "sample", "1")
+
+
+@pytest.mark.parametrize("case", ["unique", "wrong_size", "duplicate", "no_size", "bad_digest"])
+def test_file_without_md5_requires_unique_name_and_exact_size(tmp_path, case):
+    folder = tmp_path / "msg/file/2025-01"
+    folder.mkdir(parents=True)
+    (folder / "report.txt").write_bytes(b"hello")
+    if case == "duplicate":
+        other = folder.parent / "2025-02"
+        other.mkdir()
+        (other / "report.txt").write_bytes(b"other size")
+    length = 6 if case == "wrong_size" else 5
+    size = "" if case == "no_size" else f"<totallen>{length}</totallen>"
+    digest = "<md5>invalid</md5>" if case == "bad_digest" else ""
+
+    class Reader:
+        def get_message_by_server_id(self, session, sid):
+            xml = (f"<msg><appmsg><type>6</type><title>report.txt</title><appattach>"
+                   f"{size}{digest}</appattach></appmsg></msg>")
+            return {"type": 49, "content": xml}
+
+    mgr = MediaManager(Reader(), tmp_path)
+    status = mgr.media_status("sample", "1")
+    if case != "unique":
+        assert not status["media_bytes_available"]
+        assert not status["resources"]
+        return
+    assert status["media_bytes_available"]
+    assert status["resources"][0]["content_verified"] is False
+    assert status["acquisition_plan"]["verified"] is False
+    data, info = mgr.local_blob("sample", "1")
+    assert data == b"hello" and info["content_verified"] is False

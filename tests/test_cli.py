@@ -811,7 +811,7 @@ def test_cli_index_files_and_find_kind_file(cli_runner: CliRunner, tmp_path: Pat
     t_bob = md5_table("wxid_bob")
     xml_msg = (
         "<msg><appmsg><title>VendorMatrix.xlsx</title><type>6</type>"
-        "<appattach><totallen>512</totallen><fileext>xlsx</fileext></appattach></appmsg></msg>"
+        f"<appattach><totallen>{xlsx_path.stat().st_size}</totallen><fileext>xlsx</fileext></appattach></appmsg></msg>"
     )
     with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as mdb, mdb:
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
