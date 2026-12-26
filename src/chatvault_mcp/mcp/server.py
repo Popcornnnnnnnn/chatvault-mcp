@@ -45,7 +45,7 @@ from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
 from chatvault_mcp.db.favorites import FavoritesReader
-from chatvault_mcp.db.media import MediaManager, prepare_inline_image
+from chatvault_mcp.db.media import MediaManager, media_list_counts, prepare_inline_image
 from chatvault_mcp.db.media_crypto import MediaDecodeError
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
@@ -3802,7 +3802,7 @@ def create_mcp_server(
                     "schema": "wechat.core.v1",
                     "media_schema": "wechat.media.v1",
                     "items": [],
-                    "total": 0,
+                    **media_list_counts([]),
                     "excluded": True,
                     "freshness": int(time.time()),
                 }
@@ -3817,7 +3817,7 @@ def create_mcp_server(
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
-            out["total"] = len(items)
+            out.update(media_list_counts(items))
             return out
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)
 
@@ -3887,7 +3887,7 @@ def create_mcp_server(
                     "schema": "wechat.core.v1",
                     "media_schema": "wechat.media.v1",
                     "items": [],
-                    "total": 0,
+                    **media_list_counts([]),
                     "expired": 0,
                     "retention_seconds": retention_seconds,
                     "excluded": True,
@@ -3908,11 +3908,12 @@ def create_mcp_server(
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
-            out["total"] = len(items)
+            out.update(media_list_counts(items))
             out["expired"] = sum(
                 1
                 for it in items
-                if it.get("expired") or int(it.get("age_seconds") or 0) >= int(retention_seconds)
+                if it.get("verification_status") != "unverified"
+                and (it.get("expired") or int(it.get("age_seconds") or 0) >= max(1, int(retention_seconds)))
             )
             return out
         return safe_untrusted(_impl, source_session=session or None, ingest_toxic_flow=False)

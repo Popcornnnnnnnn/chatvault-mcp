@@ -158,7 +158,23 @@ def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
     return b"".join(chunks)[:cap], True
 
 
+def clean_content(value: Any) -> str:
+    """Drop WCDB terminators after decoding, never inside a payload."""
+    text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value or "")
+    return text.rstrip("\x00")
+
+
 def decompress_content(
+    content: Any,
+    wc_ct: Optional[int] = None,
+    compress_col: Optional[bytes] = None,
+    max_bytes: int = MAX_CONTENT_BYTES,
+) -> str:
+    """Decode a message and remove only its terminal WCDB padding."""
+    return clean_content(_decode_content(content, wc_ct, compress_col, max_bytes))
+
+
+def _decode_content(
     content: Any,
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,

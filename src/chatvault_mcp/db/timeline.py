@@ -26,9 +26,9 @@ import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
-from chatvault_mcp.db.decompress import decompress_content
+from chatvault_mcp.db.decompress import _decode_content
 from chatvault_mcp.db.message_format import extract_reply_to_server_id
-from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time
+from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time, resolve_source
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
@@ -292,12 +292,14 @@ class TimelineReader:
             raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
             shard_tag = str(raw_shard or "main")
         real_sender = row["real_sender_id"] or 0
-        sender_wxid, sender_name = self.reader.sender.resolve(shard_tag, real_sender)
 
         wc_ct = row["WCDB_CT_message_content"] if "WCDB_CT_message_content" in keys else None
-        content = decompress_content(row["message_content"], wc_ct, row["compress_content"])
+        decoded = _decode_content(row["message_content"], wc_ct, row["compress_content"])
 
         raw_type = row["local_type"] or 0
+        sender_wxid, sender_name, content = resolve_source(
+            self.reader.sender, shard_tag, real_sender, raw_type, decoded
+        )
         base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
         sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
         create_time = int(row["create_time"] or 0)

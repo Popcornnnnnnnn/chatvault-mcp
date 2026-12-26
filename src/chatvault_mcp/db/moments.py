@@ -34,6 +34,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from chatvault_mcp.db.decompress import clean_content
 from . import media_crypto, sns_crypto
 from .media_output import ExportConflict, MediaScope, publish_media
 from ..private_files import reject_path_symlinks
@@ -364,7 +365,7 @@ class MomentsReader:
     @staticmethod
     def _parse(tid: int, user_name: Any, content: Any) -> Optional[Dict[str, Any]]:
         user_str = _coerce_text(user_name)
-        content_str = _coerce_text(content)
+        content_str = clean_content(content)
         try:
             root = safe_xml_fromstring(content_str, max_bytes=512 * 1024)
         except (ET.ParseError, expat.ExpatError, TypeError, ValueError, RecursionError):

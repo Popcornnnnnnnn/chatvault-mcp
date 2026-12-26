@@ -33,6 +33,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional
 import unicodedata
 from urllib.parse import unquote
 
+from chatvault_mcp.db.reader import sanitized_source_text
 from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.send_policy import TOXIC_FLOW_REVIEW_REASON
 
@@ -285,8 +286,8 @@ def apply_spotlighting(
                 total_padding += stats["padding_runs_collapsed"]
                 touched_fields.add(key_name)
                 if resolved_mode == "delimited" and cleaned:
-                    return wrap_delimited(cleaned, active_nonce)
-                return cleaned
+                    cleaned = wrap_delimited(cleaned, active_nonce)
+                return sanitized_source_text(obj, cleaned)
             return obj
         if isinstance(obj, Mapping):
             out: Dict[str, Any] = {}

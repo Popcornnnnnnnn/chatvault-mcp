@@ -1152,8 +1152,9 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
                 "schema": "wechat.core.v1",
                 "media_schema": "wechat.media.v1",
                 "items": [
-                    {"session": "wxid_bob", "server_id": "1", "expired": True, "age_seconds": 999999},
-                    {"session": "wxid_alice", "server_id": "3", "expired": False, "age_seconds": 10},
+                    {"session": "wxid_bob", "server_id": "1", "expired": True, "age_seconds": 999999,
+                     "hash_budget_exhausted": True},
+                    {"session": "wxid_alice", "server_id": "3", "verification_status": "unverified", "age_seconds": 10},
                 ],
                 "total": 2,
                 "expired": 1,
@@ -1251,6 +1252,12 @@ def test_p1_moments_media_events_and_p2_search_all_enforcement(
     ret_all = server.call_tool_sync("wechat_core_media_retention", {"session": ""})
     assert [i["session"] for i in ret_all["items"]] == ["wxid_alice"]
     assert ret_all["expired"] == 0 and ret_all["total"] == 1
+    for seconds in (0, -1):
+        result = server.call_tool_sync("wechat_core_media_retention", {"retention_seconds": seconds})
+        assert result["expired"] == 0
+        assert result["missing"] == 0 and result["unverified"] == 1
+        assert not result["hash_budget_exhausted"]
+    assert inbox_all["missing"] == 1 and inbox_all["unverified"] == 0
 
     for tool_name in ("wechat_core_media_export", "wechat_core_audio_derive", "wechat_core_image_derive"):
         err_res = server.call_tool_sync(

@@ -35,6 +35,7 @@ from chatvault_mcp.db.multimodal_index import (
     OCRBackend,
     TranscriberBackend,
     image_ocr_source,
+    merge_ocr_attempt,
     retry_empty_ocr,
     select_ocr_backend,
     select_transcriber,
@@ -429,6 +430,7 @@ def _enrich_flat_items(
             else {}
         )
         pending_indices: List[int] = []
+        retries: dict[str, str] = {}
         ordered_scan = (
             [i for i in priority_order if i in missing_by_idx]
             if priority_order is not None
@@ -440,15 +442,17 @@ def _enrich_flat_items(
         for idx in ordered_scan:
             cand = missing_by_idx[idx]
             prev_status, source = processed_map.get(cand.doc_key, ("", ""))
-            if prev_status == "empty_ocr" and media_manager is not None:
+            if prev_status == "empty_ocr" and source != "hd" and media_manager is not None:
                 # Source probes can consult local databases. Keep them inside
                 # the auto-enrichment budget and retain the cache on timeout.
                 remaining = deadline - time.monotonic()
                 try:
-                    if not source or (remaining > 0 and _run_with_timeout(
+                    attempt = remaining > 0 and _run_with_timeout(
                         lambda c=cand, s=source: retry_empty_ocr(media_manager, c.session, c.source_id, s),
                         timeout_seconds=min(eff_per_item, remaining),
-                    )):
+                    )
+                    if attempt:
+                        retries[cand.doc_key] = attempt
                         prev_status = ""
                 except TimeoutError:
                     pass
@@ -572,18 +576,27 @@ def _enrich_flat_items(
                     out_messages[idx]["media_enrichment"] = enr
                     continue
 
+                attempt = retries.get(cand.doc_key)
+
+                def derive(c=cand, stamp=attempt):
+                    if stamp and multimodal_index is not None and not multimodal_index.claim_ocr_retry(
+                        c.doc_key, processed_map[c.doc_key][1], stamp
+                    ):
+                        return None
+                    return _derive_candidate_once(
+                        c, media_manager=media_manager, ocr_backend=resolved_ocr, transcriber=resolved_stt
+                    )
+
                 probes += 1
                 item_timeout = min(eff_per_item, remaining)
                 try:
-                    raw_text, backend_name, title, meta = _run_with_timeout(
-                        lambda c=cand: _derive_candidate_once(
-                            c,
-                            media_manager=media_manager,
-                            ocr_backend=resolved_ocr,
-                            transcriber=resolved_stt,
-                        ),
-                        timeout_seconds=item_timeout,
-                    )
+                    result = _run_with_timeout(derive, timeout_seconds=item_timeout)
+                    if result is None:
+                        out_messages[idx]["media_enrichment"] = {
+                            "status": "empty", "kind": cand.media_kind, "source": "cache",
+                        }
+                        continue
+                    raw_text, backend_name, title, meta = result
                 except TimeoutError:
                     attempted += 1
                     enr = {
@@ -687,7 +700,7 @@ def _enrich_flat_items(
                             cand.doc_key,
                             cand.source_kind,
                             _empty_status_for_kind(cand.source_kind),
-                            ocr_source=meta.get("ocr_source", ""),
+                            ocr_source=merge_ocr_attempt(meta.get("ocr_source", ""), attempt),
                         )
                     enr = {
                         "status": "empty",

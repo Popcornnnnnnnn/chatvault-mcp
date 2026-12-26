@@ -13,6 +13,7 @@ from typing import Any
 from chatvault_mcp.companion.manager import ConnectionManager
 from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.db.message_format import format_message_for_agent
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.mcp.connection import Snapshot
 from chatvault_mcp.messaging import fixture
 from chatvault_mcp.messaging.assets import read_asset
@@ -76,7 +77,7 @@ class ActionSandbox:
 
     def _read_head(self, session: dict[str, Any]) -> str:
         latest = self._read("messages", session["username"], limit=1, latest=True, compact=False)
-        return digest(session, latest["total"], latest["messages"])
+        return digest(session, latest["total"], [binding_message(m) for m in latest["messages"]])
 
     def _roster(self, target: Target) -> dict[str, str]:
         members = self._read("group_members", target.session, limit=1000)
@@ -122,6 +123,7 @@ class ActionSandbox:
                 or msg["type"] == 10002
             ):
                 raise ConnectionProblem("source_unavailable")
+            msg = binding_message(msg)
             author, created = msg["sender_wxid"], msg["create_time"]
             is_file = msg["type"] == 49 and (
                 msg["sub_type"] == 6 or format_message_for_agent(msg["content"], 49, msg["sub_type"])["kind"] == "file"

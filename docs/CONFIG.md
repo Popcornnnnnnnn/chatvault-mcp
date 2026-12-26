@@ -304,6 +304,7 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | --- | --- | --- |
 | `CHATVAULT_WXID` | Auto-discovered | Explicit Desktop Chat 4.x account `wxid` override when `CHATVAULT_DB_DIR` is unset |
 | `SQLCIPHER_PATH`, `CHATVAULT_SQLCIPHER_PATH` | Auto-discovered (`PATH` / Homebrew) | Explicit path to the `sqlcipher` CLI binary |
+| `CHATVAULT_FFMPEG_PATH`, `FFMPEG_PATH` | Auto-discovered (`PATH` / common install paths) | Optional path to `ffmpeg` with HEVC decoding, used to read full-size WXGF images. An invalid `CHATVAULT_FFMPEG_PATH` disables decoding instead of using another binary. Without `ffmpeg`, the local thumbnail is used |
 | `CHATVAULT_SYNC_INTERVAL_SECONDS` | `20` (alias of `CHATVAULT_SYNC_INTERVAL`) | Interval in seconds between WAL sync checks |
 | `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Kqueue file event debounce duration in milliseconds |
 | `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum file descriptors watched by `kqueue` |

@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 from chatvault_mcp.privacy import PrivacyPolicy
@@ -76,7 +77,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _extract_media_title(content: Any, msg_type: int) -> str:
-    raw = _coerce_text(content).strip()
+    raw = clean_content(content).strip()
     if not raw:
         return _MEDIA_LABEL_BY_TYPE.get(msg_type, f"type_{msg_type}")
     idx = raw.find("<")

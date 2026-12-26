@@ -24,6 +24,7 @@ import xml.parsers.expat as expat
 
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
+from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.favorites import _strip_sensitive_url
 
 _MAX_XML_CHARS = 65536
@@ -76,11 +77,7 @@ def extract_reply_to_server_id(
     """Extract normalized decimal-string ``<refermsg><svrid>`` from appmsg XML without altering raw text."""
     if not content:
         return None
-    raw = (
-        content.decode("utf-8", errors="replace")
-        if isinstance(content, bytes)
-        else (content if isinstance(content, str) else str(content))
-    )
+    raw = clean_content(content)
     if "<refermsg" not in raw.lower():
         return None
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
@@ -109,11 +106,7 @@ def extract_app_type(
             pass
     if not content:
         return 0
-    raw = (
-        content.decode("utf-8", errors="replace")
-        if isinstance(content, bytes)
-        else (content if isinstance(content, str) else str(content))
-    )
+    raw = clean_content(content)
     if "<appmsg" not in raw.lower():
         return 0
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
@@ -157,7 +150,7 @@ def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
     if idx < 0:
         return None
     # WCDB can retain the terminating NUL after a complete XML document.
-    snippet = raw[idx:].strip().rstrip("\x00")
+    snippet = clean_content(raw[idx:].strip())
     if not snippet.startswith("<"):
         return None
     try:
@@ -190,7 +183,7 @@ def extract_video_sender(content: str) -> str:
         return ""
     video = root.find("videomsg")
     sender = video.get("fromusername", "") if video is not None else ""
-    return sender if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", sender) else ""
+    return sender if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}(?:@openim)?", sender) else ""
 
 
 def _findtext_any(el: ET.Element, *paths: str) -> str:
@@ -499,7 +492,7 @@ def format_message_for_agent(
     _depth: int = 0,
 ) -> Dict[str, Any]:
     """Convert raw WeChat message content into a compact, token-efficient agent representation."""
-    raw = "" if content is None else (content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content))
+    raw = clean_content(content)
     body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
     base_type = msg_type & 0xFFFFFFFF if msg_type > 0xFFFFFFFF else msg_type
 
@@ -616,14 +609,20 @@ def format_message_for_agent(
         return {"text": "[语音/视频通话]", "kind": "voip_call", "is_compact_summary": True}
 
     if base_type in (10000, 10002):
-        kind = "system"
-        if base_type == 10002 or (
-            root is not None and root.tag == "sysmsg" and root.get("type") == "revokemsg"
-        ) or re.fullmatch(r'(?:你|"[^"\n]+")\s*撤回了一条消息', body):
-            kind = "revoke"
-        elif re.fullmatch(r'(?:你|"[^"\n]+")\s*拍了拍.+', body):
-            kind = "pat"
         cleaned = _clean_sysmsg(body, root)
+        event = root.get("type") if root is not None and root.tag == "sysmsg" else None
+        kind = "system"
+        if base_type == 10002 or event == "revokemsg" or re.fullmatch(
+            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*(?:撤回|收回)了(?:一条消息|一則訊息|一條訊息)(?:\s*(?:重新编辑|重新編輯))?'
+            r'|(?:You|"[^"\n]+") recalled a message\.?(?:\s*Edit again)?', cleaned
+        ):
+            kind = "revoke"
+        elif event == "pat" or re.fullmatch(
+            r'(?:你|"[^"\n]+"|「[^」\n]+」)\s*拍了拍.+|(?:You|"[^"\n]+") (?:tickled|patted) .+', cleaned
+        ):
+            kind = "pat"
+        if event == "pat":
+            cleaned = "[拍一拍]"
         return {
             "text": _truncate_text(cleaned, max_chars),
             "kind": kind,
