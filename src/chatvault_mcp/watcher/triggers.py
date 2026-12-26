@@ -33,7 +33,7 @@ from chatvault_mcp.db.embeddings import _NoRedirectHandler, validate_loopback_em
 from chatvault_mcp.db.open_loops import message_mentions_self, resolve_self_names
 from chatvault_mcp.platform.notifier import send_notification
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
-from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
+from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_session, is_session_excluded
 from chatvault_mcp.private_files import (
     _make_private_directory,
     _reject_path_symlinks,
@@ -745,34 +745,8 @@ class WatchTriggerEngine:
                 chats = [c for c in chats if str(c.get("username") or "").strip() in wanted]
 
         if has_policy and self.privacy_policy is not None:
-            meta_map: Dict[str, Dict[str, Any]] = dict(meta_index.meta_map)
-            for c in chats:
-                u = str(c.get("username") or "").strip()
-                if u and u not in meta_map:
-                    meta_map[u] = c
-            chats = [
-                self.privacy_policy.sanitize_session(
-                    c,
-                    session_meta_map=meta_map,
-                    _name_index=meta_index.name_index,
-                )
-                for c in chats
-                if not is_session_excluded(
-                    self.privacy_policy,
-                    str(c.get("username") or "").strip(),
-                    meta_index,
-                    extra_display=str(c.get("display_name") or ""),
-                    extra_remark=str(c.get("remark") or ""),
-                    extra_nick=str(c.get("nick_name") or c.get("nickname") or ""),
-                    extra_alias=str(c.get("alias") or ""),
-                    extra_tags=(
-                        None
-                        if str(c.get("username") or "").strip() in meta_index.meta_map
-                        else c.get("tags")
-                    ),
-                    is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
-                )
-            ]
+            meta_map = meta_index.meta_map
+            chats = [clean for c in chats if (clean := filter_session(self.privacy_policy, c, meta_index)) is not None]
         else:
             meta_map = {
                 str(c.get("username") or "").strip(): c
@@ -872,16 +846,13 @@ class WatchTriggerEngine:
 
                 rules = self.rules
                 if has_policy and self.privacy_policy is not None:
-                    filtered = self.privacy_policy.filter_messages(
-                        [msg], session_meta_map=meta_map, name_index=meta_index.name_index
+                    filtered = self.privacy_policy.filter_message(
+                        msg, session_meta_map=meta_map, _name_index=meta_index.name_index, session=name
                     )
-                    if not filtered or self.privacy_policy._is_person_excluded(
-                        str(filtered[0].get("sender_wxid") or "").strip(),
-                        str(filtered[0].get("sender") or "").strip(), meta_map, meta_index.name_index,
-                    ):
+                    if filtered is None:
                         rules = []
                     else:
-                        msg = filtered[0]
+                        msg = filtered
 
                 sid = int(msg.get("server_id") or 0)
                 actions = {}

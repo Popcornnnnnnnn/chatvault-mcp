@@ -831,7 +831,7 @@ def test_prompt_group_digest_filters_excluded_contact_messages_in_allowed_group(
 def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CLI `find --json` enforces canonical is_index_hit_visible and nested filter_favorite."""
+    """CLI `find --json` enforces canonical filter_index_hit and nested filter_favorite."""
     db_dir, _cfg = _make_base_storage(tmp_path)
     # Add a contact-only user excluded solely by contact.db tag ('classified')
     with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as cdb:

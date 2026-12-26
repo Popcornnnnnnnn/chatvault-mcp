@@ -527,7 +527,7 @@ class TimelineReader:
                     filtered_msg = privacy_policy.filter_message(
                         msg,
                         session_meta_map=session_meta_map,
-                        _name_index=name_index,
+                        _name_index=name_index, query=query_norm,
                     )
                     if filtered_msg is None:
                         continue
@@ -797,7 +797,6 @@ class TimelineReader:
                                     s_uname = str(s_meta.get("username") or "").strip()
                                     if s_uname and s_uname not in session_meta_map:
                                         session_meta_map[s_uname] = dict(s_meta)
-                                name_index = privacy_meta_index.name_index
                                 name_index = active_policy.build_name_meta_index(session_meta_map)
                             need_count = clamped_limit + 1
                             for sess in included_sessions:

@@ -59,7 +59,7 @@ from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
     SessionMetaIndex,
-    is_index_hit_visible,
+    filter_index_hit,
 )
 from chatvault_mcp.reply.ledger import OutboundLedger
 from chatvault_mcp.reply.models import OutboundRequest
@@ -320,7 +320,7 @@ def test_multimodal_index_search_filters_excluded_favorite_tags(tmp_path: Path) 
             "session": "wxid_alice",
             "metadata": {"tags": ["secret"], "from_user": "wxid_alice"},
         }
-        assert is_index_hit_visible(policy, hit, SessionMetaIndex.empty()) is False
+        assert filter_index_hit(policy, hit, SessionMetaIndex.empty()) is None
 
         # Verify through REST API /api/index/search
         app = create_api_app(config=cfg, reader=reader, api_token=_TEST_TOKEN)

@@ -1125,12 +1125,6 @@ def test_closed_leak_3_favorites_name2id_xml_conflict(hidden_mcp, hidden_api_cli
     assert CANARY_TOKENS["fav_n2i_conflict"] not in brief.messages[0].content.text
 
 
-def test_closed_leak_4_sessions_placeholder_search(hidden_mcp):
-    res = hidden_mcp.call_tool_sync("wechat_core_sessions", {"query": "已隐藏", "limit": 50})
-    returned_sessions = [s["username"] for s in res.get("sessions", [])]
-    assert PLACEHOLDER_GROUP not in returned_sessions
-
-
 def test_closed_leak_5_stats_real_counts_and_timestamps(baseline_mcp, hidden_mcp):
     base_stats = baseline_mcp.call_tool_sync("wechat_core_stats", {})
     hid_stats = hidden_mcp.call_tool_sync("wechat_core_stats", {})
@@ -1186,7 +1180,6 @@ def test_closed_leak_6_moments_cache_image_attribution(corpus: PrivacyCorpus, hi
 
 def test_new_leak_1_merged_forward_inner_items(
     corpus: PrivacyCorpus,
-    reader: HistoryReader,
     hidden_mcp,
     hidden_api_client,
     tmp_path: Path,
@@ -1198,7 +1191,7 @@ def test_new_leak_1_merged_forward_inner_items(
     api_msgs = client.get(f"/api/chats/{VISIBLE_GROUP}/messages", params={"compact": "true"}).json()
     _assert_no_leaks(api_msgs, label="API:messages(merged_forward)")
 
-    # CLI timeline / context / threads / find on visible group also leak merged_inner
+    # Check the same record in command output and rendered exports.
     runner = CliRunner()
     cfg = str(corpus.hidden_config_path)
     for cli_args in (
@@ -1212,7 +1205,7 @@ def test_new_leak_1_merged_forward_inner_items(
         _assert_no_leaks(json.loads(r.output), label=f"CLI:{cli_args[0]}(merged_forward)",
                          echoed_inputs=(CANARY_TOKENS["merged_inner"],))
 
-    for fmt, ext in (("html", "html"), ("csv", "csv"), ("jsonl", "jsonl"), ("obsidian", "")):
+    for fmt, ext in (("html", "html"), ("csv", "csv"), ("obsidian", "")):
         path = tmp_path / ("forward." + ext if ext else "vault")
         result = runner.invoke(cli_main, [
             "export", fmt, "--session", VISIBLE_GROUP, "--config", cfg, "-o", str(path), "--json",
@@ -1222,12 +1215,6 @@ def test_new_leak_1_merged_forward_inner_items(
         exported = "".join(f.read_text(encoding="utf-8") for f in files)
         assert VISIBLE_GRP_TEXT in exported
         _assert_no_leaks(exported, label=f"CLI:export {fmt}")
-
-    # Trigger matching must see the same scrubbed preview as exports.
-    policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
-    rule = TriggerRule(name="mf", keywords=(CANARY_TOKENS["merged_inner"],), action="log", cooldown_seconds=0)
-    eng = WatchTriggerEngine(reader, [rule], state_path=tmp_path / "mf_state.json", self_wxid=SELF_WXID, privacy_policy=policy, backfill_seconds=86400 * 3)
-    assert eng.evaluate_once()["matched"] == 0
 
 
 def test_new_leak_2_nested_favorite_dataitem(hidden_mcp, hidden_api_client, corpus: PrivacyCorpus, tmp_path: Path):
@@ -1293,17 +1280,6 @@ def test_new_leak_4_cli_favorites_ignores_privacy_policy(
     )
     assert res.exit_code == 0
     _assert_no_leaks(res.output, label="CLI:favorites")
-
-
-def test_new_leak_5_api_chats_search_oracle_on_hidden_summary(hidden_api_client):
-    _, client = hidden_api_client
-    hid_r = client.get("/api/chats", params={"q": CANARY_TOKENS["session_summary_grp"]}).json()
-    empty_r = client.get("/api/chats", params={"q": NONEXISTENT_QUERY}).json()
-    assert len(hid_r) == len(empty_r) == 0
-    assert not client.get("/api/chats", params={"q": "已隐藏"}).json()
-    visible = client.get("/api/chats", params={"q": "VisibleTeamRoom"}).json()
-    assert [s["username"] for s in visible] == [VISIBLE_GROUP]
-    assert not {"last_timestamp", "last_time", "unread_count"} & visible[0].keys()
 
 
 def test_new_leak_6_events_and_event_push_resource(hidden_mcp):
@@ -1445,7 +1421,7 @@ def test_forward_name_only_in_nested_record(corpus, reader, name_key):
     raw = _forward(item, "Visible: copy", layers=0)
     preview = format_message_for_agent(raw, 49)["text"]
     for content in (raw, preview):
-        row = {"content": content, "snippet": "private", "sender_wxid": VISIBLE_USER}
+        row = {"content": content, "snippet": "private", "sender_wxid": VISIBLE_USER, "session": VISIBLE_GROUP}
         assert PrivacyPolicy().filter_message(row, meta.meta_map) == row
         clean = policy.filter_message(row, meta.meta_map)
         assert "已隐藏" in clean["content"]
@@ -1456,6 +1432,7 @@ def test_forward_name_only_in_nested_record(corpus, reader, name_key):
 def test_forward_ambiguous_names_summary_and_broken_item():
     policy = PrivacyPolicy(excluded_contacts=("blocked",))
     meta = {uid: {"username": uid, "nick_name": "Same"} for uid in ("visible", "blocked")}
+    meta["blocked"]["remark"] = "Dr: Same"
     public = _entry("Reader", "A &amp; B")
     for layers in (0, 1, 2):
         raw = _forward(public, "Reader: ok", layers=layers)
@@ -1463,6 +1440,11 @@ def test_forward_ambiguous_names_summary_and_broken_item():
         assert policy.filter_message(row, meta) == row
     for raw in (
         _forward(_entry("Same", "private")),
+        _forward(public, "Dr: Same: private"),
+        _forward(public).replace("Shared", "Same和Reader的聊天记录"),
+        _forward(public, "Same: private").split("<recorditem>")[0],
+        _forward(_entry("Reader", "&lt;refermsg&gt;&lt;fromusr&gt;blocked&lt;/fromusr&gt;"
+                                   "&lt;content&gt;private&lt;/content&gt;&lt;/refermsg&gt;")),
         _forward(public, "Reader: ok\nSame： private"),
         _forward(public + _entry("Reader", "private").replace("</datadesc>", "")),
         _forward(public + "<dataitem><datadesc>private</datadesc></dataitem>"),
@@ -1472,6 +1454,61 @@ def test_forward_ambiguous_names_summary_and_broken_item():
     ):
         clean = policy.filter_message({"content": raw}, meta)
         assert "已隐藏" in clean["content"] and "private" not in clean["content"]
+
+
+def test_reliable_ids_disambiguate_people_and_room_nicknames(corpus, reader):
+    from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = {uid: {"username": uid, "nick_name": "Same"} for uid in ("visible", "blocked")}
+    row = {"sender_wxid": "visible", "sender": "Same", "content": "plain"}
+    assert policy.filter_message(row, meta) == row
+    assert PrivacyPolicy(excluded_contacts=("Same",)).filter_message(row, meta) is None
+    for uid in ("blocked", "unknown", ""):
+        assert policy.filter_message({**row, "sender_wxid": uid}, meta) is None
+    for xml in (
+        "<refermsg><chatusr>visible</chatusr><displayname>Same</displayname></refermsg>",
+        _forward("<dataitem><sourceusername>visible</sourceusername><sourcename>Same</sourcename>"
+                 "<datadesc>Same: body</datadesc></dataitem>"),
+        _forward(_entry("Reader", "Same: body")),
+    ):
+        assert policy.filter_message({"content": xml}, meta)["content"] == xml
+
+    policy = PrivacyPolicy.from_env_and_config(corpus.hidden_config)
+    meta = SessionMetaIndex.build(reader, policy=policy).meta_map
+    alias = _forward(_entry(CANARY_TOKENS["grpmem_alias"]))
+    assert policy.filter_message({"content": alias}, meta, session=PLACEHOLDER_GROUP)["content"] == alias
+    assert "已隐藏" in policy.filter_message({"content": alias}, meta, session=VISIBLE_GROUP)["content"]
+
+
+def test_forward_source_and_preview_identity():
+    from chatvault_mcp.privacy import _forward_needs_redaction
+
+    policy = PrivacyPolicy(excluded_contacts=("blocked",))
+    meta = {uid: {"username": uid, "nick_name": "Same"} for uid in ("visible", "blocked")}
+    name = "<sourcename>Same</sourcename>"
+    group = f"<dataitemsource><realchatname>{VISIBLE_GROUP}</realchatname></dataitemsource>"
+    visible = "<dataitemsource><fromusr>visible</fromusr></dataitemsource>"
+    preview = "Same: public"
+    for identity, summary, hide in (
+        (name + group, "", True),
+        (group, "", True),
+        (name + group.replace("realchatname", "sourceusername"), "", True),
+        (name + visible, "", False),
+        (name + visible, preview, False),
+        (name + visible, "Same: unrelated", True),
+        (name + visible.replace("visible", "blocked"), preview, True),
+    ):
+        item = f"<dataitem>{identity}<datadesc>public marker</datadesc></dataitem>"
+        xml = f'<favitem type="17"><desc>{summary}</desc><datalist>{item}</datalist></favitem>'
+        assert _forward_needs_redaction(
+            xml, lambda n: n == "Same", excluded_id=lambda uid: uid == "blocked", is_favorite=True,
+        ) is hide
+        for layers in (0, 1, 2):
+            raw = _forward(item, summary, layers=layers)
+            assert (policy.filter_message({"content": raw}, meta)["content"] != raw) is hide
+    unknown = _forward("<dataitem>" + visible.replace("visible", "unknown") + name + "</dataitem>")
+    assert "已隐藏" in policy.filter_message({"content": unknown}, meta)["content"]
 
 
 def test_forward_ten_thousand_entries():
@@ -1494,9 +1531,11 @@ def test_event_push_ignores_hidden_only_changes(corpus, reader, tmp_path):
     journal.append("message", VISIBLE_GROUP, {"content": "first"}, sender_id=VISIBLE_USER)
     journal.append("message", PLACEHOLDER_GROUP, {"content": "private"}, sender_id=HIDDEN_MEMBER)
     server = create_mcp_server(config=corpus.hidden_config, reader=reader, journal=journal)
-    for group in (PLACEHOLDER_GROUP, "absent@chatroom"):
+    responses = []
+    for group in (PLACEHOLDER_GROUP, HIDDEN_GROUP, "absent@chatroom"):
         head = asyncio.run(server.read_resource(f"wechat-core://events/{quote(group, safe='')}"))
-        assert json.loads(head[0].content)["head_cursor"] == "0"
+        responses.append(head[0].content)
+    assert len(set(responses)) == 1 and json.loads(responses[0])["head_cursor"] == "0"
     push = server._wechat_event_push
     initial = asyncio.run(push._token(VISIBLE_GROUP))
     journal.append("message", VISIBLE_GROUP, {"content": "private"}, sender_id=HIDDEN_MEMBER)
@@ -1504,5 +1543,229 @@ def test_event_push_ignores_hidden_only_changes(corpus, reader, tmp_path):
     journal.append("message", VISIBLE_GROUP, {"content": "second"}, sender_id=VISIBLE_USER)
     assert asyncio.run(push._token(VISIBLE_GROUP)) != initial
     page = server.call_tool_sync("wechat_core_events", {"group": VISIBLE_GROUP, "cursor": "1", "limit": 1})
-    assert page["next_cursor"] == page["head_cursor"] == "2"
+    assert page["next_cursor"] == page["head_cursor"] == "4"
     assert [e["payload"]["content"] for e in page["events"]] == ["second"]
+    # Save a cursor while hidden events are visible, then change policy in both directions.
+    journal.append("message", VISIBLE_GROUP, {"content": "private"}, sender_id=HIDDEN_MEMBER)
+    journal.append("message", VISIBLE_GROUP, {"content": "third"}, sender_id=VISIBLE_USER)
+    for cfg, cursor, expected in [(corpus.baseline_config, "4", [5, 6]), (corpus.hidden_config, "5", [6])]:
+        active = create_mcp_server(config=cfg, reader=reader, journal=journal)
+        page = active.call_tool_sync("wechat_core_events", {"group": VISIBLE_GROUP, "cursor": cursor})
+        assert [event["seq"] for event in page["events"]] == expected
+        assert page["next_cursor"] == page["head_cursor"] == "6"
+
+
+def test_hidden_exits_match_physical_removal(tmp_path, corpus):
+    """Use the same archive twice. The control physically removes each private source."""
+    import sqlite3
+
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.shards import md5_table
+    from tests.fixtures.privacy_corpus import _insert_msg
+
+    c = build_privacy_corpus(tmp_path / "control")
+    table = md5_table(VISIBLE_GROUP)
+    shard = c.decrypted_dir / "message/message_0.db"
+    index = MultimodalIndex(c.decrypted_dir)
+    with closing(sqlite3.connect(shard)) as db, db:
+        visible_forward = _forward(_entry("Reader", "visible forward " * 20))
+        _insert_msg(db, md5_table(VISIBLE_USER), local_id=50, server_id=10050, local_type=49,
+                    sender_id=2, create_time=c.base_ts + 141, content=visible_forward)
+        # More hidden originals than the old 4 * limit overfetch budget.
+        for i in range(10):
+            _insert_msg(db, table, local_id=20 + i, server_id=31000 + i, local_type=34,
+                        sender_id=0 if i == 9 else (5 if i else 2), create_time=c.base_ts + (100 if i == 9 else 301 + i),
+                        content='<msg><voicemsg voicelength="400"/></msg>')
+        file_xml = db.execute(f'SELECT message_content FROM "{table}" WHERE local_id=6').fetchone()[0]
+        quote_xml = (f"<msg><appmsg><type>57</type><title>public</title><refermsg><fromusr>{HIDDEN_MEMBER}</fromusr>"
+                 f"<content>{file_xml}</content></refermsg></appmsg></msg>")
+        _insert_msg(db, table, local_id=30, server_id=31030, local_type=49, sender_id=2,
+                    create_time=c.base_ts + 315, content=quote_xml)
+    # Exercise a contact.id collision without changing the authoritative membership IDs.
+    with closing(sqlite3.connect(c.decrypted_dir / "contact/contact.db")) as db, db:
+        db.execute("UPDATE contact SET id=12 WHERE id=2")
+        db.execute("UPDATE contact SET id=2 WHERE id=5")
+        db.execute("UPDATE contact SET id=5 WHERE id=12")
+    # Reproduce a pre-policy index without sender fields and one stale source.
+    with closing(sqlite3.connect(index.index_path)) as db, db:
+        db.execute("DELETE FROM index_entries")
+    for sid, kind in [(31000, "voice"), (31001, "voice"), (31009, "voice"), (31099, "voice"),
+                      (c.hidden_grp_file_svrid, "file"), (c.hidden_grp_img_svrid, "image_ocr")]:
+        assert index.upsert_media_entry(doc_key=str(sid), source_kind=kind, session=VISIBLE_GROUP,
+                                        source_id=str(sid), title="", text="mediaProbe", backend="test",
+                                        created_at=c.base_ts)
+
+    def snapshot(hidden):
+        config = c.hidden_config if hidden else c.baseline_config
+        path = c.hidden_config_path if hidden else c.baseline_config_path
+        out = {}
+
+        def cli(*args):
+            result = CliRunner().invoke(cli_main, [*args, "--config", str(path), "--json"])
+            assert not result.exit_code, result.exception
+            return json.loads(result.output)
+
+        def sessions(rows):
+            result = {}
+            for row in rows:
+                if row["username"] in (VISIBLE_GROUP, PLACEHOLDER_GROUP):
+                    if hidden:
+                        assert not {"last_time", "last_timestamp", "unread_count", "summary"} & row.keys()
+                    row = {k: v for k, v in row.items() if k not in
+                           {"last_time", "last_timestamp", "unread_count", "summary", "last_msg_sender"}}
+                result[row["username"]] = row
+            return result
+
+        def groups(rows):
+            return sorted((g["username"], g.get("member_count"), g.get("recent_contact_messages"),
+                           g.get("latest_contact_message", {}).get("content"))
+                          for row in rows for g in row["shared_groups"])
+
+        with HistoryReader(c.decrypted_dir) as reader, authenticated_api_client(
+            create_api_app(config=config, reader=reader, api_token=TEST_API_TOKEN)
+        ) as client:
+            server = create_mcp_server(config=config, reader=reader, journal=c.journal,
+                                       recall_archive=c.recall_archive, spotlighting=False)
+
+            def call(tool, **kwargs):
+                res = server.call_tool_sync("wechat_core_" + tool, kwargs)
+                assert "error" not in res, tool
+                return res
+
+            def get(route, **params):
+                response = client.get("/api/" + route, params=params)
+                assert response.status_code == 200
+                return response.json()
+
+            for label, resolve, dossier, relationships in [
+                ("mcp", call("resolve_session", query=VISIBLE_GROUP),
+                 call("dossier", contact=VISIBLE_USER, format="json"), call("relationships")),
+                ("api", get("sessions/resolve", q=VISIBLE_GROUP), get("dossier/" + VISIBLE_USER), get("relationships")),
+                ("cli", cli("resolve", VISIBLE_GROUP), cli("dossier", VISIBLE_USER), cli("crm")),
+            ]:
+                out[label + "_resolve"] = sessions(resolve["candidates"])
+                out[label + "_dossier"] = groups([dossier])
+                out[label + "_dm"] = dossier["direct_messages"]
+                assert dossier["direct_messages"][0]["content"] == visible_forward[:300]
+                out[label + "_relationships"] = groups(relationships["contacts"])
+                if hidden:
+                    for row in [dossier, *relationships["contacts"]]:
+                        assert all("last_timestamp" not in g for g in row["shared_groups"])
+
+            if hidden:
+                from chatvault_mcp.privacy_scope import SessionMetaIndex
+
+                meta = SessionMetaIndex.build(reader, policy=PrivacyPolicy.from_env_and_config(config))
+                assert (VISIBLE_GROUP, "AliceInGroup") not in meta.meta_map[HIDDEN_MEMBER]["group_aliases"]
+            for q in ("已隐藏", CANARY_TOKENS["session_summary_grp"], NONEXISTENT_QUERY):
+                assert not call("sessions", query=q)["sessions"]
+                assert get("chats", q=q) == []
+            assert list(sessions(get("chats", q="VisibleTeamRoom"))) == [VISIBLE_GROUP]
+            out["sessions"] = sessions(call("sessions")["sessions"])
+            out["chats"] = sessions(get("chats"))
+            out["unread_sessions"] = sessions(call("sessions", unread_only=True)["sessions"])
+            out["unread_chats"] = sessions(get("chats", unread_only=True))
+            out["unread"] = sessions(call("unread")["unread_sessions"])
+            out["api_unread"] = sessions(get("unread")["sessions"])
+            assert get("chats", since_time=c.base_ts + 449) == []
+            assert not call("sessions", since=c.base_ts + 449)["sessions"]
+            if hidden:
+                assert not call("timeline", query="内容已隐藏")["messages"]
+            for label, rows in [
+                ("messages", call("messages", session=VISIBLE_GROUP, compact=False, include_recalls=False)),
+                ("api_messages", get(f"chats/{VISIBLE_GROUP}/messages", compact=False, include_recalls=False)),
+                ("context", call("context", session=VISIBLE_GROUP, server_id=c.visible_grp_msg_svrid,
+                                 after=50, compact=False)),
+            ]:
+                out[label] = [(m["server_id"], m["content"]) for m in rows["messages"]]
+            export = tmp_path / f"{hidden}.jsonl"
+            cli("export", "jsonl", "--session", VISIBLE_GROUP, "-o", str(export))
+            out["export"] = [(m["server_id"], m["content"]) for m in map(json.loads, export.read_text().splitlines())]
+            rules = [TriggerRule(name=k, keywords=(kw,), action="log", cooldown_seconds=0)
+                     for k, kw in (("public", VISIBLE_GRP_TEXT), ("private", CANARY_TOKENS["merged_inner"]))]
+            engine = WatchTriggerEngine(
+                reader, rules, state_path=tmp_path / f"trigger-{hidden}.json", self_wxid=SELF_WXID,
+                privacy_policy=PrivacyPolicy.from_env_and_config(config), backfill_seconds=86400 * 3,
+            )
+            out["triggers"] = engine.evaluate_once()["matched"]
+            assert out["triggers"] == 1
+            out["events"] = call("events", group=VISIBLE_GROUP)["events"]
+            out["head"] = json.loads(asyncio.run(server.read_resource(
+                f"wechat-core://events/{quote_uri}"
+            ))[0].content)["head_cursor"]
+            out["recalls"] = call("recall_stats")["total"]
+            for name in ("media_inbox", "media_retention"):
+                out[name] = [it["server_id"] for it in call(name, session=VISIBLE_GROUP, limit=1)["items"]]
+            if hidden:
+                assert not call("media_status", group=VISIBLE_GROUP, source_server_id="31030")["found_message"]
+                blocked = server.call_tool_sync("wechat_core_media_export", {
+                    "resource_id": "default", "session": VISIBLE_GROUP, "source_server_id": "31030",
+                })
+                assert blocked["error_type"] == "PrivacyPolicyExcluded" and "exported_path" not in blocked
+            out["index_stats"] = get("index/stats")["by_kind"]
+            for label, hits in [
+                ("api_index", get("index/search", q="mediaProbe")["results"]),
+                ("mcp_index", call("search_all", query="mediaProbe", include_index=True)["index_results"]),
+                ("cli_index", cli("find", "mediaProbe")["index"]),
+            ]:
+                out[label] = [h["source_id"] for h in hits]
+            if hidden:
+                _assert_no_leaks(out, label="differential")
+            return out
+
+    quote_uri = quote(VISIBLE_GROUP, safe="")
+    filtered = snapshot(True)
+    with closing(sqlite3.connect(shard)) as db, db:
+        for session in (HIDDEN_USER, HIDDEN_TAG_USER, HIDDEN_GROUP):
+            db.execute(f'DROP TABLE "{md5_table(session)}"')
+        for session in (VISIBLE_GROUP, PLACEHOLDER_GROUP):
+            db.execute(f'DELETE FROM "{md5_table(session)}" WHERE real_sender_id IN (3,4,5)')
+        db.execute(f'UPDATE "{table}" SET message_content=? WHERE local_id=9', ("[聊天记录] [内容已隐藏]",))
+        for local_id in (5, 30):
+            raw = db.execute(f'SELECT message_content FROM "{table}" WHERE local_id=?', (local_id,)).fetchone()[0]
+            clean = raw.split("<refermsg>")[0] + "<refermsg/>" + raw.split("</refermsg>")[-1]
+            db.execute(f'UPDATE "{table}" SET message_content=? WHERE local_id=?', (clean, local_id))
+    with closing(sqlite3.connect(c.decrypted_dir / "contact/contact.db")) as db, db:
+        db.execute("DELETE FROM chatroom_member WHERE room_id=2 OR member_id IN (3,4,5)")
+        db.execute("DELETE FROM chat_room WHERE id=2")
+        db.execute("DELETE FROM contact WHERE id IN (2,3,4,7,9)")
+    with closing(sqlite3.connect(c.decrypted_dir / "session/session.db")) as db, db:
+        db.execute("DELETE FROM SessionTable WHERE username IN (?,?,?)", (HIDDEN_USER, HIDDEN_TAG_USER, HIDDEN_GROUP))
+        db.execute("UPDATE SessionTable SET last_msg_sender='',summary='',unread_count=0,last_timestamp=0 WHERE type=2")
+    with closing(sqlite3.connect(c.journal.db_path)) as db, db:
+        db.execute("DELETE FROM event_journal WHERE sender_id!=?", (VISIBLE_USER,))
+    with closing(sqlite3.connect(c.recall_archive.archive_path)) as db, db:
+        db.execute("DELETE FROM recalls WHERE sender_wxid!=?", (VISIBLE_USER,))
+    with closing(sqlite3.connect(index.index_path)) as db, db:
+        db.execute("DELETE FROM index_entries WHERE source_id!='31000'")
+    assert filtered["media_inbox"] == filtered["media_retention"] == filtered["api_index"] == ["31000"]
+    assert filtered["index_stats"] == {"voice": 1}
+    assert filtered == snapshot(False)
+
+
+def test_scoped_stats_retries_when_sender_metadata_changes(corpus, tmp_path, monkeypatch):
+    import shutil
+    import sqlite3
+
+    from chatvault_mcp.privacy_scope import scoped_history_stats
+
+    c = build_privacy_corpus(tmp_path / "stats")
+    policy = PrivacyPolicy.from_env_and_config(c.hidden_config)
+    with HistoryReader(c.decrypted_dir) as reader:
+        before = scoped_history_stats(policy, reader)
+        staged = tmp_path / "staged"
+        shutil.copyfile(reader.contact_db, staged)
+        with closing(sqlite3.connect(staged)) as db, db:
+            db.execute("UPDATE contact SET tags=? WHERE username=?", (HIDDEN_TAG_NAME, VISIBLE_USER))
+        resolve = reader.sender.resolve
+
+        def publish_after_first_sender(*args):
+            result = resolve(*args)
+            if staged.exists():
+                os.replace(staged, reader.contact_db)
+            return result
+
+        monkeypatch.setattr(reader.sender, "resolve", publish_after_first_sender)
+        during = scoped_history_stats(policy, reader)
+        assert during == scoped_history_stats(policy, reader)
+        assert during["messages"] < before["messages"]
