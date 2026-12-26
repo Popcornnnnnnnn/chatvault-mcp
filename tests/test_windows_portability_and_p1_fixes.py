@@ -421,3 +421,38 @@ def test_trigger_notify_returns_unsupported_on_non_darwin(
         },
     )
     assert outcome == "notify_unsupported"
+
+
+def test_windows_media_path_limit_counts_utf16_units():
+    from chatvault_mcp.doctor import _windows_media_path_too_long
+
+    assert not _windows_media_path_too_long(Path("C:/Users/中文 User/Documents/xwechat_files/test"))
+    assert _windows_media_path_too_long(Path("C:/Users") / ("😀" * 85))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows exclusive file sharing")
+def test_windows_locked_source_recovers_on_next_default_poll(tmp_path: Path, monkeypatch):
+    import _winapi
+    import time
+    from chatvault_mcp.crypto import sync
+    from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
+
+    cfg = Config(
+        db_dir=tmp_path / "db_storage", wechat_base_dir=tmp_path, keys_file=tmp_path / "keys.json",
+        decrypted_dir=tmp_path / "out", decoded_image_dir=tmp_path / "images",
+        runtime_dir=tmp_path / "runtime", wxid="wxid_synthetic",
+    )
+    name = "session/session.db"
+    key = os.urandom(32)
+    cfg.keys_file.write_text(json.dumps({name: {"enc_key": key.hex()}}), encoding="utf-8")
+    source = cfg.db_dir / name
+    generate_synthetic_encrypted_db(key, sql_script="CREATE TABLE t(id INT);", output_path=source)
+    manager = sync.SyncManager(cfg)
+    handle = _winapi.CreateFile(str(source), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        assert manager.sync_core_if_stale().failed == 1
+    finally:
+        _winapi.CloseHandle(handle)
+    next_poll = time.monotonic() + sync.DEFAULT_WATCH_INTERVAL
+    monkeypatch.setattr(time, "monotonic", lambda: next_poll)
+    assert manager.sync_core_if_stale().synced == 1

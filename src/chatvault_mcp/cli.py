@@ -44,6 +44,7 @@ from chatvault_mcp.config import (
 from chatvault_mcp.crypto.decrypt import decrypt_database
 from chatvault_mcp.crypto.sync import (
     CORE_QUERY_CATEGORIES,
+    DEFAULT_WATCH_INTERVAL,
     SyncManager,
     run_sync_watch,
     write_sync_status_file,
@@ -748,7 +749,7 @@ def keys(
 @click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage via kqueue for incremental sync")
 @click.option("--core-only", is_flag=True, help="Sync only core query databases (session, contact, message shards)")
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts in --watch mode")
-@click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds) in --watch mode")
+@click.option("--fallback-interval", type=float, default=DEFAULT_WATCH_INTERVAL, show_default=True, help="Fallback stat/rescan check interval (seconds) in --watch mode")
 @click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds) in --watch mode")
 @click.option("--triggers/--no-triggers", default=False, show_default=True, help="Evaluate config-driven read-only triggers after each watch sync cycle")
 @click.option("--triggers-file", type=click.Path(dir_okay=False), default=None, help="Optional JSON file containing read-only trigger rules")
