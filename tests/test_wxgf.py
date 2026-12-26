@@ -272,6 +272,24 @@ def test_unpadded_odd_canvas_and_wrong_size():
         wxgf.decode_wxgf(still(width=61))
 
 
+@pytest.mark.skipif(not wxgf.find_ffmpeg_binary(), reason="ffmpeg unavailable")
+def test_opaque_jpeg_keeps_bt709_colors():
+    # 64x64 libx265 frame of RGB (240, 120, 40), tagged as limited-range BT.709.
+    frame = bytes.fromhex(
+        "0000000140010c01ffff01600000030090000003000003001e959809000000014201010160000003009000000300"
+        "0003001ea020810596566924caf016a020202080000003008000000c84000000014401c171a1120000012801af06"
+        "b863eef4fcb88fffff523c3c87e9bc94179f053e7f"
+    )
+    image = wxgf.decode_wxgf(still(frame, width=64))
+    raw = subprocess.run(
+        [str(wxgf.find_ffmpeg_binary()), "-v", "error", "-f", "mjpeg", "-i", "pipe:0",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+        input=image, capture_output=True, check=True, timeout=10,
+    ).stdout
+    assert len(raw) == 64 * 64 * 3
+    assert all(abs(got - want) <= 3 for got, want in zip(raw[:3], (240, 120, 40)))
+
+
 def test_ffmpeg_discovery(tmp_path, monkeypatch):
     candidates = [tmp_path / name for name in ("override", "shell", "brew")]
     for p in candidates:
@@ -281,7 +299,13 @@ def test_ffmpeg_discovery(tmp_path, monkeypatch):
     monkeypatch.delenv("FFMPEG_PATH", raising=False)
     monkeypatch.setenv("CHATVAULT_FFMPEG_PATH", str(candidates[0]))
     assert wxgf.find_ffmpeg_binary() == candidates[0]
+    monkeypatch.setenv("FFMPEG_PATH", str(candidates[2]))
+    assert wxgf.find_ffmpeg_binary() == candidates[0]
     monkeypatch.setenv("CHATVAULT_FFMPEG_PATH", str(tmp_path / "missing"))
+    assert wxgf.find_ffmpeg_binary() is None
+    monkeypatch.delenv("CHATVAULT_FFMPEG_PATH")
+    assert wxgf.find_ffmpeg_binary() == candidates[2]
+    monkeypatch.setenv("FFMPEG_PATH", str(tmp_path / "missing"))
     assert wxgf.find_ffmpeg_binary() == candidates[1]
     monkeypatch.setattr(shutil, "which", lambda _: None)
     assert wxgf.find_ffmpeg_binary() == candidates[2]

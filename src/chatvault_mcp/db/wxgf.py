@@ -47,9 +47,13 @@ _FFMPEG_PATHS = (
 
 def find_ffmpeg_binary() -> Path | None:
     """Also find Homebrew installations when launched outside a shell."""
-    override = os.environ.get("FFMPEG_PATH") or get_env("CHATVAULT_FFMPEG_PATH")
+    # An explicit ChatVault path never falls back to a different binary.
+    explicit = (get_env("CHATVAULT_FFMPEG_PATH") or "").strip()
+    override = explicit or os.environ.get("FFMPEG_PATH", "").strip()
     if override and os.path.isfile(override) and os.access(override, os.X_OK):
         return Path(override).resolve()
+    if explicit:
+        return None
     found = shutil.which("ffmpeg")
     if found:
         return Path(found).resolve()
@@ -190,7 +194,9 @@ def _decode(data: bytes) -> bytes:
                 # Keep large even 4:2:0 photos compact. Use 4:4:4 for exact odd crops.
                 large = width * height > 8 * 1024 * 1024
                 pixels = "yuvj420p" if large and width % 2 == height % 2 == 0 else "yuvj444p"
-                cmd += ["-vf", f"format={pixels},{crop}", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", pixels]
+                # JFIF readers assume full-range BT.601, whatever matrix the HEVC stream declares.
+                convert = "scale=out_color_matrix=bt601:out_range=pc"
+                cmd += ["-vf", f"{convert},format={pixels},{crop}", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", pixels]
                 # The optimized Huffman table can require a single allocation above 128 MiB.
                 if large:
                     cmd += ["-huffman", "default"]
