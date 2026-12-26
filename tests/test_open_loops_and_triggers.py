@@ -313,7 +313,13 @@ def test_rest_open_loops_unread_recalls_and_privacy_enforcement(
 
 def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # A dangling ambient proxy must not intercept the validated loopback webhook.
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
     db_dir, now = _seed_synthetic_workspace(tmp_path)
     reader = HistoryReader(db_dir)
 
