@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Sync no longer misses or mixes writes while WeChat is running:** Each snapshot now comes from one consistent database state, including during WAL resets, checkpoints and rolled-back transactions. Changes are detected by comparing with the last snapshot, so clock changes no longer hide them. Interrupted syncs recover, a full disk leaves the previous copy intact, and a busy database keeps the previous copy and reports `source_busy`. The first sync after upgrading rebuilds each database once.
 - Locate cached images using message-specific Weixin metadata when the XML checksum differs from the local filename. Preserve XML and hardlink fallbacks on older archives. Recover cached videos only when their size and checksum match the same message variant.
 - **Full-size WXGF images:** With a local `ffmpeg` that supports HEVC, WXGF still images decode at their original size, as JPEG or as PNG when transparent. Without it, the local thumbnail is used. Animated WXGF is not supported. OCR retries old empty results once a better local image or decoder is available.
 - **Missed local videos, files and voice messages:** Videos and files already on disk are found through checksums and Weixin's resource records, including renamed files and files over 50 MiB. Files without a checksum are reported as possible matches and never returned as verified content. Opus voice messages with the extended header now decode.
