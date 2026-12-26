@@ -3,7 +3,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS | Windows Phase 1](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20Phase%201-lightgrey)](#平台与版本支持矩阵)
-[![FastMCP: 50/40 工具](https://img.shields.io/badge/FastMCP-50%20%2F%2040%20Tools-success)](docs/TOOLS.md)
+[![FastMCP: 51/41 工具](https://img.shields.io/badge/FastMCP-50%20%2F%2040%20Tools-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 [English](README.md) | **简体中文**
@@ -162,7 +162,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 | 需要什么 | 对应文档 |
 | --- | --- |
-| 全部 50/40 个 FastMCP 工具参数、Resources、Prompts、Streamable HTTP、SSE 与 REST 接口 | [docs/TOOLS.md](docs/TOOLS.md) |
+| 全部 51/41 个 FastMCP 工具参数、Resources、Prompts、Streamable HTTP、SSE 与 REST 接口 | [docs/TOOLS.md](docs/TOOLS.md) |
 | 配置文件、环境变量、隐私范围、REST 认证、客户端接入与 FAQ | [docs/CONFIG.md](docs/CONFIG.md) |
 | 外发消息、iLink 桥接、安全护栏、`send-queue`、P1 操作回执与旧队列迁移 | [docs/REPLY.md](docs/REPLY.md) |
 | 多账号连接配置、Swift Companion、`session-counts` 与 Streamable HTTP | [docs/COMPANION.md](docs/COMPANION.md) |

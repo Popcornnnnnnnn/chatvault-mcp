@@ -48,7 +48,7 @@ The [social tool reference](SOCIAL.md#tool-reference) lists the optional `wechat
 
 See the [desktop catalog](DESKTOP.md#read-only-stdio-tools) for the eight optional `wechat_desktop_*` reads. A connection profile with `--desktop-tools` alone lists 17 tools. Add this count independently of other optional catalogs. The flag requires stdio, an initialized workspace and a trusted companion. No tool here changes rules, reveals amounts or advances a rehearsal.
 
-## Core FastMCP Tools (40 Tools)
+## Core FastMCP Tools (41 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
 
@@ -79,6 +79,7 @@ For media, decoded images, WAV files and Moments exports, follow the path in the
 | `wechat_core_imported_search` | `query: str` (req), `session: str?`, `limit: int = 50`, `redact: bool = False` | Searches imported forward-ZIP archives (read-only) with `PrivacyPolicy` filtering and optional PII/secret redaction. | `results: list[dict]`, `count`, `total`, `archive_present`, `redacted` |
 | `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads paged Moments posts from decrypted snapshot. | `posts: list[dict]`, `total`, `has_more` |
 | `wechat_core_moments_search` | `query: str` (req), `limit: int = 20`, `offset: int = 0`, `user: str?`, `refresh: bool = False` | Searches Moments posts by text or author. | `posts: list[dict]`, `matches`, `has_more` |
+| `wechat_core_moments_interactions` | `limit: int = 50`, `offset: int = 0`, `feed_id: int?`, `interaction_type: str = "all"`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads Moments likes and comments from `SnsMessage_tmp3`. | `interactions: list[dict]`, `total`, `has_more` |
 | `wechat_core_moments_image_export` | `tid: int` (req), `media_id: str?`, `quality: str = "full"`, `refresh: bool = False` | Exports or ISAAC-64 decrypts a Moments photo/video to a private (`0600`) file. | `wechat.core.v1` (`status`, `path`, `format`) |
 | `wechat_core_moments_cache_export` | `limit: int = 10`, `refresh: bool = False` | Exports recent photos/videos from the selected account's local cache. | `exported: list[dict]`, `count`. Missing source gives `status=unavailable`. Publication failures include `failed_count` and `partial` or `unavailable`. |
 | `wechat_core_refresh` | None | Refreshes group history and discovery journal without sending. | `refreshed: True`, `new_events`, `status: "synced"` |

@@ -96,6 +96,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "wechat_core_imported_search": READ_ONLY_LOCAL,
     "wechat_core_moments": READ_ONLY_LOCAL,
     "wechat_core_moments_search": READ_ONLY_LOCAL,
+    "wechat_core_moments_interactions": READ_ONLY_LOCAL,
     "wechat_core_moments_image_export": LOCAL_STATE_IDEMPOTENT,
     "wechat_core_moments_cache_export": LOCAL_STATE_IDEMPOTENT,
     "wechat_core_refresh": LOCAL_STATE_IDEMPOTENT,
@@ -224,6 +225,7 @@ TOOLSETS: dict[str, frozenset[str]] = {
         {
             "wechat_core_moments",
             "wechat_core_moments_search",
+            "wechat_core_moments_interactions",
             "wechat_core_moments_image_export",
             "wechat_core_moments_cache_export",
         }
