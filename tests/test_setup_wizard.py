@@ -931,8 +931,13 @@ def test_onboarding_shows_doctor_reason_before_first_prompt(tmp_path, monkeypatc
     ("wechat-mcp", ["mcp"]),
     (r"C:\Old Tools\popcornnn-chatvault-mcp.exe", ["mcp"]),
     ("popcornnn-wechat-mcp", ["mcp"]),
-    ("wrapper", [r"C:\Tools\WECHAT-MCP.EXE", "mcp"]),
-    ("wrapper", ["/old/bin/popcornnn-chatvault-mcp", "mcp"]),
+    ("uv", ["tool", "run", "popcornnn-chatvault-mcp", "mcp"]),
+    ("uv", ["run", "chatvault-mcp", "mcp"]),
+    ("pipx", ["run", "--spec", "popcornnn-wechat-mcp", "wechat-mcp", "mcp"]),
+    ("/old/python3.12", ["-m", "chatvault_mcp.cli", "mcp"]),
+    ("python.exe", ["-m", "wechat_mcp.cli", "mcp"]),
+    ("uvx", ["--from", "popcornnn-chatvault-mcp@0.9.0", "mcp"]),
+    ("uvx", ["--from", "popcornnn-chatvault-mcp@0.9.0"]),
     ("/old/uvx", ["--from", "popcornnn-chatvault-mcp", "mcp"]),
     (r"C:\Tools\uvx.exe", ["--from", "popcornnn-wechat-mcp==0.9.0", "mcp"]),
 ])
@@ -945,7 +950,7 @@ def test_update_090_server_preserves_user_fields_and_backup(tmp_path, monkeypatc
     original = json.dumps({"mcpServers": {"wechat": previous}, "title": "保留中文"}, ensure_ascii=False).encode()
     target.write_bytes(original)
     runner = CliRunner()
-    flags = ["setup", "--client", "cursor", "--write", "--config-path", str(target), "--read-only"]
+    flags = ["setup", "--client", "cursor", "--write", "--config-path", str(target), "--read-only", "--transport", "stdio"]
     result = runner.invoke(main, flags)
     assert result.exit_code == 0
     assert "command" in result.output and "args" in result.output
@@ -968,6 +973,144 @@ def test_update_only_args_openclaw(tmp_path):
     res = write_client_config("openclaw", config_path=target, command="chatvault-mcp", core_only=True)
     assert res["changed_fields"] == ["args"]
     assert "--core-only" in json.loads(target.read_text(encoding="utf-8"))["mcp"]["servers"]["wechat"]["args"]
+
+
+@pytest.mark.parametrize(("command", "args"), [
+    ("npx", ["-y", "@thirdparty/wechat-mcp"]),
+    ("docker", ["run", "ghcr.io/other/wechat-mcp"]),
+    ("python3", ["other.py", "--workdir", "/tmp/chatvault-mcp"]),
+    ("node", ["index.js", "/srv/wechat-mcp"]),
+    ("wrapper", [r"C:\Tools\WECHAT-MCP.EXE", "mcp"]),
+    ("wrapper", ["/old/bin/popcornnn-chatvault-mcp", "mcp"]),
+    ("uvx", ["--from", "other", "chatvault-mcp", "mcp"]),
+    ("uvx", ["--from", "popcornnn-chatvault-mcp", "other", "mcp"]),
+    ("uv", ["run", "other", "--from", "popcornnn-wechat-mcp", "mcp"]),
+    ("pipx", ["run", "other", "wechat-mcp"]),
+    ("python3", ["-m", "other", "chatvault-mcp"]),
+])
+def test_unrelated_launcher_argument_never_authorizes_update(tmp_path, command, args):
+    from chatvault_mcp.setup_wizard import _is_chatvault_server
+
+    target = tmp_path / "client.json"
+    entry = {"command": command, "args": args}
+    assert not _is_chatvault_server(entry)
+    original = json.dumps({"mcpServers": {"wechat": entry}}).encode()
+    target.write_bytes(original)
+    with pytest.raises(ValueError, match="another configuration"):
+        write_client_config("cursor", config_path=target)
+    assert target.read_bytes() == original and not (tmp_path / "client.json.bak").exists()
+
+
+def _existing_client(tmp_path, args, command="chatvault-mcp"):
+    target = tmp_path / "client.json"
+    entry = {"command": command, "args": args, "env": {"CUSTOM": "keep"}}
+    target.write_text(json.dumps({"mcpServers": {"wechat": entry}}), encoding="utf-8")
+    return target
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_setup_preserves_unmentioned_restrictions(tmp_path, monkeypatch, interactive):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+    args = ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "minimal", "--config", "source"]
+    target = _existing_client(tmp_path, args, "/old/chatvault-mcp")
+    flags = ["-i"] if interactive else ["--client", "cursor", "--write"]
+    result = CliRunner().invoke(main, ["setup", "--config-path", str(target), *flags], input="cursor\ny\ny\nn\n")
+    assert result.exit_code == 0
+    saved = json.loads(target.read_bytes())["mcpServers"]["wechat"]
+    assert saved["args"] == args + (["--core-only"] if interactive else [])
+    assert saved["env"] == {"CUSTOM": "keep"}
+
+
+def test_passthrough_every_mcp_option_without_reordering(tmp_path):
+    from chatvault_mcp.cli import mcp
+
+    # Check all declared spellings without running a server or touching any configured resources.
+    for option in mcp.params:
+        for flag in option.opts + option.secondary_opts:
+            value = {"toolsets": "minimal", "transport": "stdio"}.get(option.name, "value")
+            args = ["mcp", flag, *([] if option.is_flag else [value])]
+            target = _existing_client(tmp_path, args, "wechat-mcp")
+            write_client_config("cursor", config_path=target, command="chatvault-mcp")
+            assert json.loads(target.read_bytes())["mcpServers"]["wechat"]["args"] == args
+
+
+def test_write_print_includes_preserved_options_without_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = ["mcp", "--read-only", "--toolsets", "minimal"]
+    target = _existing_client(tmp_path, args)
+    result = CliRunner().invoke(main, ["setup", "--client", "cursor", "--write", "--print", "--config-path", str(target)])
+    assert result.exit_code == 0
+    printed = json.loads(result.output)["mcpServers"]["wechat"]
+    assert "env" not in printed and printed["args"] == args
+    assert printed["args"] == json.loads(target.read_bytes())["mcpServers"]["wechat"]["args"]
+
+
+def test_launcher_migration_keeps_options_and_replaces_only_explicit_values(tmp_path):
+    args = ["--from", "popcornnn-chatvault-mcp@0.9.0", "chatvault-mcp", "mcp",
+            "--read-only", "--toolsets=all", "-c", "old", "--spotlighting-mode", "delimited"]
+    target = _existing_client(tmp_path, args, "uvx")
+    source = tmp_path / "new"
+    write_client_config("cursor", config_path=target, command="chatvault-mcp", config_file=str(source), toolsets="minimal")
+    saved = json.loads(target.read_bytes())["mcpServers"]["wechat"]["args"]
+    assert saved == ["mcp", "--read-only", "--toolsets", "minimal", "--config", str(source),
+                     "--spotlighting-mode", "delimited"]
+
+
+@pytest.mark.parametrize(("flags", "loss"), [
+    (["--toolsets", "triage"], "--toolsets"),
+    (["--no-read-only"], "--read-only"),
+    (["--no-core-only"], "--core-only"),
+    (["--transport", "streamable-http"], "--read-only"),
+])
+def test_expanding_scope_requires_replace_and_names_lost_restriction(tmp_path, monkeypatch, flags, loss):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = ["mcp", "--read-only", "--toolsets=minimal", "--core-only", "-c", "source"]
+    target = _existing_client(tmp_path, args)
+    original = target.read_bytes()
+    cmd = ["setup", "--client", "cursor", "--write", "--config-path", str(target), *flags]
+    runner = CliRunner()
+    blocked = runner.invoke(main, cmd)
+    assert blocked.exit_code == 1 and loss in blocked.output and "--replace" in blocked.output
+    assert target.read_bytes() == original and not (tmp_path / "client.json.bak").exists()
+    allowed = runner.invoke(main, [*cmd, "--replace"])
+    assert allowed.exit_code == 0 and (tmp_path / "client.json.bak").read_bytes() == original
+    assert loss in allowed.output
+    saved = json.loads(target.read_bytes())["mcpServers"]["wechat"]
+    if "--transport" in flags:
+        assert "url" in saved and "args" not in saved
+    else:
+        assert "source" in saved["args"]
+        if loss == "--toolsets":
+            assert "triage" in saved["args"] and "--read-only" in saved["args"]
+        else:
+            assert loss not in saved["args"] and "--toolsets=minimal" in saved["args"]
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_interactive_scope_expansion_needs_confirmation(tmp_path, monkeypatch, approve):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("chatvault_mcp.doctor.run_doctor", lambda **kw: {"checks": []})
+    target = _existing_client(tmp_path, ["mcp", "--read-only", "--toolsets", "minimal"])
+    original = target.read_bytes()
+    result = CliRunner().invoke(
+        main, ["setup", "-i", "--config-path", str(target), "--toolsets", "all"],
+        input="cursor\ny\ny\n" + ("y" if approve else "n") + "\nn\n",
+    )
+    assert result.exit_code == 0 and "--toolsets" in result.output
+    if approve:
+        saved = json.loads(target.read_bytes())["mcpServers"]["wechat"]["args"]
+        assert "all" in saved and "--read-only" in saved
+    else:
+        assert target.read_bytes() == original
+
+
+def test_unknown_option_is_never_silently_removed(tmp_path):
+    target = _existing_client(tmp_path, ["mcp", "--future-mode", "value", "--read-only"])
+    original = target.read_bytes()
+    with pytest.raises(ValueError, match="--replace"):
+        write_client_config("cursor", config_path=target)
+    assert target.read_bytes() == original
 
 
 def test_client_merge_does_not_escape_sibling_chinese(tmp_path):
