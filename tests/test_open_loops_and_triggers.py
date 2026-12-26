@@ -420,6 +420,7 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert len(received_webhooks) == 1
         assert received_webhooks[0]["session"] == "wxid_alice"
         assert "Urgent" in received_webhooks[0]["preview"]
+        assert received_webhooks[0]["event_id"] == r_live["events"][0]["event_id"]
 
         # 4. Cooldown suppresses second alert within 300s even on another message
         with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:

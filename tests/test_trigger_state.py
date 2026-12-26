@@ -1,0 +1,339 @@
+# Copyright (C) 2026 chatvault-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Synthetic delivery ledgers for the watch trigger engine."""
+
+from collections import Counter
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import random
+import signal
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from chatvault_mcp.watcher import triggers
+from chatvault_mcp.watcher.triggers import TriggerRule, WatchTriggerEngine
+
+
+START = 1_800_000_000
+RULE = TriggerRule(name="one", keywords=("hit",), cooldown_seconds=0)
+
+
+class Reader:
+    def __init__(self, *sessions):
+        self.rows = {session: [] for session in sessions or ("a",)}
+
+    def add(self, sid, ts=START, session="a", match=True):
+        self.rows[session].append({"server_id": sid, "create_time": ts, "content": "hit" if match else ""})
+
+    def list_chats(self, limit):
+        return [{"username": s} for s in list(self.rows)[:limit]]
+
+    def get_messages(self, session, *, limit, offset=0, since_time=0, latest=False, **kwargs):
+        rows = sorted(self.rows[session], key=lambda m: m["create_time"])
+        rows = [m for m in rows if m["create_time"] >= (since_time or 0)]
+        if latest:
+            return {"messages": rows[::-1][offset : offset + limit][::-1]}
+        return {"messages": rows[offset : offset + limit]}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = SimpleNamespace(now=START, time_ns=time.time_ns)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(triggers, "time", clock)
+    return clock
+
+
+def check_delivery(actual, expected, *, replay_budget=0):
+    delivered, wanted = Counter(actual), Counter(expected)
+    missing = sum((wanted - delivered).values())
+    extra = sum((delivered - wanted).values())
+    assert not missing and extra <= replay_budget and delivered.keys() == wanted.keys(), (
+        f"missing={missing}, excess={extra}"
+    )
+
+
+def ids(result):
+    return [e["server_id"] for e in result["events"]]
+
+
+def test_start_boundary_and_late_arrivals(tmp_path, clock):
+    reader = Reader()
+    reader.add(1, START - 120)
+    reader.add(2, START - 11)
+    reader.add(3, START - 10)
+    reader.add(4)
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=10)
+    clock.now += 2  # The first sync may finish after the engine started.
+    check_delivery(ids(engine.evaluate_once()), [3, 4])
+    reader.add(5, START - 20)
+    reader.add(10, START + 500)
+    check_delivery(ids(engine.evaluate_once()), [10])
+    reader.add(9, START + 500)
+    reader.add(8, START + 201)
+    reader.add(7, START + 199)
+    check_delivery(ids(engine.evaluate_once()), [8, 9])
+    assert not ids(engine.evaluate_once())
+
+    reader.add(6, clock.now)
+    cold = WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "cold")
+    assert cold.evaluate_once()["seeded"]
+    check_delivery(ids(cold.evaluate_once()), [6, 10, 9, 8, 7])
+
+
+@pytest.mark.parametrize("size", [127, 2081])
+def test_backlog_drains_once(tmp_path, clock, size):
+    reader = Reader()
+    path = tmp_path / "state"
+    for sid in range(1, size + 1):
+        reader.add(sid, START if size == 2081 else START + sid * 400)
+    sent = []
+    for _ in range((size + 39) // 40 + 2):
+        engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1)
+        batch = ids(engine.evaluate_once())
+        assert len(batch) <= 40
+        sent.extend(batch)
+    check_delivery(sent, range(1, size + 1))
+    assert sent == sorted(sent)
+    assert len(json.loads(path.read_text())["sessions"]["a"]["done"]) <= 2000
+
+
+def test_global_pressure_closes_only_complete_seconds(tmp_path, clock):
+    reader = Reader(*"abcde")
+    path = tmp_path / "state"
+    for session in reader.rows:
+        for sid in range(1, 1701):
+            reader.add(sid, START, session, match=sid == 1700)
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1, messages_per_session=200)
+    sent = []
+    for _ in range(9):
+        sent.extend((e["session"], e["server_id"]) for e in engine.evaluate_once()["events"])
+    check_delivery(sent, [(session, 1700) for session in reader.rows])
+    for rows in reader.rows.values():
+        for msg in rows:
+            msg["content"] = "hit"
+    check_delivery(ids(engine.evaluate_once()), [])
+    state = json.loads(path.read_text())
+    assert sum(len(s["done"]) for s in state["sessions"].values()) <= 8000
+    assert path.stat().st_size <= 512 * 1024
+
+
+def test_partial_failure_retry_survives_restart_and_pressure(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(triggers, "_MAX_TOTAL_PROCESSED_KEYS", 1)
+    path = tmp_path / "state"
+    reader = Reader("a", "b")
+    reader.add(1)
+    reader.add(2, START + 600)
+    reader.add(3, START, "b")
+    rules = [TriggerRule(name="one", keywords=("hit",)), TriggerRule(name="two", keywords=("hit",), cooldown_seconds=0)]
+    delivered = []
+
+    def dispatch(self, rule, event):
+        if rule == rules[0] and event["server_id"] == 1 and clock.now == START:
+            raise OSError
+        delivered.append((event["server_id"], rule.name))
+        return "ok"
+
+    monkeypatch.setattr(WatchTriggerEngine, "_dispatch_action", dispatch)
+
+    def run():
+        return WatchTriggerEngine(
+            reader, rules, state_path=path, messages_per_session=1, backfill_seconds=1
+        ).evaluate_once()
+
+    failure = run()["events"][0]
+    assert failure["outcome"] == "error" and failure["attempts"] == 1
+    assert ids(run()) == [2, 2]
+    clock.now += 4
+    assert not ids(run())
+    clock.now += 1
+    retry = run()["events"]
+    assert len(retry) == 1 and retry[0]["event_id"] == failure["event_id"]
+    assert not ids(run())
+    check_delivery(delivered, [(i, rule.name) for i in (1, 2, 3) for rule in rules])
+
+
+def test_cooldown_suppression_is_final(tmp_path, clock):
+    reader = Reader()
+    reader.add(1)
+    reader.add(2)
+    rule = TriggerRule(name="one", keywords=("hit",), cooldown_seconds=10)
+    engine = WatchTriggerEngine(reader, [rule], state_path=tmp_path / "state", backfill_seconds=1)
+    check_delivery(ids(engine.evaluate_once()), [1])
+    clock.now += 10
+    reader.add(3, clock.now)
+    check_delivery(ids(engine.evaluate_once()), [3])
+
+
+def test_first_dispatch_interrupted_keeps_original_backfill(tmp_path, clock, monkeypatch):
+    reader = Reader()
+    reader.add(1, START - 10)
+    reader.add(2, START - 9)
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=10)
+
+    def interrupt(rule, event):
+        raise SystemExit
+
+    monkeypatch.setattr(engine, "_dispatch_action", interrupt)
+    with pytest.raises(SystemExit):
+        engine.evaluate_once()
+    clock.now += 600
+    restarted = WatchTriggerEngine(reader, [RULE], state_path=path)
+    check_delivery(ids(restarted.evaluate_once()), [1, 2])
+
+
+def test_abandon_after_three_attempts(tmp_path, clock, monkeypatch, caplog):
+    reader = Reader()
+    reader.add(1)
+    reader.add(2)
+
+    def dispatch(self, rule, event):
+        if event["server_id"] == 1:
+            raise OSError
+        return "ok"
+
+    monkeypatch.setattr(WatchTriggerEngine, "_dispatch_action", dispatch)
+
+    def run():
+        return WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "state", backfill_seconds=1).evaluate_once()
+
+    assert ids(run()) == [1, 2]
+    clock.now += 5
+    assert ids(run()) == [1]
+    clock.now += 9
+    assert not ids(run())
+    clock.now += 1
+    last = run()
+    assert last["abandoned"] == 1 and last["events"][0]["outcome"] == "abandoned"
+    assert "abandon" in caplog.text.lower()
+    clock.now += 300
+    assert not ids(run())
+
+
+def test_legacy_cursor_and_seen_survive_multiple_pages(tmp_path, clock):
+    path = tmp_path / "state"
+    path.write_text(
+        json.dumps({"cursors": {"a": [START, 1]}, "last_fired": {}, "seen_keys": [f"one|a|93|{START + 93}"]})
+    )
+    reader = Reader()
+    reader.add(1)
+    reader.add(2)
+    for sid in range(3, 131):
+        reader.add(sid, START + sid)
+    sent = []
+    for _ in range(6):
+        sent.extend(ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()))
+    check_delivery(sent, [i for i in range(3, 131) if i != 93])
+
+
+@pytest.mark.parametrize(
+    "bad", [b"{", b'{"version": 99, "cursors": {}}', b'{"version":3,"sessions":[]}', b'{"cursors":{"a":["bad",1]}}']
+)
+def test_quarantine_corrupt_state(tmp_path, clock, caplog, bad):
+    reader = Reader()
+    reader.add(1, START - 1)
+    path = tmp_path / "state"
+    path.write_bytes(bad)
+    WatchTriggerEngine(reader, [RULE], state_path=path, dry_run=True).evaluate_once()
+    assert list(tmp_path.iterdir()) == [path] and path.read_bytes() == bad
+    caplog.clear()
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=600)
+    result = engine.evaluate_once()
+    assert "corrupt" in result["warning"].lower() and "corrupt" in caplog.text.lower()
+    assert [p.read_bytes() for p in tmp_path.glob("state.corrupt-*")] == [bad]
+    reader.add(2)
+    check_delivery(ids(result) + ids(engine.evaluate_once()), [2])
+
+
+def _archive_worker(directory: Path, timestamp, kill=False, barrier=None):
+    reader = Reader()
+    for sid in range(1, 8):
+        reader.add(sid, timestamp)
+    rule = TriggerRule(
+        name="one", keywords=("hit",), action="archive_file", archive_path=str(directory / "out"), cooldown_seconds=0
+    )
+    engine = WatchTriggerEngine(reader, [rule], state_path=directory / "state", backfill_seconds=60)
+    dispatch = engine._dispatch_action
+
+    def send(rule, event):
+        outcome = dispatch(rule, event)
+        if kill and event["server_id"] == 3:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return outcome
+
+    engine._dispatch_action = send
+    if barrier:
+        barrier.wait(timeout=10)
+    engine.evaluate_once()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX SIGKILL")
+def test_kill_after_third_send_then_concurrent_restart(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    timestamp = int(time.time())
+    victim = ctx.Process(target=_archive_worker, args=(tmp_path, timestamp, True))
+    victim.start()
+    victim.join(timeout=10)
+    assert victim.exitcode == -signal.SIGKILL
+    barrier = ctx.Barrier(2)
+    workers = [ctx.Process(target=_archive_worker, args=(tmp_path, timestamp, False, barrier)) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+    events = [json.loads(line) for line in (tmp_path / "out").read_text().splitlines()]
+    check_delivery([e["server_id"] for e in events], range(1, 8), replay_budget=1)
+    assert len({e["event_id"] for e in events}) == 7
+
+
+def test_randomized_against_unbounded_ledger(tmp_path, clock):
+    rng = random.Random(404)
+    reader = Reader("a", "b")
+    path = tmp_path / "state"
+    done = set()
+    floors = dict.fromkeys(reader.rows, START - 10)
+    for cycle in range(1000):
+        clock.now += rng.randrange(20)
+        for i in range(rng.randrange(6)):
+            reader.add(
+                1 + cycle * 6 + i,
+                clock.now - rng.choice([0, 0, 1, 299, 300, 310]),
+                rng.choice("ab"),
+                rng.random() < 0.7,
+            )
+        limit = rng.randrange(1, 5)
+        expected = []
+        for session, rows in reader.rows.items():
+            available = sorted((m for m in rows if m["create_time"] >= floors[session]), key=lambda m: m["create_time"])
+            fresh = [m for m in available if m["server_id"] not in done]
+            for msg in fresh[:limit]:
+                done.add(msg["server_id"])
+                if msg["content"]:
+                    expected.append(msg["server_id"])
+            if available:
+                last = fresh[limit] if len(fresh) > limit else available[-1]
+                floors[session] = max(floors[session], last["create_time"] - 300)
+        result = WatchTriggerEngine(
+            reader, [RULE], state_path=path, messages_per_session=limit, backfill_seconds=10
+        ).evaluate_once()
+        check_delivery(ids(result), expected)

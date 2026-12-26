@@ -201,3 +201,39 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `chatvault-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mcp-transport sse|streamable-http] [--http-token-file FILE] [--insecure-no-auth] [--mode all|mcp|api] [--db-dir DIR] [--core-only] [--toolsets LIST] [--read-only] [--spotlighting/--no-spotlighting] [--spotlighting-mode envelope|delimited] [-c FILE]` — unified service runner (`--mode all` runs REST on `:8300` and secured FastMCP SSE on `:8301` or Streamable HTTP on `:8302/mcp`).
   - `chatvault-mcp recall [-i 2.0] [-a DIR] [--db-dir DIR] [-s ID] [--once] [-c FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
+
+### Watch trigger delivery
+
+With a new state file, the first check records the engine startup second and returns
+`seeded: true`. Subsequent checks include that second. With `--backfill-seconds N`,
+the first check starts immediately at the startup second minus N, inclusive.
+The cutoff persists across restarts and applies to newly discovered chats.
+
+Each check scans oldest first, normally handling up to 40 new messages per chat
+plus up to 40 due retries. It remembers completed messages over the latest 300
+seconds to catch out-of-order arrivals. This window never extends the initial
+backfill. Under storage pressure the engine closes whole seconds early, so very
+late arrivals can be skipped. An incomplete second or an outstanding retry can
+temporarily keep the state above its size target until the backlog drains.
+A non-match or a message suppressed by cooldown is final, as in 0.9.0.
+
+Delivery is **at least once** with bounded retries. Each successful action is
+checkpointed atomically. If the process dies between delivery and the checkpoint,
+one action can replay. Deduplicate webhook requests by `event_id`, which is stable
+for the rule, chat and message. Failed actions retry on subsequent checks after
+5 and 10 seconds, even across restarts. The third failure logs a warning and
+appears in the JSON result as `outcome: "abandoned"` and an `abandoned` count.
+Retries recheck privacy and matching rules. They do not repeat successful actions
+or compete with new messages for the same batch limit.
+
+Checks sharing a state file hold its lock through dispatch and checkpointing.
+A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
+operation and other processes wait up to 15 seconds for the lock. There is no
+wall-clock deadline for an entire batch.
+
+When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
+old cursor second as completed because old and new rows within it cannot be
+distinguished. Later seconds are scanned normally. Corrupt or unknown state
+is renamed with a `.corrupt-<timestamp>` suffix. The engine logs a warning,
+returns it in `warning` and restarts at the current second without backfill.
+A dry run leaves the original file in place and sends nothing.
