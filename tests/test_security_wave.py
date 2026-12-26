@@ -2152,6 +2152,37 @@ def test_r10_v090_bound_message_and_idless_obsidian_watermark_compat(tmp_path: P
     d2 = export_obsidian_incremental("wxid_alice", [msg_a, msg_b], distinct_vault)
     assert (d1["new_message_count"], d2["new_message_count"]) == (1, 1)
 
+    # 4) One-to-one legacy watermark upgrade + immediate persistence + boundary-only candidates:
+    #    expected outputs: (1, 0, 1), (1, 0), (1, 1)
+    from chatvault_mcp.reports.obsidian_sync import (
+        DEFAULT_WATERMARK_FILENAME,
+        _message_canonical_id,
+        load_obsidian_watermark,
+    )
+
+    def _emit(sub: str, *texts: str) -> int:
+        rows = [
+            {"create_time": 1700000700, "sender": "u", "type": 1, "content": t}
+            for t in texts
+        ]
+        return export_obsidian_incremental("u", rows, tmp_path / sub)["new_message_count"]
+
+    s = TRUNCATED_SUFFIX
+    a_txt = "x" * 262_144 + "a"
+    b_txt = "x" * 262_144 + "b"
+    edge_txt = "x" * 262_140 + s
+
+    assert _emit("wm_a", decompress_content(a_txt)) == 1
+    assert _emit("wm_a", a_txt) == 0
+    wm_after_upgrade = load_obsidian_watermark(tmp_path / "wm_a" / DEFAULT_WATERMARK_FILENAME)
+    assert wm_after_upgrade["sessions"]["u"]["last_second_ids"] == [
+        _message_canonical_id({"create_time": 1700000700, "sender": "u", "type": 1, "content": a_txt})
+    ]
+    assert _emit("wm_a", a_txt, b_txt) == 1
+
+    assert (_emit("wm_b", decompress_content(edge_txt)), _emit("wm_b", edge_txt)) == (1, 0)
+    assert (_emit("wm_c", "ok\ufffd" + s), _emit("wm_c", "ok\ufffd" + s, "ok" + s)) == (1, 1)
+
 
 def test_r11_favorites_deep_pagination_total_invariant_across_cli_mcp_and_api(
     tmp_path: Path,
@@ -2289,6 +2320,14 @@ def test_r13_html_export_search_hits_long_body_and_tail_merged_items_without_dup
     xml_60_big = _build_merged_forward_xml(60, body_pad_bytes=9150, title="60-Item Big Forward").replace(
         "Item-60 ", f"Item-60 {n3} "
     )
+    xml_adj = (
+        "<msg><appmsg><type>19</type><title>Adj</title><recorditem>"
+        "&lt;recordinfo&gt;&lt;datalist&gt;"
+        "&lt;dataitem&gt;&lt;sourcename&gt;FirstUser&lt;/sourcename&gt;&lt;datadesc&gt;AlphaTail&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;dataitem&gt;&lt;sourcename&gt;BetaHead&lt;/sourcename&gt;&lt;datadesc&gt;SecondBody&lt;/datadesc&gt;&lt;/dataitem&gt;"
+        "&lt;/datalist&gt;&lt;/recordinfo&gt;"
+        "</recorditem></appmsg></msg>"
+    )
     assert n2 in xml_100 and n3 in xml_60_big
     assert len(xml_60_big.encode("utf-8")) > 550_000
 
@@ -2298,6 +2337,8 @@ def test_r13_html_export_search_hits_long_body_and_tail_merged_items_without_dup
             {"local_id": 1, "server_id": 101, "create_time": 1760000100, "sender": "Alice", "content": long_body},
             {"local_id": 2, "server_id": 102, "create_time": 1760000200, "sender": "Alice", "content": xml_100},
             {"local_id": 3, "server_id": 103, "create_time": 1760000300, "sender": "Alice", "content": xml_60_big},
+            {"local_id": 4, "server_id": 123, "create_time": 1760000400, "sender": "Alice", "content": "45678"},
+            {"local_id": 5, "server_id": 124, "create_time": 1760000500, "sender": "Alice", "content": xml_adj},
         ],
         tmp_path / "search_test.html",
     )
@@ -2305,13 +2346,13 @@ def test_r13_html_export_search_hits_long_body_and_tail_merged_items_without_dup
 
     # data-search holds only short metadata, never duplicates body/merged content
     data_attrs = re.findall(r'data-search="([^"]*)"', html_text)
-    assert len(data_attrs) == 3
+    assert len(data_attrs) == 5
     for attr in data_attrs:
         assert len(attr) < 200
-        for needle in (n1, n2, n3):
+        for needle in (n1, n2, n3, "45678", "alphatail"):
             assert needle.lower() not in attr
 
-    # Execute actual exported applyFilters() in Node.js to confirm all 3 positions hit
+    # Execute actual exported applyFilters() in Node.js (verifying per-field matching + 150ms debounce)
     node_bin = shutil.which("node")
     assert node_bin, "node binary required to verify exported HTML search script"
     js_probe = r"""
@@ -2325,16 +2366,22 @@ const parts = bodyHtml.split('<div class="msg-row ');
 for (let i = 1; i < parts.length; i++) {
   const chunk = parts[i];
   const mAttr = chunk.match(/data-search="([^"]*)"/);
-  const bodyText = chunk.replace(/<[^>]+>/g, ' ');
+  const fieldNodes = [];
+  const fieldRe = /<([a-z]+)[^>]*\bdata-search-field\b[^>]*>([\s\S]*?)<\/\1>/g;
+  let fm;
+  while ((fm = fieldRe.exec(chunk)) !== null) {
+    fieldNodes.push({ textContent: fm[2].replace(/<[^>]+>/g, '') });
+  }
   const row = {
     _attr: mAttr ? mAttr[1] : '',
-    textContent: bodyText,
+    textContent: chunk.replace(/<[^>]+>/g, ''),
     _hidden: false,
     classList: {
       add(c) { if (c === 'hidden') row._hidden = true; },
       remove(c) { if (c === 'hidden') row._hidden = false; },
     },
     getAttribute(k) { return k === 'data-search' ? this._attr : null; },
+    querySelectorAll(sel) { return sel === '[data-search-field]' ? fieldNodes : []; },
   };
   rows.push(row);
 }
@@ -2347,24 +2394,58 @@ const document = {
   getElementById(id) { return id === 'search-input' ? searchInput : null; },
 };
 const window = { matchMedia: () => ({ matches: false }) };
-new Function('document', 'window', scriptMatch[1])(document, window);
+let scheduledDelay = null;
+let scheduledFn = null;
+let clearCount = 0;
+let nextId = 1;
+const setTimeoutStub = (fn, ms) => { scheduledFn = fn; scheduledDelay = ms; return nextId++; };
+const clearTimeoutStub = () => { clearCount += 1; scheduledFn = null; };
+new Function('document', 'window', 'setTimeout', 'clearTimeout', scriptMatch[1])(
+  document, window, setTimeoutStub, clearTimeoutStub
+);
 if (!searchInput._cb) throw new Error('input listener not bound');
 const results = {};
 for (const q of process.argv.slice(2)) {
   searchInput.value = q;
   searchInput._cb();
+  if (scheduledDelay < 100 || scheduledDelay > 300) throw new Error('unexpected debounce delay: ' + scheduledDelay);
+  scheduledFn();
   results[q] = rows.map(r => !r._hidden);
 }
-console.log(JSON.stringify(results));
+console.log(JSON.stringify({ results, clearCount, scheduledDelay }));
 """
     proc = subprocess.run(
-        [node_bin, "-e", js_probe, str(out_html), n1, n2, n3, "NONEXISTENT_QUERY_XYZ"],
+        [
+            node_bin,
+            "-e",
+            js_probe,
+            str(out_html),
+            n1,
+            n2,
+            n3,
+            "12345678",
+            "123",
+            "45678",
+            "AlphaTailBetaHead",
+            "AlphaTail",
+            "BetaHead",
+            "NONEXISTENT_QUERY_XYZ",
+        ],
         capture_output=True,
         text=True,
         check=True,
     )
-    res = json.loads(proc.stdout)
-    assert res[n1] == [True, False, False]
-    assert res[n2] == [False, True, False]
-    assert res[n3] == [False, False, True]
-    assert res["NONEXISTENT_QUERY_XYZ"] == [False, False, False]
+    payload = json.loads(proc.stdout)
+    res = payload["results"]
+    assert payload["scheduledDelay"] == 150
+    assert res[n1] == [True, False, False, False, False]
+    assert res[n2] == [False, True, False, False, False]
+    assert res[n3] == [False, False, True, False, False]
+    # Adjacent fields (msg_id #123 + body 45678) and adjacent merged items must NOT concatenate
+    assert res["12345678"] == [False, False, False, False, False]
+    assert res["123"] == [False, False, False, True, False]
+    assert res["45678"] == [False, False, False, True, False]
+    assert res["AlphaTailBetaHead"] == [False, False, False, False, False]
+    assert res["AlphaTail"] == [False, False, False, False, True]
+    assert res["BetaHead"] == [False, False, False, False, True]
+    assert res["NONEXISTENT_QUERY_XYZ"] == [False, False, False, False, False]

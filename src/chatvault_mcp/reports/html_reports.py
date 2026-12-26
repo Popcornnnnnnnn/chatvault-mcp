@@ -564,14 +564,25 @@ _INTERACTIVE_JS = """
   var searchEl = document.getElementById("search-input");
   var items = Array.prototype.slice.call(document.querySelectorAll(".filterable-item"));
 
+  function matchesSearch(el, q) {
+    var meta = (el.getAttribute("data-search") || "").toLowerCase();
+    if (meta.indexOf(q) !== -1) return true;
+    var fields = el.querySelectorAll("[data-search-field]");
+    if (fields.length > 0) {
+      for (var i = 0; i < fields.length; i++) {
+        if ((fields[i].textContent || "").toLowerCase().indexOf(q) !== -1) return true;
+      }
+      return false;
+    }
+    return !meta && (el.textContent || "").toLowerCase().indexOf(q) !== -1;
+  }
+
   function applyFilters() {
     var q = searchEl ? searchEl.value.trim().toLowerCase() : "";
     items.forEach(function(el) {
       var visible = true;
-      if (q) {
-        var meta = (el.getAttribute("data-search") || "").toLowerCase();
-        var body = (el.textContent || "").toLowerCase();
-        if (meta.indexOf(q) === -1 && body.indexOf(q) === -1) visible = false;
+      if (q && !matchesSearch(el, q)) {
+        visible = false;
       }
       if (visible) {
         Object.keys(activeFilters).forEach(function(group) {
@@ -591,8 +602,15 @@ _INTERACTIVE_JS = """
     });
   }
 
+  var searchTimer = null;
   if (searchEl) {
-    searchEl.addEventListener("input", applyFilters);
+    searchEl.addEventListener("input", function() {
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(function() {
+        searchTimer = null;
+        applyFilters();
+      }, 150);
+    });
   }
 
   var filterBtns = Array.prototype.slice.call(document.querySelectorAll("[data-filter-group]"));

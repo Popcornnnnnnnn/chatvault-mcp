@@ -92,28 +92,49 @@ def truncate_utf8_bytes(value: str | bytes, max_bytes: int) -> str:
 def truncate_content_text(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> str:
     """Truncate *value* with the canonical v0.9.0 rule without double-truncating."""
     cap = max(1, int(max_bytes))
-    if value.endswith(TRUNCATED_SUFFIX):
-        prefix = value[: -len(TRUNCATED_SUFFIX)]
-        # Allow +3 bytes for a single trailing U+FFFD from v0.9.0's zstd fast path.
-        if len(prefix.encode("utf-8", errors="replace")) <= cap + 3:
-            return value
     encoded = value.encode("utf-8", errors="replace")
     if len(encoded) <= cap:
         return value
+    if value.endswith(TRUNCATED_SUFFIX):
+        prefix = value[: -len(TRUNCATED_SUFFIX)]
+        prefix_len = len(prefix.encode("utf-8", errors="replace"))
+        # Canonical v0.9.0 truncation drops at most 3 bytes of an incomplete UTF-8 char;
+        # v0.9.0 zstd fast path appends a 3-byte U+FFFD, yielding prefix_len in [cap, cap + 2].
+        if cap - 3 <= prefix_len <= cap or (
+            prefix.endswith("\ufffd") and cap <= prefix_len <= cap + 2
+        ):
+            return value
     return truncate_utf8_bytes(encoded, cap) + TRUNCATED_SUFFIX
 
 
 def legacy_zstd_truncated_variant(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> Optional[str]:
-    """Return v0.9.0's zstd fast-path replacement-char variant when truncated at a multibyte boundary."""
+    """Return v0.9.0's zstd fast-path replacement-char variant only at a genuine UTF-8 boundary."""
     cap = max(1, int(max_bytes))
     if not value.endswith(TRUNCATED_SUFFIX):
         return None
     prefix = value[: -len(TRUNCATED_SUFFIX)]
     if prefix.endswith("\ufffd"):
         return None
-    if len(prefix.encode("utf-8", errors="replace")) < cap:
+    prefix_len = len(prefix.encode("utf-8", errors="replace"))
+    if cap - 3 <= prefix_len < cap:
         return prefix + "\ufffd" + TRUNCATED_SUFFIX
     return None
+
+
+def legacy_truncated_contents(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> Tuple[str, ...]:
+    """Return exact v0.9.0 truncated variants for a full message exceeding *max_bytes*."""
+    cap = max(1, int(max_bytes))
+    raw = value.encode("utf-8", errors="replace")
+    if len(raw) <= cap:
+        return ()
+    prefix_raw = raw[:cap]
+    cut = _drop_incomplete_utf8_tail(prefix_raw)
+    canonical = truncate_utf8_bytes(raw, cap) + TRUNCATED_SUFFIX
+    if cut != prefix_raw:
+        zstd_var = prefix_raw.decode("utf-8", errors="replace") + TRUNCATED_SUFFIX
+        if zstd_var != canonical:
+            return (canonical, zstd_var)
+    return (canonical,)
 
 
 def _decompress_zlib_bounded(payload: bytes, cap: int, wbits: int) -> Tuple[bytes, bool]:
