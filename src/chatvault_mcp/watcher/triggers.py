@@ -16,8 +16,6 @@
 """Config-driven read-only watch triggers for incremental sync cycles."""
 from __future__ import annotations
 
-import base64
-from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
@@ -30,8 +28,6 @@ import threading
 import time
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.request
-
-import zstandard
 
 from chatvault_mcp.db.embeddings import _NoRedirectHandler, validate_loopback_embed_url
 from chatvault_mcp.db.open_loops import message_mentions_self, resolve_self_names
@@ -56,9 +52,7 @@ _MAX_TIMESTAMP = 2**63 - 1
 _DEFAULT_LOOKBACK_SECONDS = 300
 _MAX_PROCESSED_KEYS_PER_SESSION = 2000
 _MAX_TOTAL_PROCESSED_KEYS = 8000
-_MAX_STATE_FILE_BYTES = 512 * 1024
-_RESIDENT_SESSIONS = 256
-_MAX_UNPACKED_BYTES = 64 * 1024 * 1024
+_MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
 
 
 def _message_keys(msg: Mapping[str, Any], ts: int) -> list[str]:
@@ -297,21 +291,13 @@ def _decode_state(data: dict, now: int) -> dict:
         for name, pair in data.get("cursors", {}).items():
             if not isinstance(pair, list) or len(pair) != 2 or type(pair[1]) is not int:
                 raise ValueError("Invalid trigger cursor")
-            state["sessions"][name] = _session(min(_MAX_TIMESTAMP, _timestamp(pair[0]) + 1))
+            state["sessions"][name] = {"floor": min(_MAX_TIMESTAMP, _timestamp(pair[0]) + 1)}
         state["seen_keys"] = data.get("seen_keys", [])
         state["last_fired"] = data.get("last_fired", {})
         data = state
     elif version != 3:
         raise ValueError("Unknown trigger state version")
 
-    data["_migrating"] = version in (1, 2)
-    data.pop("idle", None)
-    if "packed_seen" in data:
-        data["seen_keys"] = _unpack(data.pop("packed_seen"))
-    if "packed_floors" in data:
-        data["idle"] = _unpack(data["packed_floors"])
-        for floor in data["idle"].values():
-            _timestamp(floor)
     _validate_state(data, now)
     return data
 
@@ -323,13 +309,19 @@ def _validate_state(data: dict, now: int) -> None:
         raise ValueError("Invalid trigger keys")
     for ts in data["last_fired"].values():
         _timestamp(ts)
-    for session in data["sessions"].values():
+    for name, session in data["sessions"].items():
         floor = _timestamp(session["floor"])
+        if len(session) == 1:
+            continue
         if _timestamp(session["safe"]) < floor or any(
             _timestamp(t) < floor for t in session["done"].values()
         ):
             raise ValueError("Invalid trigger floor")
         session["safe"] = min(session["safe"], max(floor, now + 1))
+        if session["pending"] == {}:
+            if not session["done"]:
+                data["sessions"][name] = {"floor": floor}
+            continue
         owners = set()
         for key, pending in session["pending"].items():
             if _timestamp(pending["time"]) < floor or not pending["rules"]:
@@ -404,7 +396,7 @@ def _abandon(session: dict, key: str, result: dict, removed: set[str]) -> None:
     logger.warning("Abandoned %d unavailable trigger actions", len(removed))
 
 
-def _trim_seen(state: dict, idle: dict) -> None:
+def _trim_seen(state: dict) -> None:
     def relevant(entry: str) -> bool:
         # 0.9.0 stored rule|chat|server_id|timestamp. v2 server keys lack a timestamp.
         parts = entry.rsplit("|", 3)
@@ -416,7 +408,7 @@ def _trim_seen(state: dict, idle: dict) -> None:
         else:
             return len(parts) >= 3 and parts[-1].startswith("s:")
         session = state["sessions"].get(name)
-        floor = session["floor"] if session else idle.get(name, state["start"])
+        floor = session["floor"] if session else state["start"]
         return ts.isdecimal() and len(ts) <= 19 and int(ts) >= floor
 
     state["seen_keys"] = list(dict.fromkeys(k for k in state["seen_keys"] if relevant(k)))
@@ -439,14 +431,8 @@ def _compact(sessions: list[dict], excess: int) -> bool:
     eligible = []
     for index, session in enumerate(sessions):
         boundary = _boundary(session)
-        counts = Counter(t for t in session["done"].values() if t < boundary)
-        eligible.extend((t, index, count) for t, count in counts.items())
-    floors = {}
-    for t, index, count in sorted(eligible):
-        floors[index] = t + 1
-        excess -= count
-        if excess <= 0:
-            break
+        eligible.extend((t, index) for t in session["done"].values() if t < boundary)
+    floors = {index: t + 1 for t, index in sorted(eligible)[:excess]}
     for index, floor in floors.items():
         _advance(sessions[index], floor)
     return bool(floors)
@@ -454,46 +440,6 @@ def _compact(sessions: list[dict], excess: int) -> bool:
 
 def _encode(data: dict) -> bytes:
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _pack(value: dict | list) -> str:
-    raw = _encode(value)
-    if len(raw) > _MAX_UNPACKED_BYTES:
-        raise _StateFull
-    return base64.b64encode(zstandard.compress(raw)).decode("ascii")
-
-
-def _unpack(value: str):
-    raw = base64.b64decode(value, validate=True)
-    if not 0 <= zstandard.frame_content_size(raw) <= _MAX_UNPACKED_BYTES:
-        raise ValueError("Invalid compressed trigger metadata")
-    return json.loads(zstandard.decompress(raw))
-
-
-def _evict_idle(state: dict, idle: dict, keep: str | None = None) -> bool:
-    # Dict order is least to most recently scanned. Retain exact floors, since
-    # even two never-scanned legacy chats can have different backlogs.
-    sessions = state["sessions"]
-    cutoff = int(time.time()) - _DEFAULT_LOOKBACK_SECONDS
-    target = min(_RESIDENT_SESSIONS // 4, len(sessions) // 2)
-    before = len(sessions)
-    for name, session in list(sessions.items()):
-        if name == keep or session["pending"]:
-            continue
-        if session["done"] and max(session["done"].values()) < cutoff:
-            _advance(session, cutoff)
-        if session["done"]:
-            continue
-        floor = sessions.pop(name)["floor"]
-        if floor != state["start"] or name in idle or "migration_index" in state:
-            idle[name] = floor
-        if len(sessions) <= target:
-            break
-    if len(sessions) == before:
-        return False
-    if idle:
-        state["packed_floors"] = _pack(idle)
-    return True
 
 
 def _reservation(name: str, keys: list[str], ts: int, actions: dict) -> int:
@@ -508,32 +454,33 @@ def _reservation(name: str, keys: list[str], ts: int, actions: dict) -> int:
     return len(_encode({keys[0]: pending})) + len(_encode(cooldowns))
 
 
-def _headroom(state: dict, idle: dict, keep: str, needed: int = 0) -> int:
+def _headroom(state: dict, needed: int = 0) -> int:
     # Pending actions must still fit after a restart, including unfinished
     # siblings whose initial retry time is zero.
     cooldowns = state["last_fired"].copy()
     padding = 0
+    sessions = []
     for name, session in state["sessions"].items():
+        if "done" not in session:
+            continue
+        sessions.append(session)
         for field in ("safe", "floor"):
             padding += len(str(_MAX_TIMESTAMP)) - len(str(session[field]))
         for pending in session["pending"].values():
             for rule, (_, at) in pending["rules"].items():
                 cooldowns[f"{rule}|{name}"] = _MAX_TIMESTAMP
                 padding += len(str(_MAX_TIMESTAMP)) - len(str(at))
-    sessions = list(state["sessions"].values())
     while True:
         available = _MAX_STATE_FILE_BYTES - padding - len(_encode({**state, "last_fired": cooldowns}))
         if available >= needed:
             return available
-        if _evict_idle(state, idle, keep):
-            return _headroom(state, idle, keep, needed)
         # Do not destroy every window for an entry that cannot possibly fit.
         if available + sum(len(_encode(s["done"])) - 2 for s in sessions) < needed:
             return available
         if not _compact(sessions, 1):
             return available
         if state["seen_keys"]:
-            _trim_seen(state, idle)
+            _trim_seen(state)
 
 
 class _StateFull(Exception):
@@ -596,7 +543,7 @@ class WatchTriggerEngine:
                 # Pin the original cutoff even if the first dispatch never returns.
                 self._save_state(state)
             return state, not self.backfill_seconds, ""
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError, zstandard.ZstdError):
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             warning = "Corrupt or unsupported trigger state"
             if not self.dry_run:
                 self.state_path.rename(self.state_path.with_name(f"{self.state_path.name}.corrupt-{time.time_ns()}"))
@@ -606,60 +553,10 @@ class WatchTriggerEngine:
             self._save_state(state)
             return state, True, warning
 
-    def _migration_index(self, state: dict, idle: dict) -> tuple[dict, set]:
-        """Keep an immutable migration baseline only if the original metadata cannot fit."""
-        migrating = state.pop("_migrating", False)
-        digest = state.get("migration_index")
-        if digest is not None:
-            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-                raise ValueError("Invalid trigger migration index")
-            path = self.state_path.with_name(f"{self.state_path.name}.legacy-{digest}")
-            with open_private_input(path, mode="rb") as src:
-                raw = src.read()
-            if hashlib.sha256(raw).hexdigest() != digest:
-                raise ValueError("Invalid trigger migration index")
-            floors, keys = json.loads(raw)
-            return floors, set(keys)
-
-        seen = set(state["seen_keys"])
-        try:
-            if seen and len(_encode(state["seen_keys"])) > _MAX_STATE_FILE_BYTES // 4:
-                state["packed_seen"] = _pack(state["seen_keys"])
-                state["seen_keys"] = []
-            if len(state["sessions"]) > _RESIDENT_SESSIONS:
-                _evict_idle(state, idle)
-            packed = len(state.get("packed_seen", "")) + len(state.get("packed_floors", ""))
-            if not migrating or packed < _MAX_STATE_FILE_BYTES * 0.9:
-                return {}, seen
-        except _StateFull:
-            if not migrating:
-                raise
-
-        # Publish before the referencing checkpoint. A crash can only leave an
-        # unused immutable copy, which the next migration reuses by digest.
-        raw = _encode([idle, sorted(seen)])
-        digest = hashlib.sha256(raw).hexdigest()
-        path = self.state_path.with_name(f"{self.state_path.name}.legacy-{digest}")
-        if not self.dry_run:
-            try:
-                with private_output(path, "wb", replace=False) as dst:
-                    dst.write(raw)
-            except FileExistsError:
-                with open_private_input(path, mode="rb") as src:
-                    if src.read() != raw:
-                        raise ValueError("Invalid trigger migration index")
-        state["migration_index"] = digest
-        state.pop("packed_seen", None)
-        state.pop("packed_floors", None)
-        state["seen_keys"] = []
-        baseline = idle.copy()
-        idle.clear()
-        return baseline, seen
-
     def _save_state(self, state: dict) -> None:
         if self.dry_run:
             return
-        sessions = list(state["sessions"].values())
+        sessions = [s for s in state["sessions"].values() if "done" in s]
         for session in sessions:
             excess = len(session["done"]) - _MAX_PROCESSED_KEYS_PER_SESSION
             if excess > 0:
@@ -897,41 +794,37 @@ class WatchTriggerEngine:
             k: last for k, last in state["last_fired"].items()
             if 0 <= now_ts - last < cooldowns.get(k.rpartition("|")[0], 0)
         }
-        idle = state.pop("idle", {})
         if state["seen_keys"]:
-            _trim_seen(state, idle)
-        try:
-            baseline, seen = self._migration_index(state, idle)
-        except (OSError, ValueError):
-            result["deferred"] = True
-            result["warning"] = "Trigger migration index unavailable. Delivery deferred."
-            logger.warning(result["warning"])
-            return result
+            _trim_seen(state)
+        seen = set(state["seen_keys"])
         for name, session in state["sessions"].items():
-            if not session["pending"]:
+            if not session.get("pending"):
                 continue
             hidden = has_policy and is_session_excluded(self.privacy_policy, name, meta_index)
             for key, item in list(session["pending"].items()):
                 removed = set(item["rules"]) if hidden else item["rules"].keys() - cooldowns.keys()
                 _abandon(session, key, result, removed)
 
+        sessions = state["sessions"]
+        room = _headroom(state)
         for chat in chats:
             name = str(chat.get("username") or "").strip()
             if not name:
                 continue
             display = str(chat.get("display_name") or name).strip() or name
             group = bool(chat.get("is_group")) or name.lower().endswith(("@chatroom", "@im.chatroom"))
-            sessions = state["sessions"]
-            new_session = name not in sessions
-            if new_session and len(sessions) >= _RESIDENT_SESSIONS:
-                _evict_idle(state, idle)
-            session = sessions.pop(name, None) or _session(idle.get(name, baseline.get(name, state["start"])))
-            sessions[name] = session
-            room = _headroom(state, idle, name)
-            if new_session and room < 0:
-                del state["sessions"][name]
-                result["deferred"] = True
-                continue
+            session = sessions.get(name)
+            if not session or "done" not in session:
+                # Reserve the expanded session once, including both timestamp fields.
+                cost = len(_encode({name: _session(_MAX_TIMESTAMP)}))
+                if room < cost:
+                    room = _headroom(state, cost)
+                if room < cost:
+                    result["deferred"] = True
+                    continue
+                room -= cost
+                floor = session["floor"] if session else state["start"]
+                session = sessions[name] = _session(floor)
             if seeded:
                 continue
             latest = session["floor"]
@@ -1014,7 +907,7 @@ class WatchTriggerEngine:
                 else:
                     needed = _reservation(name, keys, ts, actions)
                     if needed > room:
-                        room = _headroom(state, idle, name, needed)
+                        room = _headroom(state, needed)
                     if needed > room:
                         # Keep scanning only for already-admitted retries.
                         deferred_at = session["safe"]

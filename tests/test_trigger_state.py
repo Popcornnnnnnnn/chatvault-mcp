@@ -115,7 +115,7 @@ def test_backlog_drains_once(tmp_path, clock, size):
         sent.extend(batch)
     check_delivery(sent, range(1, size + 1))
     assert sent == sorted(sent)
-    assert len(json.loads(path.read_text())["sessions"]["a"]["done"]) <= 2000
+    assert len(json.loads(path.read_text())["sessions"]["a"].get("done", {})) <= 2000
 
 
 def test_global_pressure_closes_only_complete_seconds(tmp_path, clock):
@@ -134,8 +134,8 @@ def test_global_pressure_closes_only_complete_seconds(tmp_path, clock):
             msg["content"] = "hit"
     check_delivery(ids(engine.evaluate_once()), [])
     state = json.loads(path.read_text())
-    assert sum(len(s["done"]) for s in state["sessions"].values()) <= 8000
-    assert path.stat().st_size <= 512 * 1024
+    assert sum(len(s.get("done", {})) for s in state["sessions"].values()) <= 8000
+    assert path.stat().st_size <= 8 * 1024 * 1024
 
 
 def test_partial_failure_retry_survives_restart_and_pressure(tmp_path, clock, monkeypatch):
@@ -543,7 +543,9 @@ def test_large_cursor_migration_keeps_unscanned_backlogs(tmp_path, clock, size):
             res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
             assert not res.get("deferred") and not res.get("warning")
             check_delivery(ids(res), expected)
-            assert path.stat().st_size <= 512 * 1024
+            assert path.stat().st_size <= 8 * 1024 * 1024
+    sessions = json.loads(path.read_text())["sessions"]
+    assert len(sessions) == size and sessions["chat00001"] == {"floor": START - 10}
 
 
 def test_large_timestamped_and_untimed_seen_sets(tmp_path, clock):
@@ -556,27 +558,8 @@ def test_large_timestamped_and_untimed_seen_sets(tmp_path, clock):
     for new in (40001, 40002):
         res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
         check_delivery(ids(res), [new])
-        assert path.stat().st_size <= 512 * 1024
+        assert path.stat().st_size <= 8 * 1024 * 1024
         reader.add(new + 1)
-
-
-def test_incompressible_legacy_index_is_immutable_and_required(tmp_path, clock, monkeypatch):
-    monkeypatch.setattr(triggers, "_MAX_STATE_FILE_BYTES", 2048)
-    path = tmp_path / "state"
-    rng = random.Random(73)
-    seen = [f"one|a|s:{rng.getrandbits(63)}" for _ in range(600)] + ["one|a|s:1"]
-    path.write_text(json.dumps({"cursors": {"a": [START - 10, 1]}, "seen_keys": seen}))
-    reader = Reader()
-    reader.add(1)
-    for sid in (2, 3):
-        reader.add(sid)
-        assert ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()) == [sid]
-    assert path.stat().st_size <= 2048
-    (index,) = tmp_path.glob("state.legacy-*")
-    index.unlink()
-    reader.add(4)
-    res = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
-    assert res["deferred"] and res["warning"] and not ids(res)
 
 
 def test_unrepresentable_state_defers_before_delivery(tmp_path, clock, monkeypatch):
@@ -585,21 +568,6 @@ def test_unrepresentable_state_defers_before_delivery(tmp_path, clock, monkeypat
     reader.add(1)
     result = WatchTriggerEngine(reader, [RULE], state_path=tmp_path / "state", backfill_seconds=1).evaluate_once()
     assert result["deferred"] and result["warning"] and not ids(result)
-
-
-def test_idle_eviction_retains_exact_floor_on_return(tmp_path, clock, monkeypatch):
-    path = tmp_path / "state"
-    monkeypatch.setattr(triggers, "_RESIDENT_SESSIONS", 4)
-    reader = Reader()
-    reader.add(1, START - 500)
-    for i in range(24):
-        batch = reader if not i else Reader(str(i))
-        result = WatchTriggerEngine(batch, [RULE], state_path=path, backfill_seconds=600).evaluate_once()
-        assert not result.get("deferred")
-        assert ids(result) == ([1] if not i else [])
-    assert "a" not in json.loads(path.read_text())["sessions"]
-    reader.add(2, START - 499)
-    assert ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()) == [2]
 
 
 def test_pending_aliases_keep_only_unfinished_actions(tmp_path, clock, monkeypatch):

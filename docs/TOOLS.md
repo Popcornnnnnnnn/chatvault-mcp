@@ -207,7 +207,8 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
 With a new state file, the first check records the engine startup second and returns
 `seeded: true`. Subsequent checks include that second. With `--backfill-seconds N`,
 the first check starts immediately at the startup second minus N, inclusive.
-The cutoff persists across restarts and applies to newly discovered chats.
+The initial cutoff applies to newly discovered chats. The state file retains
+each chat's cutoff across restarts, even when the chat is idle.
 
 Each check scans oldest first, normally handling up to 40 new messages per chat
 plus up to 40 due retries. It remembers completed messages over the latest 300
@@ -220,7 +221,7 @@ each retry waits at most its current backoff interval from the new time.
 Under storage pressure the engine closes the oldest complete seconds first, so very
 late arrivals can be skipped. The engine reserves space for retries before
 dispatch. When pending retries or an unfinished second prevent compaction
-within 512 KiB, checks log a warning and return `deferred: true`. New rows
+within 8 MiB, checks log a warning and return `deferred: true`. New rows
 stay in the source for a later check while outstanding retries continue. If a
 single second alone exceeds the limit, it cannot drain without more space.
 A non-match or a message suppressed by cooldown is final, as in 0.9.0.
@@ -239,26 +240,18 @@ hidden conversation or removed rule abandons its pending actions.
 
 The engine remembers both server identity and shard-local identity (shard,
 local ID and timestamp). A server acknowledgement does not retrigger a local
-message. Before acknowledgement, copies in distinct shards with no server ID
-can trigger separately because local IDs are not unique across shards.
+message. Pending actions follow the merged identity. Before acknowledgement,
+copies in distinct shards with no server ID can trigger separately because local
+IDs are not unique across shards.
 
 Checks sharing a state file hold its lock through dispatch and checkpointing.
 A slow loopback webhook delays the batch. The socket timeout is 5 seconds per
 operation and other processes wait up to 15 seconds for the lock. There is no
 wall-clock deadline for an entire batch.
 
-The checkpoint stores compact, per-chat cutoffs for idle conversations. Returning
-chats resume at their own cutoff, even if other chats have advanced. When a local
-message acquires a server ID, pending actions follow the merged identity.
-Successful actions stay complete.
-
 When upgrading from 0.9.0, the engine honors `seen_keys` and treats the entire
 old cursor second as completed because old and new rows within it cannot be
-distinguished. Later seconds are scanned normally. Large legacy key sets and
-cutoffs are compressed. If they leave too little space in the 512 KiB checkpoint,
-migration also writes a one-time private `.legacy-<digest>` index alongside it.
-Keep that index with the checkpoint. It does not grow during normal checks.
-Missing or damaged indexes defer delivery with a warning to prevent replays.
+distinguished. Later seconds are scanned normally.
 
 Corrupt or unknown state is renamed with a `.corrupt-<timestamp>` suffix.
 Removing state while a watcher is running also resets its cutoff to the
