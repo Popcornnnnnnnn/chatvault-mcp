@@ -19,7 +19,7 @@ from __future__ import annotations
 from itertools import count
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -35,7 +35,7 @@ from chatvault_mcp.config import (
     resolve_imported_archive_path,
 )
 from chatvault_mcp.mcp.metadata import parse_toolsets
-from chatvault_mcp.private_files import _reject_path_symlinks, open_private_input, private_output
+from chatvault_mcp.private_files import _reject_path_symlinks, cross_process_file_lock, open_private_input, private_output
 from chatvault_mcp.privacy import redact_sensitive
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
@@ -251,12 +251,57 @@ def build_client_snippet(
     }
 
 
+_CLI_NAME = re.compile(r"(?:popcornnn-)?(?:chatvault|wechat)-mcp(?:\.exe)?", re.IGNORECASE)
+
+
+def _is_chatvault_server(entry: Dict[str, Any]) -> bool:
+    """Match complete executable names, including Windows paths on a non-Windows host."""
+    command = entry.get("command")
+    args = entry.get("args")
+    if not isinstance(args, list):
+        args = []
+    for token in (command, *args):
+        if not isinstance(token, str) or token.startswith("-") or "://" in token:
+            continue
+        if _CLI_NAME.fullmatch(PureWindowsPath(token).name):
+            return True
+    if isinstance(command, str) and PureWindowsPath(command).name.lower() in ("uvx", "uvx.exe"):
+        for i, arg in enumerate(args):
+            if arg == "--from" and i + 1 < len(args):
+                package = args[i + 1]
+            elif isinstance(arg, str) and arg.startswith("--from="):
+                package = arg.partition("=")[2]
+            else:
+                continue
+            return isinstance(package, str) and bool(re.fullmatch(
+                r"popcornnn-(?:chatvault|wechat)-mcp(?:\[.*\])?(?:[<>=!~].*)?", package, re.IGNORECASE
+            ))
+    return False
+
+
+class ClientConfigConflict(ValueError):
+    """Carry the reviewed entry across confirmation without printing env or argument values."""
+
+    def __init__(self, target: Path, name: str, previous: Any, entry: Dict[str, Any], fields: List[str]) -> None:
+        self.reviewed = (target, name, previous, entry)
+        old = previous.get("command") if isinstance(previous, dict) else None
+        old_command = old if isinstance(old, str) and old.isprintable() else "(none)"
+        self.diff = (
+            f"Server `{name}` in {target} belongs to another configuration.\n"
+            f"  command: {old_command} -> {entry.get('command') or '(none)'}\n"
+            f"  Fields to replace or remove: {', '.join(fields)}"
+        )
+        super().__init__(f"{self.diff}\nUse `--replace` to overwrite this entry or `--print` to merge manually.")
+
+
 def write_client_config(
     client: str,
     *,
     config_path: Optional[Path] = None,
     command: Optional[str] = None,
     config_file: Optional[str] = None,
+    replace: bool = False,
+    approved: Optional[ClientConfigConflict] = None,
     demo: bool = False,
     core_only: bool = False,
     toolsets: Optional[str | Sequence[str]] = None,
@@ -297,7 +342,14 @@ def write_client_config(
     )
     assert target is not None
     target = _reject_path_symlinks(target, check_leaf=True)
+    with cross_process_file_lock(target):
+        return _merge_client_config(target, info, replace=replace, approved=approved)
 
+
+def _merge_client_config(
+    target: Path, info: Dict[str, Any], *, replace: bool, approved: Optional[ClientConfigConflict],
+) -> Dict[str, Any]:
+    client = info["client"]
     data: Dict[str, Any] = {}
     backup_path: Optional[Path] = None
     original: Optional[bytes] = None
@@ -308,7 +360,10 @@ def write_client_config(
         try:
             loaded = json.loads(original.decode("utf-8"))
         except ValueError as exc:
-            raise ValueError(f"Refusing to overwrite corrupt JSON config: {target}") from exc
+            raise ValueError(
+                f"Refusing to overwrite corrupt JSON config: {target}. "
+                "JSONC comments are not supported. Use `--print` to merge manually."
+            ) from exc
         if not isinstance(loaded, dict):
             raise ValueError(f"Refusing to overwrite non-object JSON config: {target}")
         data = loaded
@@ -339,26 +394,39 @@ def write_client_config(
             raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
 
     name = info["server_name"]
-    if name in servers:
-        if servers[name] != info["entry"]:
-            raise ValueError(
-                f"Server `{name}` already has different settings. No changes made. "
-                "Use `--print` instead of `--write` to review and merge manually."
-            )
-    else:
+    previous = servers.get(name)
+    old = previous if isinstance(previous, dict) else {}
+    entry = info["entry"]
+    managed = _is_chatvault_server(old)
+    if managed:
+        # Keep client-specific settings, but not obsolete launcher fields on transport changes.
+        entry = {**old, **entry}
+        if info["transport"] != "stdio":
+            for key in ("command", "args", "transport"):
+                if key not in info["entry"]:
+                    entry.pop(key, None)
+    changed = sorted(k for k in old.keys() | entry.keys() if k not in old or k not in entry or old[k] != entry[k])
+    if changed:
+        confirmed = approved is not None and approved.reviewed == (target, name, previous, entry)
+        if name in servers and not managed and not replace and not confirmed:
+            raise ClientConfigConflict(target, name, previous, entry, changed)
         if original is not None:
             # A previous setup (e.g. demo before live) may already own the first backup.
             for index in count():
                 suffix = f".bak.{index}" if index else ".bak"
                 backup_path = target.with_name(target.name + suffix)
-                if not os.path.lexists(backup_path):
-                    break
-            with private_output(backup_path, replace=False) as bak:
-                bak.write(original)
+                if os.path.lexists(backup_path):
+                    continue
+                try:
+                    with private_output(backup_path, replace=False) as bak:
+                        bak.write(original)
+                except FileExistsError:
+                    continue
+                break
 
-        servers[name] = info["entry"]
+        servers[name] = entry
         with private_output(target, "w", replace=original is not None) as out:
-            json.dump(data, out, indent=2)
+            json.dump(data, out, indent=2, ensure_ascii=False)
             out.write("\n")
 
     return {
@@ -367,6 +435,7 @@ def write_client_config(
         "transport": info["transport"],
         "config_path": str(target),
         "backup_path": str(backup_path) if backup_path else None,
+        "changed_fields": changed,
         "entry": info["entry"],
     }
 
