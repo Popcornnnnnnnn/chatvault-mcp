@@ -146,7 +146,7 @@ func serve(_ directory: Int32) throws {
 }
 
 if Array(CommandLine.arguments.dropFirst()) == ["--build-info"] {
-    let info = ["product": "wechat-companion", "version": "0.8.1", "protocol": String(version)]
+    let info = ["product": "wechat-companion", "version": "0.9.0", "protocol": String(version)]
     FileHandle.standardOutput.write(try encoder.encode(info))
     exit(0)
 }

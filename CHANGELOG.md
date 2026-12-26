@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-26
+
+### Added
+- **Composable MCP `--toolsets` & fail-closed `--read-only` (#52, #71):** Partitioned all 50 main MCP tools (40 core + 10 legacy) into disjoint atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) and curated presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`) with double fail-closed `readOnlyHint` enforcement via `--read-only` / `CHATVAULT_MCP_READ_ONLY` and `setup` wizard integration.
+- **Zero-round-trip inline media enrichment (`enrich_media`) (#55, #72):** Added `enrich_media="none"|"cached"|"auto"` and bounded `max_enrich` to `wechat_core_messages`, `wechat_core_unread`, `wechat_core_context`, and `wechat_core_timeline`, backed by batched `MultimodalIndex` lookups and budgeted on-demand OCR/STT/document extraction with cache write-through.
+- **Group reply thread reconstruction & noise filtering (#54, #76):** Added 64-bit exact `<refermsg>` `svrid` threading (`src/chatvault_mcp/db/threads.py`), `wechat_core_threads`, `GET /api/chats/{username}/threads`, `chatvault-mcp threads`, and conservative `exclude_noise` filtering across MCP, REST, and CLI.
+- **Local contact relationship graph & personal CRM signals (#59, #78):** Added direct-SQL `RelationshipAnalyzer` (`src/chatvault_mcp/db/relationships.py`), `wechat_core_relationships`, `GET /api/relationships`, and `chatvault-mcp relationships` with dormancy, reciprocity, shared groups, co-mentions, artifact rollups, and zero-leak `PrivacyPolicy` filtering (`<250ms` on 2.4M-message databases).
+- **Incremental watermark-tracked Obsidian Vault sync (#56, #74):** Added `src/chatvault_mcp/reports/obsidian_sync.py` with `0600` per-session atomic watermark persistence, same-second `last_second_ids` deduplication, strict no-op idempotency, fenced managed blocks preserving manual notes/frontmatter, content-hash media deduplication, `Clippings/`, and `--all-favorites`.
+- **MCP Elicitation for outbound send & full progress coverage (#57, #79):** Added capability-checked `ctx.elicit()` interactive send confirmation (`src/chatvault_mcp/mcp/elicitation.py`) showing exact unredacted body, recipient, and sending account (`>1500` chars falls back safely to `awaiting_approval`/`draft_only`; `-32600` fails closed; 120s timeout), plus MCP progress/cancellation on `wechat_core_import_zip`, `wechat_core_media_export`, and `wechat_core_moments_image_export`.
+- **Cross-platform `setup_wizard`, `.mcpb` manifest & Pillow fallback (#58, #77):** Added OS-aware client path detection (macOS/Windows/Linux), Windsurf and OpenClaw targets, loopback-validated `--transport streamable-http`, `mcpb/manifest.json` bundle metadata with env-var wiring checks, and Pillow `ImageContent` resize fallback alongside macOS `sips`.
+
+### Security & Hardening
+- **Hardened legacy SSE & single-account Streamable HTTP (#50, #73):** Enabled loopback `Host`/`Origin` DNS-rebinding checks and `0600` Bearer authentication by default on legacy SSE (`:8301`, with explicit `--insecure-no-auth` escape hatch and deprecation notice), enabled single-account Streamable HTTP (`/mcp`) with cross-platform Windows-safe token reading, and added `serve --mode all` HTTP transport wiring.
+- **Spotlighting & cross-session `ToxicFlowGuard` (#53, #80, #78):** Enabled default-on `envelope` Spotlighting (plus `--spotlighting-mode delimited` with per-call 128-bit nonce and `--no-spotlighting` opt-out), Unicode BiDi/zero-width/padding sanitization preserving ZWJ emojis, and cross-session read-to-send exfiltration guardrails (exempting `filehelper` and same-session replies, and forcing `awaiting_approval` even on elicitation-capable clients), covering all read/search/media/threads/relationships tools.
+- **Nested `<refermsg>` zero-leak privacy scrubbing:** Hardened `PrivacyPolicy.filter_message` with balanced `<refermsg>` scanning, bounded iterative HTML unescaping, full `<fromusr>`/`<chatusr>`/`<displayname>` checking, and nested `[回复 ...]` speaker scrubbing, and prevented `format_message_for_agent` (`depth >= 1`) from re-inlining grand-quoted third-party content.
+
+### Changed & Fixed
+- **CI speed & test concurrency (#70):** Added PR workflow `concurrency` cancellation, `astral-sh/setup-uv@v6` caching, `pytest -n auto`, and macOS `max-parallel: 1`; fixed cyclic-GC `RLock` deadlock in `platform/fs.py`, xdist fixture locking, and `test_receipt_stdio.py` timing race.
+- **macOS Desktop Chat 4.2.2 (build 270861) pre-flight check:** Verified identical code signing/entitlements (`flags=0x10000(runtime)`), `doctor`/`setup_wizard` `4.2+` detection, and all 8 LLDB key-hook symbol resolutions on a live running 4.2.2 process.
+- **Verification harness alignment:** Updated `.agents/skills/verify-chatvault-mcp` for the 50/40 MCP tool surface (`8/8` sandbox E2E features and `live-audit` passing).
+
 ## [0.8.1] - 2026-12-25
 
 ### Changed
@@ -177,7 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.6.0...v0.7.0

@@ -46,7 +46,7 @@ Ask **only** the questions still undecided after Phase 1:
 
 ### 1. Install or Upgrade Method *(only if missing or outdated)*
 - **Homebrew (`brew install Popcornnnnnnnn/tap/chatvault-mcp`) (Recommended)** — Bundles `pilk` voice decoding cleanly and supports `chatvault-mcp upgrade`.
-- **`uv tool` (`uv tool install popcornnn-chatvault-mcp` from PyPI, or from a release wheel)** — Fast Python-isolated install (`~250 KB`). Release wheel example: `uv tool install https://github.com/Popcornnnnnnnn/chatvault-mcp/releases/download/v0.8.1/popcornnn_chatvault_mcp-0.8.1-py3-none-any.whl`.
+- **`uv tool` (`uv tool install popcornnn-chatvault-mcp` from PyPI, or from a release wheel)** — Fast Python-isolated install (`~250 KB`). Release wheel example: `uv tool install https://github.com/Popcornnnnnnnn/chatvault-mcp/releases/download/v0.9.0/popcornnn_chatvault_mcp-0.9.0-py3-none-any.whl`.
 - **Source checkout / `.venv`** — Use only if contributing to a local clone.
 
 ### 2. Target Mode

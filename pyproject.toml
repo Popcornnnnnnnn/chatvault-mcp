@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "popcornnn-chatvault-mcp"
-version = "0.8.1"
+version = "0.9.0"
 description = "ChatVault MCP: on-device chat archive, SQLCipher 4 decryption, and retrieval MCP server for Desktop Chat 4.x on macOS & Windows with real-time sync, hybrid search, multi-account isolation, and guarded iLink send."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
