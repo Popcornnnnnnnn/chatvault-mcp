@@ -10,14 +10,16 @@ import contextlib
 from itertools import islice
 import json
 import logging
+import os
 import secrets
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING
 
-from chatvault_mcp.private_files import prepare_private_database
+from chatvault_mcp.private_files import prepare_private_database, reject_path_symlinks
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
 from chatvault_mcp.reply.receipts import (
@@ -133,13 +135,44 @@ class OutboundLedger:
     yet; a later ``flush`` with a configured transport will deliver it.
     """
 
-    def __init__(self, db_path: Union[str, Path], busy_timeout_ms: int = 5000):
+    def __init__(self, db_path: Union[str, Path], busy_timeout_ms: int = 5000, *, read_only: bool = False):
         self.db_path = Path(db_path)
         self.busy_timeout_ms = int(busy_timeout_ms)
-        self._init_db()
+        self.read_only = read_only
+        if not read_only:
+            self._init_db()
+
+    @classmethod
+    def open_read_only(cls, path: Path) -> Optional[OutboundLedger]:
+        """Inspect an existing ledger without creating, migrating or recovering it."""
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+        ledger = cls(path, read_only=True)
+        with ledger._open_conn() as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "outbound_ledger" not in tables:
+                return None
+            # An empty modern ledger can still carry a durable queue pause.
+            if "queue_state" not in tables and not conn.execute("SELECT 1 FROM outbound_ledger LIMIT 1").fetchone():
+                return None
+        return ledger
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
+        if self.read_only:
+            # Don't use prepare_private_database: even opening can chmod existing files.
+            path = reject_path_symlinks(self.db_path)
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    info = path.with_name(path.name + suffix).lstat()
+                except FileNotFoundError:
+                    if not suffix:
+                        raise
+                    continue
+                if not stat.S_ISREG(info.st_mode) or (hasattr(os, "geteuid") and info.st_uid != os.geteuid()):
+                    raise PermissionError("Expected a private outbound ledger")
+            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=self.busy_timeout_ms / 1000.0)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
         conn.execute("PRAGMA synchronous = FULL;")
@@ -154,6 +187,8 @@ class OutboundLedger:
             conn.close()
 
     def _immediate_conn(self) -> sqlite3.Connection:
+        if self.read_only:
+            raise PermissionError("Read-only outbound ledger")
         conn = sqlite3.connect(
             self.db_path,
             timeout=self.busy_timeout_ms / 1000.0,
@@ -502,6 +537,8 @@ class OutboundLedger:
                 and row["state"] == "sending"
                 and (row["lease_until"] if row["lease_until"] is not None else row["updated_at"] + 300) <= time.time()
             ):
+                if self.read_only:
+                    return {**dict(row), "state": "unknown", "inference_reason": "lease_expired"}
                 self.recover_expired()
                 row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
             return dict(row) if row else None
@@ -1127,11 +1164,24 @@ class OutboundLedger:
         self.record_result(key, SendResult(DeliveryState.UNWIRED, detail))
 
     def counts(self) -> Dict[str, int]:
-        self.recover_expired()
+        if not self.read_only:
+            self.recover_expired()
         counts = {state.value: 0 for state in DeliveryState}
         with self._open_conn() as conn:
-            for row in conn.execute("SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;").fetchall():
+            if self.read_only:
+                rows = conn.execute(
+                    "SELECT state, COUNT(*) AS n, SUM(COALESCE(lease_until, updated_at + 300) <= ?) AS expired "
+                    "FROM outbound_ledger GROUP BY state", (time.time(),)
+                )
+            else:
+                rows = conn.execute("SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;")
+            for row in rows:
                 counts[row["state"]] = row["n"]
+                if self.read_only and row["state"] == "sending":
+                    counts["inferred_unknown"] = row["expired"] or 0
+            if expired := counts.get("inferred_unknown"):
+                counts["sending"] -= expired
+                counts["unknown"] += expired
             counts["unbound"] = conn.execute(
                 "SELECT count(*) FROM outbound_ledger WHERE state IN ('pending','unwired','awaiting_approval') "
                 "AND COALESCE(account_scope, '')=''"

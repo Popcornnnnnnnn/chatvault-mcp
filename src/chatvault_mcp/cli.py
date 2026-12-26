@@ -940,6 +940,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_READ_ONLY_HELP = (
+    "Disable MCP sends, exports, media derivation and changes to configuration or the delivery ledger. "
+    "Configured history sync, refresh and recall scans continue outside demo mode."
+)
+
+
 @main.command()
 @click.option("--transport", type=click.Choice(["stdio", "sse", "streamable-http"]), default="stdio", help="MCP transport mechanism")
 @click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
@@ -983,7 +989,7 @@ def _emit_insecure_no_auth_warning() -> None:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Fail-closed read-only mode: omit every non-read-only tool (overrides --toolsets)",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",
@@ -1189,7 +1195,8 @@ def mcp(
             reader=HistoryReader(ws.decrypted_dir),
             core_only=core_only,
             toolsets=toolsets,
-            read_only=read_only,
+            # The HTTP demo allowlist also needs read-only behavior inside tools.
+            read_only=True if transport == "streamable-http" else read_only,
             demo_mode=True,
             spotlighting=spotlighting,
             spotlighting_mode=spotlighting_mode,
@@ -2279,7 +2286,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Fail-closed read-only mode on the MCP server: omit every non-read-only tool",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",
