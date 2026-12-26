@@ -1501,8 +1501,9 @@ def run_sync_watch(
     status_file: Optional[Path] = None,
     stop_event: Optional[threading.Event] = None,
     on_cycle: Optional[Callable[[SyncSummary, str], None]] = None,
+    on_tick: Optional[Callable[[SyncSummary, str], None]] = None,
 ) -> SyncSummary:
-    """Run continuous kqueue-driven incremental sync with periodic full fallback sweeps."""
+    """Run continuous native-watch (kqueue/inotify) incremental sync with fallback sweeps."""
     from chatvault_mcp.watcher.kqueue import VnodeWatch
 
     def _safe_write_status(summary: SyncSummary, cli_exit: Optional[int] = None) -> None:
@@ -1529,6 +1530,8 @@ def run_sync_watch(
         _safe_write_status(last_summary)
         if on_cycle is not None:
             on_cycle(last_summary, "initial")
+        if on_tick is not None:
+            on_tick(last_summary, "initial")
     except Exception as exc:
         logger.warning("Initial watch sync cycle failed (%s); continuing watch loop", type(exc).__name__)
         _safe_write_status(last_summary, cli_exit=1)
@@ -1593,6 +1596,8 @@ def run_sync_watch(
                         _safe_write_status(core_summary)
                     if on_cycle is not None and (core_summary.synced > 0 or changed):
                         on_cycle(core_summary, "incremental" if changed else "fallback_core")
+                if on_tick is not None:
+                    on_tick(core_summary or last_summary, "incremental" if changed else "fallback_core")
             except Exception as exc:
                 logger.warning("Sync watcher cycle error (%s); retrying", type(exc).__name__)
                 _safe_write_status(last_summary, cli_exit=1)

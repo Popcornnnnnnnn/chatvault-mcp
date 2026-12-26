@@ -39,7 +39,7 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 | **Chats, contacts, Moments, Favorites** | Multi-shard chats, contacts, group members, reply `threads`, `crm` relationships, Favorites (`favorite.db`), Moments (`sns.db` + ISAAC-64 cache export), `timeline`, `dossier`, `open-loops`, read-only `calls` | Needs Full Disk Access on macOS and SQLCipher 4 keys in `keys.json` |
 | **Anti-recall** | Dual-signal archival (`chatvault-mcp recall`, recall MCP tools, `/api/recalls`) plus automatic in-place restoration at the original chronological position in message reads, context, timeline, and exports (`include_recalls=True`, `--no-include-recalls` to disable) | Requires `chatvault-mcp recall` running before messages are revoked; restores inside ChatVault MCP surfaces only, never modifies the desktop client |
 | **Key extraction (`keys`)** | 4.0/4.1 Mach VM live scan (`--method vm`), 4.2+ non-sudo LLDB RW memory scan (`-m lldb`, no restart), APFS Shadow Bootstrap (`--shadow-bootstrap`), BYOK (`--import`, `--discover-external`, `--passphrase-file`), offline V2 `.dat` image key derivation (`--image-keys-only`), Page 1 HMAC checks, Keychain salt-rotation auto-heal | File access and developer settings do not confirm debugger access. If blocked, keep macOS protections enabled. Use `import-zip` and imported-archive search for exported conversations only. |
-| **Sync, search, and exports** | Continuous `kqueue` incremental sync (`sync --watch`), macOS LaunchAgent (`daemon`), MCP pre-query auto-sync, SQLite FTS5 + loopback Ollama/OpenAI vector RRF hybrid search, read-only watch triggers, zero-SIP merge-forward ZIP import (`import-zip`), HTML reports (`report`), private Obsidian/HTML/CSV/JSONL export (`export`) | Local-only loopback embeddings; `kqueue` falls back to polling on Windows |
+| **Sync, search, and exports** | Continuous `kqueue` / Linux `inotify` incremental sync (`sync --watch`), new-message JSON webhooks with structured mini-program metadata, macOS LaunchAgent (`daemon`), MCP pre-query auto-sync, SQLite FTS5 + loopback Ollama/OpenAI vector RRF hybrid search, read-only watch triggers, zero-SIP merge-forward ZIP import (`import-zip`), HTML reports (`report`), private Obsidian/HTML/CSV/JSONL export (`export`) | Local-only loopback embeddings; missing native watchers fall back to polling |
 | **Media, OCR, and STT** | Plain/XOR/V1/V2 `.dat` images, Apple Vision OCR, native MCP `ImageContent` (`return_image=True`), SILK v3 (`pilk`) and `OPUS_RAW_V1` (`libopus`) to WAV, local Whisper/custom STT, PDFKit/OOXML document text extraction, local `.mp4` video export | Local cached media only; no remote download from upstream servers; videos are not auto-indexed |
 | **MCP and REST** | 50 FastMCP tools (40 with `--core-only`, 34 with `--read-only`, or composable `--toolsets`), 8 MCP Resources, 4 Prompts, Streamable HTTP (`:8302/mcp`), legacy SSE (`:8301`), bearer-authenticated REST API (`:8300`) | Unified fail-closed `privacy_scope` (`excluded_contacts`, `excluded_groups`, `excluded_tags`, `--redact`); REST returns HTTP `503` if privacy metadata is unreadable |
 | **Multi-account (dual-client)** | Concurrent isolated sync, LaunchAgent daemons, 40-tool MCP servers (e.g. primary + secondary instances), inode-pinned `companion session-counts`, storage overlap checks (`maintenance isolation`), and dual zero-focus iLink send/receive | Live-verified on macOS Desktop Chat 4.2.1. See [Multi-account isolation](#multi-account-isolation) |
@@ -55,7 +55,7 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
 | Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | LLDB / Shadow | BYOK import only (Phase 2 planned) |
 | Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | BYOK / manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present |
-| Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup |
+| Real-time sync (`kqueue` / `inotify` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup |
 | Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel |
 | Outbound send | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink bridge |
 
@@ -93,7 +93,7 @@ Use `daemon task uninstall` before changing configuration paths or removing Pyth
 
 - **Full runtime separation**: Run separate config, `keys.json`, decrypted snapshot directory, LaunchAgent daemon, named MCP server instances (e.g. `chatvault`, `chatvault-b`), and optional iLink Bot bridge per running Desktop Chat 4.x account.
 - **Fail-closed verification**: `chatvault-mcp maintenance isolation` blocks overlapping storage paths, and `chatvault-mcp companion session-counts` pins source device/inode identities and rejects crossed snapshots with `snapshot_mismatch`.
-- **Zero GUI focus stealing**: Background sync uses `kqueue`, key extraction on 4.2+ uses non-sudo LLDB RW memory scanning, and dual-account sending uses official iLink Bots without UI clicks.
+- **Zero GUI focus stealing**: Background sync uses `kqueue` / `inotify`, key extraction on 4.2+ uses non-sudo LLDB RW memory scanning, and dual-account sending uses official iLink Bots without UI clicks.
 
 <details>
 <summary><strong>Manual install, quick-start commands, and minimal MCP config</strong></summary>
@@ -126,7 +126,7 @@ chatvault-mcp setup --interactive                              # guided onboardi
 chatvault-mcp setup --client claude-desktop --write            # write JSON MCP config (Claude Desktop / Cursor / Antigravity / Windsurf / OpenClaw; use --print for Codex / Claude Code)
 chatvault-mcp keys -m lldb -o ~/.config/chatvault-mcp/keys.json # 4.2+ non-sudo LLDB RW scan (or -m vm on 4.1, --shadow-bootstrap, --import)
 chatvault-mcp keys --image-keys-only                           # offline V2 .dat image key derivation
-chatvault-mcp sync --watch --core-only                         # continuous kqueue incremental sync
+chatvault-mcp sync --watch --core-only                         # continuous kqueue/inotify incremental sync
 chatvault-mcp recall --interval 2.0                            # dual-signal anti-recall monitor and local archive
 chatvault-mcp daemon install                                   # install KeepAlive macOS LaunchAgent
 chatvault-mcp index --chats --images --files --embed           # build FTS5 + loopback vector index

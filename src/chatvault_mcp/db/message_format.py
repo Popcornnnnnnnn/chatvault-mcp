@@ -419,14 +419,33 @@ def _format_appmsg(
         return out
 
     # 4. Mini-program
-    if app_type in (33, 36):
-        app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
+    weapp = appmsg.find("weappinfo")
+    if app_type in (33, 36, 44) or weapp is not None:
+        weapp_node = weapp if weapp is not None else appmsg
+        app_name = (
+            _findtext_any(appmsg, "sourcedisplayname", "appname")
+            or _findtext_any(weapp_node, "sourcedisplayname", "appname")
+        )
+        description = _findtext_any(appmsg, "des") or _findtext_any(weapp_node, "sourcedesc", "des")
+        appid = _findtext_any(weapp_node, "appid")
+        username = _findtext_any(weapp_node, "username", "sourceusername")
+        page_path = _findtext_any(weapp_node, "pagepath")
+        page_path = _strip_sensitive_url(page_path) if page_path else ""
         label = title or des or "小程序"
         prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
+        mini_program = {
+            "title": title,
+            "description": description,
+            "app_name": app_name,
+            "appid": appid,
+            "username": username,
+            "page_path": page_path,
+        }
         out = {
             "text": _truncate_text(f"{prefix} {label}", max_chars),
             "kind": "mini_program",
             "is_compact_summary": True,
+            "mini_program": {k: v for k, v in mini_program.items() if v},
         }
         if title:
             out["title"] = title

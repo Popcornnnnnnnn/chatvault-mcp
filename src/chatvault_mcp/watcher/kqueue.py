@@ -13,9 +13,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""kqueue vnode file system monitor for macOS WeChat databases."""
+"""Native file-system monitor for WeChat databases (kqueue on macOS/BSD, inotify on Linux)."""
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from enum import IntFlag
 import errno
@@ -23,6 +24,8 @@ import logging
 import os
 from pathlib import Path
 import stat
+import struct
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
@@ -33,7 +36,46 @@ try:
     import select
     HAS_KQUEUE = hasattr(select, "kqueue")
 except ImportError:
+    select = None  # type: ignore[assignment]
     HAS_KQUEUE = False
+
+
+_IN_NONBLOCK = 0x00000800
+_IN_CLOEXEC = 0x00080000
+_IN_MODIFY = 0x00000002
+_IN_ATTRIB = 0x00000004
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_IN_ISDIR = 0x40000000
+_INOTIFY_EVENT_HEADER = struct.Struct("iIII")
+
+
+def _load_inotify_libc() -> Any:
+    """Load Linux inotify symbols from the process C library, if available."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.inotify_rm_watch.restype = ctypes.c_int
+        return libc
+    except Exception:
+        return None
+
+
+_INOTIFY_LIBC = _load_inotify_libc()
+HAS_INOTIFY = _INOTIFY_LIBC is not None
 
 
 class VnodeFlags(IntFlag):
@@ -121,6 +163,12 @@ class VnodeWatch:
         self._last_event_time: Dict[Path, float] = {}
         self._event_seq = 0
         self._queue = None
+        self._backend: Optional[str] = None
+        self._inotify_fd = -1
+        self._inotify_wake_r = -1
+        self._inotify_wake_w = -1
+        self._inotify_wd_to_path: Dict[int, Path] = {}
+        self._inotify_path_to_wd: Dict[Path, int] = {}
 
         if HAS_KQUEUE:
             try:
@@ -130,9 +178,38 @@ class VnodeWatch:
                 except Exception:
                     pass
                 self._queue = q
+                self._backend = "kqueue"
             except Exception as e:
                 logger.debug("kqueue initialization skipped: %s", e)
                 self._queue = None
+
+        if self._backend is None and HAS_INOTIFY and _INOTIFY_LIBC is not None:
+            try:
+                inotify_fd = _INOTIFY_LIBC.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
+                if inotify_fd >= 0:
+                    wake_r = wake_w = -1
+                    try:
+                        wake_r, wake_w = os.pipe()
+                        os.set_blocking(wake_r, False)
+                        os.set_blocking(wake_w, False)
+                        os.set_inheritable(wake_r, False)
+                        os.set_inheritable(wake_w, False)
+                    except Exception:
+                        if wake_r >= 0:
+                            os.close(wake_r)
+                        if wake_w >= 0:
+                            os.close(wake_w)
+                        os.close(inotify_fd)
+                        raise
+                    self._inotify_fd = inotify_fd
+                    self._inotify_wake_r = wake_r
+                    self._inotify_wake_w = wake_w
+                    self._queue = inotify_fd
+                    self._backend = "inotify"
+            except Exception as e:
+                logger.debug("inotify initialization skipped: %s", e)
+                self._queue = None
+                self._backend = None
         self.queue = self._queue  # Legacy attribute access
 
         if self.base_dir and auto_rescan and self.base_dir.is_dir():
@@ -338,21 +415,25 @@ class VnodeWatch:
 
     @property
     def is_event_driven(self) -> bool:
-        """Return True when backed by an active OS kqueue descriptor."""
+        """Return True when backed by an active kqueue or inotify descriptor."""
         with self._lock:
-            return not self._closed and self._queue is not None
+            return not self._closed and self._backend is not None and self._queue is not None
 
     def wait(self, timeout: float = 30.0) -> bool:
         """
-        Poll kqueue for file system changes.
+        Wait for file system changes through kqueue or inotify.
         Returns True if monitored database files changed, False on timeout.
         """
         with self._lock:
             if self._closed:
                 return False
+            backend = self._backend
             queue = self._queue
 
-        if queue is None:
+        if backend == "inotify":
+            return self._wait_inotify(timeout)
+
+        if backend != "kqueue" or queue is None:
             sleep_s = max(0.0, float(timeout))
             if sleep_s > 0.0:
                 self._close_event.wait(sleep_s)
@@ -419,15 +500,159 @@ class VnodeWatch:
 
         return changed
 
-    def _arm_os_watch(self, p: Path, flags: VnodeFlags) -> None:
-        """Open OS file descriptor with O_EVTONLY and add kevent to kqueue."""
+    def _wait_inotify(self, timeout: float) -> bool:
+        """Wait on the inotify descriptor and translate kernel events into watcher events."""
         with self._lock:
-            if self._closed or not HAS_KQUEUE or self._queue is None:
+            if self._closed or self._inotify_fd < 0:
+                return False
+            inotify_fd = self._inotify_fd
+            wake_r = self._inotify_wake_r
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                ready, _, _ = select.select([inotify_fd, wake_r], [], [], remaining)
+            except (OSError, ValueError):
+                return False
+            if self._closed or self._backend != "inotify":
+                return False
+            if wake_r in ready:
+                try:
+                    os.read(wake_r, 1024)
+                except OSError:
+                    pass
+                return False
+            if inotify_fd in ready:
+                break
+            if remaining <= 0.0:
+                return False
+
+        changed = False
+        overflow = False
+        pending_events: List[Tuple[Path, VnodeFlags]] = []
+
+        with self._lock:
+            if self._closed or self._inotify_fd < 0:
+                return False
+            while True:
+                try:
+                    data = os.read(self._inotify_fd, 65536)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return False
+                if not data:
+                    break
+
+                offset = 0
+                data_len = len(data)
+                while offset + _INOTIFY_EVENT_HEADER.size <= data_len:
+                    wd, mask, _cookie, name_len = _INOTIFY_EVENT_HEADER.unpack_from(data, offset)
+                    offset += _INOTIFY_EVENT_HEADER.size
+                    raw_name = data[offset : offset + name_len]
+                    offset += name_len
+                    name = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+
+                    if mask & _IN_Q_OVERFLOW:
+                        overflow = True
+                        changed = True
+                        continue
+
+                    path = self._inotify_wd_to_path.get(wd)
+                    if path is None:
+                        continue
+
+                    is_dir = bool(mask & _IN_ISDIR) or path in self._watched_dirs
+                    if name and is_dir:
+                        child = path / name
+                        if mask & (_IN_CREATE | _IN_MOVED_TO):
+                            changed = True
+                            if child.exists() and not child.is_symlink():
+                                pending_events.append((child, VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_EXTEND))
+                        elif mask & (_IN_DELETE | _IN_MOVED_FROM):
+                            changed = True
+                            pending_events.append(
+                                (
+                                    child,
+                                    VnodeFlags.NOTE_DELETE
+                                    | (VnodeFlags.NOTE_RENAME if mask & _IN_MOVED_FROM else VnodeFlags(0)),
+                                )
+                            )
+                        elif mask & _IN_ATTRIB:
+                            pending_events.append((child, VnodeFlags.NOTE_ATTRIB))
+                        continue
+
+                    vflags = VnodeFlags(0)
+                    if mask & (_IN_MODIFY | _IN_CLOSE_WRITE):
+                        vflags |= VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_EXTEND
+                    if mask & _IN_ATTRIB:
+                        vflags |= VnodeFlags.NOTE_ATTRIB
+                    if mask & _IN_DELETE_SELF:
+                        vflags |= VnodeFlags.NOTE_DELETE
+                    if mask & (_IN_MOVE_SELF | _IN_IGNORED):
+                        vflags |= VnodeFlags.NOTE_RENAME
+
+                    if vflags or (mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED)):
+                        changed = True
+                        if mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+                            self._remove_inotify_path(
+                                path,
+                                wd,
+                                remove_kernel_watch=bool(mask & _IN_MOVE_SELF),
+                            )
+                            if not path.exists() and not (vflags & VnodeFlags.NOTE_WRITE):
+                                vflags |= VnodeFlags.NOTE_DELETE
+                        if vflags:
+                            pending_events.append((path, vflags or VnodeFlags.NOTE_WRITE))
+
+        for path, event_flags in pending_events:
+            self.emit_event(path, event_flags)
+
+        if not changed and not overflow:
+            return False
+
+        with self._lock:
+            if self._closed or self._backend != "inotify":
+                return changed
+            before = set(self.handles)
+            try:
+                self.rescan()
+            except OSError as exc:
+                logger.warning("Watcher rescan error (%s)", type(exc).__name__)
+            changed |= bool(set(self.handles) - before)
+
+        return changed or overflow
+
+    def _remove_inotify_path(self, path: Path, wd: int, *, remove_kernel_watch: bool) -> None:
+        """Drop one inotify path mapping while keeping the shared descriptor alive."""
+        with self._lock:
+            current_wd = self._inotify_path_to_wd.get(path)
+            if current_wd == wd:
+                self._inotify_path_to_wd.pop(path, None)
+                self._inotify_wd_to_path.pop(wd, None)
+                self.handles.pop(path, None)
+            if remove_kernel_watch and current_wd == wd and self._inotify_fd >= 0 and _INOTIFY_LIBC is not None:
+                try:
+                    _INOTIFY_LIBC.inotify_rm_watch(self._inotify_fd, wd)
+                except Exception:
+                    pass
+
+    def _arm_os_watch(self, p: Path, flags: VnodeFlags) -> None:
+        """Arm the active native backend for one file or directory."""
+        with self._lock:
+            if self._closed or self._queue is None:
                 return
             if p.is_symlink():
                 return
             if len(self.handles) >= self.max_watches:
                 raise OSError(errno.EMFILE, "Too many open files")
+
+            if self._backend == "inotify":
+                self._arm_inotify_watch(p)
+                return
+            if self._backend != "kqueue" or not HAS_KQUEUE:
+                return
 
             open_flags = (
                 getattr(os, "O_EVTONLY", os.O_RDONLY)
@@ -493,9 +718,66 @@ class VnodeWatch:
                 except OSError:
                     pass
 
+    def _arm_inotify_watch(self, p: Path) -> None:
+        """Register one path with the shared Linux inotify descriptor."""
+        if self._inotify_fd < 0 or _INOTIFY_LIBC is None:
+            return
+        old_wd = self._inotify_path_to_wd.get(p)
+        if old_wd is not None:
+            try:
+                _INOTIFY_LIBC.inotify_rm_watch(self._inotify_fd, old_wd)
+            except Exception:
+                pass
+            self._inotify_wd_to_path.pop(old_wd, None)
+            self._inotify_path_to_wd.pop(p, None)
+            self.handles.pop(p, None)
+
+        try:
+            is_dir = p.is_dir()
+        except OSError:
+            return
+        if is_dir:
+            mask = (
+                _IN_CREATE
+                | _IN_DELETE
+                | _IN_MOVED_FROM
+                | _IN_MOVED_TO
+                | _IN_ATTRIB
+                | _IN_DELETE_SELF
+                | _IN_MOVE_SELF
+            )
+        else:
+            mask = _IN_MODIFY | _IN_CLOSE_WRITE | _IN_ATTRIB | _IN_DELETE_SELF | _IN_MOVE_SELF
+
+        wd = _INOTIFY_LIBC.inotify_add_watch(
+            self._inotify_fd,
+            os.fsencode(p),
+            ctypes.c_uint32(mask),
+        )
+        if wd < 0:
+            err = ctypes.get_errno()
+            if err in (errno.EMFILE, errno.ENFILE, errno.ENOSPC):
+                raise OSError(errno.EMFILE, "Too many open files")
+            return
+
+        self._inotify_path_to_wd[p] = wd
+        self._inotify_wd_to_path[wd] = p
+        self.handles[p] = self._inotify_fd
+
     def _disarm_os_watch(self, p: Path) -> None:
-        """Close OS descriptor and remove from active handles."""
+        """Remove one native watch and release its OS handle when applicable."""
         with self._lock:
+            if self._backend == "inotify":
+                wd = self._inotify_path_to_wd.pop(p, None)
+                if wd is not None:
+                    self._inotify_wd_to_path.pop(wd, None)
+                    if self._inotify_fd >= 0 and _INOTIFY_LIBC is not None:
+                        try:
+                            _INOTIFY_LIBC.inotify_rm_watch(self._inotify_fd, wd)
+                        except Exception:
+                            pass
+                self.handles.pop(p, None)
+                return
             fd = self.handles.pop(p, None)
             if fd is not None:
                 try:
@@ -504,25 +786,53 @@ class VnodeWatch:
                     pass
 
     def close(self) -> None:
-        """Shut down the monitor and release all file descriptors and kqueue."""
+        """Shut down the monitor and release all native file descriptors."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             self._close_event.set()
-            if self._queue is not None:
+            backend = self._backend
+
+            if self._inotify_wake_w >= 0:
+                try:
+                    os.write(self._inotify_wake_w, b"\x00")
+                except OSError:
+                    pass
+
+            if backend == "kqueue":
+                for fd in list(self.handles.values()):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            if backend == "kqueue" and self._queue is not None:
                 try:
                     self._queue.close()
                 except (OSError, ValueError):
                     pass
-                self._queue = None
+            elif backend == "inotify":
+                if self._inotify_fd >= 0:
+                    try:
+                        os.close(self._inotify_fd)
+                    except OSError:
+                        pass
+                for fd in (self._inotify_wake_r, self._inotify_wake_w):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+            self._inotify_fd = -1
+            self._inotify_wake_r = -1
+            self._inotify_wake_w = -1
+            self._inotify_wd_to_path.clear()
+            self._inotify_path_to_wd.clear()
+            self._queue = None
+            self._backend = None
             self.queue = None
 
-            for fd in list(self.handles.values()):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
             self.handles.clear()
             self.watches.clear()
             self._watched_dirs.clear()

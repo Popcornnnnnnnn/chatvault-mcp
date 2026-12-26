@@ -38,7 +38,7 @@
 | **聊天、通讯录、朋友圈、收藏** | 多分片聊天记录、通讯录、群成员、回复串 `threads`、关系图谱 `crm`、收藏（`favorite.db`）、朋友圈（`sns.db` + ISAAC-64 缓存导出）、`timeline`、`dossier`、`open-loops`、只读通话记录 `calls` | macOS 需完全磁盘访问权限与 `keys.json` SQLCipher 4 密钥 |
 | **防撤回** | 双信号本地归档（`chatvault-mcp recall`、防撤回 MCP 工具、`/api/recalls`），并在消息读取、上下文、时间线与导出中默认按原时间位置静默还原（`include_recalls=True`，可用 `--no-include-recalls` 关闭） | 需在撤回前运行 `chatvault-mcp recall` 监听归档；仅在 ChatVault MCP 查询、时间线与导出中还原，绝不触碰桌面客户端进程或原库 |
 | **密钥提取（`keys`）** | 4.0/4.1 活体 Mach VM 扫描（`--method vm`）、4.2+ 免 sudo LLDB 活体内存扫描（`-m lldb`，无需重启桌面客户端）、免关 SIP APFS 影子副本（`--shadow-bootstrap`）、BYOK 导入/探测（`--import`、`--discover-external`、`--passphrase-file`）、V2 `.dat` 图片密钥离线推导（`--image-keys-only`）、Page 1 HMAC 体检与 Keychain 盐轮换自愈 | 文件可读、开发者设置已启用，都不代表应用允许调试。遇到限制时请保留系统保护。用 `import-zip` 导入合并转发压缩包，并通过导入归档搜索工具检索，仅覆盖已导出的会话。 |
-| **实时同步、检索与导出** | `kqueue` 持续增量同步（`sync --watch`）、macOS LaunchAgent 守护（`daemon`）、MCP 查询前自动保鲜、FTS5 + 本地回环 Ollama/OpenAI 向量 RRF 混合检索、只读监听触发器、免关 SIP 合并转发 ZIP 导入（`import-zip`）、离线 HTML 报表（`report`）、Obsidian/HTML/CSV/JSONL 私有导出（`export`） | 向量检索仅限本地回环；Windows 上 `kqueue` 自动回退为轮询 |
+| **实时同步、检索与导出** | `kqueue` / Linux `inotify` 持续增量同步（`sync --watch`）、新消息 JSON webhook（含结构化小程序消息）、macOS LaunchAgent 守护（`daemon`）、MCP 查询前自动保鲜、FTS5 + 本地回环 Ollama/OpenAI 向量 RRF 混合检索、只读监听触发器、免关 SIP 合并转发 ZIP 导入（`import-zip`）、离线 HTML 报表（`report`）、Obsidian/HTML/CSV/JSONL 私有导出（`export`） | 向量检索仅限本地回环；无原生 watcher 时自动回退为轮询 |
 | **多模态媒体、OCR 与语音转写** | 明文/XOR/V1/V2 `.dat` 图片解码、Apple Vision OCR、MCP 原生看图（`return_image=True`）、SILK v3（`pilk`）与 `OPUS_RAW_V1`（`libopus`）转 WAV、本地 Whisper/自定义 STT、PDFKit/Office 文档正文提取、本地 `.mp4` 视频导出 | 仅处理本地已缓存文件，不从远端服务器补拉；视频暂不自动抽帧建索引 |
 | **MCP 与 REST 接口** | 50 个 FastMCP 工具（`--core-only` 为 40 个核心工具，`--read-only` 为 34 个，或按 `--toolsets` 组合）、8 个 MCP Resources、4 个 Prompts、Streamable HTTP（`:8302/mcp`）、旧版 SSE（`:8301`）、Bearer 认证 REST API（`:8300`） | 全链路统一执行故障关闭 `privacy_scope`（屏蔽联系人/群/标签、`--redact` 脱敏）；隐私元数据不可读时 REST 直接返回 HTTP `503` |
 | **多实例 / 多账号隔离** | 多账号独立同步、独立 LaunchAgent、独立 40 工具 MCP 服务（如主号与副号实例）、inode 强绑定 `companion session-counts`、存储隔离检查（`maintenance isolation`）与双号零抢焦点 iLink 后台收发 | 已在 macOS 桌面聊天客户端 4.2.1 实测通过。详见 [多实例与多账号隔离](#多实例与多账号隔离) |
@@ -54,7 +54,7 @@
 | 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | LLDB / Shadow | 仅 BYOK 导入（Phase 2 规划） |
 | V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | BYOK / 手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 |
-| 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 |
+| 实时增量同步（`kqueue` / `inotify` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 |
 | Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel |
 | 外发消息 | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink 桥接 |
 
@@ -92,7 +92,7 @@
 
 - **全链路账号隔离**：每个运行中的桌面聊天客户端 4.x 账号使用独立配置、`keys.json`、解密快照目录、LaunchAgent 同步守护、命名 MCP 服务实例（如 `chatvault` 与 `chatvault-b`）以及可选的独立 iLink 桥接。
 - **故障关闭防串号**：`chatvault-mcp maintenance isolation` 校验两套存储路径无重叠；`chatvault-mcp companion session-counts` 强绑定源文件设备号与 inode，跨号读取直接返回 `snapshot_mismatch`。
-- **全程不抢桌面焦点**：实时同步走 `kqueue`，4.2+ 取钥走免 sudo LLDB 活体内存扫描，双号收发走官方 iLink 后台通道，零模拟点击。
+- **全程不抢桌面焦点**：实时同步走 `kqueue` / `inotify`，4.2+ 取钥走免 sudo LLDB 活体内存扫描，双号收发走官方 iLink 后台通道，零模拟点击。
 
 <details>
 <summary><strong>手动安装、常用 CLI 命令与最简 MCP 配置</strong></summary>
@@ -125,7 +125,7 @@ chatvault-mcp setup --interactive                               # 交互式向�
 chatvault-mcp setup --client claude-desktop --write             # 写入 JSON 客户端配置（Claude Desktop / Cursor / Antigravity / Windsurf / OpenClaw；Codex / Claude Code 仅支持 --print）
 chatvault-mcp keys -m lldb -o ~/.config/chatvault-mcp/keys.json # 4.2+ 免 sudo LLDB 活体取钥（4.1 可用 -m vm，或 --shadow-bootstrap / --import）
 chatvault-mcp keys --image-keys-only                            # 离线推导 V2 .dat 图片密钥
-chatvault-mcp sync --watch --core-only                          # kqueue 持续增量同步核心库
+chatvault-mcp sync --watch --core-only                          # kqueue/inotify 持续增量同步核心库
 chatvault-mcp recall --interval 2.0                             # 双信号防撤回实时监听与本地归档
 chatvault-mcp daemon install                                    # 安装 KeepAlive macOS LaunchAgent
 chatvault-mcp index --chats --images --files --embed            # 构建 FTS5 + 本地回环向量索引

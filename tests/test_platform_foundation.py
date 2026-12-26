@@ -89,8 +89,9 @@ def test_sync_imports_without_loading_lldb_keys_or_mcp_errors() -> None:
 def test_vnode_watch_wait_sleeps_without_kqueue_and_exposes_is_event_driven(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When kqueue is absent, wait() sleeps for timeout instead of spinning, and close() wakes it."""
+    """When no native watcher is available, wait() sleeps and close() wakes it."""
     monkeypatch.setattr("chatvault_mcp.watcher.kqueue.HAS_KQUEUE", False)
+    monkeypatch.setattr("chatvault_mcp.watcher.kqueue.HAS_INOTIFY", False)
     watcher = VnodeWatch(tmp_path)
     try:
         assert watcher._queue is None

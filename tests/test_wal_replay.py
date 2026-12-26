@@ -36,6 +36,7 @@ from chatvault_mcp.crypto.decrypt import (
     HMAC_SZ,
     IV_SZ,
     PAGE_SZ,
+    RESERVE_SZ,
     SALT_SZ,
     decrypt_database,
     decrypt_page,
@@ -237,6 +238,73 @@ def test_parse_wal_frame_boundaries_salt_cksum_uncommitted_pgno0_and_shrink(tmp_
     assert wal_shrink.stat().st_size == 0
 
 
+def test_parse_wcdb_current_generation_ignores_stale_tail(tmp_path: Path):
+    p1 = b"1" * PAGE_SZ
+    p2 = b"2" * PAGE_SZ
+    p3 = b"3" * PAGE_SZ
+    p4 = b"4" * PAGE_SZ
+    wal = tmp_path / "wcdb-mixed-generations.wal"
+    wal.write_bytes(
+        _build_wal_bytes(
+            [
+                (1, 2, p1),
+                (1, 2, p2),
+                (2, 2, p3),
+                (1, 2, p4),
+            ],
+            salt=(0x1000, 0x2000),
+            frame_salts=[
+                (0x1000, 0x2000),
+                (0x1000, 0x2000),
+                (0x1000, 0x2000),
+                (0x0FFF, 0xAAAA),
+            ],
+        )
+    )
+
+    pages, db_size = parse_committed_wal_frames(wal, page_size=PAGE_SZ)
+
+    assert db_size == 2
+    assert pages == {1: p2, 2: p3}
+
+
+def test_parse_wal_reset_and_mixed_generations_do_not_replay_stale_frames(
+    tmp_path: Path,
+):
+    page = b"X" * PAGE_SZ
+    header_salt = (0x1000, 0x2000)
+
+    reset_wal = tmp_path / "reset.wal"
+    reset_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 2, page), (2, 2, page)],
+            salt=header_salt,
+            frame_salts=[(0x0FFF, 0xAAAA), (0x0FFF, 0xAAAA)],
+        )
+    )
+    assert parse_committed_wal_frames(reset_wal, page_size=PAGE_SZ) == ({}, 0)
+
+    mixed_wal = tmp_path / "mixed.wal"
+    mixed_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 1, page), (2, 2, page)],
+            salt=header_salt,
+            frame_salts=[(0x0FFF, 0xAAAA), (0x0FFE, 0xBBBB)],
+        )
+    )
+    assert parse_committed_wal_frames(mixed_wal, page_size=PAGE_SZ) == ({}, 0)
+
+    corrupt_wal = tmp_path / "corrupt-current.wal"
+    corrupt_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 1, page)],
+            salt=header_salt,
+            corrupt_frame_idx=0,
+        )
+    )
+    assert parse_committed_wal_frames(corrupt_wal, page_size=PAGE_SZ) == ({}, 0)
+
+
 def test_incremental_wal_sync_equivalence_growth_and_fallback(tmp_path: Path):
     key = b"\x77" * 32
     salt = b"\x12" * SALT_SZ
@@ -390,6 +458,42 @@ def test_crypto_custom_page_size_reserve_and_strict_checks(tmp_path: Path):
     partial = tmp_path / "partial.db"
     partial.write_bytes(enc_4k.read_bytes()[:-10])
     assert decrypt_database(partial, tmp_path / "badpartial.db", key) is False
+
+
+def test_decrypt_database_ignores_preallocated_zero_tail(tmp_path: Path):
+    key = b"\x5A" * 32
+    salt = b"\xA5" * SALT_SZ
+    plain = tmp_path / "plain.db"
+    create_empty_sqlite_db_with_reserve(plain)
+    enc = tmp_path / "enc.db"
+    encrypt_database(plain, enc, key, salt=salt)
+    with enc.open("ab") as stream:
+        stream.write(b"\x00" * (PAGE_SZ * 3))
+
+    dec = tmp_path / "dec.db"
+
+    assert decrypt_database(enc, dec, key) is True
+    assert dec.read_bytes() == plain.read_bytes()
+
+
+def test_decrypt_database_ignores_stale_header_page_count(tmp_path: Path):
+    key = b"\x6B" * 32
+    salt = b"\xB6" * SALT_SZ
+    plain = tmp_path / "plain.db"
+    create_empty_sqlite_db_with_reserve(plain)
+    with plain.open("ab") as stream:
+        stream.write(b"V" * (PAGE_SZ - RESERVE_SZ) + b"\x00" * RESERVE_SZ)
+    raw = bytearray(plain.read_bytes())
+    raw[24:28] = (2).to_bytes(4, "big")
+    raw[92:96] = (1).to_bytes(4, "big")
+    plain.write_bytes(raw)
+    enc = tmp_path / "enc.db"
+    encrypt_database(plain, enc, key, salt=salt)
+
+    dec = tmp_path / "dec.db"
+
+    assert decrypt_database(enc, dec, key) is True
+    assert dec.read_bytes() == plain.read_bytes()
 
 
 def test_sync_audit_hardening(tmp_path: Path):
