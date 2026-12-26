@@ -31,9 +31,10 @@ from chatvault_mcp.watcher.recall import RecallArchive, ReferenceRecallArchive
 class MockHistoryReader:
     """Mock HistoryReader for controlled recall testing."""
 
-    def __init__(self, messages=None, chats=None):
+    def __init__(self, messages=None, chats=None, contacts=None):
         self._messages = messages or {}
         self._chats = chats or []
+        self._contacts = contacts or []
 
     def get_messages(self, session: str, limit: int = 1000, offset: int = 0):
         msgs = self._messages.get(session, [])
@@ -41,6 +42,9 @@ class MockHistoryReader:
 
     def list_chats(self, limit: int = 100, offset: int = 0):
         return {"chats": self._chats}
+
+    def list_contacts(self, limit: int = 100, offset: int = 0):
+        return self._contacts[offset : offset + limit]
 
 
 def test_recall_archive_initialization(tmp_path: Path):
@@ -696,7 +700,13 @@ def test_r2_p1_recall_scrubs_excluded_quoted_reply_and_raw_media_path(
             "type": 10000,
         },
     ]
-    reader = MockHistoryReader(messages={session: msgs})
+    reader = MockHistoryReader(
+        messages={session: msgs},
+        contacts=[
+            {"username": "wxid_alice01", "nick_name": "Alice PM"},
+            {"username": "wxid_bob0002", "nick_name": "Bob Eng"},
+        ],
+    )
     archive = RecallArchive(tmp_path, reader=reader)
     archive.index_current_messages(session)
     reader._messages[session] = [

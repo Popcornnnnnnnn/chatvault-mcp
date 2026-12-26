@@ -857,6 +857,19 @@ class PrivacyPolicy:
                         else scrubbed_content
                     )
 
+        if (is_grp or _is_group_session_id(sid)) and not out.get("restored_from_recall"):
+            if out.get("type") in (10000, 10002):
+                from chatvault_mcp.watcher.recall_merge import sanitize_anonymous_group_revoke
+
+                sanitized = sanitize_anonymous_group_revoke(out, session=sid, known_usernames=meta_lookup)
+                if sanitized is not out:
+                    q_str = query.strip() if isinstance(query, str) else ""
+                    if q_str and q_str.casefold() not in "撤回了一条消息":
+                        return None
+                    if "snippet" in sanitized and isinstance(sanitized.get("snippet"), str):
+                        sanitized["snippet"] = "撤回了一条消息"
+                    out = sanitized
+
         return out
 
     def filter_messages(

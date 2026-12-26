@@ -1600,3 +1600,247 @@ def test_c6_sessions_single_read_transaction_snapshot(
         assert res["sessions"][0]["username"] == "s_1@chatroom"
     finally:
         reader.close()
+
+
+def test_d1_numeric_real_account_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1: all-digit real accounts in Name2Id/contact.db are treated as verified IDs, not synthetic fallbacks."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp = "room_d1@chatroom"
+    _init_contact_db(
+        db_dir,
+        [
+            (1, "12345", "", "", ""),
+            (2, "67890", "", "", ""),
+            (3, "wxid_vis", "Alice", "", ""),
+            (4, grp, "GroupD1", "", ""),
+        ],
+    )
+    _init_session_db(db_dir, [(grp, 2, 0, "ok", 1760000100, "wxid_vis")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000100,
+        name2id=[(1, "12345"), (2, "67890"), (3, "wxid_vis")],
+        tables={
+            grp: [
+                # Hidden numeric account '12345' in Name2Id + archive claiming visible 'wxid_vis' -> MUST hide!
+                (1, 1001, 10002, 1, 1, 1760000010, "rev-hid-num"),
+                # DB real_sender_id=0 (unverified) + archive visible numeric account '67890' -> MUST restore!
+                (2, 1002, 10002, 2, 0, 1760000020, "rev-vis-num"),
+                # Unmapped real_sender_id=67890 (not in Name2Id, numerically collides with contact '67890') -> MUST sanitize!
+                (3, 1003, 10002, 3, 67890, 1760000030, '"CollidingNick" 撤回了一条消息'),
+            ]
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    arch._persist_recall(
+        {
+            "server_id": 1001, "session": grp, "sender": "Alice", "sender_wxid": "wxid_vis",
+            "content": "HID_NUM_MUST_NOT_LEAK", "recalled_at": 1760000011, "source": "tip",
+            "seq": 1, "created_at": 1760000010, "detected_at": 1760000012,
+        }
+    )
+    arch._persist_recall(
+        {
+            "server_id": 1002, "session": grp, "sender": "VisNum", "sender_wxid": "67890",
+            "content": "VIS_NUM_MUST_RESTORE", "recalled_at": 1760000021, "source": "tip",
+            "seq": 2, "created_at": 1760000020, "detected_at": 1760000022,
+        }
+    )
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "12345")
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
+        blob = json.dumps(_call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True), ensure_ascii=False)
+        assert "HID_NUM_MUST_NOT_LEAK" not in blob
+        assert "VIS_NUM_MUST_RESTORE" in blob
+        assert "CollidingNick" not in blob
+    finally:
+        reader.close()
+
+
+def test_d2_wxid_prefixed_nickname_backfill_new_and_legacy_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2: nickname starting with 'wxid_' (both new _persist_recall and legacy backfilled SQLite) is not a reliable ID."""
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp = "room_d2@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Alice", "", ""), (2, "wxid_other", "Other", "", ""), (3, grp, "GroupD2", "", "")])
+    _init_session_db(db_dir, [(grp, 2, 0, "ok", 1760000100, "wxid_vis")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000100,
+        name2id=[(1, "wxid_vis"), (2, "wxid_other")],
+        tables={
+            grp: [
+                # Case A: DB real_sender_id=0 + legacy backfilled nickname 'wxid_fakenick' (not in contact/Name2Id)
+                (1, 2001, 10002, 1, 0, 1760000010, '"wxid_fakenick" 撤回了一条消息'),
+                # Case B: DB verified 'wxid_vis' + legacy backfilled nickname 'wxid_fakenick'
+                (2, 2002, 10002, 2, 1, 1760000020, "rev-reliable-db"),
+            ]
+        },
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    # Create schema, then insert legacy-style rows where sender_wxid was backfilled with nickname 'wxid_fakenick'
+    arch._persist_recall(
+        {
+            "server_id": 2001, "session": grp, "sender": "wxid_fakenick", "sender_wxid": "",
+            "content": "D2_ANON_BODY", "recalled_at": 1760000011, "source": "tip",
+            "seq": 1, "created_at": 1760000010, "detected_at": 1760000012,
+        }
+    )
+    with contextlib.closing(sqlite3.connect(recall_path)) as db, db:
+        assert db.execute("SELECT sender_wxid FROM recalls WHERE server_id = 2001;").fetchone()[0] == ""
+        db.execute("UPDATE recalls SET sender_wxid = 'wxid_fakenick' WHERE server_id = 2001;")
+        db.execute(
+            "INSERT INTO recalls(server_id, session, sender, content, recalled_at, source, sender_wxid, chatroom_id, seq, created_at, detected_at) "
+            "VALUES(2002, ?, 'wxid_fakenick', 'D2_VALID_BODY', 1760000021, 'tip', 'wxid_fakenick', ?, 2, 1760000020, 1760000022);",
+            (grp, grp),
+        )
+
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=_make_config(db_dir, recall_path=recall_path), reader=reader, recall_archive=arch, spotlighting=False)
+        # Empty hide list: Case B MUST restore (no false conflict vs 0.9.0)
+        monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+        res_open = _call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True)
+        assert "D2_VALID_BODY" in json.dumps(res_open, ensure_ascii=False)
+
+        # Unrelated hide list: Case A MUST become plain '撤回了一条消息' (no body, no 'wxid_fakenick')
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_other")
+        res_priv = _call_tool(srv, "wechat_core_messages", session=grp, include_recalls=True)
+        row_2001 = [m for m in res_priv["messages"] if m["server_id"] == 2001]
+        assert len(row_2001) == 1 and row_2001[0]["content"] == "撤回了一条消息" and "wxid_fakenick" not in json.dumps(row_2001)
+        assert "D2_ANON_BODY" not in json.dumps(res_priv, ensure_ascii=False)
+    finally:
+        reader.close()
+
+
+def test_d3_anonymous_group_revoke_sanitized_in_dossier_and_unread_previews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D3: anonymous group revoke notices strip nicknames in dossier direct_messages and MCP/REST unread previews."""
+    from fastapi.testclient import TestClient
+    from chatvault_mcp.api.server import create_api_app
+
+    db_dir = tmp_path / "decrypted"
+    grp = "room_d3@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_vis", "Alice", "", ""), (2, "wxid_hid", "SecretBob", "", ""), (3, grp, "GroupD3", "", "")])
+    _init_session_db(db_dir, [(grp, 2, 2, "latest", 1760000100, "wxid_vis")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000100,
+        name2id=[(1, "wxid_vis"), (2, "wxid_hid")],
+        tables={
+            grp: [
+                (1, 3001, 1, 1, 1, 1760000010, "hello"),
+                (2, 3002, 10002, 2, 0, 1760000020, '<sysmsg type="revokemsg"><revokemsg><replacemsg><![CDATA["HiddenNickLeak" 撤回了一条消息]]></replacemsg></revokemsg></sysmsg>'),
+            ]
+        },
+    )
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    cfg = _make_config(db_dir)
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=cfg, reader=reader, spotlighting=False)
+        client = TestClient(create_api_app(config=cfg, reader=reader, api_token="t"), headers={"Authorization": "Bearer t"})
+
+        mcp_unread = _call_tool(srv, "wechat_core_unread", preview_messages=5, compact=True)
+        rest_unread = client.get("/api/unread", params={"preview_messages": 5, "compact": True}).json()
+        mcp_dossier = _call_tool(srv, "wechat_core_dossier", contact=grp, days=3650, format="json")
+        rest_dossier = client.get(f"/api/dossier/{grp}", params={"days": 3650}).json()
+
+        for label, payload in (
+            ("mcp_unread", mcp_unread),
+            ("rest_unread", rest_unread),
+            ("mcp_dossier", mcp_dossier),
+            ("rest_dossier", rest_dossier),
+        ):
+            blob = json.dumps(payload, ensure_ascii=False)
+            assert "HiddenNickLeak" not in blob, f"D3 leaked nickname in {label}"
+            assert "撤回了一条消息" in blob, f"D3 missing plain revoke in {label}"
+    finally:
+        reader.close()
+
+
+def test_d4_sender_filter_matches_restored_recall_sender_across_exits(tmp_path: Path) -> None:
+    """D4: filtering by sender matches the final restored recall sender when DB revoke row has real_sender_id=0."""
+    from click.testing import CliRunner
+    from fastapi.testclient import TestClient
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.cli import main as cli_main
+
+    db_dir = tmp_path / "decrypted"
+    recall_path = db_dir / "recall-archive.sqlite"
+    grp = "room_d4@chatroom"
+    _init_contact_db(db_dir, [(1, "wxid_alice", "Alice", "", ""), (2, grp, "GroupD4", "", "")])
+    _init_session_db(db_dir, [(grp, 2, 0, "ok", 1760000100, "wxid_alice")])
+    _init_msg_shard(
+        db_dir / "message" / "message_0.db",
+        timestamp_row=1760000100,
+        name2id=[(1, "wxid_alice")],
+        tables={grp: [(1, 4001, 10002, 1, 0, 1760000010, "rev-zero")]},
+    )
+    arch = RecallArchive(db_dir, archive_path=recall_path)
+    arch._persist_recall(
+        {
+            "server_id": 4001, "session": grp, "sender": "Alice", "sender_wxid": "wxid_alice",
+            "content": "D4_RESTORED_ALICE", "recalled_at": 1760000011, "source": "tip",
+            "seq": 1, "created_at": 1760000010, "detected_at": 1760000012,
+        }
+    )
+    cfg = _make_config(db_dir, recall_path=recall_path)
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(json.dumps({"wxid": "wxid_owner", "db_dir": str(db_dir), "decrypted_dir": str(db_dir), "recall_archive_path": str(recall_path)}))
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=cfg, reader=reader, recall_archive=arch, spotlighting=False)
+        client = TestClient(create_api_app(config=cfg, reader=reader, api_token="t"), headers={"Authorization": "Bearer t"})
+
+        mcp_res = _call_tool(srv, "wechat_core_messages", session=grp, sender="wxid_alice", include_recalls=True)
+        rest_res = client.get(f"/api/chats/{grp}/messages", params={"sender": "wxid_alice"}).json()
+        cli_tl = CliRunner().invoke(
+            cli_main, ["timeline", "--db-dir", str(db_dir), "--config", str(cfg_file), "--since", "1759999999", "--sender", "wxid_alice", "--json"]
+        )
+        assert cli_tl.exit_code == 0, cli_tl.output
+        assert "D4_RESTORED_ALICE" in json.dumps(mcp_res, ensure_ascii=False)
+        assert "D4_RESTORED_ALICE" in json.dumps(rest_res, ensure_ascii=False)
+        assert "D4_RESTORED_ALICE" in cli_tl.output
+        # Querying by synthetic fallback "0" must NOT match the restored Alice message
+        mcp_zero = _call_tool(srv, "wechat_core_messages", session=grp, sender="0", include_recalls=True)
+        assert mcp_zero["messages"] == []
+    finally:
+        reader.close()
+
+
+def test_d5_sessions_fallback_without_session_db_over_1000_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D5: without session.db, >1,000 chat tables paginate completely with accurate has_more and offset=1000."""
+    db_dir = tmp_path / "decrypted"
+    _init_contact_db(db_dir, [(1, "wxid_hid", "Hid", "", "")])
+    shard_path = db_dir / "message" / "message_0.db"
+    shard_path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(shard_path)) as db, db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(1760005000);")
+        db.execute("CREATE TABLE Name2Id(user_name TEXT);")
+        db.execute("INSERT INTO Name2Id VALUES('wxid_hid');")
+        for i in range(1006):
+            tname = md5_table(f"chat_{i}")
+            db.execute(f'CREATE TABLE "{tname}"(local_id INTEGER PRIMARY KEY, create_time INT);')
+            db.execute(f'INSERT INTO "{tname}" VALUES(1, ?);', (1760000000 + i,))
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hid")
+    reader = HistoryReader(db_dir)
+    try:
+        srv = create_mcp_server(config=_make_config(db_dir), reader=reader, spotlighting=False)
+        p1 = _call_tool(srv, "wechat_core_sessions", limit=1000, offset=0)
+        p2 = _call_tool(srv, "wechat_core_sessions", limit=1000, offset=1000)
+        assert p1["total"] == 1000 and p1["has_more"] is True
+        assert p2["total"] == 6 and p2["has_more"] is False
+    finally:
+        reader.close()

@@ -761,16 +761,21 @@ def filter_session(
 def recent_visible_messages(
     reader: Any, policy: PrivacyPolicy, session: str, meta: SessionMetaIndex, limit: int,
     *, since: Optional[int] = None, compact: bool = False,
+    max_scan: Optional[int] = None, scan_info: Optional[Dict[str, bool]] = None,
 ) -> list[dict]:
     """Read backward until the chronological preview contains enough visible rows."""
     visible = []
     cursor = None
-    while len(visible) < limit:
+    scanned = 0
+    batch_sz = min(200, max(limit * 4, 32)) if max_scan is not None else max(32, limit)
+    while len(visible) < limit and (max_scan is None or scanned < max_scan):
+        take = min(batch_sz, max_scan - scanned) if max_scan is not None else batch_sz
         pairs, more = reader.fetch_message_keyset_batch(
-            session, limit=max(32, limit), desc=True, since_time=since, compact=compact, after_key=cursor,
+            session, limit=take, desc=True, since_time=since, compact=compact, after_key=cursor,
         )
         if not pairs:
             break
+        scanned += len(pairs)
         for _, raw in pairs:
             row = policy.filter_message(raw, meta.meta_map, session=session, _name_index=meta.name_index)
             if row is not None:
@@ -779,7 +784,13 @@ def recent_visible_messages(
                     break
         if not more or cursor == pairs[-1][0]:
             break
+        if max_scan is not None and len(visible) < limit and scanned >= max_scan:
+            if scan_info is not None:
+                scan_info["scan_limit_reached"] = True
+            break
         cursor = pairs[-1][0]
+        if max_scan is not None:
+            batch_sz = min(200, batch_sz * 2)
     return list(reversed(visible))
 
 
