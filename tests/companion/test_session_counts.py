@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, closing
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,10 @@ async def serve(cfg, stderr):
         env=isolated_env(cfg.parent),
         args=["-m", "chatvault_mcp.cli", "companion", "session-counts", "--config", str(cfg), "--stdio"],
     )
-    async with stdio_client(params, errlog=stderr) as streams, ClientSession(*streams) as session:
+    async with (
+        stdio_client(params, errlog=stderr) as streams,
+        ClientSession(*streams, read_timeout_seconds=timedelta(seconds=20)) as session,
+    ):
         cap = (await session.initialize()).capabilities
         assert cap.resources is None and cap.prompts is None
         (tool,) = (await session.list_tools()).tools
@@ -90,15 +94,16 @@ async def serve(cfg, stderr):
 async def test_two_readers_never_switch_sources_or_accept_paths(tmp_path):
     a, *_ = fixture(tmp_path / "left")
     b, *_ = fixture(tmp_path / "right", [7, 0])
-    diagnostic = tmp_path / "stderr"
+    left_diag = tmp_path / "left.stderr"
+    right_diag = tmp_path / "right.stderr"
 
     async def get(session):
         reply = await session.call_tool(TOOL, {})
         assert not reply.isError and reply.structuredContent == json.loads(reply.content[0].text)
         return reply.structuredContent
 
-    with diagnostic.open("w") as log:
-        async with serve(a, log) as left, serve(b, log) as right:
+    with left_diag.open("w") as left_log, right_diag.open("w") as right_log:
+        async with serve(a, left_log) as left, serve(b, right_log) as right:
             one, two = await asyncio.gather(get(left), get(right))
             assert [one["unread_messages"], two["unread_messages"]] == [4, 7]
             denied = await left.call_tool(TOOL, {"path": "private override"})
@@ -107,7 +112,8 @@ async def test_two_readers_never_switch_sources_or_accept_paths(tmp_path):
             changed = await get(left)
             assert changed["code"] == "config_changed" and "sessions" not in changed
             assert await get(right) == two
-    assert not any(s in diagnostic.read_text() for s in ("private", "WARNING", "ERROR", "Traceback"))
+    combined_diag = left_diag.read_text() + right_diag.read_text()
+    assert not any(s in combined_diag for s in ("private", "WARNING", "ERROR", "Traceback"))
 
 
 def test_no_fallback_to_default_or_crossed_receipt(tmp_path, monkeypatch):
