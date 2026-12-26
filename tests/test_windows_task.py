@@ -65,3 +65,45 @@ def test_scheduled_sync_never_discovers_an_account_for_missing_config(tmp_path):
     result = CliRunner().invoke(main, args)
     assert result.exit_code == 1
     assert "Config file not found" in result.output
+
+
+def test_task_config_pins_account_and_runtime(tmp_path, monkeypatch):
+    from chatvault_mcp.windows_task import task_config
+
+    data = {k: str(tmp_path / k) for k in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir")}
+    path = tmp_path / "config.json"
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(tmp_path / "different"))
+    monkeypatch.setenv("CHATVAULT_WXID", "wxid_other")
+    for account in ("wxid_demo", ""):
+        path.write_text(json.dumps(dict(data, wxid=account)), encoding="utf-8")
+        cfg = task_config(path)
+        assert cfg.runtime_dir == (tmp_path / "runtime_dir").resolve()
+        assert cfg.wxid == account
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delenv("CHATVAULT_API_PORT", raising=False)
+    path.write_text(json.dumps(dict(data, api_port="oops")), encoding="utf-8")
+    result = CliRunner().invoke(main, ["daemon", "task", "install", "--config", str(path)])
+    assert result.exit_code == 1
+    assert "Invalid scheduled sync configuration" in result.output
+
+
+@pytest.mark.parametrize("label", [".", "..", "work.", "a..b"])
+def test_task_rejects_ambiguous_labels(label):
+    result = CliRunner().invoke(main, ["daemon", "task", "stop", "--label", label])
+    assert "Invalid task label" in result.output
+
+
+@pytest.mark.parametrize("code, expected", [(41, "ownership"), (42, "configuration differs")])
+def test_task_refusal_does_not_echo_private_output(monkeypatch, code, expected):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", "system")
+
+    def denied(*args, **kwargs):
+        raise subprocess.CalledProcessError(code, args, stderr=b"private diagnostic")
+
+    monkeypatch.setattr(subprocess, "run", denied)
+    result = CliRunner().invoke(main, ["daemon", "task", "status"])
+    assert result.exit_code == 1
+    assert expected in result.output
+    assert "private diagnostic" not in result.output
