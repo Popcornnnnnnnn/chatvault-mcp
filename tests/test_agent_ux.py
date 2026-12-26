@@ -1641,4 +1641,15 @@ def test_old_index_video_without_sender_stays_visible_only_in_visible_direct_cha
 
     assert not excluded("wxid_visible")
     assert excluded("wxid_hidden") and excluded("room@chatroom") and excluded("wxid_unknown")
+    unmapped = "Msg_" + "0" * 32
+    for session, meta in (
+        ("wxid_visible", None), ("wxid_visible", {}), ("wxid_visible", {"is_group": None}),
+        (unmapped, {"is_group": False}), ("alias", {"username": unmapped, "is_group": False}),
+        ("1@IM.CHATROOM", {"is_group": False}), ("alias", {"username": "1@im.chatroom", "is_group": False}),
+    ):
+        assert excluded(session, {session: meta}), (session, meta)
     assert excluded("wxid_visible", {})
+    for field, value in (("tags", ["Private"]), ("remark", "Secret"), ("alias", "hidden_alias")):
+        hidden = PrivacyPolicy(excluded_contacts=("Secret", "hidden_alias"), excluded_tags=("Private",))
+        hit = {"source_kind": "chat", "session": "wxid_visible", "metadata": {"type": 43, "sender_wxid": ""}}
+        assert hidden.is_index_hit_excluded(hit, {"wxid_visible": {"is_group": False, field: value}}), field

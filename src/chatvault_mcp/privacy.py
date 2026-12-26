@@ -724,7 +724,12 @@ class PrivacyPolicy:
     def _is_known_direct_chat(hit: Mapping[str, Any], meta_lookup: Mapping[str, Mapping[str, Any]]) -> bool:
         """In a direct chat the session check alone covers both possible senders."""
         session = str(hit.get("session") or "").strip()
-        return session in meta_lookup and not session.endswith("chatroom") and not meta_lookup[session].get("is_group")
+        meta = meta_lookup.get(session)
+        # An unmapped Msg_<md5> table is listed as non-group although its type is unknown.
+        if not isinstance(meta, Mapping) or meta.get("is_group") is not False:
+            return False
+        names = (session, str(meta.get("username") or session).strip())
+        return not any(name.startswith("Msg_") or _is_group_session_id(name) for name in names)
 
     def is_index_hit_excluded(
         self,
