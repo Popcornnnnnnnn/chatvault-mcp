@@ -32,7 +32,7 @@ from chatvault_mcp.db.message_format import (
     _safe_parse_xml,
     strip_group_sender_prefix,
 )
-from chatvault_mcp.db.reader import binding_message
+from chatvault_mcp.db.reader import binding_message, legacy_binding_messages
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
 from chatvault_mcp.private_files import (
@@ -247,14 +247,14 @@ def _message_watermark(msg: Mapping[str, Any]) -> Tuple[int, int, int]:
 
 
 def _message_canonical_id(msg: Mapping[str, Any]) -> str:
-    """Stable per-message identity for same-second deduplication."""
+    """Stable per-message identity for same-second deduplication (hashes full content)."""
     sid = _safe_int(msg.get("server_id"), 0)
     if sid != 0:
         return f"s:{sid}"
     lid = _safe_int(msg.get("local_id"), 0)
     if lid != 0:
         return f"l:{lid}"
-    msg = binding_message(dict(msg))
+    msg = binding_message(dict(msg), truncate_legacy=False)
     ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
     payload = json.dumps(
         {
@@ -1407,14 +1407,17 @@ def sync_obsidian_vault(
             if isinstance(raw_stored_ids, list)
             else None
         )
-        # Old ID-less watermarks hashed the terminal WCDB NUL as part of the body.
+        # Old ID-less watermarks hashed terminal WCDB NUL or 256 KiB truncated content.
         if seen_last_second_ids and any(key.startswith("h:") for key in seen_last_second_ids):
             for msg in sorted_msgs:
                 ts, server_id, local_id = _message_watermark(msg)
                 if server_id or local_id or ts != stored_entry.get("last_create_time"):
                     continue
-                legacy = dict(msg, content=_extract_msg_text(msg) + "\0")
-                if _message_canonical_id(legacy) in seen_last_second_ids:
+                legacy_candidates = [
+                    dict(msg, content=_extract_msg_text(msg) + "\0"),
+                    *legacy_binding_messages(dict(msg)),
+                ]
+                if any(_message_canonical_id(cand) in seen_last_second_ids for cand in legacy_candidates):
                     seen_last_second_ids.add(_message_canonical_id(msg))
         new_msgs = [
             m

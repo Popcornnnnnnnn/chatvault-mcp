@@ -688,14 +688,12 @@ def export_offline_html_transcript(
         recalled_cls = " recalled" if is_recalled else ""
         recalled_badge = '<span class="recalled-badge">Recalled</span>' if is_recalled else ""
 
-        search_blob = " ".join(
-            [speaker, time_str, msg_id, parsed["text"][:4096]]
-            + (["recalled"] if is_recalled else [])
-            + [it["content"][:512] for it in parsed["merged_items"][:64]]
-        )[:8192].lower()
+        search_meta = " ".join(
+            [speaker, time_str, msg_id] + (["recalled"] if is_recalled else [])
+        ).lower()
 
         rows_html.append(
-            f'<div class="msg-row {side_cls}{recalled_cls} filterable-item" data-search="{_esc(search_blob)}">'
+            f'<div class="msg-row {side_cls}{recalled_cls} filterable-item" data-search="{_esc(search_meta)}">'
             '<div class="msg-meta">'
             f"<strong>{_esc(speaker)}</strong>"
             f"<span>{_esc(time_str)}</span>"

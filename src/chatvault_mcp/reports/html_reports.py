@@ -569,8 +569,9 @@ _INTERACTIVE_JS = """
     items.forEach(function(el) {
       var visible = true;
       if (q) {
-        var hay = (el.getAttribute("data-search") || el.textContent || "").toLowerCase();
-        if (hay.indexOf(q) === -1) visible = false;
+        var meta = (el.getAttribute("data-search") || "").toLowerCase();
+        var body = (el.textContent || "").toLowerCase();
+        if (meta.indexOf(q) === -1 && body.indexOf(q) === -1) visible = false;
       }
       if (visible) {
         Object.keys(activeFilters).forEach(function(group) {

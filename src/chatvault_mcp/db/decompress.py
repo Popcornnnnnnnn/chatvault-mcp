@@ -35,6 +35,7 @@ _ZSTD_READ_CHUNK = 32 * 1024
 
 # Maximum allowed size for decompressed text (256 KiB default; export paths pass 2 MiB explicitly)
 MAX_CONTENT_BYTES: int = 256 * 1024
+TRUNCATED_SUFFIX: str = "... [TRUNCATED]"
 
 # WCDB column type compression flags
 WCDB_CT_PLAIN: int = 0
@@ -86,6 +87,33 @@ def truncate_utf8_bytes(value: str | bytes, max_bytes: int) -> str:
     while decoded and len(decoded.encode("utf-8")) > cap:
         decoded = decoded[:-1]
     return decoded
+
+
+def truncate_content_text(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> str:
+    """Truncate *value* with the canonical v0.9.0 rule without double-truncating."""
+    cap = max(1, int(max_bytes))
+    if value.endswith(TRUNCATED_SUFFIX):
+        prefix = value[: -len(TRUNCATED_SUFFIX)]
+        # Allow +3 bytes for a single trailing U+FFFD from v0.9.0's zstd fast path.
+        if len(prefix.encode("utf-8", errors="replace")) <= cap + 3:
+            return value
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) <= cap:
+        return value
+    return truncate_utf8_bytes(encoded, cap) + TRUNCATED_SUFFIX
+
+
+def legacy_zstd_truncated_variant(value: str, max_bytes: int = MAX_CONTENT_BYTES) -> Optional[str]:
+    """Return v0.9.0's zstd fast-path replacement-char variant when truncated at a multibyte boundary."""
+    cap = max(1, int(max_bytes))
+    if not value.endswith(TRUNCATED_SUFFIX):
+        return None
+    prefix = value[: -len(TRUNCATED_SUFFIX)]
+    if prefix.endswith("\ufffd"):
+        return None
+    if len(prefix.encode("utf-8", errors="replace")) < cap:
+        return prefix + "\ufffd" + TRUNCATED_SUFFIX
+    return None
 
 
 def _decompress_zlib_bounded(payload: bytes, cap: int, wbits: int) -> Tuple[bytes, bool]:
@@ -207,7 +235,7 @@ def _decode_content(
     if isinstance(content, str):
         encoded = content.encode("utf-8", errors="replace")
         if len(encoded) > cap:
-            return truncate_utf8_bytes(encoded, cap) + "... [TRUNCATED]"
+            return truncate_utf8_bytes(encoded, cap) + TRUNCATED_SUFFIX
         return content
 
     # 3. None or empty

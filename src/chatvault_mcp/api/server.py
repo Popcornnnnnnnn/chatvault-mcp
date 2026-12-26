@@ -39,7 +39,11 @@ from chatvault_mcp.env import get_env
 from chatvault_mcp.crypto.sync import SyncManager
 from chatvault_mcp.db.dossier import DossierBuilder
 from chatvault_mcp.db.embeddings import build_embedding_client
-from chatvault_mcp.db.favorites import FavoritesReader
+from chatvault_mcp.db.favorites import (
+    FavoritesReader,
+    normalize_favorites_pagination,
+    strip_internal_favorite_fields,
+)
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker
@@ -1082,19 +1086,18 @@ def create_api_app(
         tag: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
         """List or search parsed WeChat Favorites from decrypted favorite.db."""
+        eff_limit, eff_offset = normalize_favorites_pagination(limit, offset, max_limit=500)
         policy = policy_provider.get()
         if policy.is_empty:
             if q and q.strip():
                 res = favorites_reader.search_favorites(
-                    q, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    q, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             else:
                 res = favorites_reader.list_favorites(
-                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             if isinstance(res, dict) and isinstance(res.get("favorites"), list):
-                from chatvault_mcp.db.favorites import strip_internal_favorite_fields
-
                 res = dict(res)
                 res["favorites"] = [
                     strip_internal_favorite_fields(dict(fav))
@@ -1114,15 +1117,15 @@ def create_api_app(
             if (cleaned := filter_favorite(policy, fav, meta_index, query=q)) is not None
         ]
         total_visible = len(visible)
-        page = visible[offset : offset + limit]
+        page = visible[eff_offset : eff_offset + eff_limit]
         out: Dict[str, Any] = {
             "schema": "wechat.core.v1",
             "available": available,
             "favorites": page,
             "total": total_visible,
-            "offset": offset,
-            "limit": limit,
-            "has_more": (offset + len(page)) < total_visible,
+            "offset": eff_offset,
+            "limit": eff_limit,
+            "has_more": (eff_offset + len(page)) < total_visible,
             "freshness": int(time.time()),
         }
         if q and q.strip():
