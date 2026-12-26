@@ -14,27 +14,10 @@ from mcp.server.fastmcp import FastMCP
 from chatvault_mcp.mcp.errors import ERROR_SCHEMA
 
 
-def parse_snapshot_cursor(cursor: str | int) -> int:
-    if isinstance(cursor, str):
-        try:
-            value = int(cursor.strip().removeprefix("cursor_"))
-        except ValueError as exc:
-            raise ValueError("Invalid cursor format; use next_cursor from the previous page") from exc
-    elif type(cursor) is int:
-        value = cursor
-    else:
-        raise ValueError(f"Invalid cursor type: {type(cursor).__name__}")
-    if value < 0:
-        raise ValueError("Cursor offset must be non-negative")
-    if value > 2**63 - 1:
-        raise ValueError("Cursor offset exceeds the snapshot range")
-    return value
-
-
 _HINTS = {
     "cursor": "Reuse next_cursor with the same filters.",
     "offset": "Rows to skip. Omit with cursor.",
-    "latest": "Use false when paging with cursor.",
+    "latest": "Keep the same value when paging.",
     "order": "asc oldest first, desc newest first.",
     "enrich_media": "auto derives locally. Read-only uses cache.",
     "session": "Exact resolved session ID.",
@@ -50,6 +33,18 @@ class ChatVaultMCP(FastMCP):
     def remove_tool(self, name: str) -> None:
         super().remove_tool(name)
         self.sync_handlers.pop(name, None)
+
+    async def list_resources(self) -> list[types.Resource]:
+        resources = await super().list_resources()
+        push = getattr(self, "_wechat_event_push", None)
+        if push and push.privacy_active and push.privacy_active():
+            # Group names themselves are private. This also handles a policy
+            # enabled after the static resources were initially registered.
+            resources = [
+                r for r in resources
+                if str(r.uri) not in push.resources or await push.discoverable(r.uri)
+            ]
+        return resources
 
     async def list_tools(self) -> list[types.Tool]:
         tools = await super().list_tools()

@@ -303,7 +303,9 @@ def media_list_counts(items: list[dict]) -> dict:
 
 
 def _stamp(st: os.stat_result) -> tuple:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    # On Windows, st_ctime is the creation time from lstat() but the change time from fstat().
+    ctime = 0 if sys.platform == "win32" else st.st_ctime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, ctime
 
 
 class _AttachmentScan:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import asyncio
 from datetime import timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,107 @@ def test_read_only_recalls_scan_except_demo(test_reader: HistoryReader, demo):
     result = server.call_tool_sync("wechat_core_recalls", {"session": "synthetic"})
     assert result["recalls"] == []
     assert archive.exists() is not demo
+
+
+def _ledger_files(path):
+    return {p.name: (hashlib.sha256(p.read_bytes()).digest(), p.stat().st_mtime_ns) for p in path.parent.iterdir()}
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_clean_wal_read_does_not_create_sidecars(tmp_path, test_reader, locked):
+    path = tmp_path / "queue" / "outbound.sqlite"
+    ledger = OutboundLedger(path)
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO outbound_ledger(idempotency_key,target,body,state,created_at,updated_at) "
+                   "VALUES ('existing','synthetic','','sending',1,2)")
+    server = create_mcp_server(reader=test_reader, read_only=True, outbound_ledger=ledger)
+    before = _ledger_files(path)
+    assert len(before) == 1
+    if locked:
+        path.parent.chmod(0o500)
+    try:
+        assert server.call_tool_sync("wechat_core_health")["queue"]["inferred_unknown"] == 1
+        result = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "existing"})
+        assert result["status"] == "unknown" and result["attempts"] == 0
+        assert _ledger_files(path) == before
+    finally:
+        path.parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_immutable_read_retries_once_when_writer_starts(tmp_path, monkeypatch, interrupted):
+    path = tmp_path / "queue" / "outbound.sqlite"
+    OutboundLedger(path)
+    inspector = OutboundLedger.open_read_only(path)
+    connect = sqlite3.connect
+    modes = []
+    with contextlib.ExitStack() as stack:
+
+        def connect_with_writer(database, **kwargs):
+            modes.append("immutable=1" in database)
+            if len(modes) == 1:
+                writer = stack.enter_context(contextlib.closing(connect(path)))
+                with writer:
+                    writer.execute("UPDATE queue_state SET paused=1")
+                if interrupted:
+                    raise sqlite3.DatabaseError("synthetic interruption")
+            return connect(database, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_with_writer)
+        assert inspector.queue_state()["paused"]
+        assert modes == [True, False]
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="POSIX directory permissions")
+def test_unreadable_wal_preserves_health_without_stale_counts(tmp_path, test_reader):
+    source = tmp_path / "source" / "outbound.sqlite"
+    OutboundLedger(source)
+    path = tmp_path / "locked" / "outbound.sqlite"
+    path.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(source)) as writer, writer:
+        writer.execute("UPDATE queue_state SET paused=1")
+        writer.commit()
+        for suffix in ("", "-wal"):
+            Path(str(path) + suffix).write_bytes(Path(str(source) + suffix).read_bytes())
+    before = _ledger_files(path)
+    path.parent.chmod(0o500)
+    try:
+        server = create_mcp_server(reader=test_reader, read_only=True, outbound_ledger=OutboundLedger(path, read_only=True))
+        health = server.call_tool_sync("wechat_core_health")
+        assert health["status"] == "ok" and health["queue"]["available"] is False
+        assert "WAL" in health["queue"]["hint"] and "sending" not in health["queue"]
+        result = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "absent"})
+        assert result["schema"] == ERROR_SCHEMA and "WAL" in result["message"]
+        assert str(path) not in str(result) and _ledger_files(path) == before
+    finally:
+        path.parent.chmod(0o700)
+
+
+def test_nonempty_legacy_ledger_is_not_migrated(tmp_path, test_reader):
+    path = tmp_path / "queue" / "legacy.sqlite"
+    path.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE outbound_ledger(idempotency_key TEXT PRIMARY KEY, state TEXT, target TEXT, "
+                   "attempts INTEGER, updated_at REAL)")
+        db.executemany("INSERT INTO outbound_ledger VALUES(?, ?, 'synthetic', 2, ?)",
+                       [("old", "sending", 1), ("live", "sending", 2**40), ("queued", "pending", 1)])
+    before = _ledger_files(path)
+    server = create_mcp_server(reader=test_reader, read_only=True, outbound_ledger=OutboundLedger(path, read_only=True))
+    queue = server.call_tool_sync("wechat_core_health")["queue"]
+    assert (queue["inferred_unknown"], queue["unknown"], queue["sending"], queue["unbound"]) == (1, 1, 1, 1)
+    record = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "old"})
+    assert record["status"] == "unknown" and record["inference_persisted"] is False
+    assert record["attempts"] == 2 and record["attempt_history"] == [] and record["operation_id"] is None
+    assert _ledger_files(path) == before
+
+
+def test_sender_filter_hint_is_neutral(test_reader, monkeypatch):
+    known = test_reader.list_chats()[0]["username"]
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "filtered")
+    server = create_mcp_server(reader=test_reader)
+    result = server.call_tool_sync("wechat_core_search", {"query": "test", "session": known, "sender": "filtered"})
+    assert result["excluded"] and not result["results"]
+    assert "filter" in result["hint"] and "hidden" not in result["hint"] and "session ID" not in result["hint"]
 
 
 @pytest.mark.parametrize("injected", [False, True])
@@ -1270,9 +1372,17 @@ async def test_stdio_read_only_snapshot_and_cursors(tmp_path: Path) -> None:
             assert not past_end["has_more"] and past_end["next_cursor"] is None
 
         bad_cursor = "测试🙂" * 1000
-        for name, field in (("wechat_core_messages", "session"), ("wechat_core_events", "group"), ("wechat_messages", "username")):
-            error = await call(name, **{field: session}, cursor=bad_cursor)
-            assert error["schema"] == ERROR_SCHEMA
+        for name, args in (
+            ("wechat_core_messages", {"session": session}),
+            ("wechat_core_search", {"session": session, "query": "test"}),
+            ("wechat_core_search_all", {"query": "test"}),
+            ("wechat_core_events", {"group": session}),
+            ("wechat_core_timeline", {}),
+            ("wechat_messages", {"username": session}),
+            ("wechat_search", {"q": "test"}),
+        ):
+            error = await call(name, **args, cursor=bad_cursor)
+            assert error["schema"] == ERROR_SCHEMA and error["code"] == "invalid_cursor"
             assert "cursor" in error["message"].lower()
             assert bad_cursor not in str(error)
 

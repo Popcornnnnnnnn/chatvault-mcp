@@ -42,8 +42,10 @@ from chatvault_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from chatvault_mcp.cursors import InvalidCursor, parse_snapshot_cursor
 from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
+from chatvault_mcp.db.decompress import truncate_utf8_bytes
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
 from chatvault_mcp.db.favorites import FavoritesReader
@@ -85,7 +87,7 @@ from chatvault_mcp.mcp.progress import (
     report_progress,
     run_sync_with_progress,
 )
-from chatvault_mcp.mcp.protocol import ChatVaultMCP, parse_snapshot_cursor
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.spotlighting import (
     ToxicFlowGuard,
@@ -107,14 +109,18 @@ from chatvault_mcp.privacy_scope import (
     filter_paged_items,
     filter_recall,
     filter_transform_paged_items,
-    is_index_hit_visible,
+    filter_index_hit,
+    scoped_recall_stats,
+    scoped_index_stats,
+    media_source_visible,
+    visible_event_page,
     is_moment_author_excluded,
     is_moment_finder_excluded,
     is_session_excluded,
     is_target_excluded,
     resolve_meta_matches_by_name,
 )
-from chatvault_mcp.reply.ledger import OutboundLedger
+from chatvault_mcp.reply.ledger import LedgerUnavailable, OutboundLedger
 from chatvault_mcp.reply.receipts import account_scope, operation_view
 from chatvault_mcp.reply.reconcile import check_history
 from chatvault_mcp.send import (
@@ -193,6 +199,53 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_moments_image_export": ["tid"],
     "wechat_moments_cache_export": [],
 }
+
+_MAX_MCP_CONTENT_BYTES = 256 * 1024
+_MCP_CAPPED_TEXT_KEYS = frozenset(
+    {
+        "content",
+        "body",
+        "text",
+        "original_content",
+        "recalled_content",
+        "quote_content",
+        "quoted_content",
+        "description",
+        "markdown",
+    }
+)
+
+
+def _cap_mcp_payload_content(payload: Any, *, max_bytes: int = _MAX_MCP_CONTENT_BYTES) -> Any:
+    """Bound individual message text fields returned over MCP so 2 MiB DB payloads cannot bloat tool JSON."""
+    if isinstance(payload, dict):
+        changed = False
+        out: Dict[str, Any] = {}
+        for k, v in payload.items():
+            if k in _MCP_CAPPED_TEXT_KEYS and isinstance(v, str):
+                if len(v) * 4 > max_bytes:
+                    enc = v.encode("utf-8", errors="replace")
+                    if len(enc) > max_bytes:
+                        out[k] = truncate_utf8_bytes(enc, max_bytes) + "... [TRUNCATED]"
+                        changed = True
+                        continue
+                out[k] = v
+            else:
+                nv = _cap_mcp_payload_content(v, max_bytes=max_bytes)
+                if nv is not v:
+                    changed = True
+                out[k] = nv
+        return out if changed else payload
+    if isinstance(payload, list):
+        changed = False
+        out_list = []
+        for item in payload:
+            ni = _cap_mcp_payload_content(item, max_bytes=max_bytes)
+            if ni is not item:
+                changed = True
+            out_list.append(ni)
+        return out_list if changed else payload
+    return payload
 
 
 def create_mcp_server(
@@ -492,10 +545,11 @@ def create_mcp_server(
     ) -> Any:
         if isinstance(payload, Mapping) and payload.get("schema") == "wechat.core.error.v1":
             return payload
+        bounded = _cap_mcp_payload_content(payload)
         if ingest_toxic_flow:
-            active_toxic_guard.record_payload(payload, default_session=source_session)
+            active_toxic_guard.record_payload(bounded, default_session=source_session)
         return apply_spotlighting(
-            payload,
+            bounded,
             enabled=resolved_spotlighting,
             mode=resolved_spotlighting_mode,
         )
@@ -614,14 +668,14 @@ def create_mcp_server(
 
     def _parse_offset_cursor(cursor: Optional[str], offset: int) -> int:
         if cursor and offset > 0:
-            raise ValueError("Use either a snapshot cursor or offset, not both")
+            raise InvalidCursor("Use either a snapshot cursor or offset, not both")
         if cursor is not None and cursor != "":
             return parse_snapshot_cursor(cursor)
         return max(0, int(offset))
 
     unavailable_session = {
         "session_found": False,
-        "hint": "Check the exact session ID with wechat_core_resolve_session and retry with a visible session.",
+        "hint": "Review the filters and use wechat_core_resolve_session to select a conversation.",
     }
 
     def _session_status(session: str, rows: list) -> dict:
@@ -905,6 +959,29 @@ def create_mcp_server(
     # 39 Core Tools
     # -----------------------------------------------------------------------
 
+    def _queue_info() -> dict:
+        try:
+            ledger = _get_outbound_ledger(create=False)
+            counts = ledger.counts() if ledger is not None else {}
+            state = ledger.queue_state() if ledger is not None else {}
+        except LedgerUnavailable as exc:
+            return {"available": False, "reason": "ledger_unavailable", "hint": str(exc)}
+
+        info = {
+            "paused": state.get("paused", False),
+            "paused_reason": redact_sensitive(state["paused_reason"]) if state.get("paused_reason") else None,
+            "consecutive_failures": state.get("consecutive_failures", 0),
+            **{key: counts.get(key, 0) for key in (
+                "pending", "sending", "submitted", "unknown", "unbound", "staged", "sent", "failed",
+                "awaiting_approval", "rejected",
+            )},
+        }
+        if counts.get("inferred_unknown"):
+            info.update(
+                inferred_unknown=counts["inferred_unknown"], inference_reason="lease_expired", inference_persisted=False,
+            )
+        return info
+
     @_register_tool()
     def wechat_core_health() -> dict:
         """Version, service health, configured read/event/send scope and queue state."""
@@ -940,52 +1017,7 @@ def create_mcp_server(
             except WeChatConfigError:
                 pass
 
-            ledger = _get_outbound_ledger(create=False)
-            if ledger is not None:
-                counts = ledger.counts()
-                qstate = ledger.queue_state()
-                queue_info: Dict[str, Any] = {
-                    "paused": qstate["paused"],
-                    "paused_reason": (
-                        redact_sensitive(qstate["paused_reason"])
-                        if qstate["paused_reason"]
-                        else None
-                    ),
-                    "consecutive_failures": qstate["consecutive_failures"],
-                    "pending": counts["pending"],
-                    "sending": counts["sending"],
-                    "submitted": counts["submitted"],
-                    "unknown": counts["unknown"],
-                    "unbound": counts["unbound"],
-                    "staged": counts.get("staged", 0),
-                    "sent": counts["sent"],
-                    "failed": counts["failed"],
-                    "awaiting_approval": counts["awaiting_approval"],
-                    "rejected": counts["rejected"],
-                }
-                if counts.get("inferred_unknown"):
-                    queue_info.update(
-                        inferred_unknown=counts["inferred_unknown"],
-                        inference_reason="lease_expired",
-                        inference_persisted=False,
-                    )
-            else:
-                queue_info = {
-                    "paused": False,
-                    "paused_reason": None,
-                    "consecutive_failures": 0,
-                    "pending": 0,
-                    "sending": 0,
-                    "submitted": 0,
-                    "unknown": 0,
-                    "unbound": 0,
-                    "sent": 0,
-                    "failed": 0,
-                    "rejected": 0,
-                    "staged": 0,
-                    "awaiting_approval": 0,
-                }
-
+            queue_info = _queue_info()
             policy = _get_privacy_policy()
             visible_blocked_targets = list(send_cfg.blocked_targets)
             if not policy.is_empty and visible_blocked_targets:
@@ -2864,6 +2896,11 @@ def create_mcp_server(
         """Report recall archive coverage: indexed messages, recall rows and their sources."""
         def _impl() -> dict:
             if recall_archive is not None:
+                policy = _get_privacy_policy()
+                if not policy.is_empty:
+                    return {"schema": "wechat.core.v1", **scoped_recall_stats(
+                        policy, recall_archive, _build_session_meta_index(policy)
+                    )}
                 stats = recall_archive.get_recall_stats()
                 return {
                     "schema": "wechat.core.v1",
@@ -3196,9 +3233,9 @@ def create_mcp_server(
                                 )
                             )
 
-                    idx_hits = filter_paged_items(
+                    idx_hits = filter_transform_paged_items(
                         _fetch_idx_page,
-                        lambda hit: is_index_hit_visible(policy, hit, meta_index),
+                        lambda hit: filter_index_hit(policy, hit, meta_index, query),
                         limit=eff_limit,
                         offset=0,
                         max_batch=200,
@@ -4098,10 +4135,10 @@ def create_mcp_server(
         limit: int = 100,
         refresh: bool = False,
     ) -> dict:
-        """Poll a configured event journal. Persist the decimal next_cursor after processing; duplicates are possible."""
+        """Poll journal events. Reuse decimal next_cursor with the same group and privacy policy only."""
         def _impl() -> dict:
             if cursor and (not cursor.isdecimal() or len(cursor) > 19 or int(cursor) > 2**63 - 1):
-                raise ValueError("Invalid event cursor; use the decimal next_cursor from the previous poll")
+                raise InvalidCursor("Invalid event cursor; use the decimal next_cursor from the previous poll")
             _ensure_fresh(refresh)
             result = {
                 "schema": "wechat.core.events.v1",
@@ -4118,8 +4155,11 @@ def create_mcp_server(
                     hint="Use snapshot reads or connect to a server with an event journal.",
                 )
             policy = _get_privacy_policy()
-            if not policy.is_empty and is_target_excluded(policy, group, _build_session_meta_index(policy)):
-                return {**result, "excluded": True}
+            if not policy.is_empty:
+                return {**result, **visible_event_page(
+                    policy, journal, group, _build_session_meta_index(policy),
+                    cursor=cursor, limit=max(1, min(limit, 1000)),
+                )}
             if journal is None:
                 return result
 
@@ -4149,12 +4189,11 @@ def create_mcp_server(
             policy = _get_privacy_policy()
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
-                if is_target_excluded(policy, group, meta_index):
+                if not media_source_visible(policy, reader, group, source_server_id, meta_index):
                     return {
                         "schema": "wechat.core.v1",
                         "media_schema": "wechat.media.v1",
                         "recipient": group,
-                        "server_id": source_server_id,
                         "found_message": False,
                         "media_type": None,
                         "media_bytes_available": False,
@@ -4169,22 +4208,6 @@ def create_mcp_server(
                 verify_after_open=verify_after_open,
             )
         return safe_untrusted(_impl, source_session=group, ingest_toxic_flow=False)
-
-    def _media_item_visible(
-        policy: PrivacyPolicy,
-        item: Mapping[str, Any],
-        meta_index: SessionMetaIndex,
-    ) -> bool:
-        sess = str(item.get("session") or "").strip()
-        if sess and is_session_excluded(policy, sess, meta_index):
-            return False
-        sender_id = str(item.get("sender_wxid") or "").strip()
-        sender_name = str(item.get("sender") or "").strip()
-        if (sender_id or sender_name) and is_session_excluded(
-            policy, sender_id, meta_index, extra_display=sender_name, is_group=False
-        ):
-            return False
-        return True
 
     @_register_tool()
     def wechat_core_media_inbox(
@@ -4220,7 +4243,9 @@ def create_mcp_server(
             items = [
                 it
                 for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
+                if isinstance(it, Mapping) and media_source_visible(
+                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
+                )
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
@@ -4254,11 +4279,17 @@ def create_mcp_server(
             error_type="NotImplementedError",
         )
 
-    def _enforce_session(policy: PrivacyPolicy, session: str) -> Optional[Dict[str, Any]]:
+    def _enforce_session(
+        policy: PrivacyPolicy, session: str, *, media_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         if policy.is_empty:
             return None
         meta_index = _build_session_meta_index(policy)
-        if is_target_excluded(policy, session, meta_index):
+        excluded = (
+            is_target_excluded(policy, session, meta_index) if media_id is None
+            else not media_source_visible(policy, reader, session, media_id, meta_index)
+        )
+        if excluded:
             return safe_error(
                 PermissionError("Session is excluded by privacy policy."),
                 error_type="PrivacyPolicyExcluded",
@@ -4311,7 +4342,9 @@ def create_mcp_server(
             items = [
                 it
                 for it in (raw.get("items") or [])
-                if isinstance(it, Mapping) and _media_item_visible(policy, it, meta_index)
+                if isinstance(it, Mapping) and media_source_visible(
+                    policy, reader, str(it.get("session") or ""), str(it.get("server_id") or ""), meta_index, item=it
+                )
             ][:eff_limit]
             out = dict(raw)
             out["items"] = items
@@ -4340,7 +4373,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Exporting local media bytes...")
@@ -4421,7 +4454,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             report_progress(1, total=total_steps, message="Decoding voice audio to WAV...")
@@ -4507,7 +4540,7 @@ def create_mcp_server(
             check_cancelled()
             _ensure_fresh(refresh)
             check_cancelled()
-            blocked = _enforce_session(_get_privacy_policy(), session)
+            blocked = _enforce_session(_get_privacy_policy(), session, media_id=source_server_id)
             if blocked is not None:
                 return blocked
             res = active_media.derive_image(
@@ -4936,6 +4969,8 @@ def create_mcp_server(
             result["reconciliation"] = {}
         if not ledger or not rec or (rec.get("account_scope") and rec["account_scope"] != account_scope(actor)):
             return result
+        if not rec.get("target"):
+            raise LedgerUnavailable("This ledger lacks a target for the operation. Check the ledger version.")
         blocked = _enforce_session(_get_privacy_policy(), rec["target"])
         if blocked:
             return blocked
@@ -4951,20 +4986,23 @@ def create_mcp_server(
             observation = "already_confirmed"
 
         evidence = operation_view(rec)
-        error = redact_sensitive(rec["last_error"]) if rec["last_error"] else None
+        error = redact_sensitive(rec["last_error"]) if rec.get("last_error") else None
         # Preserve local diagnostics. Never publish helper output, rejection notes or body echoes.
-        if error and (rec["attempt_id"] or rec["state"] == "rejected" or redact_sensitive(rec["body"]) in error):
+        if error and (
+            rec.get("attempt_id") or rec["state"] == "rejected"
+            or not rec.get("body") or redact_sensitive(rec["body"]) in error
+        ):
             error = evidence["receipt"].get("reason") or rec["state"]
         view = {
             **evidence,
             "idempotency_key": key, "status": rec["state"], "target": rec["target"],
             "last_error": error,
-            "created_at": rec["created_at"], "updated_at": rec["updated_at"],
+            "created_at": rec.get("created_at"), "updated_at": rec.get("updated_at"),
         }
         result.update(view)
         if rec.get("inference_reason"):
             result.update(inference_reason=rec["inference_reason"], inference_persisted=False)
-        result["attempt_history"] = ledger.attempt_history(rec["operation_id"])
+        result["attempt_history"] = ledger.attempt_history(rec.get("operation_id"))
         if reconcile:
             result["reconciliation"] = {
                 "idempotency_key": key, "status": rec["state"], "record": view,
@@ -5144,7 +5182,22 @@ def create_mcp_server(
             return _sync_wechat_core_moments_cache_export(limit=limit, refresh=refresh)
 
     # Attach event push resource subscription
-    install_event_push(server, journal=journal)
+    def _event_head(group: str) -> dict:
+        policy = _get_privacy_policy()
+        if policy.is_empty:
+            if journal and hasattr(journal, "head"):
+                return journal.head(group)
+            return {"group": group, "change_token": "token_0", "head_cursor": "0"}
+        page = visible_event_page(policy, journal, group, _build_session_meta_index(policy))
+        if page.get("excluded"):
+            return {"excluded": True}
+        cursor = page["head_cursor"]
+        return {"head_cursor": cursor, "change_token": f"token_{cursor}"}
+
+    install_event_push(
+        server, journal=journal, head_reader=_event_head,
+        privacy_active=lambda: not _get_privacy_policy().is_empty,
+    )
 
     # Native MCP Resources & Resource Templates (read-only JSON)
     @server.resource(
@@ -5218,7 +5271,8 @@ def create_mcp_server(
     )
     def resource_index_stats() -> str:
         def _impl() -> dict:
-            return multimodal_index.stats()
+            policy = _get_privacy_policy()
+            return scoped_index_stats(policy, multimodal_index, _build_session_meta_index(policy))
         return json.dumps(safe(_impl), ensure_ascii=False)
 
     def _build_open_loops_digest(days: int = 14) -> str:

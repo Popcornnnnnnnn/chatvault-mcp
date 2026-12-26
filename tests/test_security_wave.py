@@ -1431,3 +1431,557 @@ def test_triggers_lookback_dedupe_legacy_upgrade_and_batched_backlog(
         assert [e["server_id"] for e in first["events"] + resumed["events"]] == list(range(9101, 9130))
     finally:
         reader.close()
+
+
+# ---------------------------------------------------------------------------
+# Re-review regressions (R1-R4 + MCP localhost alias + CLI read registry)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_large_merged_forward_plain_and_zstd_across_cli_exports_and_mcp_cap(
+    tmp_path: Path,
+) -> None:
+    import zstandard as zstd
+    from click.testing import CliRunner
+
+    from chatvault_mcp.cli import main as cli_main
+    from chatvault_mcp.db.decompress import MAX_CONTENT_BYTES, decompress_content
+    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
+    from chatvault_mcp.reports.exporters import export_obsidian_markdown
+    from chatvault_mcp.reports.obsidian_sync import load_obsidian_watermark
+
+    assert MAX_CONTENT_BYTES == MAX_MESSAGE_XML_BYTES
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    reader.close()
+
+    xml_plain = _build_merged_forward_xml(60, body_pad_bytes=9150, title="Plain 60-Item Forward")
+    xml_zstd = _build_merged_forward_xml(60, body_pad_bytes=9150, title="Zstd 60-Item Forward")
+    assert len(xml_plain.encode("utf-8")) > 556_000
+    assert len(xml_zstd.encode("utf-8")) > 556_000
+
+    compressed_zstd = zstd.ZstdCompressor().compress(xml_zstd.encode("utf-8"))
+    alice_table = md5_table("wxid_alice")
+    msg_db = cfg.decrypted_dir / "message" / "message_0.db"
+    with sqlite3.connect(msg_db) as conn:
+        conn.execute(f'DELETE FROM "{alice_table}"')
+        conn.execute(
+            f'INSERT INTO "{alice_table}" VALUES (10, 5001, 49, 100, 1, 1760000100, 2, "", ?, NULL, 0, 0)',
+            (xml_plain,),
+        )
+        conn.execute(
+            f'INSERT INTO "{alice_table}" VALUES (11, 5002, 49, 110, 1, 1760000200, 2, "", ?, NULL, 4, 0)',
+            (compressed_zstd,),
+        )
+        conn.commit()
+    with sqlite3.connect(cfg.decrypted_dir / "session" / "session.db") as conn:
+        conn.execute(
+            "UPDATE SessionTable SET last_timestamp = 1760000200 WHERE username = 'wxid_alice'"
+        )
+        conn.commit()
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"decrypted_dir": str(cfg.decrypted_dir), "wxid": cfg.wxid}),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+
+    # Path 1: CLI export html
+    html_out = tmp_path / "transcript.html"
+    r_html = runner.invoke(
+        cli_main,
+        [
+            "export",
+            "html",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+            "--session",
+            "wxid_alice",
+            "-o",
+            str(html_out),
+        ],
+    )
+    assert r_html.exit_code == 0, r_html.output
+    html_text = html_out.read_text(encoding="utf-8")
+    assert html_text.count('<div class="merged-item">') == 120
+    assert "&lt;recorditem&gt;" not in html_text
+
+    # Path 2: CLI export obsidian (single-session Markdown)
+    md_dir = tmp_path / "md_single"
+    r_md = runner.invoke(
+        cli_main,
+        [
+            "export",
+            "obsidian",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+            "--session",
+            "wxid_alice",
+            "-o",
+            str(md_dir),
+        ],
+    )
+    assert r_md.exit_code == 0, r_md.output
+    md_files = list(md_dir.glob("*.md"))
+    assert len(md_files) == 1
+    md_text = md_files[0].read_text(encoding="utf-8")
+    assert md_text.count("> - [2026-04-01 ") == 120
+    assert "<recorditem>" not in md_text
+
+    # Path 3: CLI export obsidian (ordinary multi-session Obsidian)
+    obs_dir = tmp_path / "obs_normal"
+    r_obs = runner.invoke(
+        cli_main,
+        [
+            "export",
+            "obsidian",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+            "-o",
+            str(obs_dir),
+        ],
+    )
+    assert r_obs.exit_code == 0, r_obs.output
+    obs_alice = next(p for p in obs_dir.glob("*.md") if "Alice" in p.name)
+    obs_text = obs_alice.read_text(encoding="utf-8")
+    assert obs_text.count("> - [2026-04-01 ") == 120
+    assert "<recorditem>" not in obs_text
+
+    # Path 4: CLI export obsidian --incremental (incremental Obsidian sync + watermark stability)
+    inc_dir = tmp_path / "obs_inc"
+    r_inc = runner.invoke(
+        cli_main,
+        [
+            "export",
+            "obsidian",
+            "--incremental",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+            "--session",
+            "wxid_alice",
+            "-o",
+            str(inc_dir),
+        ],
+    )
+    assert r_inc.exit_code == 0, r_inc.output
+    inc_alice = next(p for p in inc_dir.glob("*.md") if "Alice" in p.name)
+    inc_text = inc_alice.read_text(encoding="utf-8")
+    assert inc_text.count("> - [2026-04-01 ") == 120
+    assert "<recorditem>" not in inc_text
+    wm = load_obsidian_watermark(inc_dir / ".chatvault-obsidian-state.json")
+    assert wm["sessions"]["wxid_alice"]["last_server_id"] == 5002
+    assert wm["sessions"]["wxid_alice"]["last_second_ids"] == ["s:5002"]
+
+    # Direct Markdown exporter parity
+    direct_res = export_obsidian_markdown(
+        "Alice",
+        [
+            {"local_id": 10, "server_id": 5001, "create_time": 1760000100, "sender": "Alice", "content": xml_plain},
+            {"local_id": 11, "server_id": 5002, "create_time": 1760000200, "sender": "Alice", "content": xml_zstd},
+        ],
+        tmp_path / "direct_md",
+    )
+    assert Path(direct_res["path"]).read_text(encoding="utf-8").count("> - [2026-04-01 ") == 120
+
+    # Decompression bomb guard: >2 MiB zstd stream is bounded and truncated cleanly
+    bomb = zstd.ZstdCompressor().compress(b"B" * (MAX_CONTENT_BYTES + 2 * 1024 * 1024))
+    bomb_out = decompress_content(bomb, wc_ct=4)
+    assert bomb_out.endswith("... [TRUNCATED]")
+    assert len(bomb_out.encode("utf-8")) <= MAX_CONTENT_BYTES + 32
+
+    # MCP return body stays bounded (<= 256 KiB per message even when compact=False, max_chars=None)
+    r2 = HistoryReader(cfg.decrypted_dir)
+    try:
+        mcp = create_mcp_server(config=cfg, reader=r2, spotlighting=True)
+        mcp_res = mcp.call_tool_sync(
+            "wechat_core_messages",
+            {"session": "wxid_alice", "limit": 10, "compact": False},
+        )
+        for m in mcp_res["messages"]:
+            assert len(m["content"].encode("utf-8")) <= 256 * 1024 + 64
+            assert m["content"].endswith("... [TRUNCATED]")
+        mcp_budget = mcp.call_tool_sync(
+            "wechat_core_messages",
+            {"session": "wxid_alice", "limit": 10, "compact": False, "max_chars": 4000},
+        )
+        assert len(json.dumps(mcp_budget["messages"], ensure_ascii=False)) <= 4500
+    finally:
+        r2.close()
+
+
+def test_r2_group_sender_prefix_xml_and_oversized_title_redact_and_privacy(
+    tmp_path: Path,
+) -> None:
+    from chatvault_mcp.reports.exporters import (
+        export_obsidian_markdown,
+        export_offline_html_transcript,
+    )
+
+    xml_60 = _build_merged_forward_xml(60, body_pad_bytes=200, title="Group Sync Notes")
+    prefixed_msg = {
+        "local_id": 1,
+        "server_id": 7001,
+        "create_time": 1760000100,
+        "sender": "Alice",
+        "sender_wxid": "wxid_alice",
+        "content": f"wxid_alice:\n{xml_60}",
+        "type": 49,
+    }
+    parsed = _parse_rich_content(prefixed_msg)
+    assert len(parsed["merged_items"]) == 60
+    assert "<msg" not in parsed["text"]
+
+    md_res = export_obsidian_markdown("Team Room", [prefixed_msg], tmp_path / "grp_md")
+    md_txt = Path(md_res["path"]).read_text(encoding="utf-8")
+    assert md_txt.count("> - [2026-04-01 ") == 60
+    assert "<recorditem>" not in md_txt
+    assert "wxid_alice:\n" not in md_txt
+
+    html_p = export_offline_html_transcript("Team Room", [prefixed_msg], tmp_path / "grp.html")
+    html_txt = html_p.read_text(encoding="utf-8")
+    assert html_txt.count('<div class="merged-item">') == 60
+    assert "&lt;recorditem&gt;" not in html_txt
+
+    # Oversized >2 MiB group-prefixed XML: title obeys BOTH privacy filtering and --redact
+    over_excluded = (
+        f"wxid_alice:\n"
+        + _build_merged_forward_xml(
+            250,
+            body_pad_bytes=9000,
+            title="BobSecret and Alice Chat History",
+        )
+    )
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret_bob",))
+    meta_map = {
+        "wxid_secret_bob": {
+            "username": "wxid_secret_bob",
+            "display_name": "BobSecret",
+            "remark": "BobSecret",
+            "tags": ["secret"],
+            "is_group": False,
+        }
+    }
+    p_priv = _parse_rich_content(
+        {"sender_wxid": "wxid_alice", "content": over_excluded},
+        privacy_policy=policy,
+        session_meta_map=meta_map,
+    )
+    assert "truncated" in p_priv["text"].lower()
+    assert "BobSecret" not in p_priv["text"]
+    assert "<msg" not in p_priv["text"]
+
+    # Entity-encoded phone number inside oversized XML title is redacted after unescaping
+    over_pii = (
+        f"wxid_alice:\n"
+        + _build_merged_forward_xml(
+            250,
+            body_pad_bytes=9000,
+            title="Call 138&#49;2345678 asap",
+        )
+    )
+    p_redact = _parse_rich_content(
+        {"sender_wxid": "wxid_alice", "content": over_pii},
+        redact=True,
+    )
+    assert "truncated" in p_redact["text"].lower()
+    assert "13812345678" not in p_redact["text"]
+    assert "[REDACTED_PHONE]" in p_redact["text"]
+    assert "<msg" not in p_redact["text"]
+
+
+def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
+    tmp_path: Path,
+) -> None:
+    import click
+    from click.testing import CliRunner
+
+    from chatvault_mcp.cli import main as cli_main
+
+    def _walk(cmd: click.Command, prefix: str = "") -> set[str]:
+        if isinstance(cmd, click.Group):
+            found: set[str] = set()
+            for name, sub in cmd.commands.items():
+                full = f"{prefix} {name}".strip()
+                found |= _walk(sub, full)
+            return found
+        return {prefix}
+
+    all_commands = _walk(cli_main)
+
+    # Every local-DB reading CLI subcommand MUST enforce PrivacyPolicy & fail closed on corrupt contact.db
+    privacy_read_specs: dict[str, list[str]] = {
+        "calls": ["calls", "--db-dir", "{db}", "--config", "{cfg}", "--days", "0"],
+        "context": ["context", "wxid_alice", "--around-time", "1700000500", "--db-dir", "{db}", "--config", "{cfg}"],
+        "crm": ["crm", "--db-dir", "{db}", "--config", "{cfg}"],
+        "dossier": ["dossier", "wxid_alice", "--db-dir", "{db}", "--config", "{cfg}"],
+        "export csv": ["export", "csv", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/e.csv"],
+        "export html": ["export", "html", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/e.html"],
+        "export jsonl": ["export", "jsonl", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/e.jsonl"],
+        "export obsidian": ["export", "obsidian", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/obs"],
+        "favorites": ["favorites", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
+        "find": ["find", "urgent", "--db-dir", "{db}", "--config", "{cfg}"],
+        "open-loops": ["open-loops", "--db-dir", "{db}", "--config", "{cfg}"],
+        "report daily": ["report", "daily", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/daily.html"],
+        "report favorites": ["report", "favorites", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/favs.html"],
+        "report portrait": ["report", "portrait", "--session", "wxid_alice", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/p.html"],
+        "report style": ["report", "style", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/s.html"],
+        "resolve": ["resolve", "BobSecret", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
+        "threads": ["threads", "wxid_alice", "--db-dir", "{db}", "--config", "{cfg}"],
+        "timeline": ["timeline", "--db-dir", "{db}", "--config", "{cfg}"],
+    }
+
+    # Explicit registry of non-privacy-read / server / admin / companion / outbound commands
+    non_read_commands = {
+        "api",
+        "call-assistant",
+        "companion client-config",
+        "companion desk",
+        "companion desktop",
+        "companion init",
+        "companion init-demo",
+        "companion init-desktop",
+        "companion init-media",
+        "companion init-session-source",
+        "companion media-job",
+        "companion policy",
+        "companion register",
+        "companion rotate-token",
+        "companion session-counts",
+        "companion social",
+        "companion status",
+        "companion visible-sessions",
+        "companion window-status",
+        "daemon install",
+        "daemon status",
+        "daemon task",
+        "daemon uninstall",
+        "decrypt",
+        "demo",
+        "doctor",
+        "import-zip",
+        "index",
+        "info",
+        "keys",
+        "maintenance about",
+        "maintenance cache",
+        "maintenance clear",
+        "maintenance diagnose",
+        "maintenance isolation",
+        "maintenance preview",
+        "maintenance updates",
+        "mcp",
+        "recall",
+        "reply",
+        "send",
+        "send-queue approve",
+        "send-queue bind",
+        "send-queue bridge-approvals",
+        "send-queue bridge-approve",
+        "send-queue bridge-reject",
+        "send-queue bridge-status",
+        "send-queue ilink-approve",
+        "send-queue ilink-reject",
+        "send-queue ilink-senders",
+        "send-queue list",
+        "send-queue pause",
+        "send-queue reject",
+        "send-queue resume",
+        "send-queue review",
+        "send-queue status",
+        "serve",
+        "setup",
+        "sync",
+        "triggers check",
+        "upgrade",
+    }
+
+    registered = set(privacy_read_specs) | non_read_commands
+    unregistered = all_commands - registered
+    assert not unregistered, f"Unregistered CLI command(s) missing privacy classification: {sorted(unregistered)}"
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    reader.close()
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "decrypted_dir": str(cfg.decrypted_dir),
+                "wxid": cfg.wxid,
+                "privacy": {"excluded_tags": ["secret"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_root = tmp_path / "outs"
+    out_root.mkdir()
+    runner = CliRunner()
+
+    # 1. With intact contact.db, favorites and resolve must hide excluded records
+    r_fav_ok = runner.invoke(
+        cli_main,
+        ["favorites", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path), "--json"],
+    )
+    assert r_fav_ok.exit_code == 0, r_fav_ok.output
+    assert "Secret favorite note" not in r_fav_ok.output
+    assert "wxid_secret_bob" not in r_fav_ok.output
+
+    r_res_ok = runner.invoke(
+        cli_main,
+        ["resolve", "BobSecret", "--db-dir", str(cfg.decrypted_dir), "--config", str(cfg_path), "--json"],
+    )
+    assert r_res_ok.exit_code == 0, r_res_ok.output
+    assert json.loads(r_res_ok.output)["found"] is False
+
+    # 2. Corrupt contact.db -> EVERY privacy-reading CLI command must fail closed with redacted ClickException
+    (cfg.decrypted_dir / "contact" / "contact.db").write_bytes(b"corrupted-contact-db")
+    extra_specs = {
+        **privacy_read_specs,
+        "export obsidian --incremental": [
+            "export",
+            "obsidian",
+            "--incremental",
+            "--all-favorites",
+            "--db-dir",
+            "{db}",
+            "--config",
+            "{cfg}",
+            "-o",
+            "{out}/obs_inc",
+        ],
+    }
+    for label, template in extra_specs.items():
+        argv = [
+            tok.format(db=str(cfg.decrypted_dir), cfg=str(cfg_path), out=str(out_root))
+            for tok in template
+        ]
+        res = runner.invoke(cli_main, argv)
+        assert res.exit_code != 0, f"CLI `{label}` exited 0 on corrupt contact.db: {res.output}"
+        assert res.output.strip(), f"CLI `{label}` produced empty output on PrivacyMetadataError"
+        assert "Privacy metadata unavailable" in res.output, f"CLI `{label}` missing reason: {res.output}"
+        assert "chatvault-mcp sync" in res.output, f"CLI `{label}` missing next step: {res.output}"
+        assert "Traceback" not in res.output
+        assert str(tmp_path) not in res.output
+
+
+def test_r4_cli_obsidian_incremental_honors_mid_run_config_file_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from click.testing import CliRunner
+
+    import chatvault_mcp.reports.obsidian_sync as obs_mod
+    from chatvault_mcp.cli import main as cli_main
+
+    cfg, reader = _build_synthetic_db(tmp_path)
+    reader.close()
+
+    # Add 4 Alice favorites to favorite.db
+    with sqlite3.connect(cfg.decrypted_dir / "favorite" / "favorite.db") as fdb:
+        for i in range(10, 14):
+            fdb.execute(
+                "INSERT INTO fav_db_item VALUES(?, ?, 1, ?, ?, '', 'wxid_alice', '', 0);",
+                (
+                    i,
+                    i,
+                    1700000900 + i,
+                    f"<fav><title>Alice Fav {i}</title><desc>Body {i}</desc></fav>",
+                ),
+            )
+        fdb.commit()
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "decrypted_dir": str(cfg.decrypted_dir),
+                "wxid": cfg.wxid,
+                "privacy": {"excluded_contacts": ["wxid_secret_bob"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Simulate user updating config.json mid-sync right after the 1st Alice favorite is written
+    orig_private_output = obs_mod.private_output
+    fav_writes = {"n": 0}
+
+    @contextlib.contextmanager
+    def _mutate_config_after_first_fav(path, *args, **kwargs):
+        with orig_private_output(path, *args, **kwargs) as fh:
+            yield fh
+        if "Favorites" in Path(path).parts and Path(path).suffix == ".md":
+            fav_writes["n"] += 1
+            if fav_writes["n"] == 1:
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "decrypted_dir": str(cfg.decrypted_dir),
+                            "wxid": cfg.wxid,
+                            "privacy": {"excluded_contacts": ["wxid_secret_bob", "wxid_alice"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+    monkeypatch.setattr(obs_mod, "private_output", _mutate_config_after_first_fav)
+
+    out_dir = tmp_path / "vault_live_policy"
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "export",
+            "obsidian",
+            "--incremental",
+            "--all-favorites",
+            "--db-dir",
+            str(cfg.decrypted_dir),
+            "--config",
+            str(cfg_path),
+            "-o",
+            str(out_dir),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    # Only the 1st Alice favorite written before the mid-run config change should exist;
+    # the remaining 3 Alice favorites must be blocked immediately!
+    assert payload["favorites"]["synced"] == 1
+    assert len(list((out_dir / "Favorites").glob("*.md"))) == 1
+
+
+def test_mcp_http_127_0_0_1_accepts_localhost_alias() -> None:
+    from starlette.datastructures import Headers
+
+    from chatvault_mcp.mcp.http import _check_host_origin, _transport_security
+
+    sec = _transport_security("127.0.0.1:8302")
+    assert "127.0.0.1:8302" in sec.allowed_hosts
+    assert "localhost:8302" in sec.allowed_hosts
+    assert "http://localhost:8302" in sec.allowed_origins
+
+    assert _check_host_origin(Headers({"host": "localhost:8302"}), "127.0.0.1:8302") is None
+    assert (
+        _check_host_origin(
+            Headers({"host": "localhost:8302", "origin": "http://localhost:8302"}),
+            "127.0.0.1:8302",
+        )
+        is None
+    )
+    assert _check_host_origin(Headers({"host": "evil.example:8302"}), "127.0.0.1:8302") == 421
+    assert (
+        _check_host_origin(
+            Headers({"host": "localhost:8302", "origin": "http://evil.example:8302"}),
+            "127.0.0.1:8302",
+        )
+        == 403
+    )

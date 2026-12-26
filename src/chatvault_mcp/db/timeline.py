@@ -26,6 +26,7 @@ import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
+from chatvault_mcp.cursors import InvalidCursor
 from chatvault_mcp.db.decompress import _decode_content
 from chatvault_mcp.db.message_format import extract_reply_to_server_id
 from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, fmt_time, resolve_source
@@ -87,20 +88,20 @@ def _encode_cursor(
 
 def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, str]:
     if not isinstance(cursor, str) or not cursor.strip():
-        raise ValueError("Invalid timeline cursor")
+        raise InvalidCursor("Invalid timeline cursor")
     token = cursor.strip()
     pad = "=" * (-len(token) % 4)
     try:
         decoded = base64.urlsafe_b64decode(token + pad)
         payload = json.loads(decoded.decode("utf-8"))
     except Exception as exc:
-        raise ValueError("Invalid timeline cursor") from exc
+        raise InvalidCursor("Invalid timeline cursor") from exc
 
     if not isinstance(payload, dict) or payload.get("v") != 1:
-        raise ValueError("Invalid timeline cursor version")
+        raise InvalidCursor("Invalid timeline cursor version")
     order = payload.get("order")
     if order not in _VALID_ORDERS or order != expected_order:
-        raise ValueError("Timeline cursor order does not match query order")
+        raise InvalidCursor("Timeline cursor order does not match query order")
 
     ts = payload.get("ts")
     session = payload.get("session")
@@ -115,7 +116,7 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, 
         or not isinstance(local_id, int)
         or not isinstance(shard, str)
     ):
-        raise ValueError("Invalid timeline cursor payload")
+        raise InvalidCursor("Invalid timeline cursor payload")
     return ts, session, local_id, shard
 
 
