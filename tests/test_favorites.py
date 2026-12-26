@@ -1041,3 +1041,60 @@ def test_search_ranks_live_visible_favorites_and_matches_group_or_speaker(tmp_pa
         ranks = [hit.get("lexical_rank", 1) for hit in search("edited")["results"]]
         assert ranks == [1]
         assert not any("lexical_rank" in hit for hit in search("needle")["results"])
+
+
+def test_scoped_index_search_reads_one_snapshot_and_reports_failures(tmp_path, monkeypatch):
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, search_scoped_index
+
+    class Embed:
+        model = "offline"
+
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    index, embed = MultimodalIndex(tmp_path), Embed()
+
+    def put(text: str, metadata) -> None:
+        index.upsert_media_entry(
+            doc_key="chat:1", source_kind="chat", session="wxid_alice", source_id="1", title="", text=text,
+            created_at=1, backend="chat", metadata=metadata)
+
+    def search(mode: str = "lexical", session=None) -> dict:
+        return search_scoped_index(
+            PrivacyPolicy(excluded_contacts=("wxid_hidden",)), index, FavoritesReader(tmp_path), SessionMetaIndex.empty(),
+            "needle", mode=mode, embed_client=embed, session=session)
+
+    put("needle", {"sender_wxid": "wxid_alice"})
+    index.index_embeddings(embed)
+    real, reads = index.read_entries, []
+
+    def edited_between_reads(conn, keys):
+        reads.append(keys)
+        if len(reads) == 2:
+            put("edited", {"sender_wxid": "wxid_alice"})
+        return real(conn, keys)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "read_entries", edited_between_reads)
+        assert [hit["text"] for hit in search()["results"]] == ["needle"]
+    assert len(reads) == 2 and search()["total"] == 0
+
+    # Without the full-text table, hybrid search keeps the semantic match and says why.
+    put("needle", ["not", "an", "object"])
+    with contextlib.closing(index._connect_rw()) as db, db:
+        db.execute("DROP TABLE index_fts")
+    result = search("hybrid")
+    assert (len(result["results"]), result["fallback_reason"]) == (1, "lexical_search_failed")
+
+    with contextlib.closing(index._connect_rw()) as db, db:
+        db.execute("UPDATE index_entries SET source_kind='favorite', session='x', metadata_json='{\"chat\": \"\"}'")
+    assert index.search("needle", session="   ")["total"] == index.search_semantic("needle", embed, session="   ")["total"] == 0
+
+    def unreadable() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(index, "_connect_ro", unreadable)
+    result = search()
+    assert (result["available"], result["error"]) == (False, "database is locked")

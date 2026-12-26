@@ -2712,6 +2712,8 @@ def create_mcp_server(
                 payload["index_matches"] = len(idx_hits)
                 if semantic:
                     payload["index_mode"] = idx_res.get("mode", "lexical")
+                    if idx_res.get("fallback_reason"):
+                        payload["index_fallback_reason"] = idx_res["fallback_reason"]
                 payload["favorite_results"] = fav_hits
                 payload["favorite_matches"] = len(fav_hits)
             return payload

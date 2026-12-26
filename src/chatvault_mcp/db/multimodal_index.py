@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from chatvault_mcp.db.decompress import decompress_content
 from chatvault_mcp.db.embeddings import (
@@ -650,7 +650,11 @@ _BRIEF_COLUMNS = """e.doc_key, e.source_kind, e.session, e.source_id, '' AS titl
     e.created_at, e.indexed_at, '' AS backend, '' AS metadata_json"""
 # A favorite saved from a group belongs to both the group and its speaker.
 _SESSION_SQL = """(e.session = ? OR CASE WHEN e.source_kind = 'favorite' AND json_valid(e.metadata_json)
-    THEN ? IN (json_extract(e.metadata_json, '$.from_user'), json_extract(e.metadata_json, '$.chat')) END)"""
+    THEN NULLIF(?, '') IN (json_extract(e.metadata_json, '$.from_user'), json_extract(e.metadata_json, '$.chat')) END)"""
+
+
+class IndexReadError(sqlite3.Error):
+    """The index itself could not be read, as opposed to a chat or favorites database."""
 
 
 class MultimodalIndex:
@@ -740,6 +744,20 @@ class MultimodalIndex:
         conn.execute("PRAGMA busy_timeout = 15000;")
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextlib.contextmanager
+    def snapshot(self, conn: Optional[sqlite3.Connection] = None) -> Iterator[sqlite3.Connection]:
+        """Keep several reads on one version of the index; an open snapshot is reused."""
+        if conn is not None:
+            yield conn
+            return
+        try:
+            own = self._connect_ro()
+        except sqlite3.Error as exc:
+            raise IndexReadError(str(exc)) from exc
+        with contextlib.closing(own):
+            own.execute("BEGIN")
+            yield own
 
     @staticmethod
     def _advance_cursor_monotonic(
@@ -994,7 +1012,7 @@ class MultimodalIndex:
             "created_at": r["created_at"],
             "indexed_at": r["indexed_at"],
             "backend": r["backend"],
-            "metadata": meta,
+            "metadata": meta if isinstance(meta, dict) else {},
         }
 
     def get_entries_by_keys(self, doc_keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
@@ -1005,26 +1023,25 @@ class MultimodalIndex:
         keys = list(dict.fromkeys(str(k) for k in doc_keys if k))
         if not keys or not self.exists():
             return {}
-
-        out: Dict[str, Dict[str, Any]] = {}
         try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
-                    chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
-                    placeholders = ",".join("?" for _ in chunk)
-                    rows = conn.execute(
-                        f"""
-                        SELECT doc_key, source_kind, session, source_id, title,
-                               text, created_at, indexed_at, backend, metadata_json
-                        FROM index_entries
-                        WHERE doc_key IN ({placeholders});
-                        """,
-                        chunk,
-                    ).fetchall()
-                    for row in rows:
-                        out[str(row["doc_key"])] = self._row_to_entry(row)
+            with self.snapshot() as conn:
+                return self.read_entries(conn, keys)
         except sqlite3.Error as exc:
             logger.debug("Multimodal batch entry lookup failed: %s", exc)
+            return {}
+
+    def read_entries(self, conn: sqlite3.Connection, keys: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(keys), _SQLITE_IN_CHUNK_SIZE):
+            chunk = keys[start : start + _SQLITE_IN_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            try:
+                rows = conn.execute(
+                    f"SELECT {_ENTRY_COLUMNS} FROM index_entries e WHERE e.doc_key IN ({placeholders});", chunk
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise IndexReadError(str(exc)) from exc
+            out.update((str(row["doc_key"]), self._row_to_entry(row)) for row in rows)
         return out
 
     def get_processed_statuses(self, doc_keys: Sequence[str]) -> Dict[str, str]:
@@ -1127,6 +1144,7 @@ class MultimodalIndex:
         limit: int = 20,
         offset: int = 0,
         brief: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Search indexed Favorites, OCR images, and voice transcripts cleanly.
 
@@ -1166,8 +1184,7 @@ class MultimodalIndex:
             params.extend([session.strip()] * 2)
 
         try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                conn.execute("BEGIN")
+            with self.snapshot(conn) as conn:
                 if use_fts:
                     fts_expr = " AND ".join('"' + t.replace('"', '""') + '"' for t in tokens)
                     # Older writers can leave duplicate and stale shadow rows.
@@ -2159,6 +2176,7 @@ class MultimodalIndex:
         offset: int = 0,
         min_score: float = 0.15,
         brief: bool = False,
+        conn: Optional[sqlite3.Connection] = None,
     ) -> Dict[str, Any]:
         """Perform dense cosine-similarity search against stored float32 embeddings."""
         limit = 2**63 - 1 if brief else max(1, min(int(limit), 200))
@@ -2189,57 +2207,7 @@ class MultimodalIndex:
             params.extend([session.strip()] * 2)
         where_sql = "WHERE " + " AND ".join(where)
 
-        try:
-            with contextlib.closing(self._connect_ro()) as conn:
-                tables = {
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table';"
-                    ).fetchall()
-                }
-                if "index_embeddings" not in tables or "index_entries" not in tables:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_table",
-                    }
-                cnt_row = conn.execute(
-                    f"SELECT COUNT(*) FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
-                    params,
-                ).fetchone()
-                if not cnt_row or int(cnt_row[0]) == 0:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "available": False,
-                        "mode": "semantic",
-                        "model": client.model,
-                        "query": query,
-                        "results": [],
-                        "total": 0,
-                        "offset": offset,
-                        "limit": limit,
-                        "has_more": False,
-                        "fallback_reason": "no_embeddings_for_model",
-                    }
-                rows = conn.execute(
-                    f"""
-                    SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}, emb.dim, emb.vector
-                    FROM index_embeddings emb
-                    JOIN index_entries e ON e.doc_key = emb.doc_key
-                    {where_sql};
-                    """,
-                    params,
-                ).fetchall()
-        except sqlite3.Error as exc:
-            err = redact_sensitive(str(exc))
+        def _unavailable(reason: str, exc: Optional[Exception] = None) -> Dict[str, Any]:
             return {
                 "schema": "wechat.core.v1",
                 "available": False,
@@ -2251,56 +2219,54 @@ class MultimodalIndex:
                 "offset": offset,
                 "limit": limit,
                 "has_more": False,
-                "error": err,
-                "fallback_reason": "sqlite_error",
+                **({"error": redact_sensitive(str(exc))} if exc is not None else {}),
+                "fallback_reason": reason,
             }
 
-        try:
-            q_vecs = client.embed_texts([raw_q])
-            if not q_vecs or not q_vecs[0]:
-                raise ValueError("Empty query embedding returned")
-            q_norm = unpack_vector(pack_vector(q_vecs[0]))
-        except Exception as exc:
-            err = redact_sensitive(str(exc))
-            return {
-                "schema": "wechat.core.v1",
-                "available": False,
-                "mode": "semantic",
-                "model": client.model,
-                "query": query,
-                "results": [],
-                "total": 0,
-                "offset": offset,
-                "limit": limit,
-                "has_more": False,
-                "error": err,
-                "fallback_reason": "embedding_request_failed",
-            }
-
-        q_dim = len(q_norm)
         scored: List[Tuple[float, int, int, str, Dict[str, Any]]] = []
         eff_min = float(min_score)
-        for row in rows:
-            if int(row["dim"]) != q_dim:
-                continue
-            try:
-                vec = unpack_vector(bytes(row["vector"]))
-            except ValueError:
-                continue
-            score = cosine_similarity_unit(q_norm, vec)
-            if score < eff_min:
-                continue
-            entry = self._row_to_entry(row)
-            entry["semantic_score"] = round(score, 4)
-            scored.append(
-                (
-                    score,
-                    int(row["created_at"] or 0),
-                    int(row["indexed_at"] or 0),
-                    str(row["doc_key"]),
-                    entry,
-                )
-            )
+        try:
+            with self.snapshot(conn) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table';")}
+                if "index_embeddings" not in tables or "index_entries" not in tables:
+                    return _unavailable("no_embeddings_table")
+                source = f"FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql}"
+                if not conn.execute(f"SELECT EXISTS(SELECT 1 {source});", params).fetchone()[0]:
+                    return _unavailable("no_embeddings_for_model")
+                try:
+                    q_vecs = client.embed_texts([raw_q])
+                    if not q_vecs or not q_vecs[0]:
+                        raise ValueError("Empty query embedding returned")
+                    q_norm = unpack_vector(pack_vector(q_vecs[0]))
+                except Exception as exc:
+                    return _unavailable("embedding_request_failed", exc)
+                q_dim = len(q_norm)
+                # Score while reading, so the stored vectors never sit in memory together.
+                for row in conn.execute(
+                    f"SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}, emb.dim, emb.vector {source};", params
+                ):
+                    if int(row["dim"]) != q_dim:
+                        continue
+                    try:
+                        vec = unpack_vector(bytes(row["vector"]))
+                    except ValueError:
+                        continue
+                    score = cosine_similarity_unit(q_norm, vec)
+                    if score < eff_min:
+                        continue
+                    entry = self._row_to_entry(row)
+                    entry["semantic_score"] = round(score, 4)
+                    scored.append(
+                        (
+                            score,
+                            int(row["created_at"] or 0),
+                            int(row["indexed_at"] or 0),
+                            str(row["doc_key"]),
+                            entry,
+                        )
+                    )
+        except sqlite3.Error as exc:
+            return _unavailable("sqlite_error", exc)
 
         scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
         total = len(scored)

@@ -1689,94 +1689,107 @@ def search_scoped_index(
     if not index.exists() and norm_mode != "semantic":
         return {**base, "available": False, "mode": "lexical", "results": [], "total": 0, "has_more": False}
 
-    # Collect every match first, then filter, rank and page only what is visible.
-    live_favs = kind is None or kind == "favorite"
-    scope = {"kind": kind, "session": None if live_favs else session, "brief": True}
-    ranked: List[Mapping[str, Any]] = []
-    if norm_mode != "lexical":
-        raw = (
-            index.search_semantic(query, embed_client, **scope)
-            if embed_client is not None else {"available": False, "fallback_reason": "embedding_client_unconfigured"}
-        )
-        if raw["available"]:
-            base["model"] = raw["model"]
-            ranked = raw["results"]
-        elif norm_mode == "semantic":
-            return {**raw, **base, "results": [], "total": 0, "has_more": False}
-        else:
-            norm_mode = base["mode"] = "lexical"
-            base["fallback_reason"] = raw["fallback_reason"]
-            if raw.get("error"):
-                base["semantic_error"] = raw["error"]
-    matched: List[Mapping[str, Any]] = []
-    if norm_mode != "semantic":
-        raw = {"available": True, "results": []} if kind == "favorite" else index.search(query, exclude_kinds=("favorite",), **scope)
-        if not raw["available"]:
-            return {**base, "available": False, "error": raw.get("error"), "results": [], "total": 0, "has_more": False}
-        matched = raw["results"]
+    from chatvault_mcp.db.multimodal_index import IndexReadError, redact_sensitive
 
-    favs: Dict[str, Dict[str, Any]] = {}
-    if live_favs:
-        if visible_favorites is None or ranked:
-            needle = "" if ranked else query
-            _, visible_favorites = query_visible_favorites(policy, favorites_reader, meta, query=needle, include_placeholders=False)
-        favs = {
-            f"fav:{fav['local_id']}": fav for fav in visible_favorites
-            if not session or session in (fav.get("chat"), fav.get("from_user"))
-        }
+    try:
+        snapshot = index.snapshot() if index.exists() else contextlib.nullcontext()
+        with snapshot as conn:
+            # Collect every match first, then filter, rank and page only what is visible.
+            live_favs = kind is None or kind == "favorite"
+            scope = {"kind": kind, "session": None if live_favs else session, "brief": True, "conn": conn}
+            ranked: List[Mapping[str, Any]] = []
+            if norm_mode != "lexical":
+                raw = (
+                    index.search_semantic(query, embed_client, **scope)
+                    if embed_client is not None else {"available": False, "fallback_reason": "embedding_client_unconfigured"}
+                )
+                if raw["available"]:
+                    base["model"] = raw["model"]
+                    ranked = raw["results"]
+                elif norm_mode == "semantic":
+                    return {**raw, **base, "results": [], "total": 0, "has_more": False}
+                else:
+                    norm_mode = base["mode"] = "lexical"
+                    base["fallback_reason"] = raw["fallback_reason"]
+                    if raw.get("error"):
+                        base["semantic_error"] = raw["error"]
+            matched: List[Mapping[str, Any]] = []
+            if norm_mode != "semantic":
+                raw = {"available": True, "results": []} if kind == "favorite" else index.search(query, exclude_kinds=("favorite",), **scope)
+                if raw["available"]:
+                    pass
+                elif norm_mode == "hybrid":
+                    base.update(fallback_reason="lexical_search_failed", error=raw.get("error"))
+                else:
+                    return {**base, "available": False, "error": raw.get("error"), "results": [], "total": 0, "has_more": False}
+                matched = raw["results"]
 
-    def _load(keys: List[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
-        for start in range(0, len(keys), 500):
-            if check_cancelled is not None:
-                check_cancelled()
-            entries = list(index.get_entries_by_keys(keys[start : start + 500]).values())
-            for hit in filter_index_batch(policy, reader, entries, meta, query, session=session):
-                if hit is not None:
-                    yield hit["doc_key"], hit
+            favs: Dict[str, Dict[str, Any]] = {}
+            if live_favs:
+                if visible_favorites is None or ranked:
+                    needle = "" if ranked else query
+                    _, visible_favorites = query_visible_favorites(policy, favorites_reader, meta, query=needle, include_placeholders=False)
+                favs = {
+                    f"fav:{fav['local_id']}": fav for fav in visible_favorites
+                    if not session or session in (fav.get("chat"), fav.get("from_user"))
+                }
 
-    hidden_sessions: Dict[str, bool] = {}
-    candidates: Dict[str, None] = {}
-    for item in (*matched, *ranked):
-        sess = item["session"]
-        if item["source_kind"] == "favorite" or (session and sess != session):
-            continue
-        if sess not in hidden_sessions:
-            hidden_sessions[sess] = is_target_excluded(policy, sess, meta)
-        if not hidden_sessions[sess]:
-            candidates[item["doc_key"]] = None
-    visible = {key for key, _ in _load(list(candidates))}
+            def _load(keys: List[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+                for start in range(0, len(keys), 500):
+                    if check_cancelled is not None:
+                        check_cancelled()
+                    entries = list(index.read_entries(conn, keys[start : start + 500]).values())
+                    for hit in filter_index_batch(policy, reader, entries, meta, query, session=session):
+                        if hit is not None:
+                            yield hit["doc_key"], hit
 
-    lexical = [_hit_sort_key(item) for item in matched if item["doc_key"] in visible]
-    if norm_mode != "semantic":
-        from chatvault_mcp.db.favorites import FavoritesReader
+            hidden_sessions: Dict[str, bool] = {}
+            candidates: Dict[str, None] = {}
+            for item in (*matched, *ranked):
+                sess = item["session"]
+                if item["source_kind"] == "favorite" or (session and sess != session):
+                    continue
+                if sess not in hidden_sessions:
+                    hidden_sessions[sess] = is_target_excluded(policy, sess, meta)
+                if not hidden_sessions[sess]:
+                    candidates[item["doc_key"]] = None
+            visible = {key for key, _ in _load(list(candidates))}
 
-        lexical += [
-            (-int(fav.get("update_time") or 0), 0, key) for key, fav in favs.items() if FavoritesReader.matches_query(fav, query)
-        ]
-    lex_keys = [key for _, _, key in sorted(lexical)]
-    scores = {item["doc_key"]: item["semantic_score"] for item in ranked if item["doc_key"] in visible or item["doc_key"] in favs}
-    keys, fused = (list(scores) if norm_mode == "semantic" else lex_keys), {}
-    if norm_mode == "hybrid":
-        from chatvault_mcp.db.embeddings import rrf_fuse
+            lexical = [_hit_sort_key(item) for item in matched if item["doc_key"] in visible]
+            if norm_mode != "semantic":
+                from chatvault_mcp.db.favorites import FavoritesReader
 
-        fused = dict(rrf_fuse(lex_keys, list(scores)))
-        keys = list(fused)
-    page = keys[eff_offset : eff_offset + eff_limit]
-    hits = dict(_load([key for key in page if key not in favs]))
-    lex_rank = {key: rank for rank, key in enumerate(lex_keys, start=1)} if fused else {}
-    results = []
-    for key in page:
-        hit = favorite_to_index_hit(favs[key], query) if key in favs else hits.get(key)
-        if hit is None:
-            continue
-        if key in fused:
-            hit["rrf_score"] = round(fused[key], 6)
-        if key in lex_rank:
-            hit["lexical_rank"] = lex_rank[key]
-        if key in scores:
-            hit["semantic_score"] = scores[key]
-        results.append(hit)
-    return {**base, "available": True, "results": results, "total": len(keys), "has_more": eff_offset + len(page) < len(keys)}
+                lexical += [
+                    (-int(fav.get("update_time") or 0), 0, key) for key, fav in favs.items() if FavoritesReader.matches_query(fav, query)
+                ]
+            lex_keys = [key for _, _, key in sorted(lexical)]
+            scores = {item["doc_key"]: item["semantic_score"] for item in ranked if item["doc_key"] in visible or item["doc_key"] in favs}
+            keys, fused = (list(scores) if norm_mode == "semantic" else lex_keys), {}
+            if norm_mode == "hybrid":
+                from chatvault_mcp.db.embeddings import rrf_fuse
+
+                fused = dict(rrf_fuse(lex_keys, list(scores)))
+                keys = list(fused)
+            page = keys[eff_offset : eff_offset + eff_limit]
+            hits = dict(_load([key for key in page if key not in favs]))
+            lex_rank = {key: rank for rank, key in enumerate(lex_keys, start=1)} if fused else {}
+            results = []
+            for key in page:
+                hit = favorite_to_index_hit(favs[key], query) if key in favs else hits.get(key)
+                if hit is None:
+                    continue
+                if key in fused:
+                    hit["rrf_score"] = round(fused[key], 6)
+                if key in lex_rank:
+                    hit["lexical_rank"] = lex_rank[key]
+                if key in scores:
+                    hit["semantic_score"] = scores[key]
+                results.append(hit)
+            return {**base, "available": True, "results": results, "total": len(keys), "has_more": eff_offset + len(page) < len(keys)}
+    except IndexReadError as exc:
+        if norm_mode != "lexical":
+            base["fallback_reason"] = "sqlite_error"
+        return {**base, "available": False, "error": redact_sensitive(str(exc)), "results": [], "total": 0, "has_more": False}
 
 
 def scoped_recall_stats(
