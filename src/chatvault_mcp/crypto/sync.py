@@ -125,11 +125,11 @@ def _stat_regular_nofollow(path: Path) -> Optional[os.stat_result]:
     return st if stat.S_ISREG(st.st_mode) else None
 
 
-def _stat_fingerprint(st: Optional[os.stat_result]) -> Optional[Tuple[int, int, int, int]]:
-    """Return stable (dev, ino, size, mtime_ns) tuple for a stat_result, or None if absent."""
+def _stat_fingerprint(st: Optional[os.stat_result]) -> Optional[List[int]]:
+    """Return a JSON-compatible [dev, ino, size, mtime_ns] fingerprint, or None if absent."""
     if st is None:
         return None
-    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+    return [int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)]
 
 
 def _read_regular_prefix(path: Path, nbytes: int) -> Optional[bytes]:
@@ -543,16 +543,21 @@ def checkpoint_wal_ctypes(snap_db: Path, key_bytes: bytes) -> bool:
             lib.sqlite3_close(db_ptr)
 
 
+def _wal_empty(path: Path) -> bool:
+    """TRUNCATE must actually drain the WAL, even when sqlite3_exec returned SQLITE_OK."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size == 0
+
+
 def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4096) -> bool:
     """Tier 3: Pure-Python SQLite WAL frame replayer (zero external binary dependencies)."""
-    if not snap_wal.is_file():
+    if _wal_empty(snap_wal):
         return True
-    try:
-        if snap_wal.stat().st_size < 32:
-            return True
-    except OSError:
-        return True
-
     try:
         committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
         if committed_db_size > 0:
@@ -579,12 +584,7 @@ def checkpoint_wal(
     sqlcipher_bin: Optional[Path] = None,
 ) -> bool:
     """Execute WAL checkpoint using the highest available tier."""
-    if not snap_wal.is_file():
-        return True
-    try:
-        if snap_wal.stat().st_size == 0:
-            return True
-    except OSError:
+    if _wal_empty(snap_wal):
         return True
 
     coerced = _coerce_sync_key(key)
@@ -597,19 +597,60 @@ def checkpoint_wal(
     if sqlcipher_bin and sqlcipher_bin.is_file():
         try:
             if checkpoint_wal_cli(sqlcipher_bin, snap_db, key_hex):
-                return True
+                return _wal_empty(snap_wal)
         except Exception as e:
             logger.debug("CLI checkpoint failed, falling back: %s", e)
 
     # Tier 2: ctypes
     try:
         if checkpoint_wal_ctypes(snap_db, key_bytes):
-            return True
+            return _wal_empty(snap_wal)
     except Exception as e:
         logger.debug("ctypes checkpoint failed, falling back: %s", e)
 
     # Tier 3: Pure-Python
     return checkpoint_wal_pure_python(snap_db, snap_wal)
+
+
+class _SnapshotChanged(RuntimeError):
+    """The source changed while copying the database and WAL."""
+
+
+def _wal_salt(path: Path, st: Optional[os.stat_result]) -> Optional[str]:
+    if st is None or st.st_size < 32:
+        return None
+    header = _read_regular_prefix(path, 32)
+    if not header or len(header) != 32:
+        raise OSError("Cannot read WAL header")
+    return header[16:24].hex()
+
+
+def _matching_syncstate(
+    dst_path: Path, dst_st: os.stat_result, src_path: Path, src_st: Optional[os.stat_result],
+) -> Optional[Dict[str, Any]]:
+    """Only reuse the exact publication paired with this base, even after an interrupted replace."""
+    if src_st is None:
+        return None
+    try:
+        with open_private_input(_syncstate_path(dst_path), require_owner=True) as f:
+            state = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (
+        not isinstance(state, dict)
+        or state.get("dst_fp") != _stat_fingerprint(dst_st)
+        or state.get("src_dev") != src_st.st_dev
+        or state.get("src_ino") != src_st.st_ino
+        or state.get("src_size") != src_st.st_size
+        or state.get("src_mtime_ns") != src_st.st_mtime_ns
+        or "wal_fp" not in state
+        or "wal_salt" not in state
+    ):
+        return None
+    salt = _read_regular_prefix(src_path, SALT_SZ)
+    if not salt or len(salt) != SALT_SZ or state.get("page1_salt_hex") != salt.hex():
+        return None
+    return state
 
 
 def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
@@ -623,6 +664,26 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
         return True
 
     try:
+        # A commit after snapshot capture can predate publication. Compare what
+        # was copied, not the time at which decryption happened to finish.
+        if (isinstance(src, DatabaseEntry) and src.is_encrypted) or (
+            isinstance(src, Path) and _syncstate_path(dst_path).exists()
+        ):
+            path = src.abs_path if isinstance(src, DatabaseEntry) else src
+            state = _matching_syncstate(dst_path, dst_st, path, _stat_regular_nofollow(path))
+            if state is None:
+                return True
+            wal_path = Path(str(path) + "-wal")
+            try:
+                wal_st = wal_path.lstat()
+            except FileNotFoundError:
+                return state["wal_fp"] is not None
+            return (
+                not stat.S_ISREG(wal_st.st_mode)
+                or state["wal_fp"] != _stat_fingerprint(wal_st)
+                or state["wal_salt"] != _wal_salt(wal_path, wal_st)
+            )
+
         dst_mtime = dst_st.st_mtime
         dst_mtime_ns = dst_st.st_mtime_ns
         if isinstance(src, DatabaseEntry):
@@ -671,8 +732,14 @@ def _write_syncstate(
     page1_salt: bytes,
     page_size: int = PAGE_SZ,
     reserve: int = RESERVE_SZ,
+    *,
+    wal_stat: Optional[os.stat_result] = None,
+    wal_salt: Optional[str] = None,
 ) -> None:
     payload = {
+        "dst_fp": _stat_fingerprint(dst_path.lstat()),
+        "wal_fp": _stat_fingerprint(wal_stat),
+        "wal_salt": wal_salt,
         "src_dev": int(src_stat.st_dev),
         "src_ino": int(src_stat.st_ino),
         "src_size": int(src_stat.st_size),
@@ -700,57 +767,21 @@ def _try_incremental_wal_sync(
     if dst_st is None or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
         return False
 
-    state_file = _syncstate_path(dst_path)
-    try:
-        with open_private_input(state_file, require_owner=True) as f:
-            state = json.load(f)
-    except Exception:
-        return False
-
-    if not isinstance(state, dict):
+    st_before = _stat_regular_nofollow(entry.abs_path)
+    state = _matching_syncstate(dst_path, dst_st, entry.abs_path, st_before)
+    if state is None or st_before is None:
         return False
 
     page_size = state.get("page_size")
     reserve = state.get("reserve")
-    salt_hex = state.get("page1_salt_hex")
-    if (
-        page_size != PAGE_SZ
-        or reserve != RESERVE_SZ
-        or not isinstance(salt_hex, str)
-        or len(salt_hex) != SALT_SZ * 2
-    ):
+    if page_size != PAGE_SZ or reserve != RESERVE_SZ:
         return False
-    try:
-        salt = bytes.fromhex(salt_hex)
-    except ValueError:
-        return False
-
-    st_before = _stat_regular_nofollow(entry.abs_path)
-    if st_before is None:
-        return False
-    if (
-        state.get("src_dev") != st_before.st_dev
-        or state.get("src_ino") != st_before.st_ino
-        or state.get("src_size") != st_before.st_size
-        or state.get("src_mtime_ns") != st_before.st_mtime_ns
-    ):
-        return False
-
-    src_salt = _read_regular_prefix(entry.abs_path, SALT_SZ)
-    if src_salt != salt:
-        return False
+    salt = bytes.fromhex(state["page1_salt_hex"])
 
     src_wal = Path(str(entry.abs_path) + "-wal")
     wal_st = _stat_regular_nofollow(src_wal)
     if wal_st is None or wal_st.st_size < 32:
         return False
-    if not (
-        wal_st.st_mtime_ns > dst_st.st_mtime_ns
-        or wal_st.st_mtime > dst_st.st_mtime
-        or entry.wal_mtime > dst_st.st_mtime
-    ):
-        return False
-
     snap_wal = tmp_dir / "inc.db-wal"
     if not _copy_regular_snapshot(src_wal, snap_wal):
         return False
@@ -763,6 +794,20 @@ def _try_incremental_wal_sync(
         or _stat_fingerprint(wal_st_after) != _stat_fingerprint(wal_st)
     ):
         return False
+
+    # A different WAL generation can omit pages patched by the previous
+    # one. Rebuild from the base instead of retaining those obsolete pages.
+    wal_salt = _wal_salt(snap_wal, wal_st)
+    previous = state["wal_fp"]
+    if previous is not None:
+        if not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int):
+            return False
+        if previous[2] >= 32 and (
+            previous[:2] != [wal_st.st_dev, wal_st.st_ino]
+            or previous[2] > wal_st.st_size
+            or state["wal_salt"] != wal_salt
+        ):
+            return False
 
     try:
         committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
@@ -827,7 +872,7 @@ def _try_incremental_wal_sync(
 
     os.chmod(staged_dst, 0o600)
     safe_replace(staged_dst, dst_path)
-    _write_syncstate(dst_path, st_before, salt, page_size=page_size, reserve=reserve)
+    _write_syncstate(dst_path, st_before, salt, page_size, reserve, wal_stat=wal_st, wal_salt=wal_salt)
     return True
 
 
@@ -920,16 +965,18 @@ def sync_database_file(
                         # 1. Snapshot copy (omit live -shm)
                         if not _copy_regular_snapshot(entry.abs_path, snap_db):
                             raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
-                        _copy_regular_snapshot(src_wal, snap_wal)
+                        copied_wal = _copy_regular_snapshot(src_wal, snap_wal)
                         st_after = _stat_regular_nofollow(entry.abs_path)
                         wal_after = _stat_regular_nofollow(src_wal)
                         stable_src = (
                             st_after is not None
+                            and copied_wal == (wal_before is not None)
                             and _stat_fingerprint(st_after) == _stat_fingerprint(st_before)
                             and _stat_fingerprint(wal_after) == _stat_fingerprint(wal_before)
                         )
-                        if not stable_src and attempt < attempts:
-                            raise RuntimeError("Source database or WAL mutated during snapshot copy")
+                        if not stable_src:
+                            raise _SnapshotChanged("Source database or WAL mutated during snapshot copy")
+                        wal_salt = _wal_salt(snap_wal, wal_before)
 
                         # 2. Checkpoint WAL into snap_db
                         if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
@@ -966,8 +1013,10 @@ def sync_database_file(
                                     decrypted_ok = decrypt_database(snap_db, dst_path, key_bytes)
 
                         if decrypted_ok:
-                            if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
-                                _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
+                            if snap_salt is not None and len(snap_salt) == SALT_SZ:
+                                _write_syncstate(
+                                    dst_path, st_before, snap_salt, wal_stat=wal_before, wal_salt=wal_salt,
+                                )
                             else:
                                 _syncstate_path(dst_path).unlink(missing_ok=True)
                             return SyncResult(
@@ -1002,7 +1051,7 @@ def sync_database_file(
                     SyncStatus.FAILED,
                     (time.monotonic() - t0) * 1000,
                     err_msg,
-                    source_busy=(
+                    source_busy=isinstance(last_error, _SnapshotChanged) or (
                         os.name == "nt"
                         and isinstance(last_error, PermissionError)
                         and last_error.filename in (str(entry.abs_path), str(entry.abs_path) + "-wal")

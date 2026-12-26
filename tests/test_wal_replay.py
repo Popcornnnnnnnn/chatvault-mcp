@@ -31,6 +31,7 @@ import pytest
 
 from tests.conftest import create_empty_sqlite_db_with_reserve
 from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
+from chatvault_mcp.crypto import sync
 from chatvault_mcp.config import WeChatConfig
 from chatvault_mcp.crypto.decrypt import (
     HMAC_SZ,
@@ -535,3 +536,125 @@ def test_concurrent_sync_same_destination_target_lock(tmp_path: Path):
         assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
         assert conn.execute("SELECT v FROM t;").fetchall() == [("concurrent",)]
     assert list(dst_db.parent.glob(".wxmcp_sync_*")) == []
+
+
+@pytest.fixture
+def wal_pair(tmp_path):
+    """Two independent WAL generations updating different pages of the same base."""
+    key, salt = os.urandom(32), os.urandom(SALT_SZ)
+    base, frames = _make_plain_wal_pages(tmp_path, [
+        "CREATE TABLE a(x); CREATE TABLE b(x);",
+        "INSERT INTO a VALUES(1); INSERT INTO b VALUES(2);",
+    ])
+    plain = tmp_path / "base"
+    plain.write_bytes(base)
+    src = tmp_path / "src.db"
+    encrypt_database(plain, src, key, salt=salt)
+    mac = derive_mac_key(key, salt)
+    assert len(frames) == 2 and frames[0][0] != frames[1][0]
+    generations = [
+        _build_wal_bytes([(n, size, encrypt_page(key, mac, page, n))], salt=(i, i))
+        for i, (n, page, size) in enumerate(frames, 1)
+    ]
+    dst = tmp_path / "out" / "result.db"
+    entry = sync.DatabaseCatalog(tmp_path).scan()[src.name]
+    return entry, dst, key, Path(str(src) + "-wal"), generations
+
+
+def _counts(dst):
+    with contextlib.closing(sqlite3.connect(dst.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        assert conn.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+        return conn.execute("SELECT (SELECT COUNT(*) FROM a), (SELECT COUNT(*) FROM b)").fetchone()
+
+
+def test_checkpoint_on_last_snapshot_attempt_preserves_destination(wal_pair, monkeypatch):
+    entry, dst, key, wal, (first, _) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    before = dst.read_bytes()
+    wal.write_bytes(first)
+    copy = sync._copy_regular_snapshot
+
+    def checkpoint_after_base(src, snapshot):
+        copied = copy(src, snapshot)
+        if src == entry.abs_path:
+            assert checkpoint_wal_pure_python(src, wal)
+        return copied
+
+    with monkeypatch.context() as m:
+        m.setattr(sync, "_copy_regular_snapshot", checkpoint_after_base)
+        result = sync_database_file(entry, dst, key, force=True, max_retries=1)
+    assert result.status == SyncStatus.FAILED and result.source_busy
+    assert dst.read_bytes() == before
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+
+
+def test_commit_during_decryption_is_not_hidden_by_publication_time(wal_pair, monkeypatch):
+    entry, dst, key, wal, (first, _) = wal_pair
+
+    def commit_then_decrypt(*args):
+        wal.write_bytes(first)
+        return decrypt_database(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(sync, "decrypt_database", commit_then_decrypt)
+        assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 0)
+    fresh_entry = sync.DatabaseCatalog(entry.abs_path.parent).scan()[entry.rel_path]
+    assert is_stale(fresh_entry, dst)
+    assert sync_database_file(fresh_entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+    assert not is_stale(fresh_entry, dst)
+
+
+def test_wal_reset_never_overlays_unrelated_generation(wal_pair):
+    entry, dst, key, wal, (first, second) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    for data, counts in [(first, (1, 0)), (second, (0, 1)), (b"", (0, 0))]:
+        wal.write_bytes(data)
+        stamp = dst.stat().st_mtime_ns + 1_000_000
+        os.utime(wal, ns=(stamp, stamp))
+        current = sync.DatabaseCatalog(entry.abs_path.parent).scan()[entry.rel_path]
+        assert sync_database_file(current, dst, key).status == SyncStatus.SYNCED
+        assert _counts(dst) == counts
+
+
+def test_failed_receipt_publication_requires_a_fresh_snapshot(wal_pair):
+    entry, dst, key, wal, (first, _) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    wal.write_bytes(first)
+    with patch.object(sync, "_write_syncstate", side_effect=OSError("disk full")):
+        assert sync_database_file(entry, dst, key, force=True, max_retries=1).status == SyncStatus.FAILED
+    assert _counts(dst) == (1, 0)
+    wal.unlink()
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 0)
+
+
+def test_busy_native_checkpoint_cannot_publish_uncheckpointed_base(wal_pair):
+    entry, dst, key, wal, (first, _) = wal_pair
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    wal.write_bytes(first)
+    # sqlite3_exec can return SQLITE_OK with a busy result row and a nonempty WAL.
+    with patch.object(sync, "checkpoint_wal_ctypes", return_value=True):
+        result = sync_database_file(entry, dst, key, force=True, max_retries=1)
+    assert result.status == SyncStatus.FAILED
+    assert _counts(dst) == (0, 0)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+
+
+def test_in_place_salt_rotation_with_preserved_file_metadata(wal_pair):
+    entry, dst, key, wal, (first, _) = wal_pair
+    wal.write_bytes(first)
+    assert checkpoint_wal_pure_python(entry.abs_path, wal)
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+
+    before = entry.abs_path.stat()
+    replacement = entry.abs_path.with_suffix(".new")
+    encrypt_database(entry.abs_path.parent / "base", replacement, key)
+    entry.abs_path.write_bytes(replacement.read_bytes())
+    os.utime(entry.abs_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 0)
