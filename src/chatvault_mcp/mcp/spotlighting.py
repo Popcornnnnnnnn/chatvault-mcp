@@ -91,6 +91,12 @@ UNTRUSTED_TEXT_FIELDS: frozenset[str] = frozenset(
         "source_name",
         "file_name",
         "location",
+        "city",
+        "address",
+        "country",
+        "label",
+        "singer",
+        "album",
         "url_title",
     }
 )
@@ -276,14 +282,20 @@ def apply_spotlighting(
     total_invisible = 0
     total_padding = 0
 
-    def _transform(obj: Any, *, key_name: Optional[str] = None) -> Any:
+    def _transform(
+        obj: Any,
+        *,
+        key_name: Optional[str] = None,
+        parent_key: Optional[str] = None,
+    ) -> Any:
         nonlocal total_invisible, total_padding
         if isinstance(obj, str):
-            if key_name in UNTRUSTED_TEXT_FIELDS:
+            is_location_name = parent_key == "location" and key_name == "name"
+            if key_name in UNTRUSTED_TEXT_FIELDS or is_location_name:
                 cleaned, stats = sanitize_untrusted_text_with_stats(obj)
                 total_invisible += stats["invisible_chars_stripped"]
                 total_padding += stats["padding_runs_collapsed"]
-                touched_fields.add(key_name)
+                touched_fields.add("location.name" if is_location_name else str(key_name))
                 if resolved_mode == "delimited" and cleaned:
                     return wrap_delimited(cleaned, active_nonce)
                 return cleaned
@@ -294,12 +306,12 @@ def apply_spotlighting(
                 if k in _SKIP_TRAVERSAL_KEYS:
                     out[k] = v
                 else:
-                    out[k] = _transform(v, key_name=str(k))
+                    out[k] = _transform(v, key_name=str(k), parent_key=key_name)
             return out
         if isinstance(obj, list):
-            return [_transform(item, key_name=key_name) for item in obj]
+            return [_transform(item, key_name=key_name, parent_key=parent_key) for item in obj]
         if isinstance(obj, tuple):
-            return tuple(_transform(item, key_name=key_name) for item in obj)
+            return tuple(_transform(item, key_name=key_name, parent_key=parent_key) for item in obj)
         return obj
 
     transformed = _transform(payload)

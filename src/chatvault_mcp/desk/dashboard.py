@@ -53,7 +53,7 @@ def stories(ctx: Session) -> list[dict]:
         if (kind == "ad" and skin.hide_ads) or (kind == "enterprise" and skin.hide_enterprise):
             continue
         items.append(
-            {**brief(post), "classification": kind, "video": any(asset.kind == "video" for asset in post.media)}
+            {**brief(post, view), "classification": kind, "video": any(asset.kind == "video" for asset in post.media)}
         )
         if len(items) == 50:
             break

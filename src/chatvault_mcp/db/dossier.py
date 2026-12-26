@@ -27,9 +27,13 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
-from chatvault_mcp.db.favorites import _strip_sensitive_url
+from chatvault_mcp.db.favorites import sanitize_public_url
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.privacy_scope import SessionMetaIndex
+from chatvault_mcp.privacy_scope import (
+    SessionMetaIndex,
+    filter_favorite,
+    filter_moment_post,
+)
 
 logger = logging.getLogger("chatvault_mcp.db.dossier")
 
@@ -612,6 +616,7 @@ class DossierBuilder:
         tags_by_user, meta_by_user = self._build_privacy_lookup()
         filter_meta_map: Dict[str, Dict[str, Any]] = {}
         name_index: Dict[str, List[Mapping[str, Any]]] = {}
+        privacy_meta_index = SessionMetaIndex.empty()
         if self.privacy_policy is not None and not self.privacy_policy.is_empty:
             for u, u_meta in meta_by_user.items():
                 row_meta = dict(u_meta)
@@ -623,6 +628,9 @@ class DossierBuilder:
                 if u not in filter_meta_map:
                     filter_meta_map[u] = {"username": u, "tags": list(u_tags)}
             name_index = self.privacy_policy.build_name_meta_index(filter_meta_map)
+            privacy_meta_index = SessionMetaIndex(
+                meta_map=filter_meta_map, name_index=name_index
+            )
 
         # 1. Direct Messages (chronological tail up to max_messages)
         probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
@@ -722,35 +730,45 @@ class DossierBuilder:
                     if len(shared_media) >= 25:
                         break
 
-        # 5. Moments (strip any signed query tokens on media URLs)
+        # 5. Moments (apply shared privacy filter + sanitize public URLs including nested LivePhoto)
         moments_list: List[Dict[str, Any]] = []
         if self.moments_reader is not None:
             try:
-                res = self.moments_reader.posts(
-                    limit=10, user=username, since=since_ts or 0
+                has_policy = (
+                    self.privacy_policy is not None and not self.privacy_policy.is_empty
                 )
+                try:
+                    if has_policy:
+                        res = self.moments_reader.posts(
+                            limit=10,
+                            user=username,
+                            since=since_ts or 0,
+                            max_comments=None,
+                            max_likes=None,
+                            _preserve_privacy_hints=True,
+                        )
+                    else:
+                        res = self.moments_reader.posts(
+                            limit=10, user=username, since=since_ts or 0
+                        )
+                except TypeError:
+                    res = self.moments_reader.posts(
+                        limit=10, user=username, since=since_ts or 0
+                    )
                 for raw_post in (res.get("posts") if isinstance(res, dict) else []) or []:
                     if not isinstance(raw_post, dict):
                         continue
-                    author_id = _coerce_text(
-                        raw_post.get("user_name")
-                        or raw_post.get("username")
-                        or raw_post.get("author")
-                        or raw_post.get("user")
-                    ).strip()
-                    author_nick = _coerce_text(
-                        raw_post.get("nickname")
-                        or raw_post.get("nick_name")
-                        or raw_post.get("display_name")
-                    ).strip()
-                    if self._is_person_excluded(
-                        author_id,
-                        author_nick,
-                        tags_by_user=tags_by_user,
-                        meta_by_user=meta_by_user,
-                    ):
-                        continue
-                    post = dict(raw_post)
+                    if has_policy and self.privacy_policy is not None:
+                        filtered_post = filter_moment_post(
+                            self.privacy_policy, raw_post, privacy_meta_index
+                        )
+                        if filtered_post is None:
+                            continue
+                        post = filtered_post
+                    else:
+                        post = dict(raw_post)
+                    if isinstance(post.get("url"), str) and post["url"]:
+                        post["url"] = sanitize_public_url(post["url"])
                     raw_media = post.get("media")
                     if isinstance(raw_media, list):
                         clean_media = []
@@ -758,13 +776,24 @@ class DossierBuilder:
                             if isinstance(item, dict):
                                 m_copy = dict(item)
                                 if m_copy.get("url"):
-                                    m_copy["url"] = _strip_sensitive_url(
+                                    m_copy["url"] = sanitize_public_url(
                                         str(m_copy["url"]), strip_all_query=True
                                     )
                                 if m_copy.get("thumb"):
-                                    m_copy["thumb"] = _strip_sensitive_url(
+                                    m_copy["thumb"] = sanitize_public_url(
                                         str(m_copy["thumb"]), strip_all_query=True
                                     )
+                                if isinstance(m_copy.get("live_photo"), dict):
+                                    lp_copy = dict(m_copy["live_photo"])
+                                    if lp_copy.get("url"):
+                                        lp_copy["url"] = sanitize_public_url(
+                                            str(lp_copy["url"]), strip_all_query=True
+                                        )
+                                    if lp_copy.get("thumb"):
+                                        lp_copy["thumb"] = sanitize_public_url(
+                                            str(lp_copy["thumb"]), strip_all_query=True
+                                        )
+                                    m_copy["live_photo"] = lp_copy
                                 clean_media.append(m_copy)
                             else:
                                 clean_media.append(item)
@@ -836,6 +865,13 @@ class DossierBuilder:
                     chat_user = _coerce_text(f.get("chat")).strip()
                     if from_user != username and chat_user != username:
                         continue
+                    if self.privacy_policy is not None and not self.privacy_policy.is_empty:
+                        cleaned_fav = filter_favorite(
+                            self.privacy_policy, f, privacy_meta_index
+                        )
+                        if cleaned_fav is None:
+                            continue
+                        f = cleaned_fav
                     if self._is_excluded(
                         from_user,
                         display_name=_coerce_text(f.get("from_name")),

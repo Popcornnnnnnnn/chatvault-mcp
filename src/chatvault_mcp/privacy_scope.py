@@ -687,6 +687,22 @@ def _favorite_node_excluded(
         if val and is_target_excluded(policy, val, meta, is_group=False):
             return True
 
+    for extra_uid in node.get("_source_from_users") or ():
+        uid = str(extra_uid or "").strip()
+        if uid and (
+            is_session_excluded(policy, uid, meta, is_group=False)
+            or is_target_excluded(policy, uid, meta, is_group=False)
+        ):
+            return True
+
+    for extra_chat in node.get("_source_chats") or ():
+        cid = str(extra_chat or "").strip()
+        if cid and (
+            is_session_excluded(policy, cid, meta)
+            or is_target_excluded(policy, cid, meta)
+        ):
+            return True
+
     nested_items = node.get("items")
     if isinstance(nested_items, list):
         for sub in nested_items:
@@ -717,7 +733,10 @@ def filter_favorite(
     if not isinstance(fav, Mapping):
         return None
     if policy.is_empty:
-        return dict(fav)
+        out_open = dict(fav)
+        out_open.pop("_source_from_users", None)
+        out_open.pop("_source_chats", None)
+        return out_open
     if not is_favorite_visible(policy, fav, meta):
         return None
 
@@ -726,6 +745,8 @@ def filter_favorite(
         name_index if name_index is not None else policy.build_name_meta_index(meta_map)
     )
     out = dict(fav)
+    out.pop("_source_from_users", None)
+    out.pop("_source_chats", None)
 
     # Scrub quoted reply or embedded <refermsg> from excluded authors across text fields.
     quoted_obj = out.get("quoted")
@@ -774,8 +795,21 @@ def filter_favorites_payload(
     meta: MetaSource,
 ) -> Dict[str, Any]:
     """Filter a favorites response envelope cleanly without mutating the input."""
-    if policy.is_empty or not isinstance(payload, Mapping) or not isinstance(payload.get("favorites"), list):
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("favorites"), list):
         return dict(payload) if isinstance(payload, Mapping) else payload
+    if policy.is_empty:
+        out = dict(payload)
+        out["favorites"] = [
+            {
+                k: v
+                for k, v in fav.items()
+                if k not in ("_source_from_users", "_source_chats")
+            }
+            if isinstance(fav, Mapping)
+            else fav
+            for fav in payload["favorites"]
+        ]
+        return out
     filtered: List[Dict[str, Any]] = []
     for fav in payload["favorites"]:
         cleaned = filter_favorite(policy, fav, meta)
@@ -868,6 +902,203 @@ def is_moment_author_excluded(
         if is_target_excluded(policy, nickname, meta, is_group=False):
             return True
     return False
+
+
+def is_moment_finder_excluded(
+    policy: PrivacyPolicy,
+    finder: Any,
+    meta: MetaSource,
+) -> bool:
+    """Return True if a Moments shared Finder (视频号) author is excluded by policy."""
+    if policy.is_empty or not isinstance(finder, Mapping):
+        return False
+    return is_moment_author_excluded(
+        policy,
+        {
+            "user_name": finder.get("username") or finder.get("user_name") or "",
+            "nickname": finder.get("nickname") or finder.get("display_name") or "",
+        },
+        meta,
+    )
+
+
+def _norm_ref(val: Any) -> str:
+    return str(val or "").strip().casefold()
+
+
+def filter_moment_post(
+    policy: PrivacyPolicy,
+    post: Mapping[str, Any],
+    meta: MetaSource,
+    *,
+    max_comments: Optional[int] = 100,
+    max_likes: Optional[int] = 100,
+) -> Optional[Dict[str, Any]]:
+    """Filter one Moments post across all surfaces (MCP, Resource, HTTP, Dossier).
+
+    Enforces:
+    - Post author exclusion.
+    - Shared Finder (视频号) source exclusion + scrubbing of Finder-derived description/media.
+    - Comment and like exclusion with post-filter count recomputation and bounded caps.
+    - Parent comment reference validation: strips ``reply_to`` and ``reply_comment_id``
+      whenever the referenced parent comment is hidden, missing, inconsistent, or ambiguous.
+    """
+    if not isinstance(post, Mapping):
+        return None
+    if not policy.is_empty and is_moment_author_excluded(policy, post, meta):
+        return None
+
+    cleaned = dict(post)
+    desc_from_finder = bool(cleaned.pop("_description_from_finder", False))
+
+    # 1. Scrub excluded Finder share source and any derived metadata/media
+    finder_excluded = False
+    raw_finder = cleaned.get("finder")
+    if isinstance(raw_finder, Mapping) and not policy.is_empty and is_moment_finder_excluded(
+        policy, raw_finder, meta
+    ):
+        finder_excluded = True
+        cleaned.pop("finder", None)
+        finder_desc = str(raw_finder.get("description") or "").strip()
+        cur_desc = str(cleaned.get("description") or "").strip()
+        if desc_from_finder or (finder_desc and cur_desc == finder_desc):
+            cleaned["description"] = ""
+        ctype = cleaned.get("content_type")
+        cname = str(cleaned.get("content_type_name") or "")
+        if ctype in (28, 34) or cname in ("finder_feed", "finder_live"):
+            cleaned["title"] = ""
+            cleaned["url"] = ""
+
+    raw_media = cleaned.get("media")
+    if isinstance(raw_media, list):
+        clean_media: List[Any] = []
+        for item in raw_media:
+            if isinstance(item, Mapping):
+                if finder_excluded and item.get("_from_finder"):
+                    continue
+                if "_from_finder" in item:
+                    m_copy = {k: v for k, v in item.items() if k != "_from_finder"}
+                    clean_media.append(m_copy)
+                else:
+                    clean_media.append(dict(item))
+            else:
+                clean_media.append(item)
+        cleaned["media"] = clean_media
+
+    # 2. Filter comments, validate parent references (by ID and/or reply_to), and cap
+    raw_comments = cleaned.get("comments")
+    if isinstance(raw_comments, list):
+        id_counts: Dict[str, int] = {}
+        classified: List[Tuple[Mapping[str, Any], bool]] = []
+        for c in raw_comments:
+            if not isinstance(c, Mapping):
+                continue
+            cid = str(c.get("id") or "").strip()
+            if cid:
+                id_counts[cid] = id_counts.get(cid, 0) + 1
+            excluded_c = (
+                not policy.is_empty and is_moment_author_excluded(policy, c, meta)
+            )
+            classified.append((c, excluded_c))
+
+        visible_by_id: Dict[str, Mapping[str, Any]] = {}
+        hidden_ref_tokens: set[str] = set()
+        visible_authors_by_ref: Dict[str, set[str]] = {}
+        for c, excluded_c in classified:
+            cid = str(c.get("id") or "").strip()
+            u_raw = str(c.get("user_name") or c.get("username") or "").strip()
+            n_raw = str(c.get("nickname") or "").strip()
+            u_norm = _norm_ref(u_raw)
+            n_norm = _norm_ref(n_raw)
+            if excluded_c:
+                if u_norm:
+                    hidden_ref_tokens.add(u_norm)
+                if n_norm:
+                    hidden_ref_tokens.add(n_norm)
+                continue
+            if cid and id_counts.get(cid, 0) == 1:
+                visible_by_id[cid] = c
+            author_key = u_norm or n_norm or f"__cid:{cid}"
+            if u_norm:
+                visible_authors_by_ref.setdefault(u_norm, set()).add(author_key)
+            if n_norm:
+                visible_authors_by_ref.setdefault(n_norm, set()).add(author_key)
+
+        def _is_ref_excluded(ref_val: str) -> bool:
+            if policy.is_empty or not ref_val:
+                return False
+            return is_target_excluded(
+                policy, ref_val, meta, is_group=False
+            ) or is_session_excluded(policy, ref_val, meta, is_group=False)
+
+        visible_comments: List[Dict[str, Any]] = []
+        for c, excluded_c in classified:
+            if excluded_c:
+                continue
+            c_copy = dict(c)
+            if not policy.is_empty:
+                reply_id = str(c_copy.get("reply_comment_id") or "").strip()
+                reply_to = str(c_copy.get("reply_to") or "").strip()
+                if reply_id or reply_to:
+                    ref_valid = False
+                    if reply_id:
+                        parent = visible_by_id.get(reply_id)
+                        if parent is not None:
+                            if not reply_to:
+                                ref_valid = True
+                            elif not _is_ref_excluded(reply_to):
+                                p_user = _norm_ref(
+                                    parent.get("user_name") or parent.get("username")
+                                )
+                                p_nick = _norm_ref(parent.get("nickname"))
+                                r_norm = _norm_ref(reply_to)
+                                if r_norm in {t for t in (p_user, p_nick) if t}:
+                                    ref_valid = True
+                    else:
+                        # Only reply_to is set (no reply_comment_id): require non-excluded,
+                        # non-hidden, and uniquely matched to an existing visible commenter.
+                        r_norm = _norm_ref(reply_to)
+                        if (
+                            not _is_ref_excluded(reply_to)
+                            and r_norm not in hidden_ref_tokens
+                            and len(visible_authors_by_ref.get(r_norm, ())) == 1
+                        ):
+                            ref_valid = True
+                    if not ref_valid:
+                        if "reply_to" in c_copy:
+                            c_copy["reply_to"] = ""
+                        if "reply_comment_id" in c_copy:
+                            c_copy["reply_comment_id"] = ""
+            visible_comments.append(c_copy)
+
+        total_comments = len(visible_comments)
+        if max_comments is not None and total_comments > max_comments:
+            cleaned["comments"] = visible_comments[:max_comments]
+            cleaned["comments_truncated"] = True
+        else:
+            cleaned["comments"] = visible_comments
+            cleaned["comments_truncated"] = False
+        cleaned["comment_count"] = total_comments
+
+    # 3. Filter likes and cap with post-filter total
+    raw_likes = cleaned.get("likes")
+    if isinstance(raw_likes, list):
+        visible_likes = [
+            dict(like)
+            for like in raw_likes
+            if isinstance(like, Mapping)
+            and (policy.is_empty or not is_moment_author_excluded(policy, like, meta))
+        ]
+        total_likes = len(visible_likes)
+        if max_likes is not None and total_likes > max_likes:
+            cleaned["likes"] = visible_likes[:max_likes]
+            cleaned["likes_truncated"] = True
+        else:
+            cleaned["likes"] = visible_likes
+            cleaned["likes_truncated"] = False
+        cleaned["like_count"] = total_likes
+
+    return cleaned
 
 
 def is_index_hit_visible(
@@ -1006,11 +1237,14 @@ def filter_dossier_payload(
         out["favorites"] = filtered_favs
 
     if isinstance(out.get("moments"), list):
-        out["moments"] = [
-            post
-            for post in out["moments"]
-            if isinstance(post, Mapping) and not is_moment_author_excluded(policy, post, meta)
-        ]
+        filtered_moments: List[Dict[str, Any]] = []
+        for post in out["moments"]:
+            if not isinstance(post, Mapping):
+                continue
+            cleaned_post = filter_moment_post(policy, post, meta)
+            if cleaned_post is not None:
+                filtered_moments.append(cleaned_post)
+        out["moments"] = filtered_moments
 
     if isinstance(out.get("recalls"), list):
         filtered_recalls: List[Any] = []

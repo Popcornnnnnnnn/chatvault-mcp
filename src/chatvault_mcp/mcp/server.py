@@ -100,11 +100,13 @@ from chatvault_mcp.privacy_scope import (
     filter_dossier_payload,
     filter_favorite,
     filter_favorites_payload,
+    filter_moment_post,
     filter_paged_items,
     filter_recall,
     filter_transform_paged_items,
     is_index_hit_visible,
     is_moment_author_excluded,
+    is_moment_finder_excluded,
     is_session_excluded,
     is_target_excluded,
     resolve_meta_matches_by_name,
@@ -2328,7 +2330,16 @@ def create_mcp_server(
             if policy.is_empty:
                 fetched = _fetch(eff_limit + 1, eff_offset)
                 has_more = len(fetched) > eff_limit
-                favs = fetched[:eff_limit]
+                favs = [
+                    {
+                        k: v
+                        for k, v in item.items()
+                        if k not in ("_source_from_users", "_source_chats")
+                    }
+                    if isinstance(item, Mapping)
+                    else item
+                    for item in fetched[:eff_limit]
+                ]
                 total_out = (
                     raw_total_box["total"]
                     if raw_total_box["total"] is not None
@@ -3219,45 +3230,58 @@ def create_mcp_server(
             scan_offset += len(posts_list)
         return None
 
-    def _scrub_moment_post(
-        policy: PrivacyPolicy,
-        post: Mapping[str, Any],
-        meta_index: Any,
-    ) -> Optional[Dict[str, Any]]:
-        if is_moment_author_excluded(policy, post, meta_index):
-            return None
-        cleaned = dict(post)
-        raw_comments = post.get("comments")
-        if isinstance(raw_comments, list):
-            visible_comments: List[Dict[str, Any]] = []
-            for comment in raw_comments:
-                if not isinstance(comment, Mapping):
-                    continue
-                if is_moment_author_excluded(policy, comment, meta_index):
-                    continue
-                c_copy = dict(comment)
-                reply_to = str(c_copy.get("reply_to") or "").strip()
-                if reply_to and is_target_excluded(
-                    policy, reply_to, meta_index, is_group=False
-                ):
-                    c_copy["reply_to"] = ""
-                    c_copy["reply_comment_id"] = ""
-                visible_comments.append(c_copy)
-            cleaned["comments"] = visible_comments
-            if "comment_count" in cleaned:
-                cleaned["comment_count"] = len(visible_comments)
-        raw_likes = post.get("likes")
-        if isinstance(raw_likes, list):
-            visible_likes = [
-                dict(like)
-                for like in raw_likes
-                if isinstance(like, Mapping)
-                and not is_moment_author_excluded(policy, like, meta_index)
-            ]
-            cleaned["likes"] = visible_likes
-            if "like_count" in cleaned:
-                cleaned["like_count"] = len(visible_likes)
-        return cleaned
+    def _redact_text_value(val: Any) -> Any:
+        if isinstance(val, str) and val:
+            return redact_sensitive(redact_text(val)[0])
+        return val
+
+    def _redact_moment_post(post: Mapping[str, Any]) -> Dict[str, Any]:
+        out = dict(post)
+        for fld in ("text", "title", "description", "nickname"):
+            if fld in out:
+                out[fld] = _redact_text_value(out[fld])
+        if isinstance(out.get("location"), Mapping):
+            loc_copy = dict(out["location"])
+            for fld in ("name", "city", "address", "country"):
+                if fld in loc_copy:
+                    loc_copy[fld] = _redact_text_value(loc_copy[fld])
+            out["location"] = loc_copy
+        if isinstance(out.get("finder"), Mapping):
+            finder_copy = dict(out["finder"])
+            for fld in ("nickname", "description"):
+                if fld in finder_copy:
+                    finder_copy[fld] = _redact_text_value(finder_copy[fld])
+            out["finder"] = finder_copy
+        if isinstance(out.get("music"), Mapping):
+            music_copy = dict(out["music"])
+            for fld in ("singer", "album"):
+                if fld in music_copy:
+                    music_copy[fld] = _redact_text_value(music_copy[fld])
+            out["music"] = music_copy
+        if isinstance(out.get("comments"), list):
+            redacted_comments: List[Any] = []
+            for comment in out["comments"]:
+                if isinstance(comment, Mapping):
+                    c_copy = dict(comment)
+                    for fld in ("text", "nickname"):
+                        if fld in c_copy:
+                            c_copy[fld] = _redact_text_value(c_copy[fld])
+                    redacted_comments.append(c_copy)
+                else:
+                    redacted_comments.append(comment)
+            out["comments"] = redacted_comments
+        if isinstance(out.get("likes"), list):
+            redacted_likes: List[Any] = []
+            for like in out["likes"]:
+                if isinstance(like, Mapping):
+                    l_copy = dict(like)
+                    if "nickname" in l_copy:
+                        l_copy["nickname"] = _redact_text_value(l_copy["nickname"])
+                    redacted_likes.append(l_copy)
+                else:
+                    redacted_likes.append(like)
+            out["likes"] = redacted_likes
+        return out
 
     @_register_tool()
     def wechat_core_moments(
@@ -3267,6 +3291,7 @@ def create_mcp_server(
         since: int = 0,
         until: Optional[int] = None,
         refresh: bool = False,
+        redact: bool = False,
     ) -> dict:
         """Read paged Moments (朋友圈) posts from the local decrypted snapshot."""
         def _impl() -> dict:
@@ -3274,9 +3299,18 @@ def create_mcp_server(
                 reader.refresh()
             policy = _get_privacy_policy()
             if policy.is_empty:
-                return moments_reader.posts(
+                res = moments_reader.posts(
                     limit=limit, offset=offset, user=user, since=since, until=until
                 )
+                if redact and isinstance(res, Mapping) and isinstance(res.get("posts"), list):
+                    out_open = dict(res)
+                    out_open["posts"] = [
+                        _redact_moment_post(p) if isinstance(p, Mapping) else p
+                        for p in res["posts"]
+                    ]
+                    out_open["redacted"] = True
+                    return out_open
+                return res
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
             meta_index = _build_session_meta_index(policy)
@@ -3297,25 +3331,43 @@ def create_mcp_server(
             def _fetch_moments_page(lim: int, off: int) -> List[Dict[str, Any]]:
                 try:
                     res = moments_reader.posts(
-                        limit=lim, offset=off, user=user, since=since, until=until
+                        limit=lim,
+                        offset=off,
+                        user=user,
+                        since=since,
+                        until=until,
+                        max_comments=None,
+                        max_likes=None,
+                        _preserve_privacy_hints=True,
                     )
                 except TypeError:
-                    res = (
-                        moments_reader.posts(limit=lim, user=user, since=since, until=until)
-                        if off == 0
-                        else {}
-                    )
+                    try:
+                        res = moments_reader.posts(
+                            limit=lim, offset=off, user=user, since=since, until=until
+                        )
+                    except TypeError:
+                        res = (
+                            moments_reader.posts(limit=lim, user=user, since=since, until=until)
+                            if off == 0
+                            else {}
+                        )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
+
+            def _transform_moment(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                cleaned = filter_moment_post(policy, post, meta_index)
+                if cleaned is None:
+                    return None
+                return _redact_moment_post(cleaned) if redact else cleaned
 
             paged = filter_transform_paged_items(
                 _fetch_moments_page,
-                lambda p: _scrub_moment_post(policy, p, meta_index),
+                _transform_moment,
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
             )
             posts_page, has_more = paged.items, paged.has_more
-            return {
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "posts": posts_page,
                 "total": len(posts_page),
@@ -3324,6 +3376,9 @@ def create_mcp_server(
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
+            if redact:
+                payload["redacted"] = True
+            return payload
         return safe_untrusted(
             _impl,
             source_session=user or "__moments__",
@@ -3337,51 +3392,79 @@ def create_mcp_server(
         offset: int = 0,
         user: Optional[str] = None,
         refresh: bool = False,
+        redact: bool = False,
     ) -> dict:
         """Search Moments (朋友圈) posts by text, shared title/description, or author name."""
         def _impl() -> dict:
             if refresh:
                 reader.refresh()
             policy = _get_privacy_policy()
-            if policy.is_empty:
-                return moments_reader.search(query, limit=limit, offset=offset, user=user)
             eff_limit = max(1, min(int(limit), 200))
             eff_offset = max(0, int(offset))
-            meta_index = _build_session_meta_index(policy)
-            if user and is_target_excluded(
-                policy, user, meta_index, is_group=False
-            ):
-                return {
-                    "schema": "wechat.core.v1",
-                    "query": query,
-                    "posts": [],
-                    "matches": 0,
-                    "offset": eff_offset,
-                    "limit": eff_limit,
-                    "has_more": False,
-                    "excluded": True,
-                }
+            if policy.is_empty and not redact:
+                return moments_reader.search(query, limit=limit, offset=offset, user=user)
+            meta_index = SessionMetaIndex.empty()
+            if not policy.is_empty:
+                meta_index = _build_session_meta_index(policy)
+                if user and is_target_excluded(
+                    policy, user, meta_index, is_group=False
+                ):
+                    return {
+                        "schema": "wechat.core.v1",
+                        "query": query,
+                        "posts": [],
+                        "matches": 0,
+                        "offset": eff_offset,
+                        "limit": eff_limit,
+                        "has_more": False,
+                        "excluded": True,
+                    }
 
             def _fetch_moments_search(lim: int, off: int) -> List[Dict[str, Any]]:
                 try:
-                    res = moments_reader.search(query, limit=lim, offset=off, user=user)
-                except TypeError:
-                    res = (
-                        moments_reader.search(query, limit=lim, user=user)
-                        if off == 0
-                        else {}
+                    res = moments_reader.search(
+                        query,
+                        limit=lim,
+                        offset=off,
+                        user=user,
+                        max_comments=None,
+                        max_likes=None,
+                        _preserve_privacy_hints=True,
                     )
+                except TypeError:
+                    try:
+                        res = moments_reader.search(query, limit=lim, offset=off, user=user)
+                    except TypeError:
+                        res = (
+                            moments_reader.search(query, limit=lim, user=user)
+                            if off == 0
+                            else {}
+                        )
                 return list(res.get("posts", [])) if isinstance(res, Mapping) else []
+
+            def _transform_search_hit(post: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                cleaned = (
+                    filter_moment_post(policy, post, meta_index)
+                    if not policy.is_empty
+                    else dict(post)
+                )
+                if cleaned is None:
+                    return None
+                if redact:
+                    cleaned = _redact_moment_post(cleaned)
+                if query and not MomentsReader.matches_query(cleaned, query):
+                    return None
+                return cleaned
 
             paged = filter_transform_paged_items(
                 _fetch_moments_search,
-                lambda p: _scrub_moment_post(policy, p, meta_index),
+                _transform_search_hit,
                 limit=eff_limit,
                 offset=eff_offset,
                 max_batch=200,
             )
             posts_page, has_more = paged.items, paged.has_more
-            return {
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "query": query,
                 "posts": posts_page,
@@ -3390,6 +3473,9 @@ def create_mcp_server(
                 "limit": eff_limit,
                 "has_more": has_more,
             }
+            if redact:
+                payload["redacted"] = True
+            return payload
         return safe_untrusted(
             _impl,
             source_session=user or "__moments__",
@@ -3551,19 +3637,70 @@ def create_mcp_server(
 
             skipped_excluded = 0
             skipped_unattributable = 0
-            video_hash_posts: Dict[str, List[Mapping[str, Any]]] = {}
+            sibling_md5_cache: Dict[str, Optional[str]] = {}
 
             def _file_md5(path_obj: Path) -> Optional[str]:
+                key = str(path_obj)
+                if key in sibling_md5_cache:
+                    return sibling_md5_cache[key]
                 try:
                     if path_obj.is_symlink() or not path_obj.is_file():
+                        sibling_md5_cache[key] = None
                         return None
                     digest = hashlib.md5()
                     with path_obj.open("rb") as fh:
                         for chunk in iter(lambda: fh.read(65536), b""):
                             digest.update(chunk)
-                    return digest.hexdigest().lower()
+                    val = digest.hexdigest().lower()
+                    sibling_md5_cache[key] = val
+                    return val
                 except OSError:
+                    sibling_md5_cache[key] = None
                     return None
+
+            def _filename_keys(path_obj: Path) -> set[str]:
+                keys = {k for k in (path_obj.name.lower(), path_obj.stem.lower()) if k}
+                if len(path_obj.parent.name) == 2 and len(path_obj.stem) == 30:
+                    keys.add(f"{path_obj.parent.name.lower()}{path_obj.stem.lower()}")
+                return keys
+
+            def _posts_for_keys(keys: set[str]) -> List[Mapping[str, Any]]:
+                out_posts: List[Mapping[str, Any]] = []
+                for k in keys:
+                    out_posts.extend(token_to_posts.get(k, ()))
+                return out_posts
+
+            def _post_identities(posts: List[Mapping[str, Any]]) -> set[str]:
+                ids: set[str] = set()
+                for post in posts:
+                    ident = post.get("tid") if post.get("tid") is not None else post.get("id")
+                    if ident is not None and str(ident).strip():
+                        ids.add(str(ident).strip())
+                return ids
+
+            def _is_post_blocked(post: Mapping[str, Any]) -> bool:
+                return is_moment_author_excluded(
+                    policy, post, meta_index
+                ) or is_moment_finder_excluded(policy, post.get("finder"), meta_index)
+
+            def _evaluate_evidence_groups(
+                groups: List[List[Mapping[str, Any]]],
+            ) -> Optional[bool]:
+                non_empty = [g for g in groups if g]
+                if not non_empty:
+                    return None
+                all_matched = [post for g in non_empty for post in g]
+                if any(_is_post_blocked(post) for post in all_matched):
+                    return False
+                if len(non_empty) >= 2:
+                    id_sets = [_post_identities(g) for g in non_empty]
+                    if any(not s for s in id_sets):
+                        return None
+                    common = set.intersection(*id_sets)
+                    if not common:
+                        # Conflicting post attribution across filename vs content evidence -> fail closed.
+                        return None
+                return True
 
             def _allow_cache_item(item: Mapping[str, Any]) -> bool:
                 nonlocal skipped_excluded, skipped_unattributable
@@ -3573,52 +3710,65 @@ def create_mcp_server(
                     skipped_unattributable += 1
                     return False
                 p = Path(str(raw_path))
-                keys = {k for k in (p.name.lower(), p.stem.lower()) if k}
-                if len(p.parent.name) == 2 and len(p.stem) == 30:
-                    keys.add(f"{p.parent.name.lower()}{p.stem.lower()}")
-                matched_posts: List[Mapping[str, Any]] = []
-                for k in keys:
-                    matched_posts.extend(token_to_posts.get(k, ()))
-                if not matched_posts and item.get("kind") == "video":
+                keys = _filename_keys(p)
+                kind = str(item.get("kind") or "")
+                source = str(item.get("source") or "")
+                posix_path = p.as_posix()
+                is_bkg = source == "bkg" or (not source and "business/sns/bkg" in posix_path)
+
+                filename_posts = _posts_for_keys(keys)
+                if kind == "video":
                     fmd5 = _file_md5(p)
-                    if fmd5:
-                        matched_posts.extend(token_to_posts.get(fmd5, ()))
-                        if matched_posts:
-                            video_hash_posts[f"{p.parent.name.lower()}{p.stem.lower()}"] = list(
-                                matched_posts
-                            )
-                elif not matched_posts and item.get("kind") == "video_cover":
-                    pair_key = f"{p.parent.name.lower()}{p.stem.lower()}"
-                    paired = video_hash_posts.get(pair_key)
-                    if paired is None:
-                        sibling_mp4 = p.with_suffix(".mp4")
-                        fmd5 = _file_md5(sibling_mp4)
-                        if fmd5:
-                            paired = list(token_to_posts.get(fmd5, ()))
-                            if paired:
-                                video_hash_posts[pair_key] = paired
-                    if paired:
-                        matched_posts.extend(paired)
-                if matched_posts:
-                    if any(
-                        is_moment_author_excluded(policy, post, meta_index)
-                        for post in matched_posts
-                    ):
+                    content_posts = list(token_to_posts.get(fmd5, ())) if fmd5 else []
+                    verdict = _evaluate_evidence_groups([filename_posts, content_posts])
+                    if verdict is True:
+                        return True
+                    if verdict is False:
+                        skipped_excluded += 1
+                        return False
+                    skipped_unattributable += 1
+                    return False
+
+                if kind == "video_cover":
+                    # Pair strictly with the sibling .mp4 in the exact same directory.
+                    sibling_mp4 = p.with_suffix(".mp4")
+                    sib_fn_posts: List[Mapping[str, Any]] = []
+                    sib_md5_posts: List[Mapping[str, Any]] = []
+                    if not sibling_mp4.is_symlink() and sibling_mp4.is_file():
+                        sib_fn_posts = _posts_for_keys(_filename_keys(sibling_mp4))
+                        sib_md5 = _file_md5(sibling_mp4)
+                        if sib_md5:
+                            sib_md5_posts = list(token_to_posts.get(sib_md5, ()))
+                    verdict = _evaluate_evidence_groups(
+                        [filename_posts, sib_fn_posts, sib_md5_posts]
+                    )
+                    if verdict is True:
+                        return True
+                    if verdict is False:
+                        skipped_excluded += 1
+                        return False
+                    skipped_unattributable += 1
+                    return False
+
+                if filename_posts:
+                    if any(_is_post_blocked(post) for post in filename_posts):
                         skipped_excluded += 1
                         return False
                     return True
 
-                matched_users: List[str] = []
-                for k in keys:
-                    matched_users.extend(known_users_by_token.get(k, ()))
-                if matched_users:
-                    if any(
-                        is_session_excluded(policy, uname, meta_index, is_group=False)
-                        for uname in matched_users
-                    ):
-                        skipped_excluded += 1
-                        return False
-                    return True
+                # Only profile background covers (business/sns/bkg) may be attributed by username.
+                if is_bkg:
+                    matched_users: List[str] = []
+                    for k in keys:
+                        matched_users.extend(known_users_by_token.get(k, ()))
+                    if matched_users:
+                        if any(
+                            is_session_excluded(policy, uname, meta_index, is_group=False)
+                            for uname in matched_users
+                        ):
+                            skipped_excluded += 1
+                            return False
+                        return True
 
                 skipped_unattributable += 1
                 return False
@@ -4682,6 +4832,7 @@ def create_mcp_server(
             since: int = 0,
             until: Optional[int] = None,
             refresh: bool = False,
+            redact: bool = False,
         ) -> dict:
             """Compatibility alias for paged Moments (朋友圈) reading."""
             return wechat_core_moments(
@@ -4691,6 +4842,7 @@ def create_mcp_server(
                 since=since,
                 until=until,
                 refresh=refresh,
+                redact=redact,
             )
 
         @_register_tool()
@@ -4700,10 +4852,16 @@ def create_mcp_server(
             offset: int = 0,
             user: Optional[str] = None,
             refresh: bool = False,
+            redact: bool = False,
         ) -> dict:
             """Compatibility alias for Moments (朋友圈) search."""
             return wechat_core_moments_search(
-                query=query, limit=limit, offset=offset, user=user, refresh=refresh
+                query=query,
+                limit=limit,
+                offset=offset,
+                user=user,
+                refresh=refresh,
+                redact=redact,
             )
 
         @_register_tool()

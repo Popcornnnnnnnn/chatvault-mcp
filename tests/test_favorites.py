@@ -319,3 +319,72 @@ def test_favorites_preserves_image_dataitem_ignores_link_zero_duration_and_resol
     assert len(note["items"]) == 2
     assert note["items"][0]["data_type"] == "8" and note["items"][0]["file_size"] == 1024
     assert note["items"][1]["data_type"] == "4" and note["items"][1]["duration"] == 78
+
+
+def test_favorites_url_sanitization_keeps_keyword_strips_uin_and_session_id(tmp_path: Path):
+    fav_dir = tmp_path / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    xml = (
+        "<favitem type='5'>"
+        "<title>Search Guide</title>"
+        "<link>https://example.com/search?keyword=python&amp;author=alice&amp;id=7&amp;uin=123456&amp;session_id=sess_99&amp;token=tok_1#secret</link>"
+        "</favitem>"
+    )
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
+        db.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        db.execute("INSERT INTO fav_db_item VALUES(1, 801, 5, 1710000100, ?, 's1', '', '', 0);", (xml,))
+        db.commit()
+
+    item = FavoritesReader(tmp_path).list_favorites(limit=5)["favorites"][0]
+    assert item["url"] == "https://example.com/search?keyword=python&author=alice&id=7"
+    for leaked in ("123456", "sess_99", "tok_1", "#secret"):
+        assert leaked not in item["url"]
+
+
+def test_favorites_rejects_conflicting_name2id_and_xml_excluded_sources(tmp_path: Path):
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
+
+    fav_dir = tmp_path / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    # Row 1: Name2Id says visible wxid_alice, XML says hidden wxid_secret
+    xml_hidden_from = "<favitem type='1'><title>Hidden XML From</title><fromusr>wxid_secret</fromusr></favitem>"
+    # Row 2: Name2Id says visible room_public, XML says hidden room_secret
+    xml_hidden_chat = "<favitem type='1'><title>Hidden XML Chat</title><realchatname>room_secret@chatroom</realchatname></favitem>"
+    # Row 3: Name2Id says hidden wxid_secret, XML says visible wxid_alice
+    xml_visible_from = "<favitem type='1'><title>Hidden N2I From</title><fromusr>wxid_alice</fromusr></favitem>"
+    # Row 4: Both visible
+    xml_clean = "<favitem type='1'><title>Clean Fav</title><fromusr>wxid_alice</fromusr></favitem>"
+
+    with contextlib.closing(sqlite3.connect(fav_dir / "favorite.db")) as db, db:
+        db.execute("CREATE TABLE Name2Id(user_name TEXT);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(1, 'wxid_alice');")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(2, 'wxid_secret');")
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(3, 'room_public@chatroom');")
+        db.execute(
+            """
+            CREATE TABLE fav_db_item(
+                local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,
+                content TEXT, source_id TEXT, fromusr TEXT, fromusr_id INT,
+                realchatname TEXT, realchatname_id INT, star INT
+            );
+            """
+        )
+        db.execute("INSERT INTO fav_db_item VALUES(1, 901, 1, 1710000100, ?, 's1', '', 1, '', 0, 0);", (xml_hidden_from,))
+        db.execute("INSERT INTO fav_db_item VALUES(2, 902, 1, 1710000200, ?, 's2', 'wxid_alice', 0, '', 3, 0);", (xml_hidden_chat,))
+        db.execute("INSERT INTO fav_db_item VALUES(3, 903, 1, 1710000300, ?, 's3', '', 2, '', 0, 0);", (xml_visible_from,))
+        db.execute("INSERT INTO fav_db_item VALUES(4, 904, 1, 1710000400, ?, 's4', '', 1, '', 3, 0);", (xml_clean,))
+        db.commit()
+
+    policy = PrivacyPolicy(
+        excluded_contacts=("wxid_secret",),
+        excluded_groups=("room_secret@chatroom",),
+    )
+    meta = SessionMetaIndex.empty()
+    items = FavoritesReader(tmp_path).list_favorites(limit=10)["favorites"]
+    visible = [f for f in (filter_favorite(policy, it, meta) for it in items) if f is not None]
+    assert [f["local_id"] for f in visible] == [4]
+    assert "_source_from_users" not in visible[0]
+    assert "_source_chats" not in visible[0]
