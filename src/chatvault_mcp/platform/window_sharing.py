@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Read-only macOS CoreGraphics window sharing state probe (zero dependencies)."""
+"""Read-only macOS CoreGraphics + Accessibility window sharing state probe (zero dependencies)."""
 from __future__ import annotations
 
 import ctypes
@@ -22,6 +22,9 @@ import sys
 
 _COREFOUNDATION_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _COREGRAPHICS_PATH = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+_APPLICATIONSERVICES_PATH = (
+    "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+)
 
 _K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY = 1 << 0
 _K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS = 1 << 4
@@ -30,6 +33,13 @@ _K_CG_NULL_WINDOW_ID = 0
 _K_CF_STRING_ENCODING_UTF8 = 0x08000100
 _K_CF_NUMBER_SINT64_TYPE = 4
 _K_CF_NUMBER_FLOAT64_TYPE = 6
+
+_K_AX_ERROR_SUCCESS = 0
+_K_AX_ERROR_ATTRIBUTE_UNSUPPORTED = -25205
+_K_AX_ERROR_API_DISABLED = -25211
+_K_AX_ERROR_NO_VALUE = -25212
+_K_AX_VALUE_TYPE_CGSIZE = 2
+_AX_TIMEOUT_SECONDS = 1.0
 
 _MIN_WINDOW_WIDTH = 120.0
 _MIN_WINDOW_HEIGHT = 80.0
@@ -45,6 +55,22 @@ _KEY_NAMES = (
     "Height",
 )
 
+# Strictly read-only structural/geometry/state attributes; never read titles or text content.
+_AX_KEY_NAMES = (
+    "AXHidden",
+    "AXWindows",
+    "AXRole",
+    "AXSubrole",
+    "AXMinimized",
+    "AXSize",
+    "AXWindow",
+    "AXStandardWindow",
+)
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
 
 @dataclass(frozen=True)
 class WindowSharingObservation:
@@ -52,15 +78,26 @@ class WindowSharingObservation:
     checked_windows: int
     unsharable_windows: int
     error: str | None = None
+    ax_checked: bool = False
+    ax_trusted: bool | None = None
+    ax_visible_windows: int = 0
+    ax_minimized_windows: int = 0
+    ax_app_hidden: bool = False
+    hidden_from_window_list: bool = False
+    ax_error: str | None = None
 
 
-def probe_window_sharing(pid: int) -> WindowSharingObservation:
-    """Inspect on-screen macOS WindowServer sharing state for `pid` without screen capture."""
-    if sys.platform != "darwin":
-        return WindowSharingObservation(available=False, checked_windows=0, unsharable_windows=0)
-    if pid <= 0:
-        return WindowSharingObservation(available=True, checked_windows=0, unsharable_windows=0)
+@dataclass(frozen=True)
+class _AxWindowProbe:
+    trusted: bool | None
+    visible_standard_windows: int = 0
+    minimized_standard_windows: int = 0
+    app_hidden: bool = False
+    error: str | None = None
 
+
+def _probe_cg_window_list(pid: int) -> tuple[bool, int, int, str | None]:
+    """Query on-screen CoreGraphics windows for `pid` without screen capture."""
     cf: ctypes.CDLL | None = None
     window_list: int | None = None
     key_refs: dict[str, int] = {}
@@ -111,25 +148,19 @@ def probe_window_sharing(pid: int) -> WindowSharingObservation:
             return None
 
         for name in _KEY_NAMES:
-            ref = cf.CFStringCreateWithCString(None, name.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8)
+            ref = cf.CFStringCreateWithCString(
+                None, name.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8
+            )
             if not ref:
-                return WindowSharingObservation(
-                    available=False,
-                    checked_windows=0,
-                    unsharable_windows=0,
-                    error="Failed to allocate CoreFoundation key string",
-                )
+                return False, 0, 0, "Failed to allocate CoreFoundation key string"
             key_refs[name] = ref
 
-        options = _K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | _K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+        options = (
+            _K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | _K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+        )
         window_list = cg.CGWindowListCopyWindowInfo(options, _K_CG_NULL_WINDOW_ID)
         if not window_list:
-            return WindowSharingObservation(
-                available=False,
-                checked_windows=0,
-                unsharable_windows=0,
-                error="CGWindowListCopyWindowInfo returned NULL",
-            )
+            return False, 0, 0, "CGWindowListCopyWindowInfo returned NULL"
 
         checked = 0
         unsharable = 0
@@ -164,18 +195,9 @@ def probe_window_sharing(pid: int) -> WindowSharingObservation:
             if sharing == 0:
                 unsharable += 1
 
-        return WindowSharingObservation(
-            available=True,
-            checked_windows=checked,
-            unsharable_windows=unsharable,
-        )
+        return True, checked, unsharable, None
     except Exception as exc:
-        return WindowSharingObservation(
-            available=False,
-            checked_windows=0,
-            unsharable_windows=0,
-            error=str(exc),
-        )
+        return False, 0, 0, str(exc)
     finally:
         if cf is not None:
             if window_list:
@@ -183,6 +205,263 @@ def probe_window_sharing(pid: int) -> WindowSharingObservation:
             for ref in key_refs.values():
                 if ref:
                     cf.CFRelease(ref)
+
+
+def _probe_ax_windows(pid: int) -> _AxWindowProbe:
+    """Read-only macOS Accessibility cross-check for standard windows of `pid`.
+
+    Never prompts for Accessibility permission, never activates/moves/clicks windows,
+    and never reads window titles or text content.
+    """
+    cf: ctypes.CDLL | None = None
+    app_ref: int | None = None
+    windows_ref: int | None = None
+    ax_refs: dict[str, int] = {}
+    trusted_state: bool | None = None
+
+    try:
+        cf = ctypes.CDLL(_COREFOUNDATION_PATH)
+        asvc = ctypes.CDLL(_APPLICATIONSERVICES_PATH)
+
+        asvc.AXIsProcessTrusted.argtypes = []
+        asvc.AXIsProcessTrusted.restype = ctypes.c_bool
+        asvc.AXUIElementCreateApplication.argtypes = [ctypes.c_int32]
+        asvc.AXUIElementCreateApplication.restype = ctypes.c_void_p
+        asvc.AXUIElementSetMessagingTimeout.argtypes = [ctypes.c_void_p, ctypes.c_float]
+        asvc.AXUIElementSetMessagingTimeout.restype = ctypes.c_int32
+        asvc.AXUIElementCopyAttributeValue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        asvc.AXUIElementCopyAttributeValue.restype = ctypes.c_int32
+        asvc.AXValueGetTypeID.argtypes = []
+        asvc.AXValueGetTypeID.restype = ctypes.c_ulong
+        asvc.AXValueGetValue.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        asvc.AXValueGetValue.restype = ctypes.c_bool
+
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        cf.CFGetTypeID.restype = ctypes.c_ulong
+        cf.CFArrayGetTypeID.argtypes = []
+        cf.CFArrayGetTypeID.restype = ctypes.c_ulong
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFBooleanGetTypeID.argtypes = []
+        cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFStringGetTypeID.argtypes = []
+        cf.CFStringGetTypeID.restype = ctypes.c_ulong
+        cf.CFEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFEqual.restype = ctypes.c_bool
+
+        # Non-prompting trust check (never triggers a macOS permission popup).
+        if not bool(asvc.AXIsProcessTrusted()):
+            return _AxWindowProbe(trusted=False)
+        trusted_state = True
+
+        for name in _AX_KEY_NAMES:
+            ref = cf.CFStringCreateWithCString(
+                None, name.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8
+            )
+            if not ref:
+                return _AxWindowProbe(
+                    trusted=True, error="Failed to allocate Accessibility key string"
+                )
+            ax_refs[name] = ref
+
+        app_ref = asvc.AXUIElementCreateApplication(pid)
+        if not app_ref:
+            return _AxWindowProbe(
+                trusted=True, error="AXUIElementCreateApplication returned NULL"
+            )
+        asvc.AXUIElementSetMessagingTimeout(app_ref, _AX_TIMEOUT_SECONDS)
+
+        array_type_id = cf.CFArrayGetTypeID()
+        bool_type_id = cf.CFBooleanGetTypeID()
+        str_type_id = cf.CFStringGetTypeID()
+        ax_value_type_id = asvc.AXValueGetTypeID()
+
+        def _copy_attr(elem: int, key_name: str) -> tuple[int, int]:
+            out = ctypes.c_void_p()
+            err = int(
+                asvc.AXUIElementCopyAttributeValue(elem, ax_refs[key_name], ctypes.byref(out))
+            )
+            if err != _K_AX_ERROR_SUCCESS:
+                return err, 0
+            return err, int(out.value or 0)
+
+        err, hidden_val = _copy_attr(app_ref, "AXHidden")
+        try:
+            if err == _K_AX_ERROR_API_DISABLED:
+                return _AxWindowProbe(trusted=False)
+            if (
+                err == _K_AX_ERROR_SUCCESS
+                and hidden_val
+                and cf.CFGetTypeID(hidden_val) == bool_type_id
+                and bool(cf.CFBooleanGetValue(hidden_val))
+            ):
+                return _AxWindowProbe(trusted=True, app_hidden=True)
+        finally:
+            if hidden_val:
+                cf.CFRelease(hidden_val)
+
+        err, windows_ref = _copy_attr(app_ref, "AXWindows")
+        if err == _K_AX_ERROR_API_DISABLED:
+            return _AxWindowProbe(trusted=False)
+        if err in (_K_AX_ERROR_NO_VALUE, _K_AX_ERROR_ATTRIBUTE_UNSUPPORTED):
+            return _AxWindowProbe(trusted=True)
+        if err != _K_AX_ERROR_SUCCESS:
+            return _AxWindowProbe(trusted=True, error=f"AXWindows query failed (AXError {err})")
+        if not windows_ref or cf.CFGetTypeID(windows_ref) != array_type_id:
+            return _AxWindowProbe(trusted=True)
+
+        visible_count = 0
+        minimized_count = 0
+        total = cf.CFArrayGetCount(windows_ref)
+        for idx in range(total):
+            win = cf.CFArrayGetValueAtIndex(windows_ref, idx)
+            if not win:
+                continue
+
+            role_err, role_val = _copy_attr(win, "AXRole")
+            try:
+                if role_err == _K_AX_ERROR_API_DISABLED:
+                    return _AxWindowProbe(trusted=False)
+                is_window = bool(
+                    role_err == _K_AX_ERROR_SUCCESS
+                    and role_val
+                    and cf.CFGetTypeID(role_val) == str_type_id
+                    and cf.CFEqual(role_val, ax_refs["AXWindow"])
+                )
+            finally:
+                if role_val:
+                    cf.CFRelease(role_val)
+            if not is_window:
+                continue
+
+            subrole_err, subrole_val = _copy_attr(win, "AXSubrole")
+            try:
+                if subrole_err == _K_AX_ERROR_API_DISABLED:
+                    return _AxWindowProbe(trusted=False)
+                is_standard = bool(
+                    subrole_err == _K_AX_ERROR_SUCCESS
+                    and subrole_val
+                    and cf.CFGetTypeID(subrole_val) == str_type_id
+                    and cf.CFEqual(subrole_val, ax_refs["AXStandardWindow"])
+                )
+            finally:
+                if subrole_val:
+                    cf.CFRelease(subrole_val)
+            if not is_standard:
+                continue
+
+            min_err, min_val = _copy_attr(win, "AXMinimized")
+            try:
+                if min_err == _K_AX_ERROR_API_DISABLED:
+                    return _AxWindowProbe(trusted=False)
+                is_minimized = bool(
+                    min_err == _K_AX_ERROR_SUCCESS
+                    and min_val
+                    and cf.CFGetTypeID(min_val) == bool_type_id
+                    and cf.CFBooleanGetValue(min_val)
+                )
+            finally:
+                if min_val:
+                    cf.CFRelease(min_val)
+            if is_minimized:
+                minimized_count += 1
+                continue
+
+            size_err, size_val = _copy_attr(win, "AXSize")
+            too_small = False
+            try:
+                if size_err == _K_AX_ERROR_API_DISABLED:
+                    return _AxWindowProbe(trusted=False)
+                if (
+                    size_err == _K_AX_ERROR_SUCCESS
+                    and size_val
+                    and cf.CFGetTypeID(size_val) == ax_value_type_id
+                ):
+                    size = _CGSize()
+                    if asvc.AXValueGetValue(size_val, _K_AX_VALUE_TYPE_CGSIZE, ctypes.byref(size)):
+                        if size.width < _MIN_WINDOW_WIDTH or size.height < _MIN_WINDOW_HEIGHT:
+                            too_small = True
+            finally:
+                if size_val:
+                    cf.CFRelease(size_val)
+            if too_small:
+                continue
+
+            visible_count += 1
+
+        return _AxWindowProbe(
+            trusted=True,
+            visible_standard_windows=visible_count,
+            minimized_standard_windows=minimized_count,
+            app_hidden=False,
+        )
+    except Exception as exc:
+        return _AxWindowProbe(trusted=trusted_state, error=str(exc))
+    finally:
+        if cf is not None:
+            if windows_ref:
+                cf.CFRelease(windows_ref)
+            if app_ref:
+                cf.CFRelease(app_ref)
+            for ref in ax_refs.values():
+                if ref:
+                    cf.CFRelease(ref)
+
+
+def probe_window_sharing(pid: int) -> WindowSharingObservation:
+    """Inspect on-screen macOS WindowServer sharing state for `pid` without screen capture."""
+    if sys.platform != "darwin":
+        return WindowSharingObservation(available=False, checked_windows=0, unsharable_windows=0)
+    if pid <= 0:
+        return WindowSharingObservation(available=True, checked_windows=0, unsharable_windows=0)
+
+    available, checked, unsharable, error = _probe_cg_window_list(pid)
+    if not available:
+        return WindowSharingObservation(
+            available=False,
+            checked_windows=0,
+            unsharable_windows=0,
+            error=error,
+        )
+
+    if checked > 0:
+        return WindowSharingObservation(
+            available=True,
+            checked_windows=checked,
+            unsharable_windows=unsharable,
+        )
+
+    ax = _probe_ax_windows(pid)
+    hidden = bool(
+        ax.trusted is True
+        and ax.error is None
+        and not ax.app_hidden
+        and ax.visible_standard_windows > 0
+    )
+    return WindowSharingObservation(
+        available=True,
+        checked_windows=0,
+        unsharable_windows=0,
+        ax_checked=True,
+        ax_trusted=ax.trusted,
+        ax_visible_windows=ax.visible_standard_windows,
+        ax_minimized_windows=ax.minimized_standard_windows,
+        ax_app_hidden=ax.app_hidden,
+        hidden_from_window_list=hidden,
+        ax_error=ax.error,
+    )
 
 
 __all__ = ["WindowSharingObservation", "probe_window_sharing"]

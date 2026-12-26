@@ -101,6 +101,7 @@
    # 或免数据 30 秒体验内置沙盒：
    uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --demo
    ```
+   在 Homebrew 6.0+ 上安装第三方 tap 前需要先显式信任：请先运行 `brew trust --formula popcornnnnnnnn/tap/chatvault-mcp`，再执行 `brew install`。
    升级运行 `chatvault-mcp upgrade`；设置 `CHATVAULT_MCP_NO_UPDATE_CHECK=1` 可关闭每日交互式更新提示。
 
 ### 常用 CLI 命令

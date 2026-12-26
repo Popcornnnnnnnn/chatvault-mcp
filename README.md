@@ -102,6 +102,7 @@ Install the bundled agent skills (`chatvault-mcp-setup` and `chatvault-mcp`) wit
    # or sandbox trial with zero setup:
    uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --demo
    ```
+   On Homebrew 6.0+, third-party taps require explicit trust first: run `brew trust --formula popcornnnnnnnn/tap/chatvault-mcp` before `brew install`.
    Update anytime with `chatvault-mcp upgrade`. Set `CHATVAULT_MCP_NO_UPDATE_CHECK=1` to disable daily interactive update checks.
 
 ### Core CLI commands

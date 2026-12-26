@@ -158,6 +158,123 @@ def _check_window_sharing(pid: Optional[int]) -> Dict[str, Any]:
             details={"available": False},
         )
     if obs.checked_windows == 0:
+        if obs.hidden_from_window_list:
+            return _make_check(
+                "window_sharing",
+                "WeChat Window Sharing",
+                "warn",
+                (
+                    f"WeChat has {obs.ax_visible_windows} open standard window(s), but macOS hides "
+                    "it from window capture; screenshots are unavailable (database reading is unaffected)"
+                ),
+                hint=(
+                    "Local database reading, sync, and search are unaffected. Only screenshot-dependent "
+                    "features (such as window capture or desktop wxsend) cannot see WeChat. WeChat 4.2.2+ "
+                    "hides its main window from macOS screen capture; check WeChat Settings -> "
+                    "General/Shortcuts (微信 -> 设置 -> 快捷键 -> 截图时隐藏当前窗口) if available, "
+                    "or use iLink / draft staging (--stage) for outbound sends."
+                ),
+                details={
+                    "checked_windows": 0,
+                    "unsharable_windows": 0,
+                    "sharing_disabled": True,
+                    "hidden_from_window_list": True,
+                    "ax_checked": obs.ax_checked,
+                    "ax_trusted": obs.ax_trusted,
+                    "ax_visible_windows": obs.ax_visible_windows,
+                    "ax_minimized_windows": obs.ax_minimized_windows,
+                },
+            )
+        if obs.ax_checked and obs.ax_trusted is False:
+            return _make_check(
+                "window_sharing",
+                "WeChat Window Sharing",
+                "info",
+                (
+                    "Cannot determine whether WeChat has no visible window or is hidden from "
+                    "screenshots (Accessibility permission not granted)"
+                ),
+                hint=(
+                    "Local database reading, sync, and search are unaffected. To let doctor check "
+                    "whether a hidden WeChat window is blocking screenshots, grant Accessibility "
+                    "permission to your terminal or IDE in System Settings -> Privacy & Security -> "
+                    "Accessibility and re-run doctor."
+                ),
+                details={
+                    "checked_windows": 0,
+                    "unsharable_windows": 0,
+                    "sharing_disabled": None,
+                    "hidden_from_window_list": None,
+                    "indeterminate": True,
+                    "ax_checked": True,
+                    "ax_trusted": False,
+                },
+            )
+        if obs.ax_checked and obs.ax_error is not None:
+            return _make_check(
+                "window_sharing",
+                "WeChat Window Sharing",
+                "info",
+                redact_sensitive(
+                    "Cannot determine whether WeChat is minimized or hidden from screenshots "
+                    f"(Accessibility check unavailable: {obs.ax_error})"
+                ),
+                hint=(
+                    "Local database reading, sync, and search are unaffected. Bring the WeChat "
+                    "window on screen and re-run doctor if you need to check screenshot availability."
+                ),
+                details={
+                    "checked_windows": 0,
+                    "unsharable_windows": 0,
+                    "sharing_disabled": None,
+                    "hidden_from_window_list": None,
+                    "indeterminate": True,
+                    "ax_checked": True,
+                    "ax_trusted": obs.ax_trusted,
+                },
+            )
+        if obs.ax_checked and obs.ax_trusted is True:
+            if obs.ax_app_hidden:
+                summary = "WeChat is hidden (Cmd+H); window sharing check skipped while hidden"
+                hint = (
+                    "Local database reading is unaffected. Unhide WeChat and re-run doctor if you "
+                    "need to check screenshot availability."
+                )
+            elif obs.ax_minimized_windows > 0:
+                summary = (
+                    f"WeChat standard window is minimized ({obs.ax_minimized_windows} minimized); "
+                    "window sharing check skipped while minimized"
+                )
+                hint = (
+                    "Local database reading is unaffected. Restore the WeChat window and re-run "
+                    "doctor if you need to check screenshot availability."
+                )
+            else:
+                summary = (
+                    "No visible on-screen WeChat standard window found "
+                    "(closed, minimized, hidden, or on another Space)"
+                )
+                hint = (
+                    "Local database reading is unaffected. Open the WeChat window on the current "
+                    "Space and re-run doctor if you need to check screenshot availability."
+                )
+            return _make_check(
+                "window_sharing",
+                "WeChat Window Sharing",
+                "info",
+                summary,
+                hint=hint,
+                details={
+                    "checked_windows": 0,
+                    "unsharable_windows": 0,
+                    "hidden_from_window_list": False,
+                    "ax_checked": True,
+                    "ax_trusted": True,
+                    "ax_visible_windows": obs.ax_visible_windows,
+                    "ax_minimized_windows": obs.ax_minimized_windows,
+                    "ax_app_hidden": obs.ax_app_hidden,
+                },
+            )
         return _make_check(
             "window_sharing",
             "WeChat Window Sharing",
@@ -172,17 +289,21 @@ def _check_window_sharing(pid: Optional[int]) -> Dict[str, Any]:
             "warn",
             (
                 f"{obs.unsharable_windows}/{obs.checked_windows} visible WeChat window(s) "
-                "report kCGWindowSharingState=0 (NSWindowSharingNone)"
+                "report kCGWindowSharingState=0 (NSWindowSharingNone); screenshots are unavailable "
+                "(database reading is unaffected)"
             ),
             hint=(
-                "Disable 'Hide current window when taking screenshot' in WeChat "
-                "(Settings -> General/Shortcuts / 微信 -> 设置 -> 快捷键 -> 截图时隐藏当前窗口) "
-                "if desktop window capture or screenshot-based tooling is blocked."
+                "Local database reading, sync, and search are unaffected. Only screenshot-dependent "
+                "features (such as desktop window capture or wxsend) are blocked. Disable 'Hide "
+                "current window when taking screenshot' in WeChat (Settings -> General/Shortcuts / "
+                "微信 -> 设置 -> 快捷键 -> 截图时隐藏当前窗口) if available, or use iLink / draft "
+                "staging (--stage) for outbound sends."
             ),
             details={
                 "checked_windows": obs.checked_windows,
                 "unsharable_windows": obs.unsharable_windows,
                 "sharing_disabled": True,
+                "hidden_from_window_list": False,
             },
         )
     return _make_check(
@@ -194,6 +315,7 @@ def _check_window_sharing(pid: Optional[int]) -> Dict[str, Any]:
             "checked_windows": obs.checked_windows,
             "unsharable_windows": 0,
             "sharing_disabled": False,
+            "hidden_from_window_list": False,
         },
     )
 
