@@ -1082,7 +1082,8 @@ def test_logs_and_error_envelopes_do_not_leak_hidden_data(
     err = safe_error(RuntimeError(f"Failed reading /Users/test_user/{HIDDEN_USER}/msg.db"))
     assert HIDDEN_USER not in err["message"]
 
-    log_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    # The test HTTP client may log its own request URLs.
+    log_text = "\n".join(rec.getMessage() for rec in caplog.records if rec.name.startswith("chatvault_mcp"))
     _assert_no_leaks(log_text, label="LOGS:chatvault_mcp")
 
 

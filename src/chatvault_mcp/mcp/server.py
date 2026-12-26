@@ -48,7 +48,11 @@ from chatvault_mcp.env import get_env, get_env_raw
 from chatvault_mcp.db.doc_parser import extract_document_text
 from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from chatvault_mcp.db.embeddings import build_embedding_client
-from chatvault_mcp.db.favorites import FavoritesReader, strip_internal_favorite_fields
+from chatvault_mcp.db.favorites import (
+    FavoritesReader,
+    normalize_favorites_pagination,
+    strip_internal_favorite_fields,
+)
 from chatvault_mcp.db.media import MediaManager, media_list_counts, prepare_inline_image
 from chatvault_mcp.db.media_crypto import MediaDecodeError
 from chatvault_mcp.db.moments import MomentsReader
@@ -2116,8 +2120,9 @@ def create_mcp_server(
         def _impl() -> dict:
             if refresh:
                 _refresh_reader()
-            eff_limit = max(1, min(int(limit), 200))
-            eff_offset = max(0, int(offset))
+            eff_limit, eff_offset = normalize_favorites_pagination(
+                limit, offset, max_limit=200
+            )
             if not favorites_reader.available():
                 return {
                     "schema": "wechat.core.v1",

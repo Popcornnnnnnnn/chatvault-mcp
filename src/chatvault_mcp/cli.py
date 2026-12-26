@@ -2704,7 +2704,6 @@ def dossier_cmd(
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
     from chatvault_mcp.db.dossier import DossierBuilder, format_dossier_markdown
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.moments import MomentsReader
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -2854,11 +2853,15 @@ def favorites_cmd(
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
-    from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.db.favorites import (
+        FavoritesReader,
+        normalize_favorites_pagination,
+        strip_internal_favorite_fields,
+    )
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
 
+    eff_limit, eff_offset = normalize_favorites_pagination(limit, offset, max_limit=500)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
@@ -2869,15 +2872,13 @@ def favorites_cmd(
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         if policy.is_empty:
-            from chatvault_mcp.db.favorites import strip_internal_favorite_fields
-
             if query.strip():
                 res = fav_reader.search_favorites(
-                    query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    query, limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             else:
                 res = fav_reader.list_favorites(
-                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                    limit=eff_limit, offset=eff_offset, type_filter=fav_type, tag=tag
                 )
             if isinstance(res, dict) and isinstance(res.get("favorites"), list):
                 res = dict(res)
@@ -2894,15 +2895,15 @@ def favorites_cmd(
                 for fav in all_items
                 if (cleaned := filter_favorite(policy, fav, meta_index, query=query)) is not None
             ]
-            page = visible[offset : offset + limit]
+            page = visible[eff_offset : eff_offset + eff_limit]
             res = {
                 "available": available,
                 "favorites": page,
                 "count": len(page),
                 "total": len(visible),
-                "offset": offset,
-                "limit": limit,
-                "has_more": (offset + len(page)) < len(visible),
+                "offset": eff_offset,
+                "limit": eff_limit,
+                "has_more": (eff_offset + len(page)) < len(visible),
             }
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -3602,7 +3603,6 @@ def index_cmd(
     import tempfile
 
     from chatvault_mcp.db.embeddings import build_embedding_client
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.media import MediaManager
     from chatvault_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
@@ -3745,7 +3745,6 @@ def find_cmd(
 ) -> None:
     """Search across chat history, parsed Favorites, and the FTS5 + semantic multimodal index (enforces PrivacyPolicy)."""
     from chatvault_mcp.db.embeddings import build_embedding_client
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.privacy import PrivacyPolicy
@@ -5386,7 +5385,6 @@ def report_favorites_cmd(
     import sqlite3
     import time
 
-    from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import redact_message, redact_text

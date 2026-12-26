@@ -97,25 +97,42 @@ class PolicyProvider:
         self._initial_in_mem: Tuple[Any, ...] = tuple(
             _freeze_policy_value(_extract_config_field(config, k)) for k in _CFG_POLICY_KEYS
         )
-        self._seen_file: bool = False
+        self._require_file: bool = bool(
+            config_path is not None
+            or (
+                self._config_path is not None
+                and (self._config_path.exists() or self._config_path.is_symlink())
+            )
+        )
         self._cache_key: Optional[Tuple[Any, ...]] = None
         self._policy: PrivacyPolicy = PrivacyPolicy()
 
-    def _file_sig(self) -> Optional[Tuple[int, int, int]]:
+    def _file_sig(self) -> Optional[Tuple[int, int, int, int, int, int, int]]:
         if self._config_path is None:
             return None
         path = self._config_path
         try:
             if path.is_symlink():
+                self._cache_key = None
                 raise PrivacyMetadataError("Refusing symlink config file during privacy evaluation")
             st = path.stat()
-            self._seen_file = True
-            return (st.st_mtime_ns, st.st_size, st.st_ino)
+            self._require_file = True
+            return (
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                st.st_size,
+                st.st_ino,
+                st.st_mode,
+                st.st_uid,
+                st.st_gid,
+            )
         except FileNotFoundError:
-            if self._seen_file:
-                raise PrivacyMetadataError("Config file disappeared during privacy evaluation") from None
+            if self._require_file:
+                self._cache_key = None
+                raise PrivacyMetadataError("Config file missing during privacy evaluation") from None
             return None
         except OSError as exc:
+            self._cache_key = None
             raise PrivacyMetadataError(f"Failed to stat config file: {type(exc).__name__}") from exc
 
     def get(self) -> PrivacyPolicy:
@@ -148,6 +165,7 @@ class PolicyProvider:
                         )
                         parsed = _extract_privacy_and_live_settings(json_cfg, env=snap_env)
                     except Exception as exc:
+                        self._cache_key = None
                         raise PrivacyMetadataError(
                             f"Invalid privacy config file: {type(exc).__name__}"
                         ) from exc

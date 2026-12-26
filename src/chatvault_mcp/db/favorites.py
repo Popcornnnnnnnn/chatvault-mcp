@@ -546,6 +546,20 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
     return result
 
 
+def normalize_favorites_pagination(
+    limit: Any,
+    offset: Any,
+    *,
+    max_limit: int = 500,
+) -> Tuple[int, int]:
+    """Normalize favorites pagination bounds identically for privacy and non-privacy paths."""
+    raw_lim = _safe_int(limit, 20)
+    raw_off = _safe_int(offset, 0)
+    eff_limit = max(1, min(20 if raw_lim is None else raw_lim, max_limit))
+    eff_offset = max(0, 0 if raw_off is None else raw_off)
+    return eff_limit, eff_offset
+
+
 class FavoritesReader:
     """Read-only reader for decrypted WeChat favorite/favorite.db."""
 
@@ -841,8 +855,7 @@ class FavoritesReader:
         until: Optional[int] = None,
     ) -> Dict[str, Any]:
         """List saved favorites with optional type, tag, and time filtering."""
-        limit = max(1, min(_safe_int(limit, 20) or 20, 500))
-        offset = max(0, _safe_int(offset, 0) or 0)
+        limit, offset = normalize_favorites_pagination(limit, offset, max_limit=500)
         available, items = self._load_filtered_items(
             type_filter=type_filter, tag=tag, since=since, until=until
         )
@@ -886,8 +899,7 @@ class FavoritesReader:
         tag: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search parsed text, titles, descriptions, tags, URLs, and senders in favorites."""
-        limit = max(1, min(_safe_int(limit, 20) or 20, 500))
-        offset = max(0, _safe_int(offset, 0) or 0)
+        limit, offset = normalize_favorites_pagination(limit, offset, max_limit=500)
         if not (query or "").strip():
             return self.list_favorites(limit=limit, offset=offset, type_filter=type_filter, tag=tag)
 

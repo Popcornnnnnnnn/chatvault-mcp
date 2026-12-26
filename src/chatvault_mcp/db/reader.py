@@ -35,6 +35,8 @@ from chatvault_mcp.db.decompress import (
     _decode_content,
     clean_content,
     decompress_content,
+    legacy_zstd_truncated_variant,
+    truncate_content_text,
     truncate_utf8_bytes,
     zstandard,
 )
@@ -141,7 +143,7 @@ def sanitized_source_text(original: str, cleaned: str) -> str:
     return result
 
 
-def binding_message(message: dict) -> dict:
+def binding_message(message: dict, *, truncate_legacy: bool = True) -> dict:
     """Reconstruct v0.9.0 hash inputs only after visibility checks, never for display."""
     text = message.get("content")
     bound = message
@@ -154,14 +156,26 @@ def binding_message(message: dict) -> dict:
         if text.padding and message.get("type") == 49:
             # The old XML parser could not extract a reply ID from terminated XML.
             bound.pop("reply_to_server_id", None)
-    cur_content = bound.get("content")
-    if isinstance(cur_content, str) and len(cur_content) * 4 > MAX_CONTENT_BYTES:
-        encoded = cur_content.encode("utf-8", errors="replace")
-        if len(encoded) > MAX_CONTENT_BYTES:
-            if bound is message:
-                bound = dict(message)
-            bound["content"] = truncate_utf8_bytes(encoded, MAX_CONTENT_BYTES) + "... [TRUNCATED]"
+    if truncate_legacy:
+        cur_content = bound.get("content")
+        if isinstance(cur_content, str):
+            norm_content = truncate_content_text(cur_content, MAX_CONTENT_BYTES)
+            if norm_content != cur_content:
+                if bound is message:
+                    bound = dict(message)
+                bound["content"] = norm_content
     return bound
+
+
+def legacy_binding_messages(message: dict) -> Tuple[dict, ...]:
+    """Return canonical v0.9.0 binding message plus zstd fast-path variant when applicable."""
+    bound = binding_message(message, truncate_legacy=True)
+    cur_content = bound.get("content")
+    if isinstance(cur_content, str):
+        zstd_var = legacy_zstd_truncated_variant(cur_content, MAX_CONTENT_BYTES)
+        if zstd_var is not None:
+            return (bound, dict(bound, content=zstd_var))
+    return (bound,)
 
 
 MSG_TYPE_NAMES: Dict[int, str] = {
