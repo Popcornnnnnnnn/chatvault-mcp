@@ -5353,6 +5353,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
+        pending_image_ids,
         sync_obsidian_vault,
     )
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
@@ -5482,6 +5483,15 @@ def _run_obsidian_incremental_cmd(
 
             if has_more:
                 truncated = True
+            # A skipped image can precede the timeline watermark. Fetch only those
+            # rows for retry, preserving the requested range and sync privacy filter.
+            if with_media:
+                for image_id in pending_image_ids(stored_wm):
+                    image = reader.get_message_by_server_id(sid, image_id)
+                    if image and image.get("type") == 3:
+                        ts = int(image.get("create_time") or 0)
+                        if base_since <= ts < wm_since and (until_val is None or ts <= until_val):
+                            collected.append(image)
             sessions_messages[sid] = collected
             session_names[sid] = sdisplay
 

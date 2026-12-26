@@ -3984,6 +3984,7 @@ def create_mcp_server(
                     "included": False,
                     "reason": str(exc),
                 }
+                out_res = _wrap_untrusted(out_res, source_session=session, ingest_toxic_flow=bool(ocr))
                 return [
                     mcp_types.TextContent(
                         type="text",

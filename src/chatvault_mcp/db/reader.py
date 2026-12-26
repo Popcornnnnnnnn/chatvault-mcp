@@ -1893,6 +1893,8 @@ class HistoryReader:
 
     def media_packed_info(self, session: str, msg: Dict[str, Any]) -> bytes | None:
         """Read optional metadata only for the selected media row, never for chat listings."""
+        if not {"local_id", "server_id", "create_time", "type", "shard"} <= msg.keys():
+            return None
         table = md5_table(session)
         with self.shards._lock:
             try:
