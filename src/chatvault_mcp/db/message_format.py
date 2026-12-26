@@ -153,7 +153,8 @@ def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
     idx = raw.find("<")
     if idx < 0:
         return None
-    snippet = raw[idx:].strip()
+    # WCDB can retain the terminating NUL after a complete XML document.
+    snippet = raw[idx:].strip().rstrip("\x00")
     if not snippet.startswith("<"):
         return None
     try:
@@ -177,6 +178,16 @@ def strip_group_sender_prefix(content: str, sender_wxid: Optional[str] = None) -
     if m and m.group(2).lstrip().startswith("<"):
         return m.group(2)
     return content
+
+
+def extract_video_sender(content: str) -> str:
+    """Recover the video sender only from the outer message envelope."""
+    root = _safe_parse_xml(strip_group_sender_prefix(content))
+    if root is None or root.tag != "msg":
+        return ""
+    video = root.find("videomsg")
+    sender = video.get("fromusername", "") if video is not None else ""
+    return sender if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", sender) else ""
 
 
 def _findtext_any(el: ET.Element, *paths: str) -> str:
@@ -327,6 +338,27 @@ def _format_appmsg(
             out["reply_to_server_id"] = q_svrid_str
         return out
 
+    if app_type == 8:
+        return {"text": "[表情]", "kind": "sticker", "is_compact_summary": True}
+
+    if app_type == 62:
+        return {"text": "[拍一拍]", "kind": "pat", "is_compact_summary": True}
+
+    if app_type in (53, 87):
+        if app_type == 53:
+            kind, prefix, detail = "solitaire", "[接龙]", title
+        else:
+            kind, prefix = "group_announcement", "[群公告]"
+            record = _safe_parse_xml(_findtext_any(appmsg, "announcement"))
+            detail = _findtext_any(record, ".//dataitem[@datatype='1']/datadesc") if record is not None else ""
+        if _XML_TAG_RE.search(detail) or _SENSITIVE_ATTR_RE.search(detail):
+            detail = ""
+        return {
+            "text": _truncate_text(f"{prefix} {detail}".strip(), max_chars),
+            "kind": kind,
+            "is_compact_summary": True,
+        }
+
     # 2. File attachment
     if app_type == 6:
         file_name = title or _findtext_any(appmsg, "appattach/title") or "未命名文件"
@@ -416,7 +448,6 @@ def _format_appmsg(
         detail = _findtext_any(
             appmsg,
             "wcpayinfo/pay_memo",
-            "wcpayinfo/feedesc",
             "wcpayinfo/receivertitle",
             "wcpayinfo/sendertitle",
         ) or title or des
@@ -570,10 +601,17 @@ def format_message_for_agent(
         return {"text": "[语音/视频通话]", "kind": "voip_call", "is_compact_summary": True}
 
     if base_type in (10000, 10002):
+        kind = "system"
+        if base_type == 10002 or (
+            root is not None and root.tag == "sysmsg" and root.get("type") == "revokemsg"
+        ) or re.fullmatch(r'(?:你|"[^"\n]+")\s*撤回了一条消息', body):
+            kind = "revoke"
+        elif re.fullmatch(r'(?:你|"[^"\n]+")\s*拍了拍.+', body):
+            kind = "pat"
         cleaned = _clean_sysmsg(body, root)
         return {
             "text": _truncate_text(cleaned, max_chars),
-            "kind": "revoke" if base_type == 10002 else "system",
+            "kind": kind,
             "is_compact_summary": "<" in body,
         }
 

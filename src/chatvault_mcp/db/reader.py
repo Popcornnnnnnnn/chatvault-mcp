@@ -38,6 +38,7 @@ from chatvault_mcp.db.decompress import (
 from chatvault_mcp.db.message_format import (
     extract_match_snippet,
     extract_reply_to_server_id,
+    extract_video_sender,
     format_message_for_agent,
 )
 from chatvault_mcp.db.sender import SenderResolver
@@ -868,6 +869,12 @@ class HistoryReader:
             raw_type = r[2] or 0
             base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
             sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
+
+            if base_type == 43 and not sender_wxid:
+                video_sender = extract_video_sender(text)
+                if video_sender:
+                    sender_wxid = video_sender
+                    sender_name = self.sender.resolve_display_name(video_sender)
 
             msg_dict: Dict[str, Any] = {
                 "local_id": r[0],
