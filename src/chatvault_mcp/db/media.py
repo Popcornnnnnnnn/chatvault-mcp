@@ -54,13 +54,12 @@ from chatvault_mcp.db.media_crypto import (
     parse_image_format_and_dimensions,
 )
 from chatvault_mcp.db.media_output import MediaScope, publish_media
-from chatvault_mcp.db.opus_audio import is_opus_raw_v1
+from chatvault_mcp.db.opus_audio import OPUS_HEADER_BYTES, is_opus_raw_v1
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
 
 logger = logging.getLogger("chatvault_mcp.db.media")
 
-_WRAPPED_OPUS = b"#!OPUS_RAW_V1\x02\x01\x00"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
@@ -980,21 +979,19 @@ class MediaManager:
                         """
                         SELECT v.chat_name_id AS chat_id, v.svr_id, v.local_id, v.create_time, v.data_index,
                                length(v.voice_data) AS vlen,
-                               substr(v.voice_data, 1, 16) AS vhead
+                               substr(v.voice_data, 1, ?) AS vhead
                         FROM VoiceInfo v
                         JOIN Name2Id n ON n.rowid = v.chat_name_id
                         WHERE n.user_name = ?
                           AND (v.svr_id = ? OR (COALESCE(v.svr_id,0) = 0
                                 AND v.local_id = ? AND v.create_time = ?));
                         """,
-                        (session, server_id, local_id, create_time),
+                        (OPUS_HEADER_BYTES, session, server_id, local_id, create_time),
                     ).fetchall()
                     for r in rows:
                         vlen = _safe_int(r["vlen"], 0)
                         vhead = r["vhead"]
-                        is_opus = isinstance(vhead, (bytes, bytearray, memoryview)) and (
-                            is_opus_raw_v1(bytes(vhead)) or bytes(vhead).startswith(_WRAPPED_OPUS)
-                        )
+                        is_opus = is_opus_raw_v1(vhead)
                         idx = str(r["data_index"] or "0")
                         svr = _safe_int(r["svr_id"], 0)
                         variant = "opus" if is_opus else "silk"
@@ -1492,8 +1489,6 @@ class MediaManager:
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
         audio_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
 
-        if audio_bytes.startswith(_WRAPPED_OPUS):
-            audio_bytes = b"OPUS_RAW_V1" + audio_bytes[len(_WRAPPED_OPUS):]
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{_safe_token(chosen.get('_data_index', '0'), '0')}.wav"
         # The decoder computes the digest of the completed WAV, including its sample rate.
         with tempfile.TemporaryDirectory(prefix="wechat-audio-") as tmp:

@@ -1102,7 +1102,7 @@ def test_wrapped_opus_derivation_preserves_source(tmp_path, monkeypatch):
     assert mgr.local_blob("sample", "1")[0] == raw
 
     def decode(data, path, sample_rate):
-        assert data == b"OPUS_RAW_V1\x03\x00\xf8\xff\xfe"
+        assert data == raw
         path.write_bytes(b"wav")
         return {"sha256": hashlib.sha256(b"wav").hexdigest()}
 

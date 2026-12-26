@@ -1064,3 +1064,21 @@ def test_opus_non_numeric_sample_rate_raises_opus_decode_error():
         with pytest.raises(opus_audio.OpusDecodeError, match="Invalid Opus sample_rate"):
             opus_audio.decode_opus_raw_to_wav(stream, sample_rate=bad_rate, libopus=_FakeLibOpus())  # type: ignore[arg-type]
 
+
+
+def test_wrapped_opus_dispatch_and_frame_boundaries(tmp_path, monkeypatch):
+    from chatvault_mcp.db.media_crypto import decode_audio_to_wav
+
+    header = b"#!OPUS_RAW_V1\x02\x01\x00"
+    packet = b"\xf8\xff\xfe"
+    stream = header + b"\x03\x00" + packet
+    assert opus_audio.is_opus_raw_v1(stream)
+    assert opus_audio.parse_opus_raw_v1_frames(stream) == [packet]
+    fake = _FakeLibOpus(samples_per_frame=320)
+    monkeypatch.setattr(opus_audio, "_load_libopus", lambda _: fake)
+    result = decode_audio_to_wav(stream, tmp_path / "wrapped.wav")
+    assert result["codec"] == "opus_raw_v1"
+    assert result["duration_ms"] == 20
+    for invalid in (header, stream[:-1], header[:-1] + b"\x01" + stream[len(header):]):
+        with pytest.raises(opus_audio.OpusDecodeError):
+            opus_audio.parse_opus_raw_v1_frames(invalid)
