@@ -3121,6 +3121,7 @@ def timeline_cmd(
                         query=query,
                     )
                 ),
+                reader=reader,
             )
             for msg in merged:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -4104,6 +4105,7 @@ def context_cmd(
                             if policy.is_empty
                             else lambda m: policy.filter_message(m, session_meta_map=meta_map)
                         ),
+                        reader=reader,
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
@@ -4968,6 +4970,7 @@ def _fetch_cli_messages(
                     if (include_hidden or policy.is_empty)
                     else lambda m: policy.filter_message(m, session_meta_map=meta_map)
                 ),
+                reader=reader,
             )
             for msg in collected:
                 if not msg.get("session_display_name") and msg.get("session"):
@@ -6121,9 +6124,10 @@ def _run_obsidian_incremental_cmd(
                         until_time=until_val,
                         filter_message_fn=(
                             None
-                            if (include_hidden or effective_policy.is_empty)
-                            else lambda m: effective_policy.filter_message(m, session_meta_map=meta_map)
+                            if (include_hidden or cur_policy.is_empty)
+                            else lambda m: cur_policy.filter_message(m, session_meta_map=meta_map)
                         ),
+                        reader=reader,
                     )
                     if len(collected) > eff_limit:
                         collected = collected[:eff_limit]

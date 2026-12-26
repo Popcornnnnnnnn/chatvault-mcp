@@ -107,9 +107,9 @@ from chatvault_mcp.privacy_scope import (
     filter_favorites_payload,
     filter_moment_post,
     filter_paged_items,
-    filter_recall,
     filter_transform_paged_items,
     filter_index_hit,
+    scoped_history_stats,
     scoped_recall_stats,
     scoped_index_stats,
     media_source_visible,
@@ -136,11 +136,14 @@ from chatvault_mcp.watcher.recall_merge import (
     RecalledRecord,
     StreamKey,
     build_message_cursor_aad,
+    collect_known_usernames,
     compute_page_window_bounds,
     decode_message_cursor,
+    filter_recall_dict,
     load_recalls_readonly,
     merge_recalls_inline,
     paginate_unified_messages,
+    privacy_policy_digest,
 )
 
 logger = logging.getLogger("chatvault_mcp.mcp.server")
@@ -1041,7 +1044,7 @@ def create_mcp_server(
         unread_only: bool = False,
         since: Optional[int] = None,
     ) -> dict:
-        """Read existing all-account history sessions with optional filters; freshness is explicit."""
+        """Read existing all-account history sessions with optional filters; freshness is explicit. Single-request scans run inside one SQLite read transaction; cross-request offset pagination follows live session order so reordering between requests may shift items across pages."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
             filter_kw: Dict[str, Any] = {}
@@ -1109,15 +1112,24 @@ def create_mcp_server(
 
                 matched: List[Dict[str, Any]] = []
                 need_count = eff_offset + eff_limit + 1
-                scan_off = 0
                 batch_sz = 1000
                 has_more = False
-                while len(matched) < need_count:
-                    raw_batch = reader.list_chats(
-                        limit=batch_sz, offset=scan_off, **unqueried_filter_kw
-                    )
-                    if not raw_batch:
-                        break
+
+                def _iter_batches():
+                    if hasattr(reader, "iter_chats_snapshot"):
+                        yield from reader.iter_chats_snapshot(batch_size=batch_sz, **unqueried_filter_kw)
+                        return
+                    scan_off = 0
+                    while True:
+                        raw_b = reader.list_chats(limit=batch_sz, offset=scan_off, **unqueried_filter_kw)
+                        if not raw_b:
+                            break
+                        yield raw_b
+                        if len(raw_b) < batch_sz:
+                            break
+                        scan_off += len(raw_b)
+
+                for raw_batch in _iter_batches():
                     for sess in raw_batch:
                         kept_sess = _filter_sanitize_session(sess)
                         if kept_sess is not None:
@@ -1125,9 +1137,8 @@ def create_mcp_server(
                             if len(matched) >= need_count:
                                 has_more = True
                                 break
-                    if has_more or len(raw_batch) < batch_sz:
+                    if has_more:
                         break
-                    scan_off += len(raw_batch)
                 sessions = matched[eff_offset : eff_offset + eff_limit]
             return {
                 "schema": "wechat.core.v1",
@@ -1159,278 +1170,11 @@ def create_mcp_server(
                     "freshness": int(time.time()),
                 }
 
-            meta_index = _build_session_meta_index(policy)
-
-            def _omitted_stats(
-                chats_n: int, contacts_n: int, shards_n: int, note: str
-            ) -> Dict[str, Any]:
-                return {
-                    "schema": "wechat.core.v1",
-                    "chats": chats_n,
-                    "contacts": contacts_n,
-                    "shard_count": shards_n,
-                    "privacy_scoped": True,
-                    "messages_omitted": True,
-                    "time_span_omitted": True,
-                    "note": note,
-                    "freshness": int(time.time()),
-                }
-
-            def _count_visible_contacts() -> int:
-                if isinstance(reader, HistoryReader) and reader.contact_db.exists():
-                    try:
-                        with contextlib.closing(
-                            sqlite3.connect(f"{reader.contact_db.resolve().as_uri()}?mode=ro", uri=True)
-                        ) as db:
-                            db.row_factory = sqlite3.Row
-                            return sum(
-                                1
-                                for r in db.execute("SELECT username, nick_name, remark, alias FROM contact;")
-                                if not is_session_excluded(
-                                    policy,
-                                    str(r["username"] or ""),
-                                    meta_index,
-                                    extra_remark=str(r["remark"] or ""),
-                                    extra_nick=str(r["nick_name"] or ""),
-                                    extra_alias=str(r["alias"] or ""),
-                                )
-                            )
-                    except Exception as exc:
-                        logger.debug("Scoped contact count fallback: %s", exc)
-                if hasattr(reader, "list_contacts"):
-                    return filter_paged_items(
-                        lambda lim, off: reader.list_contacts(limit=lim, offset=off),
-                        lambda c: not is_session_excluded(
-                            policy,
-                            str(c.get("username") or ""),
-                            meta_index,
-                            extra_remark=str(c.get("remark") or ""),
-                            extra_nick=str(c.get("nick_name") or ""),
-                            extra_alias=str(c.get("alias") or ""),
-                            extra_tags=c.get("tags"),
-                        ),
-                        limit=1,
-                        offset=0,
-                        count_total=True,
-                    ).total
-                return 0
-
-            def _count_visible_sessions() -> int:
-                if isinstance(reader, HistoryReader) and reader.session_db.exists():
-                    try:
-                        with contextlib.closing(
-                            sqlite3.connect(f"{reader.session_db.resolve().as_uri()}?mode=ro", uri=True)
-                        ) as db:
-                            return sum(
-                                1
-                                for (u,) in db.execute("SELECT username FROM SessionTable;")
-                                if not is_session_excluded(policy, str(u or ""), meta_index)
-                            )
-                    except Exception as exc:
-                        logger.debug("Scoped session count fallback: %s", exc)
-                return sum(
-                    1
-                    for sess in _list_all_chats()
-                    if not is_session_excluded(
-                        policy,
-                        str(sess.get("username") or ""),
-                        meta_index,
-                        extra_display=str(sess.get("display_name") or ""),
-                        extra_remark=str(sess.get("remark") or ""),
-                        extra_nick=str(sess.get("nick_name") or ""),
-                        extra_alias=str(sess.get("alias") or ""),
-                        extra_tags=sess.get("tags"),
-                        is_group=sess.get("is_group") if isinstance(sess.get("is_group"), bool) else None,
-                    )
-                )
-
-            visible_contacts = _count_visible_contacts()
-            visible_chats = _count_visible_sessions()
-
-            if not isinstance(reader, HistoryReader):
-                return _omitted_stats(
-                    visible_chats,
-                    visible_contacts,
-                    0,
-                    "Message count and time span omitted under active privacy policy because per-shard visibility could not be verified.",
-                )
-
-            reader.sender.reload_if_changed()
-            with reader.shards.pinned():
-                discovered_shards = reader.shards.discover_shards()
-                shard_count = len(discovered_shards)
-                if not discovered_shards:
-                    return {
-                        "schema": "wechat.core.v1",
-                        "chats": visible_chats,
-                        "messages": 0,
-                        "contacts": visible_contacts,
-                        "shard_count": 0,
-                        "privacy_scoped": True,
-                        "time_span_omitted": True,
-                        "note": "Time span omitted because no visible messages are present.",
-                        "freshness": int(time.time()),
-                    }
-
-                all_tables = reader.shards.list_all_chat_tables()
-                visible_tables: List[str] = []
-                for tname in all_tables:
-                    tinfo = reader.resolve_table_info(tname)
-                    sess_id = str(tinfo.get("session") or tname)
-                    if is_session_excluded(
-                        policy,
-                        sess_id,
-                        meta_index,
-                        extra_display=str(tinfo.get("chat_name") or ""),
-                        is_group=bool(tinfo.get("is_group")) if tinfo.get("session") else None,
-                    ):
-                        continue
-                    visible_tables.append(tname)
-
-                if visible_chats == 0:
-                    visible_chats = len(visible_tables)
-
-                needs_sender_filter = bool(policy.excluded_contacts or policy.excluded_tags)
-                excluded_rids_by_label: Dict[str, List[int]] = {}
-                exact_unavailable = False
-
-                if needs_sender_filter:
-                    def _is_sender_hidden(wxid_val: str) -> bool:
-                        sname = reader.sender.resolve_display_name(wxid_val)
-                        return (
-                            policy.filter_message(
-                                {
-                                    "sender_wxid": wxid_val,
-                                    "sender": sname,
-                                    "content": "",
-                                },
-                                session_meta_map=meta_index.meta_map,
-                                _name_index=meta_index.name_index,
-                            )
-                            is None
-                        )
-
-                    if _is_sender_hidden("0") or any(
-                        str(c).strip().isdigit() for c in policy.excluded_contacts
-                    ):
-                        exact_unavailable = True
-
-                    n2i_snap = reader.sender.snapshot_name2id()
-                    shard_labels = list(reader.shards.attached_labels()) + [
-                        lbl for lbl, _ in reader.shards.iter_overflow_connections()
-                    ]
-                    if not exact_unavailable:
-                        for lbl in shard_labels:
-                            mapping = n2i_snap.get(lbl)
-                            if mapping is None:
-                                exact_unavailable = True
-                                break
-                            excl_rids = [
-                                int(rid)
-                                for rid, wxid in mapping.items()
-                                if wxid and _is_sender_hidden(str(wxid))
-                            ]
-                            if len(excl_rids) > 500:
-                                exact_unavailable = True
-                                break
-                            excluded_rids_by_label[lbl] = sorted(excl_rids)
-
-                if exact_unavailable:
-                    return _omitted_stats(
-                        visible_chats,
-                        visible_contacts,
-                        shard_count,
-                        "Exact visible message count and time span omitted under active privacy policy.",
-                    )
-
-                total_messages = 0
-                msg_min_ts: Optional[int] = None
-                msg_max_ts: Optional[int] = None
-                try:
-                    conn = reader.shards.get_connection()
-                    overflow_tables = reader.shards.get_overflow_tables()
-                    visible_set = set(visible_tables)
-
-                    def _accumulate_table(
-                        db_conn: sqlite3.Connection,
-                        table_expr: str,
-                        excl_rids: Sequence[int],
-                    ) -> None:
-                        nonlocal total_messages, msg_min_ts, msg_max_ts
-                        if excl_rids:
-                            ph = ", ".join("?" for _ in excl_rids)
-                            cond = f"(real_sender_id IS NULL OR real_sender_id NOT IN ({ph}))"
-                            c_sql = f"SELECT COUNT(*) FROM {table_expr} WHERE {cond};"
-                            ts_where = f"create_time > 0 AND {cond}"
-                        else:
-                            c_sql = f"SELECT COUNT(*) FROM {table_expr};"
-                            ts_where = "create_time > 0"
-                        c_row = db_conn.execute(c_sql, excl_rids).fetchone()
-                        if not c_row or not c_row[0]:
-                            return
-                        total_messages += int(c_row[0])
-                        mn_row = db_conn.execute(
-                            f"SELECT MIN(create_time) FROM {table_expr} WHERE {ts_where};",
-                            excl_rids,
-                        ).fetchone()
-                        mx_row = db_conn.execute(
-                            f"SELECT MAX(create_time) FROM {table_expr} WHERE {ts_where};",
-                            excl_rids,
-                        ).fetchone()
-                        if mn_row and mn_row[0]:
-                            msg_min_ts = mn_row[0] if msg_min_ts is None else min(msg_min_ts, mn_row[0])
-                        if mx_row and mx_row[0]:
-                            msg_max_ts = mx_row[0] if msg_max_ts is None else max(msg_max_ts, mx_row[0])
-
-                    if not needs_sender_filter:
-                        attached_tables = set(reader.shards.list_chat_tables())
-                        for tname in visible_tables:
-                            if tname in attached_tables and reader.shards.ensure_table_view(tname):
-                                _accumulate_table(conn, f'"v_{tname}"', ())
-                            for _lbl, oconn in overflow_tables.get(tname, ()):
-                                _accumulate_table(oconn, f'"{tname}"', ())
-                    else:
-                        for schema in reader.shards.attached_schemas():
-                            lbl = reader.shards._shard_labels.get(schema, schema)
-                            excl_rids = excluded_rids_by_label.get(lbl, ())
-                            for tname, owners in reader.shards._table_shards.items():
-                                if tname in visible_set and schema in owners:
-                                    safe_t = tname.replace('"', '""')
-                                    _accumulate_table(conn, f'{schema}."{safe_t}"', excl_rids)
-                        for tname in visible_tables:
-                            safe_t = tname.replace('"', '""')
-                            for lbl, oconn in overflow_tables.get(tname, ()):
-                                excl_rids = excluded_rids_by_label.get(lbl, ())
-                                _accumulate_table(oconn, f'"{safe_t}"', excl_rids)
-                except Exception as exc:
-                    logger.debug("Scoped stats query failed: %s", exc)
-                    return _omitted_stats(
-                        visible_chats,
-                        visible_contacts,
-                        shard_count,
-                        "Exact visible message count and time span omitted due to shard read error.",
-                    )
-
-            out_stats: Dict[str, Any] = {
+            return {
                 "schema": "wechat.core.v1",
-                "chats": visible_chats,
-                "messages": total_messages,
-                "contacts": visible_contacts,
-                "shard_count": shard_count,
-                "privacy_scoped": True,
+                **scoped_history_stats(policy, reader),
                 "freshness": int(time.time()),
             }
-            if total_messages > 0 and msg_min_ts is not None and msg_max_ts is not None:
-                out_stats["from"] = msg_min_ts
-                out_stats["to"] = msg_max_ts
-            else:
-                out_stats["time_span_omitted"] = True
-                out_stats["note"] = (
-                    "Time span omitted because no visible messages have valid timestamps."
-                    if total_messages > 0
-                    else "Time span omitted because no visible messages are present."
-                )
-            return out_stats
         return safe(_impl)
 
     def _sync_wechat_core_sync_history() -> dict:
@@ -1682,7 +1426,7 @@ def create_mcp_server(
         max_enrich: int = DEFAULT_MAX_ENRICH,
         exclude_noise: bool = False,
     ) -> dict:
-        """Read one session. Use latest=True to start from the newest messages, and pass next_cursor to continue. Cursors are opaque, bound to session/direction/filters, and expire on server restart (omit cursor to restart); pagination follows live message order so newly added messages after the cursor appear on subsequent pages. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
+        """Read one session. Use latest=True to start from the newest messages, and pass next_cursor to continue. Cursors are opaque, process-local, bound to session/direction/filters/privacy policy, and expire on server restart or across workers (omit cursor to restart); pagination follows live message order so newly added messages after the cursor appear on subsequent pages. compact=True and exclude_noise=True reduce output. Read-only mode uses cached OCR/STT even for enrich_media='auto'."""
         def _impl() -> dict:
             if order not in ("asc", "desc"):
                 raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
@@ -1692,6 +1436,7 @@ def create_mcp_server(
             scan_desc = bool(latest or order == "desc")
             expected_dir = "desc" if scan_desc else "asc"
             since_val = since or None
+            policy = _get_privacy_policy()
             cursor_aad = build_message_cursor_aad(
                 session=session,
                 direction=expected_dir,
@@ -1701,11 +1446,11 @@ def create_mcp_server(
                 sender=sender,
                 include_recalls=include_recalls,
                 exclude_noise=exclude_noise,
+                policy_digest=privacy_policy_digest(policy),
             )
             parsed_cur = decode_message_cursor(cursor, offset, aad=cursor_aad)
 
             _ensure_fresh(refresh)
-            policy = _get_privacy_policy()
             meta_index = SessionMetaIndex.empty()
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
@@ -1843,6 +1588,7 @@ def create_mcp_server(
                 scan_cap=DEFAULT_MESSAGE_SCAN_CAP,
                 count_unfiltered_fn=_count_unfiltered,
                 compact_after_merge=compact_after_merge,
+                known_usernames=collect_known_usernames(reader, meta_index.meta_map),
             )
 
             payload: Dict[str, Any] = {
@@ -2017,6 +1763,8 @@ def create_mcp_server(
                             until_time=until,
                             window_bounds=window_bounds,
                             filter_message_fn=_thr_filter_fn,
+                            reader=reader,
+                            known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                         )
                         if _thr_filter_fn is not None:
                             visible_messages = [
@@ -2130,6 +1878,8 @@ def create_mcp_server(
                                         m, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index
                                     )
                                 ),
+                                reader=reader,
+                                known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                             )
                             if messages and not res.get("found") and around_time is not None:
                                 res["found"] = True
@@ -2658,6 +2408,8 @@ def create_mcp_server(
                     query=query,
                     timeline_sort=True,
                     filter_message_fn=_tl_filter_fn,
+                    reader=reader,
+                    known_usernames=collect_known_usernames(reader, meta_index.meta_map),
                 )
                 for msg in merged:
                     if not msg.get("session_display_name") and msg.get("session"):
@@ -2744,9 +2496,18 @@ def create_mcp_server(
                 if policy.is_empty:
                     recalls_list = _fetch_recalls(limit, offset)
                 else:
+                    known_u = collect_known_usernames(reader, meta_index.meta_map)
+                    db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
                     paged = filter_transform_paged_items(
                         _fetch_recalls,
-                        lambda rec: filter_recall(policy, rec, meta_index),
+                        lambda rec: filter_recall_dict(
+                            rec,
+                            reader=reader,
+                            policy=policy,
+                            meta_index=meta_index,
+                            known_usernames=known_u,
+                            db_cache=db_cache,
+                        ),
                         limit=limit,
                         offset=offset,
                     )
@@ -2768,7 +2529,7 @@ def create_mcp_server(
                 policy = _get_privacy_policy()
                 if not policy.is_empty:
                     return {"schema": "wechat.core.v1", **scoped_recall_stats(
-                        policy, recall_archive, _build_session_meta_index(policy)
+                        policy, recall_archive, _build_session_meta_index(policy), reader=reader
                     )}
                 stats = recall_archive.get_recall_stats()
                 return {

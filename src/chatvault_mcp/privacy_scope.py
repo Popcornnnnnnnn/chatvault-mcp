@@ -1577,15 +1577,32 @@ def is_index_hit_visible(
     )
 
 
-def scoped_recall_stats(policy: PrivacyPolicy, archive: Any, meta: SessionMetaIndex) -> Dict[str, Any]:
+def scoped_recall_stats(
+    policy: PrivacyPolicy, archive: Any, meta: SessionMetaIndex, *, reader: Any = None
+) -> Dict[str, Any]:
     if policy.is_empty:
         return archive.get_recall_stats()
+    from chatvault_mcp.watcher.recall_merge import collect_known_usernames, filter_recall_dict
+
+    eff_reader = reader if reader is not None else getattr(archive, "reader", None)
+    known_u = collect_known_usernames(eff_reader, meta.meta_map)
+    db_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
     signals = {"tip": 0, "diff": 0}
     total = offset = 0
     while True:
         rows = archive.list_recalls(limit=1000, offset=offset)
         for row in rows:
-            if filter_recall(policy, row, meta) is not None:
+            if (
+                filter_recall_dict(
+                    row,
+                    reader=eff_reader,
+                    policy=policy,
+                    meta_index=meta,
+                    known_usernames=known_u,
+                    db_cache=db_cache,
+                )
+                is not None
+            ):
                 total += 1
                 source = row.get("source")
                 if source in signals:
