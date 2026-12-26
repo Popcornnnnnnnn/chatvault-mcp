@@ -16,7 +16,6 @@
 """Read Moments (朋友圈) from the decrypted ``sns/sns.db`` snapshot."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import ipaddress
 import json
@@ -25,34 +24,23 @@ import re
 import socket
 import sqlite3
 import stat
-import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
+from chatvault_mcp.db.decompress import clean_content
 from . import media_crypto, sns_crypto
+from .favorites import sanitize_public_url
 from .media_output import ExportConflict, MediaScope, publish_media
-from .shards import sqlite_file_fingerprint
 from ..private_files import reject_path_symlinks
 
-_MAX_CACHED_MOMENTS_POSTS = 20_000
-_MAX_CACHED_MOMENTS_XML_BYTES = 32 * 1024 * 1024
-
-_MEDIA_TYPES = {
-    "0": "link_thumb",
-    "1": "image",
-    "2": "image",
-    "3": "audio",
-    "4": "video_link",
-    "5": "audio",
-    "6": "video",
-}
+_MEDIA_TYPES = {"1": "image", "2": "image", "6": "video"}
 _FINDER_MEDIA_TYPES = {"2": "image", "4": "video"}
 _CONTENT_TYPES: Dict[int, str] = {
     1: "image",
@@ -67,10 +55,11 @@ _CONTENT_TYPES: Dict[int, str] = {
     42: "music",
     54: "live_photo",
 }
-_SENSITIVE_URL_KEY_SUBSTRINGS = ("key", "token", "secret", "ticket", "auth", "sig", "chksm")
 _HEX2_RE = re.compile(r"^[0-9a-fA-F]{2}$")
 _HEX30_RE = re.compile(r"^[0-9a-fA-F]{30}$")
 MAX_MOMENTS_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit for Moments media fetch
+MAX_MOMENTS_COMMENTS = 100
+MAX_MOMENTS_LIKES = 100
 
 
 def _coerce_text(val: Any) -> str:
@@ -207,23 +196,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _sanitize_content_url(url: str) -> str:
-    raw = (url or "").strip()
-    if not raw:
-        return ""
-    try:
-        parts = urllib.parse.urlsplit(raw)
-        if not parts.query:
-            return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-        safe_q = [
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-            if not any(sub in k.strip().lower() for sub in _SENSITIVE_URL_KEY_SUBSTRINGS)
-        ]
-        return urllib.parse.urlunsplit(
-            (parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(safe_q), "")
-        )
-    except Exception:
-        return raw.split("?", 1)[0].split("#", 1)[0]
+    return sanitize_public_url(url)
 
 
 def _parse_local_comments(local: Optional[ET.Element]) -> List[Dict[str, Any]]:
@@ -316,17 +289,6 @@ class MomentsReader:
         self._derived_image_keys: Optional[Dict[str, Any]] = None
         self._derived_image_keys_checked = False
         self._output_scope = MediaScope(self.container_dir, base, account_id)
-        self._lock = threading.RLock()
-        self._cache_fp: Optional[tuple] = None
-        self._cached_posts: Optional[List[Dict[str, Any]]] = None
-
-    def _db_fingerprint(self) -> Optional[tuple]:
-        if self.db_path.is_symlink() or self.db_path.parent.is_symlink() or not self.db_path.is_file():
-            return None
-        fp = sqlite_file_fingerprint(self.db_path)
-        if fp[0][5] < 0:
-            return None
-        return fp
 
     def _resolve_image_keys(self) -> Tuple[Optional[str], Optional[int]]:
         aes_key = self.image_aes_key
@@ -381,9 +343,9 @@ class MomentsReader:
     @staticmethod
     def _parse(tid: int, user_name: Any, content: Any) -> Optional[Dict[str, Any]]:
         user_str = _coerce_text(user_name)
-        content_str = _coerce_text(content)
+        content_str = clean_content(content)
         try:
-            root = safe_xml_fromstring(content_str, max_bytes=512 * 1024)
+            root = safe_xml_fromstring(content_str, max_bytes=MAX_MESSAGE_XML_BYTES)
         except (ET.ParseError, expat.ExpatError, TypeError, ValueError, RecursionError):
             return None
         obj = root.find("TimelineObject")
@@ -412,6 +374,7 @@ class MomentsReader:
         )
 
         finder: Optional[Dict[str, Any]] = None
+        description_from_finder = False
         if cobj is not None:
             ff = cobj.find("finderFeed")
             fl = cobj.find("finderLive")
@@ -426,6 +389,7 @@ class MomentsReader:
                 }
                 if not description and ff_desc:
                     description = ff_desc
+                    description_from_finder = True
             elif fl is not None:
                 fl_desc = _text(fl, "desc").strip()
                 fl_nick = _text(fl, "nickname").strip()
@@ -441,6 +405,7 @@ class MomentsReader:
                     finder["cover_url"] = _sanitize_content_url(cover)
                 if not description and fl_desc:
                     description = fl_desc
+                    description_from_finder = True
 
         music: Optional[Dict[str, Any]] = None
         if cobj is not None:
@@ -457,11 +422,46 @@ class MomentsReader:
                     }
 
         media: List[Dict[str, Any]] = []
-        # 1. Direct ContentObject/mediaList/media
-        direct_media_nodes = (
-            cobj.findall("mediaList/media") if cobj is not None else obj.findall(".//mediaList/media")
+        finder_media_nodes = (
+            set(cobj.findall(".//finderFeed//mediaList/media")) if cobj is not None else set()
         )
-        for item in direct_media_nodes:
+        for item in obj.findall(".//mediaList/media"):
+            is_finder_item = item in finder_media_nodes or (
+                item.find("type") is None
+                and item.find("thumb") is None
+                and (
+                    item.find("mediaType") is not None
+                    or item.find("thumbUrl") is not None
+                    or item.find("coverUrl") is not None
+                )
+            )
+            if is_finder_item:
+                url = _text(item, "url").strip()
+                thumb = (
+                    _text(item, "thumbUrl").strip()
+                    or _text(item, "coverUrl").strip()
+                    or _text(item, "fullCoverUrl").strip()
+                )
+                if not url and not thumb:
+                    continue
+                fm_type = _text(item, "mediaType").strip()
+                media.append(
+                    {
+                        "id": _text(item, "id"),
+                        "type": _FINDER_MEDIA_TYPES.get(fm_type, fm_type or "unknown"),
+                        "url": url,
+                        "thumb": thumb,
+                        "token": None,
+                        "thumb_token": None,
+                        "key": None,
+                        "thumb_key": None,
+                        "enc_idx": None,
+                        "md5": None,
+                        "_from_finder": True,
+                    }
+                )
+                continue
+
             url_el = item.find("url")
             thumb_el = item.find("thumb")
             url = url_el.text if url_el is not None and url_el.text else ""
@@ -504,33 +504,6 @@ class MomentsReader:
                     }
             media.append(entry)
 
-        # 2. FinderFeed mediaList/media (uses mediaType / thumbUrl / coverUrl)
-        if cobj is not None:
-            for item in cobj.findall("finderFeed/mediaList/media"):
-                url = _text(item, "url").strip()
-                thumb = (
-                    _text(item, "thumbUrl").strip()
-                    or _text(item, "coverUrl").strip()
-                    or _text(item, "fullCoverUrl").strip()
-                )
-                if not url and not thumb:
-                    continue
-                fm_type = _text(item, "mediaType").strip()
-                media.append(
-                    {
-                        "id": _text(item, "id"),
-                        "type": _FINDER_MEDIA_TYPES.get(fm_type, fm_type or "unknown"),
-                        "url": url,
-                        "thumb": thumb,
-                        "token": None,
-                        "thumb_token": None,
-                        "key": None,
-                        "thumb_key": None,
-                        "enc_idx": None,
-                        "md5": None,
-                    }
-                )
-
         location = None
         loc = obj.find("location")
         if loc is not None:
@@ -539,7 +512,7 @@ class MomentsReader:
             city = (loc.get("city") or "").strip()
             address = (loc.get("poiAddress") or loc.get("poiAddressName") or "").strip()
             country = (loc.get("country") or "").strip()
-            has_coords = lat not in (None, "", "0", "0.0") or lon not in (None, "", "0", "0.0")
+            has_coords = lat not in (None, "0") or lon not in (None, "0")
             if has_coords or poi_name or city or address or country:
                 location = {"latitude": lat, "longitude": lon}
                 if poi_name:
@@ -572,10 +545,14 @@ class MomentsReader:
             "location": location,
             "comments": comments,
             "comment_count": len(comments),
+            "comments_truncated": False,
             "likes": likes,
             "like_count": len(likes),
+            "likes_truncated": False,
             "enc_key": enc_key,
         }
+        if description_from_finder:
+            result["_description_from_finder"] = True
         if finder is not None:
             result["finder"] = finder
         if music is not None:
@@ -583,23 +560,13 @@ class MomentsReader:
         return result
 
     def _all(self) -> List[Dict[str, Any]]:
-        fp = self._db_fingerprint()
-        if fp is None:
-            return []
-        with self._lock:
-            if self._cached_posts is not None and self._cache_fp == fp:
-                return self._cached_posts
-
         connection = self._connect()
         if connection is None:
             return []
         posts: List[Dict[str, Any]] = []
-        raw_bytes = 0
         try:
             cursor = connection.execute("SELECT tid, user_name, content FROM SnsTimeLine")
             for tid, user_name, content in cursor:
-                if isinstance(content, (str, bytes)):
-                    raw_bytes += len(content)
                 try:
                     parsed = self._parse(int(tid), user_name or "", content or "")
                 except (TypeError, ValueError):
@@ -611,45 +578,99 @@ class MomentsReader:
         finally:
             connection.close()
         posts.sort(key=lambda post: (post["create_time"], post["tid"]), reverse=True)
-        if (
-            len(posts) <= _MAX_CACHED_MOMENTS_POSTS
-            and raw_bytes <= _MAX_CACHED_MOMENTS_XML_BYTES
-        ):
-            with self._lock:
-                if fp == self._db_fingerprint():
-                    self._cache_fp = fp
-                    self._cached_posts = posts
         return posts
 
     @staticmethod
-    def _public_post(post: Dict[str, Any]) -> Dict[str, Any]:
-        """Strip internal decryption seeds and signed CDN tokens from read responses.
+    def _public_post(
+        post: Dict[str, Any],
+        *,
+        max_comments: Optional[int] = MAX_MOMENTS_COMMENTS,
+        max_likes: Optional[int] = MAX_MOMENTS_LIKES,
+        preserve_privacy_hints: bool = False,
+    ) -> Dict[str, Any]:
+        """Strip internal decryption seeds/tokens, sanitize public URLs, and cap interactions."""
+        drop_top = {"enc_key"} if preserve_privacy_hints else {"enc_key", "_description_from_finder"}
+        clean = {k: v for k, v in post.items() if k not in drop_top}
+        if isinstance(clean.get("url"), str) and clean["url"]:
+            clean["url"] = sanitize_public_url(clean["url"])
+        if isinstance(clean.get("finder"), dict):
+            f_copy = dict(clean["finder"])
+            if isinstance(f_copy.get("cover_url"), str) and f_copy["cover_url"]:
+                f_copy["cover_url"] = sanitize_public_url(f_copy["cover_url"])
+            clean["finder"] = f_copy
 
-        Returns an independent deep copy so callers cannot mutate cached posts
-        (including nested comments, likes, location, finder, music, and media).
-        """
-        clean: Dict[str, Any] = {}
-        for k, v in post.items():
-            if k in ("enc_key", "media"):
-                continue
-            clean[k] = copy.deepcopy(v) if isinstance(v, (dict, list)) else v
+        drop_media = {"key", "thumb_key", "token", "thumb_token"}
+        if not preserve_privacy_hints:
+            drop_media.add("_from_finder")
         clean_media: List[Dict[str, Any]] = []
         for item in post.get("media", []):
-            m: Dict[str, Any] = {}
-            for k, v in item.items():
-                if k in ("key", "thumb_key", "token", "thumb_token"):
-                    continue
-                if k == "live_photo" and isinstance(v, dict):
-                    m[k] = {
-                        lk: copy.deepcopy(lv) if isinstance(lv, (dict, list)) else lv
-                        for lk, lv in v.items()
-                        if lk not in ("key", "token", "thumb_token")
-                    }
-                else:
-                    m[k] = copy.deepcopy(v) if isinstance(v, (dict, list)) else v
+            m = {k: v for k, v in item.items() if k not in drop_media}
+            if isinstance(m.get("url"), str) and m["url"]:
+                m["url"] = sanitize_public_url(m["url"])
+            if isinstance(m.get("thumb"), str) and m["thumb"]:
+                m["thumb"] = sanitize_public_url(m["thumb"])
+            if isinstance(m.get("live_photo"), dict):
+                lp = {
+                    k: v
+                    for k, v in m["live_photo"].items()
+                    if k not in ("key", "token", "thumb_token")
+                }
+                if isinstance(lp.get("url"), str) and lp["url"]:
+                    lp["url"] = sanitize_public_url(lp["url"])
+                if isinstance(lp.get("thumb"), str) and lp["thumb"]:
+                    lp["thumb"] = sanitize_public_url(lp["thumb"])
+                m["live_photo"] = lp
             clean_media.append(m)
         clean["media"] = clean_media
+
+        raw_comments = clean.get("comments")
+        if isinstance(raw_comments, list):
+            total_c = len(raw_comments)
+            clean["comment_count"] = total_c
+            if max_comments is not None and total_c > max_comments:
+                clean["comments"] = list(raw_comments[:max_comments])
+                clean["comments_truncated"] = True
+            else:
+                clean["comments"] = list(raw_comments)
+                clean["comments_truncated"] = False
+
+        raw_likes = clean.get("likes")
+        if isinstance(raw_likes, list):
+            total_l = len(raw_likes)
+            clean["like_count"] = total_l
+            if max_likes is not None and total_l > max_likes:
+                clean["likes"] = list(raw_likes[:max_likes])
+                clean["likes_truncated"] = True
+            else:
+                clean["likes"] = list(raw_likes)
+                clean["likes_truncated"] = False
+
         return clean
+
+    @staticmethod
+    def matches_query(post: Mapping[str, Any], query: str) -> bool:
+        needle = (query or "").lower()
+        if not needle:
+            return False
+        finder = post.get("finder") or {}
+        music = post.get("music") or {}
+        loc = post.get("location") or {}
+        haystack = " ".join(
+            [
+                str(post.get("text") or ""),
+                str(post.get("title") or ""),
+                str(post.get("description") or ""),
+                str(post.get("nickname") or ""),
+                str(post.get("user_name") or ""),
+                str(finder.get("nickname") or "") if isinstance(finder, Mapping) else "",
+                str(finder.get("description") or "") if isinstance(finder, Mapping) else "",
+                str(music.get("singer") or "") if isinstance(music, Mapping) else "",
+                str(music.get("album") or "") if isinstance(music, Mapping) else "",
+                str(loc.get("name") or "") if isinstance(loc, Mapping) else "",
+                str(loc.get("city") or "") if isinstance(loc, Mapping) else "",
+            ]
+        ).lower()
+        return needle in haystack
 
     def posts(
         self,
@@ -658,6 +679,10 @@ class MomentsReader:
         user: Optional[str] = None,
         since: int = 0,
         until: Optional[int] = None,
+        *,
+        max_comments: Optional[int] = MAX_MOMENTS_COMMENTS,
+        max_likes: Optional[int] = MAX_MOMENTS_LIKES,
+        _preserve_privacy_hints: bool = False,
     ) -> Dict[str, Any]:
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
@@ -669,7 +694,14 @@ class MomentsReader:
                 continue
             if until is not None and post["create_time"] > until:
                 continue
-            filtered.append(self._public_post(post))
+            filtered.append(
+                self._public_post(
+                    post,
+                    max_comments=max_comments,
+                    max_likes=max_likes,
+                    preserve_privacy_hints=_preserve_privacy_hints,
+                )
+            )
         page = filtered[offset : offset + limit]
         return {
             "schema": "wechat.core.v1",
@@ -681,7 +713,17 @@ class MomentsReader:
             "freshness": int(time.time()),
         }
 
-    def search(self, query: str, limit: int = 20, offset: int = 0, user: Optional[str] = None) -> Dict[str, Any]:
+    def search(
+        self,
+        query: str,
+        limit: int = 20,
+        offset: int = 0,
+        user: Optional[str] = None,
+        *,
+        max_comments: Optional[int] = MAX_MOMENTS_COMMENTS,
+        max_likes: Optional[int] = MAX_MOMENTS_LIKES,
+        _preserve_privacy_hints: bool = False,
+    ) -> Dict[str, Any]:
         limit = max(1, min(int(limit), 200))
         offset = max(0, int(offset))
         needle = (query or "").lower()
@@ -690,26 +732,15 @@ class MomentsReader:
             for post in self._all():
                 if user and user not in (post["user_name"], post["nickname"]):
                     continue
-                finder = post.get("finder") or {}
-                music = post.get("music") or {}
-                loc = post.get("location") or {}
-                haystack = " ".join(
-                    [
-                        post.get("text", ""),
-                        post.get("title", ""),
-                        post.get("description", ""),
-                        post.get("nickname", ""),
-                        post.get("user_name", ""),
-                        finder.get("nickname", "") if isinstance(finder, dict) else "",
-                        finder.get("description", "") if isinstance(finder, dict) else "",
-                        music.get("singer", "") if isinstance(music, dict) else "",
-                        music.get("album", "") if isinstance(music, dict) else "",
-                        loc.get("name", "") if isinstance(loc, dict) else "",
-                        loc.get("city", "") if isinstance(loc, dict) else "",
-                    ]
-                ).lower()
-                if needle in haystack:
-                    matches.append(self._public_post(post))
+                if self.matches_query(post, needle):
+                    matches.append(
+                        self._public_post(
+                            post,
+                            max_comments=max_comments,
+                            max_likes=max_likes,
+                            preserve_privacy_hints=_preserve_privacy_hints,
+                        )
+                    )
         page = matches[offset : offset + limit]
         return {
             "schema": "wechat.core.v1",
@@ -781,6 +812,7 @@ class MomentsReader:
                         items.append(
                             {
                                 "kind": "image",
+                                "source": "bkg",
                                 "path": str(path),
                                 "bytes": st.st_size,
                                 "container": "plain",
@@ -821,6 +853,7 @@ class MomentsReader:
                             items.append(
                                 {
                                     "kind": kind,
+                                    "source": "video",
                                     "path": str(path),
                                     "bytes": st.st_size,
                                     "container": "plain",
@@ -868,6 +901,7 @@ class MomentsReader:
                             items.append(
                                 {
                                     "kind": "image",
+                                    "source": "img",
                                     "path": str(path),
                                     "bytes": st.st_size,
                                     "container": container,
@@ -927,6 +961,7 @@ class MomentsReader:
                     failures += 1
                     break
                 decrypted = False
+                out_kind = item["kind"]
                 if item.get("encrypted"):
                     if resolved_keys is None:
                         resolved_keys = self._resolve_image_keys()
@@ -935,27 +970,32 @@ class MomentsReader:
                         payload, aes_key=aes_key, xor_key=xor_key
                     )
                     decrypted = True
+                    if ext == "mp4":
+                        out_kind = "video"
+                    suffix_low = Path(safe_name).suffix.lower()
+                    if not suffix_low:
+                        if _HEX2_RE.match(source.parent.name) and _HEX30_RE.match(safe_name):
+                            safe_name = f"{source.parent.name.lower()}{safe_name.lower()}.{ext}"
+                        else:
+                            safe_name = f"{safe_name}.{ext}"
+                    elif suffix_low == ".dat":
+                        safe_name = f"{Path(safe_name).stem}.{ext}"
+                elif item.get("source") == "img" or "Sns/Img" in source.as_posix():
+                    payload, ext = sns_crypto.decode_sns_cache_image(payload)
+                    if ext == "mp4":
+                        out_kind = "video"
                     if not Path(safe_name).suffix:
                         if _HEX2_RE.match(source.parent.name) and _HEX30_RE.match(safe_name):
                             safe_name = f"{source.parent.name.lower()}{safe_name.lower()}.{ext}"
                         else:
                             safe_name = f"{safe_name}.{ext}"
-                elif (
-                    "Sns/Img" in source.as_posix()
-                    and not Path(safe_name).suffix
-                ):
-                    ext = sns_crypto.sniff_image(payload) or "jpg"
-                    if _HEX2_RE.match(source.parent.name) and _HEX30_RE.match(safe_name):
-                        safe_name = f"{source.parent.name.lower()}{safe_name.lower()}.{ext}"
-                    else:
-                        safe_name = f"{safe_name}.{ext}"
                 destination = self._output_scope.destination(
                     out, safe_name,
                     version="cache-" + hashlib.sha256(payload).hexdigest(),
                 )
                 publish_media(destination, payload)
                 entry: Dict[str, Any] = {
-                    "kind": item["kind"],
+                    "kind": out_kind,
                     "path": str(destination),
                     "bytes": len(payload),
                 }

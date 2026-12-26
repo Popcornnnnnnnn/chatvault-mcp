@@ -343,7 +343,7 @@ def test_trigger_engine_serializes_concurrent_threads_without_double_fire(
     assert lines[0]["server_id"] == 101
 
     persisted = json.loads(state_file.read_text(encoding="utf-8"))
-    assert f"urgent_archive|wxid_alice|101|{now + 10}" in persisted["seen_keys"]
+    assert "urgent_archive|wxid_alice|s:101" in persisted["seen_keys"]
     assert persisted["cursors"]["wxid_alice"] == [now + 10, 101]
 
 

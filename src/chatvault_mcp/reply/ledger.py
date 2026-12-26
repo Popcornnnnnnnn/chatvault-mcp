@@ -10,14 +10,16 @@ import contextlib
 from itertools import islice
 import json
 import logging
+import os
 import secrets
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, TYPE_CHECKING
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, Union, TYPE_CHECKING
 
-from chatvault_mcp.private_files import prepare_private_database
+from chatvault_mcp.private_files import prepare_private_database, reject_path_symlinks
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
 from chatvault_mcp.reply.receipts import (
@@ -124,6 +126,13 @@ def _check_existing_claim(
     return None
 
 
+_T = TypeVar("_T")
+
+
+class LedgerUnavailable(RuntimeError):
+    """The ledger could not be inspected without risking stale delivery information."""
+
+
 class OutboundLedger:
     """SQLite-backed outbound queue keyed by an idempotency key.
 
@@ -133,16 +142,79 @@ class OutboundLedger:
     yet; a later ``flush`` with a configured transport will deliver it.
     """
 
-    def __init__(self, db_path: Union[str, Path], busy_timeout_ms: int = 5000):
+    def __init__(self, db_path: Union[str, Path], busy_timeout_ms: int = 5000, *, read_only: bool = False):
         self.db_path = Path(db_path)
         self.busy_timeout_ms = int(busy_timeout_ms)
-        self._init_db()
+        self.read_only = read_only
+        if not read_only:
+            self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
+    @classmethod
+    def open_read_only(cls, path: Path) -> Optional[OutboundLedger]:
+        """Inspect an existing ledger without creating, migrating or recovering it."""
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+        ledger = cls(path, read_only=True)
+
+        def has_ledger(conn: sqlite3.Connection) -> bool:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_ledger'"
+            ).fetchone() is not None
+
+        return ledger if ledger._read(has_ledger) else None
+
+    def _standalone_stamp(self) -> tuple[int, ...] | None:
+        """Only a stable main file without sidecars can be read without SQLite locks."""
+        path = reject_path_symlinks(self.db_path)
+        info = path.lstat()
+        standalone = True
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                item = path.with_name(path.name + suffix).lstat() if suffix else info
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(item.st_mode) or (hasattr(os, "geteuid") and item.st_uid != os.geteuid()):
+                raise PermissionError("Expected a private outbound ledger")
+            if suffix:
+                standalone = False
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) if standalone else None
+
+    def _read(self, query: Callable[[sqlite3.Connection], _T]) -> _T:
+        if not self.read_only:
+            with self._open_conn() as conn:
+                return query(conn)
+        try:
+            stamp = self._standalone_stamp()
+            if stamp is not None:
+                try:
+                    with contextlib.closing(self._conn(immutable=True)) as conn:
+                        result = query(conn)
+                    if stamp == self._standalone_stamp():
+                        return result
+                except sqlite3.DatabaseError:
+                    # Recheck sidecars before retrying a read invalidated by a writer.
+                    self._standalone_stamp()
+            with contextlib.closing(self._conn(immutable=False)) as conn:
+                conn.execute("BEGIN")  # Keep schema checks and dependent reads on the same snapshot.
+                return query(conn)
+        except (OSError, sqlite3.DatabaseError) as exc:
+            raise LedgerUnavailable(
+                "Cannot read the delivery ledger safely. Check database and WAL permissions, "
+                "or retry after the writer closes and checkpoints the WAL."
+            ) from exc
+
+    def _conn(self, *, immutable: bool | None = None) -> sqlite3.Connection:
+        if self.read_only:
+            if immutable is None:
+                immutable = self._standalone_stamp() is not None
+            uri = self.db_path.absolute().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+            conn = sqlite3.connect(uri, uri=True, timeout=self.busy_timeout_ms / 1000.0)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
-        conn.execute("PRAGMA synchronous = FULL;")
+        if not self.read_only:
+            conn.execute("PRAGMA synchronous = FULL;")
         return conn
 
     @contextlib.contextmanager
@@ -154,6 +226,8 @@ class OutboundLedger:
             conn.close()
 
     def _immediate_conn(self) -> sqlite3.Connection:
+        if self.read_only:
+            raise PermissionError("Read-only outbound ledger")
         conn = sqlite3.connect(
             self.db_path,
             timeout=self.busy_timeout_ms / 1000.0,
@@ -495,25 +569,43 @@ class OutboundLedger:
             return self._insert(conn, req, "pending", _parse_metadata_dict(req.metadata), time.time())
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
-        with self._open_conn() as conn:
+        def lookup(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
             row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
-            if (
-                row
-                and row["state"] == "sending"
-                and (row["lease_until"] if row["lease_until"] is not None else row["updated_at"] + 300) <= time.time()
-            ):
+            if not row:
+                return None
+            record = dict(row)
+            if self.read_only:
+                record.setdefault("attempts", None)
+            lease = record.get("lease_until")
+            if lease is None and record.get("updated_at") is not None:
+                lease = record["updated_at"] + 300
+            if record["state"] == "sending" and lease is not None and lease <= time.time():
+                if self.read_only:
+                    return {**record, "state": "unknown", "inference_reason": "lease_expired"}
                 self.recover_expired()
                 row = conn.execute("SELECT * FROM outbound_ledger WHERE idempotency_key=?", (key,)).fetchone()
-            return dict(row) if row else None
+                return dict(row) if row else None
+            return record
 
-    def attempt_history(self, operation_id: str, limit: int = 10) -> list[dict[str, Any]]:
-        with self._open_conn() as conn:
+        return self._read(lookup)
+
+    def attempt_history(self, operation_id: str | None, limit: int = 10) -> list[dict[str, Any]]:
+        if not operation_id:
+            return []
+
+        def history(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if self.read_only:
+                fields = {"operation_id", "attempt_id", "started_at", "dispatch_started_at", "finished_at", "receipt"}
+                if not fields.issubset(self._table_columns(conn, "outbound_attempts")):
+                    return []
             rows = conn.execute(
                 "SELECT attempt_id, started_at, dispatch_started_at, finished_at, receipt FROM outbound_attempts "
                 "WHERE operation_id=? ORDER BY started_at DESC, rowid DESC LIMIT ?",
                 (operation_id, max(1, min(100, limit))),
             ).fetchall()
             return [{**dict(row), "receipt": parse_receipt(row["receipt"])} for row in rows]
+
+        return self._read(history)
 
     def deliverable(self, limit: int = 100, *, account_id: str | None = None) -> List[Dict[str, Any]]:
         size = max(1, int(limit))
@@ -1127,17 +1219,37 @@ class OutboundLedger:
         self.record_result(key, SendResult(DeliveryState.UNWIRED, detail))
 
     def counts(self) -> Dict[str, int]:
-        self.recover_expired()
-        counts = {state.value: 0 for state in DeliveryState}
-        with self._open_conn() as conn:
-            for row in conn.execute("SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;").fetchall():
+        if not self.read_only:
+            self.recover_expired()
+
+        def aggregate(conn: sqlite3.Connection) -> Dict[str, int]:
+            counts = {state.value: 0 for state in DeliveryState}
+            columns = self._table_columns(conn, "outbound_ledger") if self.read_only else None
+            if columns is not None:
+                lease = "lease_until" if "lease_until" in columns else "NULL"
+                fallback = "updated_at + 300" if "updated_at" in columns else "NULL"
+                rows = conn.execute(
+                    f"SELECT state, COUNT(*) AS n, SUM(COALESCE({lease}, {fallback}) <= ?) AS expired "
+                    "FROM outbound_ledger GROUP BY state", (time.time(),)
+                )
+            else:
+                rows = conn.execute("SELECT state, COUNT(*) AS n FROM outbound_ledger GROUP BY state;")
+            for row in rows:
                 counts[row["state"]] = row["n"]
+                if self.read_only and row["state"] == "sending":
+                    counts["inferred_unknown"] = row["expired"] or 0
+            if expired := counts.get("inferred_unknown"):
+                counts["sending"] -= expired
+                counts["unknown"] += expired
+            scope = "account_scope" if columns is None or "account_scope" in columns else "NULL"
             counts["unbound"] = conn.execute(
                 "SELECT count(*) FROM outbound_ledger WHERE state IN ('pending','unwired','awaiting_approval') "
-                "AND COALESCE(account_scope, '')=''"
+                f"AND COALESCE({scope}, '')=''"
             ).fetchone()[0]
-        counts["processed"] = counts["sent"] + counts["failed"]
-        return counts
+            counts["processed"] = counts["sent"] + counts["failed"]
+            return counts
+
+        return self._read(aggregate)
 
     def set_paused(self, paused: bool, reason: Optional[str] = None) -> None:
         with self._open_conn() as conn:
@@ -1158,26 +1270,21 @@ class OutboundLedger:
             return bool(row and row["paused"])
 
     def queue_state(self) -> Dict[str, Any]:
-        with self._open_conn() as conn:
-            row = conn.execute(
-                "SELECT paused, paused_reason, consecutive_failures, last_failure_at, last_sent_at "
-                "FROM queue_state WHERE id = 1;"
-            ).fetchone()
-            if not row:
-                return {
-                    "paused": False,
-                    "paused_reason": None,
-                    "consecutive_failures": 0,
-                    "last_failure_at": None,
-                    "last_sent_at": None,
-                }
+        def read_state(conn: sqlite3.Connection) -> Dict[str, Any]:
+            state = {}
+            if not self.read_only or "id" in self._table_columns(conn, "queue_state"):
+                row = conn.execute("SELECT * FROM queue_state WHERE id = 1;").fetchone()
+                if row:
+                    state = dict(row)
             return {
-                "paused": bool(row["paused"]),
-                "paused_reason": row["paused_reason"],
-                "consecutive_failures": int(row["consecutive_failures"] or 0),
-                "last_failure_at": row["last_failure_at"],
-                "last_sent_at": row["last_sent_at"],
+                "paused": bool(state.get("paused")),
+                "paused_reason": state.get("paused_reason"),
+                "consecutive_failures": int(state.get("consecutive_failures") or 0),
+                "last_failure_at": state.get("last_failure_at"),
+                "last_sent_at": state.get("last_sent_at"),
             }
+
+        return self._read(read_state)
 
     def quota_usage(
         self,

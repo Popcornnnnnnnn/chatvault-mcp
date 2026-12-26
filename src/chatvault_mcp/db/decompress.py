@@ -22,6 +22,8 @@ import threading
 from typing import Any, Optional, Tuple
 import zlib
 
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES
+
 try:
     import zstandard
 except ImportError:
@@ -34,8 +36,10 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZLIB_MAGIC = b"\x78"
 _ZSTD_READ_CHUNK = 32 * 1024
 
-# Maximum allowed size for decompressed text (256 KB)
-MAX_CONTENT_BYTES: int = 256 * 1024
+# Maximum allowed size for decompressed message content, aligned with
+# MAX_MESSAGE_XML_BYTES (2 MiB) so large merged-forward XMLs are not pre-truncated
+# while still bounding zstd/zlib decompression against decompression bombs.
+MAX_CONTENT_BYTES: int = MAX_MESSAGE_XML_BYTES
 
 # WCDB column type compression flags
 WCDB_CT_PLAIN: int = 0
@@ -202,7 +206,23 @@ def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
     return (chunks[0] if len(chunks) == 1 else b"".join(chunks)), False
 
 
+def clean_content(value: Any) -> str:
+    """Drop WCDB terminators after decoding, never inside a payload."""
+    text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value or "")
+    return text.rstrip("\x00")
+
+
 def decompress_content(
+    content: Any,
+    wc_ct: Optional[int] = None,
+    compress_col: Optional[bytes] = None,
+    max_bytes: int = MAX_CONTENT_BYTES,
+) -> str:
+    """Decode a message and remove only its terminal WCDB padding."""
+    return clean_content(_decode_content(content, wc_ct, compress_col, max_bytes))
+
+
+def _decode_content(
     content: Any,
     wc_ct: Optional[int] = None,
     compress_col: Optional[bytes] = None,

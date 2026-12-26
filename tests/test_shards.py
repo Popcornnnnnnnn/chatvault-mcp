@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import zlib
@@ -407,3 +408,32 @@ def test_connection_closing_and_no_fd_leakage(multi_shard_environment: Path):
     assert abs(current_fds - baseline_fds) <= 1, (
         f"File descriptors leaked: baseline={baseline_fds}, current={current_fds}"
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot replace a shard that is open")
+def test_search_survives_shard_republished_mid_scan(multi_shard_environment: Path, monkeypatch):
+    """A sync in another process may swap shard files while a global search is running."""
+    msg_dir = multi_shard_environment / "message"
+    reader = HistoryReader(multi_shard_environment)
+    try:
+        expected = [(hit["table"], hit["local_id"]) for hit in reader.search_messages("Msg", limit=100)]
+        assert expected
+        ensure = reader.shards.ensure_table_view
+        published = []
+
+        def republish_then_ensure(table: str) -> bool:
+            for shard in sorted(msg_dir.glob("message_*.db")):
+                staged = shard.with_name(f"staged_{shard.name}")
+                shutil.copyfile(shard, staged)
+                os.replace(staged, shard)
+            published.append(table)
+            return ensure(table)
+
+        monkeypatch.setattr(reader.shards, "ensure_table_view", republish_then_ensure)
+        actual = [(hit["table"], hit["local_id"]) for hit in reader.search_messages("Msg", limit=100)]
+        assert published and actual == expected
+
+        stale = reader.shards._connection
+        assert reader.shards.get_connection() is not stale
+    finally:
+        reader.close()

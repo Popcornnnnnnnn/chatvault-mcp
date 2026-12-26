@@ -40,6 +40,21 @@ _REFERMSG_DISP_RE = re.compile(
 _QUOTED_REPLY_SPEAKER_RE = re.compile(r"\[回复\s+([^:\[\]：]{1,80})(?:\s*[:：]|\])")
 _SESSION_SUMMARY_SPEAKER_RE = re.compile(r"^([^:\n：]{1,80})[:：]\s*")
 
+# Strip BiDi embeddings/overrides/isolates (U+202A-U+202E, U+2066-U+2069),
+# Arabic Letter Mark (U+061C), LRM/RLM (U+200E-U+200F), Word Joiner (U+2060),
+# and zero-width obfuscators (U+200B, U+200C, U+FEFF).
+# STRICTLY PRESERVES U+200D (ZWJ) and emoji variation selectors/skin-tone modifiers!
+_INVISIBLE_CONTROL_RE = re.compile(
+    r"[\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+
+
+def strip_invisible_controls(text: str) -> str:
+    """Strip BiDi/zero-width obfuscators while preserving U+200D (ZWJ) and emoji modifiers."""
+    if not isinstance(text, str) or not text:
+        return text
+    return _INVISIBLE_CONTROL_RE.sub("", text)
+
 
 def _unescape_bounded(text: str, *, max_rounds: int = 6) -> str:
     """Iteratively decode nested HTML-escaped XML payloads with a strict round cap."""
@@ -720,6 +735,17 @@ class PrivacyPolicy:
                 kept.append(filtered)
         return kept
 
+    @staticmethod
+    def _is_known_direct_chat(hit: Mapping[str, Any], meta_lookup: Mapping[str, Mapping[str, Any]]) -> bool:
+        """In a direct chat the session check alone covers both possible senders."""
+        session = str(hit.get("session") or "").strip()
+        meta = meta_lookup.get(session)
+        # An unmapped Msg_<md5> table is listed as non-group although its type is unknown.
+        if not isinstance(meta, Mapping) or meta.get("is_group") is not False:
+            return False
+        names = (session, str(meta.get("username") or session).strip())
+        return not any(name.startswith("Msg_") or _is_group_session_id(name) for name in names)
+
     def is_index_hit_excluded(
         self,
         hit: Mapping[str, Any],
@@ -737,6 +763,11 @@ class PrivacyPolicy:
         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
         for tag_src in (hit.get("tags"), meta.get("tags")):
             if tag_src and self.is_excluded("", tags=tag_src):
+                return True
+        # Older index entries may predate sender recovery and contain only a snippet.
+        if str(meta.get("type")) == "43" and hit.get("source_kind") == "chat":
+            actor = str(meta.get("sender_wxid") or "").strip()
+            if (not actor or actor.isdigit()) and not self._is_known_direct_chat(hit, meta_lookup):
                 return True
         sess_id = str(hit.get("session") or meta.get("table") or "").strip()
         if sess_id:

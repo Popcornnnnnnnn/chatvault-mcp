@@ -27,15 +27,13 @@ import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
-from chatvault_mcp.db.decompress import decompress_content
+from chatvault_mcp.cursors import InvalidCursor
 from chatvault_mcp.db.message_format import extract_reply_to_server_id
-from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, _fast_decompress, fmt_time
+from chatvault_mcp.db.reader import MSG_TYPE_NAMES, HistoryReader, _fast_decode, fmt_time, resolve_source
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.db.threads import is_noise_message
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
 from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
-
-_ORIG_DECOMPRESS_CONTENT = decompress_content
 
 logger = logging.getLogger("chatvault_mcp.db.timeline")
 
@@ -90,20 +88,20 @@ def _encode_cursor(
 
 def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, str]:
     if not isinstance(cursor, str) or not cursor.strip():
-        raise ValueError("Invalid timeline cursor")
+        raise InvalidCursor("Invalid timeline cursor")
     token = cursor.strip()
     pad = "=" * (-len(token) % 4)
     try:
         decoded = base64.urlsafe_b64decode(token + pad)
         payload = json.loads(decoded.decode("utf-8"))
     except Exception as exc:
-        raise ValueError("Invalid timeline cursor") from exc
+        raise InvalidCursor("Invalid timeline cursor") from exc
 
     if not isinstance(payload, dict) or payload.get("v") != 1:
-        raise ValueError("Invalid timeline cursor version")
+        raise InvalidCursor("Invalid timeline cursor version")
     order = payload.get("order")
     if order not in _VALID_ORDERS or order != expected_order:
-        raise ValueError("Timeline cursor order does not match query order")
+        raise InvalidCursor("Timeline cursor order does not match query order")
 
     ts = payload.get("ts")
     session = payload.get("session")
@@ -118,7 +116,7 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, 
         or not isinstance(local_id, int)
         or not isinstance(shard, str)
     ):
-        raise ValueError("Invalid timeline cursor payload")
+        raise InvalidCursor("Invalid timeline cursor payload")
     return ts, session, local_id, shard
 
 
@@ -168,9 +166,12 @@ class TimelineReader:
     def _collect_session_metadata(self) -> List[Dict[str, Any]]:
         """Gather unique chat sessions enriched with contact remark/nick/alias/tags."""
         sender = getattr(self.reader, "sender", None)
-        if sender is not None and hasattr(sender, "_ensure_loaded"):
+        if sender is not None:
             try:
-                sender._ensure_loaded()
+                if hasattr(sender, "reload_if_changed"):
+                    sender.reload_if_changed()
+                elif hasattr(sender, "_ensure_loaded"):
+                    sender._ensure_loaded()
             except Exception as exc:
                 logger.debug("Sender pre-load warning: %s", exc)
 
@@ -295,17 +296,14 @@ class TimelineReader:
             raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
             shard_tag = str(raw_shard or "main")
         real_sender = row["real_sender_id"] or 0
-        sender_wxid, sender_name = self.reader.sender.resolve(shard_tag, real_sender)
 
         wc_ct = row["WCDB_CT_message_content"] if "WCDB_CT_message_content" in keys else None
-        decomp_fn = (
-            _fast_decompress
-            if decompress_content is _ORIG_DECOMPRESS_CONTENT
-            else decompress_content
-        )
-        content = decomp_fn(row["message_content"], wc_ct, row["compress_content"])
+        decoded = _fast_decode(row["message_content"], wc_ct, row["compress_content"])
 
         raw_type = row["local_type"] or 0
+        sender_wxid, sender_name, content = resolve_source(
+            self.reader.sender, shard_tag, real_sender, raw_type, decoded
+        )
         base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
         sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
         create_time = int(row["create_time"] or 0)
@@ -356,54 +354,28 @@ class TimelineReader:
             params.append(until)
         if cursor_key is not None:
             c_ts, c_sess, c_lid, c_shard = cursor_key
-            if order == "desc":
-                if session > c_sess:
-                    clauses.append("create_time < ?")
-                    params.append(c_ts)
-                elif session == c_sess:
-                    if c_shard:
-                        if fixed_shard is not None:
-                            op_id = "<=" if fixed_shard < c_shard else "<"
-                            clauses.append(
-                                f"(create_time < ? OR (create_time = ? AND local_id {op_id} ?))"
-                            )
-                            params.extend([c_ts, c_ts, c_lid])
-                        else:
-                            clauses.append(
-                                "(create_time < ? OR (create_time = ? AND local_id < ?) "
-                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') < ?))"
-                            )
-                            params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
-                    else:
-                        clauses.append("(create_time < ? OR (create_time = ? AND local_id < ?))")
-                        params.extend([c_ts, c_ts, c_lid])
+            desc = order == "desc"
+            op = "<" if desc else ">"
+            if (session > c_sess) if desc else (session < c_sess):
+                clauses.append(f"create_time {op} ?")
+                params.append(c_ts)
+            elif session == c_sess:
+                if c_shard and fixed_shard is not None:
+                    op_id = f"{op}=" if ((fixed_shard < c_shard) if desc else (fixed_shard > c_shard)) else op
+                    clauses.append(f"(create_time {op} ? OR (create_time = ? AND local_id {op_id} ?))")
+                    params.extend([c_ts, c_ts, c_lid])
+                elif c_shard:
+                    clauses.append(
+                        f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?) "
+                        f"OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') {op} ?))"
+                    )
+                    params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
                 else:
-                    clauses.append("create_time <= ?")
-                    params.append(c_ts)
+                    clauses.append(f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?))")
+                    params.extend([c_ts, c_ts, c_lid])
             else:
-                if session < c_sess:
-                    clauses.append("create_time > ?")
-                    params.append(c_ts)
-                elif session == c_sess:
-                    if c_shard:
-                        if fixed_shard is not None:
-                            op_id = ">=" if fixed_shard > c_shard else ">"
-                            clauses.append(
-                                f"(create_time > ? OR (create_time = ? AND local_id {op_id} ?))"
-                            )
-                            params.extend([c_ts, c_ts, c_lid])
-                        else:
-                            clauses.append(
-                                "(create_time > ? OR (create_time = ? AND local_id > ?) "
-                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') > ?))"
-                            )
-                            params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
-                    else:
-                        clauses.append("(create_time > ? OR (create_time = ? AND local_id > ?))")
-                        params.extend([c_ts, c_ts, c_lid])
-                else:
-                    clauses.append("create_time >= ?")
-                    params.append(c_ts)
+                clauses.append(f"create_time {op}= ?")
+                params.append(c_ts)
         return clauses, params
 
     def _fetch_session_slice(
@@ -766,7 +738,7 @@ class TimelineReader:
                 had_error = True
                 sessions_errored = sessions_included
             else:
-                with shards._lock:
+                with shards.pinned():
                     discovered_shards = shards.discover_shards()
                     snapshot_at = _compute_snapshot_at(discovered_shards)
                     if not discovered_shards:
@@ -817,35 +789,23 @@ class TimelineReader:
                                 name_index = privacy_meta_index.name_index
                                 name_index = active_policy.build_name_meta_index(session_meta_map)
                             need_count = clamped_limit + 1
-                            table_bounds = (
-                                shards.get_table_time_bounds()
-                                if hasattr(shards, "get_table_time_bounds")
-                                else {}
-                            )
+                            table_bounds = shards.get_table_time_bounds() if hasattr(shards, "get_table_time_bounds") else {}
                             table_shards_map = getattr(shards, "_table_shards", {})
                             shard_labels_map = getattr(shards, "_shard_labels", {})
                             has_direct_fast = (
-                                sender_norm is None
-                                and query_norm is None
-                                and active_policy is None
-                                and not exclude_noise
+                                norm_order == "desc" and sender_norm is None and query_norm is None
+                                and active_policy is None and not exclude_noise
                                 and hasattr(shards, "fetch_shard_top_k_by_sort_seq")
                             )
 
                             def _sess_priority(s_item: Dict[str, Any]) -> Tuple[int, int]:
                                 u = s_item["username"]
-                                tn = u if u.startswith("Msg_") else md5_table(u)
-                                b = table_bounds.get(tn)
+                                b = table_bounds.get(u if u.startswith("Msg_") else md5_table(u))
                                 if b is None or b[0] is None or b[1] is None:
                                     return (0, 0)
                                 return (1, -b[1] if norm_order == "desc" else b[0])
 
-                            ordered_sessions = (
-                                sorted(included_sessions, key=_sess_priority)
-                                if table_bounds
-                                else included_sessions
-                            )
-                            # Top-K timestamp heap (min-heap of ts for desc, min-heap of -ts for asc)
+                            ordered_sessions = sorted(included_sessions, key=_sess_priority) if table_bounds else included_sessions
                             top_ts_heap: List[int] = []
 
                             def _push_top_ts(ts_v: int) -> None:
@@ -855,15 +815,8 @@ class TimelineReader:
                                 elif v > top_ts_heap[0]:
                                     heapq.heapreplace(top_ts_heap, v)
 
-                            direct_cols = (
-                                "local_id, server_id, local_type, sort_seq, real_sender_id, "
-                                "create_time, status, source, message_content, compress_content, "
-                                "WCDB_CT_message_content"
-                            )
-                            direct_fallback_cols = (
-                                "local_id, server_id, local_type, sort_seq, real_sender_id, "
-                                "create_time, status, source, message_content, compress_content"
-                            )
+                            direct_cols = "local_id, server_id, local_type, sort_seq, real_sender_id, create_time, status, source, message_content, compress_content, WCDB_CT_message_content"
+                            direct_fallback_cols = "local_id, server_id, local_type, sort_seq, real_sender_id, create_time, status, source, message_content, compress_content"
 
                             for sess in ordered_sessions:
                                 uname = sess["username"]
@@ -874,35 +827,24 @@ class TimelineReader:
                                     continue
                                 owner_schemas = table_shards_map.get(tname)
                                 overflow_entries = overflow_tables.get(tname, ())
-                                if table_shards_map:
-                                    exists_anywhere = bool(owner_schemas) or bool(overflow_entries)
-                                else:
-                                    exists_anywhere = (
-                                        shards.table_exists_anywhere(tname)
-                                        if hasattr(shards, "table_exists_anywhere")
-                                        else shards.table_exists(tname)
-                                    )
+                                exists_anywhere = (
+                                    (bool(owner_schemas) or bool(overflow_entries))
+                                    if table_shards_map
+                                    else (shards.table_exists_anywhere(tname) if hasattr(shards, "table_exists_anywhere") else shards.table_exists(tname))
+                                )
                                 if not exists_anywhere:
                                     sessions_skipped += 1
                                     continue
 
                                 b = table_bounds.get(tname)
-                                is_proven_bounded = (
-                                    b is not None and b[0] is not None and b[1] is not None
-                                )
-                                eff_since = since_val
-                                eff_until = until_val
+                                is_proven_bounded = b is not None and b[0] is not None and b[1] is not None
+                                eff_since, eff_until = since_val, until_val
                                 if not exclude_noise and len(top_ts_heap) >= need_count:
                                     if norm_order == "desc":
-                                        cutoff_ts = top_ts_heap[0]
-                                        if cutoff_ts > eff_since:
-                                            eff_since = cutoff_ts
+                                        eff_since = max(eff_since, top_ts_heap[0])
                                     elif is_proven_bounded:
-                                        # Only tighten until on proven non-NULL integer tables so
-                                        # unaligned tables with create_time IS NULL never lose rows.
                                         cutoff_ts = -top_ts_heap[0]
-                                        if eff_until is None or cutoff_ts < eff_until:
-                                            eff_until = cutoff_ts
+                                        eff_until = cutoff_ts if eff_until is None else min(eff_until, cutoff_ts)
 
                                 if is_proven_bounded and b is not None:
                                     b_lo, b_hi = b
@@ -926,60 +868,34 @@ class TimelineReader:
                                     fast_tagged: List[Tuple[Any, str]] = []
                                     all_shards_fast = True
                                     try:
+                                        q_since = eff_since if eff_since > 0 else None
+                                        q_until = cursor_key[0] if (cursor_key is not None and (eff_until is None or cursor_key[0] < eff_until)) else eff_until
                                         for schema_name in owner_schemas:
                                             shard_label = shard_labels_map.get(schema_name, schema_name)
                                             sc_clauses, sc_params = self._build_slice_where(
-                                                session=uname,
-                                                since=eff_since,
-                                                until=eff_until,
-                                                order=norm_order,
-                                                cursor_key=cursor_key,
-                                                fixed_shard=shard_label,
+                                                session=uname, since=eff_since, until=eff_until,
+                                                order="desc", cursor_key=cursor_key, fixed_shard=shard_label,
                                             )
-                                            q_since = eff_since if eff_since > 0 else None
-                                            q_until = eff_until
-                                            if cursor_key is not None:
-                                                if norm_order == "desc":
-                                                    q_until = cursor_key[0] if q_until is None else min(q_until, cursor_key[0])
-                                                else:
-                                                    q_since = cursor_key[0] if q_since is None else max(q_since, cursor_key[0])
                                             s_rows = shards.fetch_shard_top_k_by_sort_seq(
-                                                conn,
-                                                schema_name,
-                                                schema_name,
-                                                tname,
-                                                cols_sql=direct_cols,
-                                                local_id_idx=0,
-                                                create_time_idx=5,
-                                                sort_seq_idx=3,
-                                                where_clauses=sc_clauses,
-                                                params=sc_params,
-                                                limit=need_count,
-                                                descending=(norm_order == "desc"),
-                                                since_time=q_since,
-                                                until_time=q_until,
-                                                fallback_cols_sql=direct_fallback_cols,
-                                                assume_fresh=bool(table_bounds),
+                                                conn, schema_name, schema_name, tname,
+                                                cols_sql=direct_cols, local_id_idx=0, create_time_idx=5, sort_seq_idx=3,
+                                                where_clauses=sc_clauses, params=sc_params, limit=need_count,
+                                                since_time=q_since, until_time=q_until,
+                                                fallback_cols_sql=direct_fallback_cols, assume_fresh=bool(table_bounds),
                                             )
                                             if s_rows is None:
                                                 all_shards_fast = False
                                                 break
                                             fast_tagged.extend((r_item, shard_label) for r_item in s_rows)
                                         if all_shards_fast:
-                                            fast_tagged.sort(
-                                                key=lambda pair: (int(pair[0][5] or 0), int(pair[0][0]), pair[1]),
-                                                reverse=(norm_order == "desc"),
-                                            )
-                                            for r_item, s_lbl in fast_tagged[:need_count]:
-                                                session_msgs.append(
-                                                    self._row_to_message(
-                                                        r_item,
-                                                        session=uname,
-                                                        session_display_name=sess["display_name"],
-                                                        is_group=sess["is_group"],
-                                                        forced_shard=s_lbl,
-                                                    )
+                                            fast_tagged.sort(key=lambda pair: (int(pair[0][5] or 0), int(pair[0][0]), pair[1]), reverse=True)
+                                            session_msgs.extend(
+                                                self._row_to_message(
+                                                    r_item, session=uname, session_display_name=sess["display_name"],
+                                                    is_group=sess["is_group"], forced_shard=s_lbl,
                                                 )
+                                                for r_item, s_lbl in fast_tagged[:need_count]
+                                            )
                                             used_direct_attached = True
                                     except (sqlite3.Error, ValueError) as exc:
                                         logger.debug("Timeline direct shard query failed for %s: %s", uname, exc)

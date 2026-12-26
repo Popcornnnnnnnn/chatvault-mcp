@@ -71,7 +71,29 @@ def _notify_update_safe(subcommand: str | None) -> None:
         pass
 
 
-@click.group()
+def _privacy_metadata_click_exception(exc: Exception) -> click.ClickException:
+    from chatvault_mcp.privacy import redact_sensitive
+
+    detail = redact_sensitive(str(exc) or type(exc).__name__)
+    return click.ClickException(
+        f"Privacy metadata unavailable ({detail}). "
+        "Re-sync your local WeChat databases (`chatvault-mcp sync`) and retry."
+    )
+
+
+class _ChatVaultGroup(click.Group):
+    """Root CLI group that converts PrivacyMetadataError into a redacted ClickException."""
+
+    def invoke(self, ctx: click.Context) -> Any:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        try:
+            return super().invoke(ctx)
+        except PrivacyMetadataError as exc:
+            raise _privacy_metadata_click_exception(exc) from exc
+
+
+@click.group(cls=_ChatVaultGroup)
 @click.version_option(version=__version__, prog_name="chatvault-mcp")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--verbose", "-v", is_flag=True, default=False, help="Enable debug logging output")
@@ -940,6 +962,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_READ_ONLY_HELP = (
+    "MCP tools may update only the local decrypted snapshot, sync state and recall archive "
+    "(the read-only demo writes nothing). Sends, exports, media derivation, ledger and config changes are disabled."
+)
+
+
 @main.command()
 @click.option("--transport", type=click.Choice(["stdio", "sse", "streamable-http"]), default="stdio", help="MCP transport mechanism")
 @click.option("--host", default=None, help="Loopback address for SSE or Streamable HTTP")
@@ -983,7 +1011,7 @@ def _emit_insecure_no_auth_warning() -> None:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Fail-closed read-only mode: omit every non-read-only tool (overrides --toolsets)",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",
@@ -1189,7 +1217,8 @@ def mcp(
             reader=HistoryReader(ws.decrypted_dir),
             core_only=core_only,
             toolsets=toolsets,
-            read_only=read_only,
+            # The HTTP demo allowlist also needs read-only behavior inside tools.
+            read_only=True if transport == "streamable-http" else read_only,
             demo_mode=True,
             spotlighting=spotlighting,
             spotlighting_mode=spotlighting_mode,
@@ -2151,7 +2180,7 @@ def _loopback_api_host(host: str) -> str:
 def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | None, config: str | None) -> None:
     """Run the FastAPI REST query service on port 8300."""
     import uvicorn
-    from chatvault_mcp.api import create_api_app
+    from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
 
     config_file = _resolve_config_path(ctx, config)
     cfg = None
@@ -2163,10 +2192,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
     bind_host = _loopback_api_host(bind_host)
-    api_authority = f"[{bind_host}]:{bind_port}" if ":" in bind_host else f"{bind_host}:{bind_port}"
-    allowed_hosts = [api_authority]
-    if bind_host == "127.0.0.1":
-        allowed_hosts.append(f"localhost:{bind_port}")
+    allowed_hosts = loopback_allowed_hosts(bind_host, bind_port)
     app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
     uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
@@ -2279,7 +2305,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     is_flag=True,
     default=False,
     envvar=click_envvars("CHATVAULT_MCP_READ_ONLY"),
-    help="Fail-closed read-only mode on the MCP server: omit every non-read-only tool",
+    help=_MCP_READ_ONLY_HELP,
 )
 @click.option(
     "--spotlighting/--no-spotlighting",
@@ -2344,7 +2370,7 @@ def serve(
     else:
         # mode == "all": run FastAPI on port 8300 and FastMCP on SSE (:8301) or Streamable HTTP (:8302)
         import uvicorn
-        from chatvault_mcp.api import create_api_app
+        from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
         from chatvault_mcp.companion.profile import ConnectionProblem
         from chatvault_mcp.mcp import create_mcp_server
         from chatvault_mcp.mcp.http import (
@@ -2410,9 +2436,7 @@ def serve(
             if insecure_no_auth:
                 _emit_insecure_no_auth_warning()
 
-        api_allowed_hosts = [api_authority]
-        if bind_host == "127.0.0.1":
-            api_allowed_hosts.append(f"localhost:{api_p}")
+        api_allowed_hosts = loopback_allowed_hosts(bind_host, api_p)
         api_app = create_api_app(cfg, allowed_hosts=api_allowed_hosts)
         mcp_srv = create_mcp_server(
             cfg,
@@ -2776,7 +2800,7 @@ def crm_cmd(
                 redact=redact,
             )
         except PrivacyMetadataError as exc:
-            raise click.ClickException(f"Privacy metadata unavailable (fail-closed): {exc}") from exc
+            raise _privacy_metadata_click_exception(exc) from exc
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
     finally:
@@ -2796,6 +2820,7 @@ def crm_cmd(
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results to return")
 @click.option("--offset", type=int, default=0, show_default=True, help="Pagination offset")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def favorites_cmd(
@@ -2806,21 +2831,71 @@ def favorites_cmd(
     limit: int,
     offset: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
     """Read or search parsed WeChat Favorites from decrypted favorite.db."""
     from chatvault_mcp.db.favorites import FavoritesReader
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite
 
-    _, data_dir, reader = _load_reader_context(ctx, db_dir)
-    fav_reader = FavoritesReader(data_dir, reader=reader)
-    if query.strip():
-        res = fav_reader.search_favorites(
-            query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        meta_index = (
+            SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+            if not policy.is_empty
+            else SessionMetaIndex.empty()
         )
-    else:
-        res = fav_reader.list_favorites(
-            limit=limit, offset=offset, type_filter=fav_type, tag=tag
-        )
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        if policy.is_empty:
+            if query.strip():
+                res = fav_reader.search_favorites(
+                    query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+            else:
+                res = fav_reader.list_favorites(
+                    limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+        else:
+            available = fav_reader.available()
+            visible: list[dict[str, Any]] = []
+            if available:
+                scan_offset = 0
+                batch_size = min(500, max(limit * 4, 100))
+                for _ in range(25):
+                    batch_res = (
+                        fav_reader.search_favorites(
+                            query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                        )
+                        if query.strip()
+                        else fav_reader.list_favorites(
+                            limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                        )
+                    )
+                    rows = list(batch_res.get("favorites") or [])
+                    if not rows:
+                        break
+                    for fav in rows:
+                        cleaned = filter_favorite(policy, fav, meta_index)
+                        if cleaned is not None:
+                            visible.append(cleaned)
+                    if len(rows) < batch_size:
+                        break
+                    scan_offset += len(rows)
+            page = visible[offset : offset + limit]
+            res = {
+                "available": available,
+                "favorites": page,
+                "count": len(page),
+                "total": len(visible),
+                "offset": offset,
+                "limit": limit,
+                "has_more": (offset + len(page)) < len(visible),
+            }
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
@@ -3064,7 +3139,11 @@ def timeline_cmd(
             res["messages"] = merged
             res["count"] = len(merged)
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         reader.shards.close()
 
@@ -3166,7 +3245,11 @@ def calls_cmd(
             privacy_policy=policy,
         )
     except (OSError, ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         reader.shards.close()
 
@@ -3657,7 +3740,7 @@ def find_cmd(
                     reader, include_chats=True, policy=policy
                 )
             except PrivacyMetadataError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _privacy_metadata_click_exception(exc) from exc
             if session:
                 sess_arg = str(session).strip()
                 matched_entries = resolve_meta_matches_by_name(sess_arg, meta_index)
@@ -3810,8 +3893,8 @@ def resolve_cmd(
     as_json: bool,
 ) -> None:
     """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
-    from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 
     cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
@@ -3819,21 +3902,20 @@ def resolve_cmd(
         if policy.is_empty:
             res = reader.resolve_session(query, limit=limit)
         else:
-            tl = TimelineReader(reader, privacy_policy=policy)
-            _, meta_map = _build_cli_meta_map(reader, tl)
+            meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
             fetch_lim = min(100, max(limit * 4, 20))
             raw_res = reader.resolve_session(query, limit=fetch_lim)
             visible_cands = []
             for cand in raw_res.get("candidates") or []:
                 uname = str(cand.get("username") or "")
-                meta = meta_map.get(uname) or {}
-                if policy.is_excluded(
+                if is_session_excluded(
+                    policy,
                     uname,
-                    display_name=str(cand.get("display_name") or meta.get("display_name") or ""),
-                    remark=str(cand.get("remark") or meta.get("remark") or ""),
-                    tags=meta.get("tags"),
-                    nick_name=str(cand.get("nick_name") or meta.get("nick_name") or ""),
-                    alias=str(cand.get("alias") or meta.get("alias") or ""),
+                    meta_index,
+                    extra_display=str(cand.get("display_name") or ""),
+                    extra_remark=str(cand.get("remark") or ""),
+                    extra_nick=str(cand.get("nick_name") or ""),
+                    extra_alias=str(cand.get("alias") or ""),
                     is_group=cand.get("is_group") if isinstance(cand.get("is_group"), bool) else None,
                 ):
                     continue
@@ -4147,8 +4229,8 @@ class _SetupCommand(click.Command):
 @click.option(
     "--transport",
     type=click.Choice(["stdio", "streamable-http"]),
-    default="stdio",
-    show_default=True,
+    default=None,
+    show_default="stdio",
     help="MCP transport for generated client config snippets",
 )
 @click.option(
@@ -4158,24 +4240,23 @@ class _SetupCommand(click.Command):
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only to omit legacy tool aliases")
+@click.option("--core-only/--no-core-only", default=None, help="Omit legacy tool aliases; keep existing setting if omitted")
 @click.option(
     "--toolsets",
     default=None,
     help="Optional comma-separated --toolsets preset/groups to include in generated client config (e.g. minimal, triage, read,search)",
 )
 @click.option(
-    "--read-only",
-    is_flag=True,
-    default=False,
-    help="Include --read-only in generated client config to disable all non-read-only tools",
+    "--read-only/--no-read-only",
+    default=None,
+    help=_MCP_READ_ONLY_HELP + " Keep the current setting if omitted.",
 )
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
     help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
 )
-@click.option("--replace", is_flag=True, help="Allow --write to replace a different server with the same name")
+@click.option("--replace", is_flag=True, help="Allow --write to replace another server or relax existing restrictions")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
 @click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
 @click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
@@ -4201,13 +4282,13 @@ class _SetupCommand(click.Command):
 def setup_cmd(
     ctx: click.Context,
     client: Optional[str],
-    transport: str,
+    transport: Optional[str],
     http_url: Optional[str],
     demo: bool,
     demo_dir: Optional[str],
-    core_only: bool,
+    core_only: Optional[bool],
     toolsets: Optional[str],
-    read_only: bool,
+    read_only: Optional[bool],
     print_only: bool,
     do_write: bool,
     replace: bool,
@@ -4267,7 +4348,7 @@ def setup_cmd(
         toolsets=toolsets, read_only=read_only, transport=transport, http_url=http_url,
     )
 
-    def save_client(name: str) -> Optional[dict[str, Any]]:
+    def save_client(name: str, snippet: Optional[str] = None) -> Optional[dict[str, Any]]:
         approved = None
         try:
             while True:
@@ -4282,6 +4363,11 @@ def setup_cmd(
                     # Do not hold the file lock while the user reviews the change.
                     click.echo(conflict.diff)
                     if not click.confirm("Replace this server and save a backup?", default=False):
+                        if conflict.losses:
+                            click.echo("No changes made. Existing restrictions and options preserved.")
+                        else:
+                            click.echo("No changes made. Merge this snippet manually:")
+                            click.echo(snippet)
                         return None
                     approved = conflict
         except (FileExistsError, TimeoutError) as exc:
@@ -4302,6 +4388,8 @@ def setup_cmd(
     def show_changes(result: dict[str, Any]) -> None:
         if result["changed_fields"]:
             click.echo(f"Changed fields: {', '.join(result['changed_fields'])}")
+            if result["removed_restrictions_or_options"]:
+                click.echo(f"Removed restrictions or options: {', '.join(result['removed_restrictions_or_options'])}")
         else:
             click.echo("Already configured. No changes made.")
         if result.get("backup_path"):
@@ -4377,7 +4465,8 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
+            if core_only is None:
+                client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
                 snip = build_client_snippet(chosen_client, **client_options)
             except ValueError as exc:
@@ -4385,11 +4474,8 @@ def setup_cmd(
             if snip["writable"] and click.confirm(
                 f"Write config to {config_path or snip['config_path']} (backs up changes)?", default=True
             ):
-                res = save_client(chosen_client)
-                if res is None:
-                    click.echo("No changes made. Merge this snippet manually:")
-                    click.echo(snip["snippet"])
-                else:
+                res = save_client(chosen_client, snip["snippet"])
+                if res is not None:
                     show_changes(res)
                     click.secho(f"    Configured {res['config_path']}. Restart your MCP client.", fg="green")
             else:
@@ -4517,8 +4603,10 @@ def setup_cmd(
             if outbound_res is not None:
                 res["outbound"] = outbound_res
             if print_only:
-                snip = build_client_snippet(client, **client_options)
-                click.echo(snip["snippet"])
+                # Print the merged launch options, never the user's existing env block.
+                servers = {res["server_name"]: res["entry"]}
+                snippet = {"mcp": {"servers": servers}} if client == "openclaw" else {"mcpServers": servers}
+                click.echo(json.dumps(snippet, ensure_ascii=False, indent=2))
                 return
             if as_json:
                 click.echo(json.dumps(res, ensure_ascii=False, indent=2))
@@ -4745,6 +4833,7 @@ def _fetch_cli_messages(
 
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy, redact_message
+    from chatvault_mcp.privacy_scope import PolicyProvider
     from chatvault_mcp.watcher.recall_merge import load_recalls_readonly, merge_recalls_inline
 
     if limit < 1:
@@ -4756,8 +4845,10 @@ def _fetch_cli_messages(
     eff_since = since_ts if since_ts is not None else (int(time.time()) - days * 86400 if days > 0 else 0)
     order = "asc" if (since_ts is not None and days == 0) else "desc"
 
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
 
     try:
@@ -4783,6 +4874,9 @@ def _fetch_cli_messages(
         has_more = False
         while len(collected) < eff_limit:
             batch_limit = min(1000, eff_limit - len(collected))
+            if not include_hidden:
+                policy = policy_provider.get()
+                tl.privacy_policy = policy
             res = tl.query_timeline(
                 since=max(0, eff_since),
                 until=until_ts,
@@ -4831,6 +4925,10 @@ def _fetch_cli_messages(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         from chatvault_mcp.mcp.errors import redact_sensitive
 
         raise click.ClickException(redact_sensitive(str(exc) or type(exc).__name__)) from exc
@@ -4838,8 +4936,10 @@ def _fetch_cli_messages(
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
 
-    if not include_hidden and not policy.is_empty:
-        collected = policy.filter_messages(collected, session_meta_map=meta_map)
+    if not include_hidden:
+        policy = policy_provider.get()
+        if not policy.is_empty:
+            collected = policy.filter_messages(collected, session_meta_map=meta_map)
 
     if defer_redact:
         collected = [redact_message(m)[0] for m in collected]
@@ -5282,7 +5382,8 @@ def report_favorites_cmd(
 
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import PrivacyPolicy, redact_message, redact_text
+    from chatvault_mcp.privacy import redact_message, redact_text
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
     from chatvault_mcp.reports.html_reports import render_favorites_html
 
     if limit < 1:
@@ -5292,14 +5393,21 @@ def report_favorites_cmd(
 
     eff_limit = min(int(limit), 2000)
     cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
 
     try:
         tl = TimelineReader(reader, privacy_policy=policy)
         target_uname, _, _, meta_map = _resolve_cli_session_target(
             reader, tl, session, policy, include_hidden
+        )
+        cached_meta_index: Optional[SessionMetaIndex] = (
+            SessionMetaIndex(meta_map, name_index=policy.build_name_meta_index(meta_map))
+            if (not include_hidden and not policy.is_empty)
+            else None
         )
         fav_reader = FavoritesReader(data_dir, reader=reader)
         available = fav_reader.available()
@@ -5321,36 +5429,18 @@ def report_favorites_cmd(
                 if not rows:
                     break
                 for fav in rows:
-                    if not include_hidden and not policy.is_empty:
-                        chat_id = str(fav.get("chat") or "")
-                        from_user = str(fav.get("from_user") or "")
-                        chat_meta = meta_map.get(chat_id) or {}
-                        from_meta = meta_map.get(from_user) or {}
-                        if chat_id and policy.is_excluded(
-                            chat_id,
-                            display_name=str(fav.get("chat_name") or chat_meta.get("display_name") or ""),
-                            remark=str(chat_meta.get("remark") or ""),
-                            tags=chat_meta.get("tags"),
-                            nick_name=str(chat_meta.get("nick_name") or ""),
-                            alias=str(chat_meta.get("alias") or ""),
-                            is_group=chat_meta.get("is_group") if isinstance(chat_meta.get("is_group"), bool) else None,
-                        ):
-                            continue
-                        if from_user and policy.is_excluded(
-                            from_user,
-                            display_name=str(fav.get("from_name") or from_meta.get("display_name") or ""),
-                            remark=str(from_meta.get("remark") or ""),
-                            tags=from_meta.get("tags"),
-                            nick_name=str(from_meta.get("nick_name") or ""),
-                            alias=str(from_meta.get("alias") or ""),
-                            is_group=False,
-                        ):
-                            continue
-                        if not from_user and fav.get("from_name"):
-                            if policy.is_excluded(
-                                "", display_name=str(fav.get("from_name") or ""), is_group=False
-                            ):
+                    if not include_hidden:
+                        cur_policy = policy_provider.get()
+                        if not cur_policy.is_empty:
+                            if cached_meta_index is None:
+                                cached_meta_index = SessionMetaIndex(
+                                    meta_map,
+                                    name_index=cur_policy.build_name_meta_index(meta_map),
+                                )
+                            filtered_fav = filter_favorite(cur_policy, fav, cached_meta_index)
+                            if filtered_fav is None:
                                 continue
+                            fav = filtered_fav
                     if target_uname and target_uname not in (
                         str(fav.get("chat") or ""),
                         str(fav.get("from_user") or ""),
@@ -5389,6 +5479,10 @@ def report_favorites_cmd(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -5687,7 +5781,7 @@ def export_obsidian_cmd(
     eff_copy_media = bool(copy_media or with_media)
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
-    _, _, messages, meta, _, _ = _fetch_cli_messages(
+    _, _, messages, meta, policy, meta_map = _fetch_cli_messages(
         ctx,
         db_dir=db_dir,
         config=config,
@@ -5700,6 +5794,7 @@ def export_obsidian_cmd(
         include_hidden=include_hidden,
         include_recalls=include_recalls,
     )
+    active_policy = None if include_hidden else policy
 
     out_dir = Path(output).expanduser()
     tags_list = list(tags_opt) if tags_opt else None
@@ -5714,6 +5809,9 @@ def export_obsidian_cmd(
                 tags=tags_list,
                 copy_media=eff_copy_media,
                 session_id=str(meta["session"]),
+                redact=redact,
+                privacy_policy=active_policy,
+                session_meta_map=meta_map,
             )
             exported_files.append(res)
         else:
@@ -5721,7 +5819,16 @@ def export_obsidian_cmd(
             for m in messages:
                 grouped.setdefault(str(m.get("session") or "wechat-export"), []).append(m)
             if not grouped:
-                res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=eff_copy_media)
+                res = export_obsidian_markdown(
+                    "wechat-export",
+                    [],
+                    out_dir,
+                    tags=tags_list,
+                    copy_media=eff_copy_media,
+                    redact=redact,
+                    privacy_policy=active_policy,
+                    session_meta_map=meta_map,
+                )
                 exported_files.append(res)
             else:
                 used_stems: set[str] = set()
@@ -5745,6 +5852,9 @@ def export_obsidian_cmd(
                         copy_media=eff_copy_media,
                         session_id=sid,
                         filename_stem=stem,
+                        redact=redact,
+                        privacy_policy=active_policy,
+                        session_meta_map=meta_map,
                     )
                     exported_files.append(res)
     except (OSError, ValueError) as exc:
@@ -5802,6 +5912,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.db.multimodal_index import MultimodalIndex
     from chatvault_mcp.db.timeline import TimelineReader
     from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
         load_obsidian_watermark,
@@ -5835,10 +5946,14 @@ def _run_obsidian_incremental_cmd(
     except (OSError, ValueError) as exc:
         raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
 
+    resolved_cfg_path = _resolve_config_path(ctx, config)
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
-    policy = PrivacyPolicy.from_env_and_config(cfg)
+    policy_provider = PolicyProvider(cfg, config_path=resolved_cfg_path)
+    policy = policy_provider.get()
     privacy_bypassed = bool(include_hidden and not policy.is_empty)
-    effective_policy = PrivacyPolicy() if include_hidden else policy
+    effective_policy: PrivacyPolicy | PolicyProvider = (
+        PrivacyPolicy() if include_hidden else policy_provider
+    )
 
     try:
         tl = TimelineReader(reader, privacy_policy=policy)
@@ -5855,19 +5970,12 @@ def _run_obsidian_incremental_cmd(
             if target_uname:
                 session_targets.append((target_uname, str(target_display or target_uname)))
         else:
-            from chatvault_mcp.privacy_scope import SessionMetaIndex
-
             privacy_meta = (
-                SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
-                if not effective_policy.is_empty
+                SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                if (not include_hidden and not policy.is_empty)
                 else None
             )
-            all_sessions = tl._collect_session_metadata()
-            meta_map = {
-                str(s.get("username") or ""): s
-                for s in all_sessions
-                if s.get("username")
-            }
+            all_sessions, meta_map = _build_cli_meta_map(reader, tl)
             if privacy_meta is not None:
                 for k, v in privacy_meta.meta_map.items():
                     meta_map[k] = dict(v)
@@ -5892,6 +6000,9 @@ def _run_obsidian_incremental_cmd(
         truncated = False
 
         for sid, sdisplay in session_targets:
+            if not include_hidden:
+                cur_policy = policy_provider.get()
+                tl.privacy_policy = cur_policy
             stored_wm = state.get("sessions", {}).get(sid)
             wm_since = (
                 int(stored_wm.get("last_create_time") or 0)
@@ -5961,7 +6072,7 @@ def _run_obsidian_incremental_cmd(
         if all_favorites:
             fav_reader = FavoritesReader(data_dir, reader=reader)
             if fav_reader.available():
-                favorites_list = list(fav_reader.iter_all())
+                favorites_list = list(fav_reader.iter_all(for_export=True))
 
         tags_list = list(tags_opt) if tags_opt else None
         if with_media:
@@ -6012,6 +6123,10 @@ def _run_obsidian_incremental_cmd(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+        if isinstance(exc, PrivacyMetadataError):
+            raise _privacy_metadata_click_exception(exc) from exc
         raise click.ClickException(f"Obsidian sync failed: {_safe_cli_error(exc)}") from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
@@ -6090,7 +6205,7 @@ def _run_file_export_cmd(
 
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
-    _, _, messages, meta, _, _ = _fetch_cli_messages(
+    _, _, messages, meta, policy, meta_map = _fetch_cli_messages(
         ctx,
         db_dir=db_dir,
         config=config,
@@ -6103,12 +6218,21 @@ def _run_file_export_cmd(
         include_hidden=include_hidden,
         include_recalls=include_recalls,
     )
+    active_policy = None if include_hidden else policy
 
     out_path = Path(output).expanduser()
     try:
         if fmt == "html":
             sess_title = str(meta.get("session_display_name") or meta.get("session") or "WeChat Transcript")
-            export_offline_html_transcript(sess_title, messages, out_path, self_label="Me")
+            export_offline_html_transcript(
+                sess_title,
+                messages,
+                out_path,
+                self_label="Me",
+                redact=redact,
+                privacy_policy=active_policy,
+                session_meta_map=meta_map,
+            )
         elif fmt == "csv":
             export_safe_csv(messages, out_path)
         elif fmt == "jsonl":
@@ -6447,7 +6571,7 @@ def threads_cmd(
             try:
                 meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
             except PrivacyMetadataError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _privacy_metadata_click_exception(exc) from exc
 
         eff_max = min(int(max_messages), 5000)
         fetch_kw: dict[str, Any] = {
@@ -6550,7 +6674,7 @@ def open_loops_cmd(
                 session_filter=session,
             )
         except PrivacyMetadataError as exc:
-            raise click.ClickException(str(exc)) from exc
+            raise _privacy_metadata_click_exception(exc) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -6611,7 +6735,9 @@ def triggers_check_cmd(
         )
         res = engine.evaluate_once()
         res["rules_loaded"] = len(rules)
-    except (ValueError, PrivacyMetadataError) as exc:
+    except PrivacyMetadataError as exc:
+        raise _privacy_metadata_click_exception(exc) from exc
+    except ValueError as exc:
         raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):

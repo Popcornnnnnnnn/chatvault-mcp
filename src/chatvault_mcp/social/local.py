@@ -14,7 +14,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.decompress import clean_content
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.favorites import FavoritesReader
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.messaging.model import digest
@@ -253,9 +254,19 @@ def _favorites(data: Data, view: View) -> None:
         db.execute("PRAGMA trusted_schema=OFF")
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         labels = reader._load_tag_map(db, tables)
+        name_ids = reader._load_name_id_map(db, tables)
         for row in db.execute("SELECT * FROM fav_db_item"):
             try:
-                item = filter_favorite(view.privacy, reader._row_to_item(row, labels), view.meta)
+                raw_item = reader._row_to_item(row, labels, name_ids)
+                extra_sources = [
+                    u
+                    for u in (
+                        list(raw_item.get("_source_from_users") or ())
+                        + list(raw_item.get("_source_chats") or ())
+                    )
+                    if u
+                ]
+                item = filter_favorite(view.privacy, raw_item, view.meta)
             except (ET.ParseError, ValueError, LookupError, RecursionError):
                 data.gaps.append("incomplete_favorites")
                 continue
@@ -263,6 +274,8 @@ def _favorites(data: Data, view: View) -> None:
                 continue
             origin = _id(item["chat"] or item["from_user"])
             if origin not in view.rooms:
+                continue
+            if any(_id(src) not in view.rooms for src in extra_sources):
                 continue
             if item["parse_error"] or item["local_id"] <= 0 or (item["from_user"] and not _id(item["from_user"])):
                 data.gaps.append("incomplete_favorites")
@@ -272,12 +285,10 @@ def _favorites(data: Data, view: View) -> None:
                 raise sqlite3.DatabaseError("Ambiguous favorite identity")
             attachments = []
             if item["type"] == 18:
-                content = row["content"]
-                if isinstance(content, bytes):
-                    content = content.decode(errors="replace")
+                content = clean_content(row["content"])
                 if isinstance(content, str) and "<" in content:
                     try:
-                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=512 * 1024)
+                        tree = safe_xml_fromstring(content[content.index("<") :], max_bytes=MAX_MESSAGE_XML_BYTES)
                     except (ET.ParseError, expat.ExpatError, ValueError, LookupError):
                         data.gaps.append("incomplete_favorites")
                         continue
@@ -370,7 +381,7 @@ def _moments(data: Data, view: View) -> int:
             if user not in view.rooms:
                 continue
             try:
-                root = safe_xml_fromstring(content, max_bytes=512 * 1024)
+                root = safe_xml_fromstring(clean_content(content), max_bytes=MAX_MESSAGE_XML_BYTES)
                 obj = root.find("TimelineObject")
                 if obj is None:
                     raise ValueError
@@ -402,6 +413,37 @@ def _moments(data: Data, view: View) -> int:
                                 fields[key] = parser(node)
                             except (ValueError, TypeError, OverflowError):
                                 data.gaps.append("incomplete_timeline")
+                if "likes" in fields and isinstance(fields["likes"], list):
+                    fields["likes"] = [
+                        who
+                        for who in fields["likes"]
+                        if who in view.rooms
+                        and not is_moment_author_excluded(
+                            view.privacy, {"user_name": who}, view.meta
+                        )
+                    ]
+                if "comments" in fields and isinstance(fields["comments"], list):
+                    raw_c = fields["comments"]
+                    by_id = {c.id: c for c in raw_c}
+                    allowed_c = {}
+                    for c in raw_c:
+                        path_seen = set()
+                        cur = c.id
+                        while cur and cur not in allowed_c and cur not in path_seen:
+                            path_seen.add(cur)
+                            node = by_id.get(cur)
+                            if (
+                                not node
+                                or node.author not in view.rooms
+                                or is_moment_author_excluded(
+                                    view.privacy, {"user_name": node.author}, view.meta
+                                )
+                            ):
+                                break
+                            cur = node.parent
+                        include = not cur or allowed_c.get(cur, False)
+                        allowed_c.update(dict.fromkeys(path_seen, include))
+                    fields["comments"] = [c for c in raw_c if allowed_c.get(c.id, False)]
                 post = Post(
                     id=ident,
                     author=author,

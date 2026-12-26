@@ -22,6 +22,8 @@ import multiprocessing
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from typing import Any, List
 
 import pytest
@@ -31,8 +33,9 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.decompress import WCDB_CT_ZSTD, zstandard
 from chatvault_mcp.db.moments import MomentsReader
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
-from chatvault_mcp.db.shards import md5_table
+from chatvault_mcp.db.shards import md5_table, sqlite_file_fingerprint
 from chatvault_mcp.db.timeline import TimelineReader
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.server import create_mcp_server
 
 
@@ -182,7 +185,6 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
         for kwargs in (
             {"limit": 5, "latest": True},
             {"limit": 5, "order": "desc"},
-            {"limit": 5, "order": "asc"},
             {"limit": 5, "offset": 2, "order": "desc"},
         ):
             got = fast_r.get_messages("wxid_chat_39", **kwargs)
@@ -190,11 +192,18 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             assert [m["server_id"] for m in got["messages"]] == [m["server_id"] for m in exp["messages"]]
             assert got["total"] == exp["total"]
 
+        # DESC fast path must not materialize TEMP VIEWs
         conn = fast_r.shards.get_connection()
         views = conn.execute(
             "SELECT COUNT(*) FROM sqlite_temp_master WHERE type='view';"
         ).fetchone()[0]
         assert views == 0
+
+        # ASC uses the standard path and must match reference identically
+        got_asc = fast_r.get_messages("wxid_chat_39", limit=5, order="asc")
+        exp_asc = ref_r.get_messages("wxid_chat_39", limit=5, order="asc")
+        assert [m["server_id"] for m in got_asc["messages"]] == [m["server_id"] for m in exp_asc["messages"]]
+        assert got_asc["total"] == exp_asc["total"]
 
         fast_tl = TimelineReader(fast_r)
         ref_tl = TimelineReader(ref_r)
@@ -217,7 +226,10 @@ def test_sort_seq_indexed_get_messages_and_timeline_match_unindexed_with_jitter(
             assert got_tl["has_more"] == exp_tl["has_more"]
             assert got_tl["next_cursor"] == exp_tl["next_cursor"]
             assert got_tl["total_sessions_scanned"] == exp_tl["total_sessions_scanned"]
-            assert len(sql_log) <= 10
+            select_sql = [q for q in sql_log if q.lstrip().upper().startswith("SELECT")]
+            assert len(select_sql) <= 5
+            if order == "desc":
+                assert len(sql_log) <= 10
 
 
 def test_search_cross_session_identical_keys_multiframe_zstd_and_unicode(tmp_path: Path) -> None:
@@ -504,3 +516,180 @@ async def test_mcp_server_emits_compact_json_with_identical_payload(tmp_path: Pa
         assert parsed["has_more"] == sync_res["has_more"]
     finally:
         reader.close()
+
+
+@pytest.mark.asyncio
+async def test_chatvault_mcp_preserves_scalar_structured_text() -> None:
+    """ChatVaultMCP compacts JSON objects/arrays only, preserving scalar TextContent."""
+    srv = ChatVaultMCP("test-scalar")
+
+    @srv.tool()
+    def scalar_one() -> int:
+        return 1
+
+    res = await srv.call_tool("scalar_one", {})
+    blocks = res[0] if isinstance(res, tuple) else res
+    assert len(blocks) == 1
+    assert isinstance(blocks[0], TextContent)
+    assert blocks[0].text == "1"
+
+
+def test_r8_mid_query_atomic_replace_never_poisons_bounds_or_stats(tmp_path: Path) -> None:
+    """R8: replacing a shard mid-query or inside pinned() must never bind old data to new file."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    p = msg_dir / "message_0.db"
+    q = tmp_path / "next.db"
+    t = md5_table("a")
+
+    def _build(path: Path, ts: int) -> None:
+        if path.exists():
+            path.unlink()
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            _create_indexed_msg_table(db, t)
+            db.execute(
+                f'INSERT INTO "{t}"(local_id,create_time,sort_seq,message_content,local_type) '
+                "VALUES(1,?,?,'x',1);",
+                (ts, ts * 1000),
+            )
+            db.commit()
+
+    # 1. Mid-query replace during DESC get_messages + invalidate_caches
+    _build(p, 1750000001)
+    _build(q, 1750000007)
+    with HistoryReader(tmp_path) as r:
+        orig = r.shards._shard_version_key
+
+        def _swap(*args: Any) -> Any:
+            r.shards._shard_version_key = orig
+            os.replace(q, p)
+            return orig(*args)
+
+        r.shards._shard_version_key = _swap  # type: ignore[method-assign]
+        r.get_messages("a", latest=True)
+        r.invalidate_caches()
+        res = r.get_messages("a", since_time=1750000005, latest=True)
+        assert (res["count"], res["total"]) == (1, 1)
+
+    # 2. Mid-query replace inside pinned() during get_stats (without invalidate_caches)
+    _build(p, 1750000001)
+    _build(q, 1750000007)
+    with HistoryReader(tmp_path) as r:
+        with r.shards.pinned():
+            r.shards.get_connection()
+            os.replace(q, p)
+            st_during = r.get_stats()
+        st_after = r.get_stats()
+        assert st_during["to"] == 1750000001
+        assert st_after["to"] == 1750000007
+
+        # Bounds mapping exposed by get_table_time_bounds() must be read-only
+        bounds = r.shards.get_table_time_bounds()
+        with pytest.raises(TypeError):
+            bounds[t] = (0, 0)  # type: ignore[index]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl lock behavior")
+def test_r9_fingerprint_preserves_same_process_sqlite_locks(tmp_path: Path) -> None:
+    """R9: sqlite_file_fingerprint must not open/close SQLite files or drop POSIX locks."""
+    p = tmp_path / "lock_test.db"
+    t = md5_table("a")
+    with contextlib.closing(sqlite3.connect(p)) as db, db:
+        _create_indexed_msg_table(db, t)
+        db.execute(
+            f'INSERT INTO "{t}"(local_id,create_time,sort_seq,message_content,local_type) '
+            "VALUES(1,1750000001,1750000001000,'x',1);"
+        )
+        db.commit()
+
+    def _probe_exclusive() -> int:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                'import sqlite3,sys;sqlite3.connect(sys.argv[1],timeout=0).execute("BEGIN EXCLUSIVE")',
+                str(p),
+            ],
+            stderr=subprocess.DEVNULL,
+        ).returncode
+
+    with contextlib.closing(sqlite3.connect(p)) as db:
+        db.execute("BEGIN")
+        db.execute(f'SELECT * FROM "{t}"').fetchall()
+        assert _probe_exclusive() != 0
+        sqlite_file_fingerprint(p)
+        assert _probe_exclusive() != 0
+
+
+def test_r10_search_fast_path_recovers_video_sender(tmp_path: Path) -> None:
+    """R10: search_messages fast path uses 4-arg resolve_message and recovers video senders."""
+    msg_dir = tmp_path / "message"
+    contact_dir = tmp_path / "contact"
+    msg_dir.mkdir(parents=True)
+    contact_dir.mkdir(parents=True)
+    t = md5_table("grp@chatroom")
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(username,nick_name,remark,alias);")
+        cdb.execute("INSERT INTO contact VALUES('wxid_vid','VidNick','','');")
+        cdb.commit()
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
+        _create_indexed_msg_table(db, t)
+        xml = '<msg><videomsg fromusername="wxid_vid" /></msg>'
+        db.execute(
+            f'INSERT INTO "{t}"(local_id,server_id,local_type,sort_seq,real_sender_id,'
+            'create_time,status,source,message_content,compress_content,WCDB_CT_message_content,WCDB_CT_source) '
+            "VALUES(1,10,43,1750000001000,999,1750000001,2,'',?,'',0,0);",
+            (xml,),
+        )
+        db.commit()
+
+    with HistoryReader(tmp_path) as r:
+        hits = r.search_messages("videomsg", sender="VidNick")
+        assert len(hits) == 1
+        assert hits[0]["sender_wxid"] == "wxid_vid"
+        assert hits[0]["sender"] == "VidNick"
+
+
+def test_r11_and_r12_wal_schema_and_contact_privacy_invalidation(tmp_path: Path) -> None:
+    """R11/R12: WAL table creation refreshes schema inventory; contact.db-wal refreshes privacy."""
+    msg_dir = tmp_path / "message"
+    contact_dir = tmp_path / "contact"
+    msg_dir.mkdir(parents=True)
+    contact_dir.mkdir(parents=True)
+    shard_p = msg_dir / "message_0.db"
+    contact_p = contact_dir / "contact.db"
+    t_a = md5_table("a")
+    t_b = md5_table("b")
+
+    with contextlib.closing(sqlite3.connect(shard_p)) as db, db:
+        _create_indexed_msg_table(db, t_a)
+        db.execute(
+            f'INSERT INTO "{t_a}"(local_id,create_time,sort_seq,message_content,local_type) '
+            "VALUES(1,1750000001,1750000001000,'x',1);"
+        )
+        db.commit()
+
+    with HistoryReader(tmp_path) as r, contextlib.closing(sqlite3.connect(shard_p)) as db:
+        db.execute("PRAGMA journal_mode=WAL;")
+        db.execute("PRAGMA wal_autocheckpoint=0;")
+        db.execute("CREATE TABLE aux(x);")
+        assert r.get_stats()["messages"] == 1
+        db.execute(f'CREATE TABLE "{t_b}" AS SELECT * FROM "{t_a}";')
+        assert r.get_stats()["messages"] == 2
+        assert len(r.search_messages("x")) == 2
+        assert r.get_messages("b")["count"] == 1
+
+    with contextlib.closing(sqlite3.connect(contact_p)) as cdb, HistoryReader(tmp_path) as r:
+        cdb.executescript(
+            """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE contact(username,nick_name,remark,alias,tags);
+            INSERT INTO contact VALUES('a','','','ok','');
+            """
+        )
+        cfg = _make_config(tmp_path, excluded_contacts=["bb"])
+        server = create_mcp_server(config=cfg, reader=r, read_only=True)
+        assert server.call_tool_sync("wechat_core_search_all", {"query": "x"})["matches"] == 2
+        cdb.execute("UPDATE contact SET alias='bb';")
+        cdb.commit()
+        assert server.call_tool_sync("wechat_core_search_all", {"query": "x"})["matches"] == 1

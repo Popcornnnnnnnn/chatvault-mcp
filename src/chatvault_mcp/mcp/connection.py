@@ -21,6 +21,7 @@ from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.mcp.errors import safe_error
 from chatvault_mcp.mcp.metadata import CONNECTION_SERVER_INSTRUCTIONS, tool_annotation_for
+from chatvault_mcp.mcp.protocol import ChatVaultMCP
 from chatvault_mcp.mcp.push import install_event_push
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.mcp.spotlighting import (
@@ -267,6 +268,8 @@ class Snapshot:
                 current = (root / "decrypted").stat()
                 if self._identity != (current.st_dev, current.st_ino):
                     raise ConnectionProblem("snapshot_changed")
+                if result.get("code") == "invalid_cursor":
+                    return {**result, "error_type": "InvalidCursor"}
                 if result.get("error_type"):
                     return safe_error("Snapshot read failed", error_type="SnapshotUnavailable")
                 for message in result.get("messages", result.get("results", [])):
@@ -286,7 +289,7 @@ class Snapshot:
 
 def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, message_tools: bool = False) -> FastMCP:
     """A separate tool registry prevents prompts, aliases and global reads escaping a grant."""
-    server = FastMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
+    server = ChatVaultMCP("wechat-connection", instructions=CONNECTION_SERVER_INSTRUCTIONS)
 
     @server.tool(annotations=tool_annotation_for("wechat_core_health"))
     async def wechat_core_health() -> dict:

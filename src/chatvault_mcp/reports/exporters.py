@@ -18,14 +18,18 @@ from __future__ import annotations
 
 import csv
 import datetime
+import html as _html
 import json
 from pathlib import Path, PurePosixPath
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
-from chatvault_mcp.db.doc_parser import safe_xml_fromstring
+from chatvault_mcp.db.decompress import clean_content
+from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
+from chatvault_mcp.db.message_format import strip_group_sender_prefix
+from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.private_files import _make_private_directory, private_output
 from chatvault_mcp.reports.html_reports import (
     _esc,
@@ -46,6 +50,16 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _ALLOWED_AUDIO_EXTS = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MAX_MEDIA_COPY_BYTES = 100 * 1024 * 1024
+_WECHAT_XML_PREFIX_RE = re.compile(
+    r"^(?:<\?xml\b|<msg\b|<appmsg\b|<recordinfo\b|<sysmsg\b)",
+    re.IGNORECASE,
+)
+_XML_TITLE_SNIPPET_RE = re.compile(
+    r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_TYPE_SNIPPET_RE = re.compile(r"<type>\s*(\d+)\s*</type>", re.IGNORECASE)
+_XML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 _STANDARD_CSV_COLUMNS = (
     "local_id",
@@ -99,9 +113,122 @@ def _safe_relative_audio_path(raw_path: Any) -> str:
     return posix.as_posix()
 
 
-def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
+def _format_byte_limit(limit_bytes: int) -> str:
+    if limit_bytes >= 1024 * 1024 and limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MiB"
+    if limit_bytes >= 1024 and limit_bytes % 1024 == 0:
+        return f"{limit_bytes // 1024} KiB"
+    return f"{limit_bytes} bytes"
+
+
+def _extract_safe_xml_title(raw: str) -> str:
+    head = raw[:16384]
+    m = _XML_TITLE_SNIPPET_RE.search(head)
+    if not m:
+        return ""
+    candidate = _html.unescape(_XML_TAG_STRIP_RE.sub("", m.group(1)))
+    candidate = " ".join(candidate.split()).strip()
+    return candidate[:160]
+
+
+def _title_mentions_excluded(
+    title: str,
+    policy: Optional[PrivacyPolicy],
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]],
+) -> bool:
+    """Return True if an extracted XML fallback title reveals an excluded contact/group."""
+    if not title or policy is None or policy.is_empty:
+        return False
+    title_cf = title.casefold()
+    if policy.is_excluded("", display_name=title, is_group=False) or policy.is_excluded(
+        "", display_name=title, is_group=True
+    ):
+        return True
+    for ident in (*policy.excluded_contacts, *policy.excluded_groups):
+        cand = str(ident or "").strip().casefold()
+        if cand and cand in title_cf:
+            return True
+    for uname, meta in (session_meta_map or {}).items():
+        if not isinstance(meta, Mapping):
+            continue
+        is_grp = meta.get("is_group") if isinstance(meta.get("is_group"), bool) else None
+        if not policy.is_excluded(
+            str(meta.get("username") or uname),
+            display_name=str(meta.get("display_name") or ""),
+            remark=str(meta.get("remark") or ""),
+            tags=meta.get("tags"),
+            nick_name=str(meta.get("nick_name") or meta.get("nickname") or ""),
+            alias=str(meta.get("alias") or ""),
+            is_group=is_grp,
+        ):
+            continue
+        for key in ("username", "display_name", "remark", "nick_name", "nickname", "alias"):
+            val = str(meta.get(key) or "").strip().casefold()
+            if val and val in title_cf:
+                return True
+    return False
+
+
+def _xml_fallback_summary(
+    raw: str,
+    *,
+    oversized: bool,
+    limit_bytes: int = MAX_MESSAGE_XML_BYTES,
+    title_hint: str = "",
+    force_merged: bool = False,
+    redact: bool = False,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Tuple[str, str]:
+    """Build a readable, raw-XML-free fallback summary for oversized or rejected XML."""
+    head = raw[:16384]
+    title = title_hint.strip() or _extract_safe_xml_title(raw)
+    if _title_mentions_excluded(title, privacy_policy, session_meta_map):
+        title = ""
+    if redact and title:
+        title = redact_text(title)[0]
+    type_m = _XML_TYPE_SNIPPET_RE.search(head)
+    app_type = type_m.group(1) if type_m else ""
+    head_low = head.lower()
+    is_merged = (
+        force_merged
+        or app_type == "19"
+        or "<recorditem" in head_low
+        or "<recordinfo" in head_low
+    )
+    limit_label = _format_byte_limit(limit_bytes)
+    if oversized:
+        if is_merged:
+            if title:
+                return (
+                    title,
+                    f"[Merged Forward truncated: {title} (exceeded {limit_label} XML limit)]",
+                )
+            return (
+                "Merged Forward",
+                f"[Merged Forward truncated (exceeded {limit_label} XML limit)]",
+            )
+        suffix = f": {title}" if title else ""
+        return "", f"[XML message truncated{suffix} (exceeded {limit_label} XML limit)]"
+    if is_merged:
+        if title:
+            return title, f"[Merged Forward unavailable: {title}]"
+        return "Merged Forward", "[Merged Forward unavailable]"
+    suffix = f": {title}" if title else ""
+    return "", f"[XML message unavailable{suffix}]"
+
+
+def _parse_rich_content(
+    msg: Dict[str, Any],
+    *,
+    redact: bool = False,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
     """Extract structured reply quote, merged-forward items, or link info from XML/dict."""
-    raw = _extract_msg_text(msg).strip()
+    raw = clean_content(_extract_msg_text(msg)).strip()
+    sender_wxid = str(msg.get("sender_wxid") or "").strip() or None
+    xml_candidate = strip_group_sender_prefix(raw, sender_wxid=sender_wxid).strip()
     result: Dict[str, Any] = {
         "text": raw,
         "reply_to": None,
@@ -130,12 +257,37 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
                     }
                 )
 
-    if not raw.startswith("<"):
+    if not xml_candidate.startswith("<"):
+        return result
+
+    raw_bytes = len(xml_candidate.encode("utf-8"))
+    if raw_bytes > MAX_MESSAGE_XML_BYTES:
+        m_title, summary = _xml_fallback_summary(
+            xml_candidate,
+            oversized=True,
+            limit_bytes=MAX_MESSAGE_XML_BYTES,
+            redact=redact,
+            privacy_policy=privacy_policy,
+            session_meta_map=session_meta_map,
+        )
+        result["merged_title"] = m_title
+        result["text"] = summary
         return result
 
     try:
-        root = safe_xml_fromstring(raw, max_bytes=512 * 1024)
+        root = safe_xml_fromstring(xml_candidate, max_bytes=MAX_MESSAGE_XML_BYTES)
     except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
+        if _WECHAT_XML_PREFIX_RE.match(xml_candidate):
+            m_title, summary = _xml_fallback_summary(
+                xml_candidate,
+                oversized=False,
+                limit_bytes=MAX_MESSAGE_XML_BYTES,
+                redact=redact,
+                privacy_policy=privacy_policy,
+                session_meta_map=session_meta_map,
+            )
+            result["merged_title"] = m_title
+            result["text"] = summary
         return result
 
     appmsg = root.find(".//appmsg")
@@ -160,19 +312,37 @@ def _parse_rich_content(msg: Dict[str, Any]) -> Dict[str, Any]:
         ).strip()
         ref_content = (refer.findtext("content") or "").strip()
         result["reply_to"] = {"speaker": ref_speaker, "quote": ref_content}
-        result["text"] = title or des or raw
+        result["text"] = title or des or xml_candidate
         return result
 
     record_xml = (appmsg.findtext("recorditem") or "").strip()
     dataitems = appmsg.findall(".//datalist/dataitem")
+    record_truncated = False
     if not dataitems and record_xml.startswith("<"):
-        try:
-            rec_root = safe_xml_fromstring(record_xml, max_bytes=512 * 1024)
-            dataitems = rec_root.findall(".//datalist/dataitem")
-        except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
-            dataitems = []
+        if len(record_xml.encode("utf-8")) > MAX_MESSAGE_XML_BYTES:
+            record_truncated = True
+        else:
+            try:
+                rec_root = safe_xml_fromstring(clean_content(record_xml), max_bytes=MAX_MESSAGE_XML_BYTES)
+                dataitems = rec_root.findall(".//datalist/dataitem")
+            except (ET.ParseError, expat.ExpatError, ValueError, RecursionError):
+                dataitems = []
 
-    if app_type == "19" or dataitems:
+    if app_type == "19" or dataitems or record_truncated:
+        if record_truncated:
+            m_title, summary = _xml_fallback_summary(
+                record_xml,
+                oversized=True,
+                limit_bytes=MAX_MESSAGE_XML_BYTES,
+                title_hint=title,
+                force_merged=True,
+                redact=redact,
+                privacy_policy=privacy_policy,
+                session_meta_map=session_meta_map,
+            )
+            result["merged_title"] = m_title
+            result["text"] = summary
+            return result
         result["merged_title"] = title or "Merged Forward"
         result["text"] = title or "Merged Forward"
         for di in dataitems:
@@ -251,6 +421,9 @@ def export_obsidian_markdown(
     copy_media: bool = False,
     session_id: Optional[str] = None,
     filename_stem: Optional[str] = None,
+    redact: bool = False,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Export a WeChat session to an Obsidian Markdown note with YAML frontmatter and callouts."""
     out_dir = Path(output_dir)
@@ -307,7 +480,12 @@ def export_obsidian_markdown(
             speaker_raw = str(msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown")
             speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
             recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
-            parsed = _parse_rich_content(msg)
+            parsed = _parse_rich_content(
+                msg,
+                redact=redact,
+                privacy_policy=privacy_policy,
+                session_meta_map=session_meta_map,
+            )
             body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
 
             if "\n" in body_text:
@@ -427,6 +605,9 @@ def export_offline_html_transcript(
     *,
     audio_map: Optional[Dict[str, str]] = None,
     self_label: str = "Me",
+    redact: bool = False,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Path:
     """Export an offline chat-bubble HTML transcript with search, theme toggle, audio, and merged forwards."""
     out_path = Path(output_path)
@@ -447,7 +628,12 @@ def export_offline_html_transcript(
         ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
         time_str = str(msg.get("time") or _fmt_ts_utc(ts, "%Y-%m-%d %H:%M:%S"))
         msg_id = _msg_id_label(msg, idx)
-        parsed = _parse_rich_content(msg)
+        parsed = _parse_rich_content(
+            msg,
+            redact=redact,
+            privacy_policy=privacy_policy,
+            session_meta_map=session_meta_map,
+        )
 
         quote_html = ""
         if parsed["reply_to"]:
