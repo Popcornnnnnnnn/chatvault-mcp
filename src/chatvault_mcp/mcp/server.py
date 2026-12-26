@@ -27,6 +27,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -55,7 +56,7 @@ from chatvault_mcp.db.favorites import (
 )
 from chatvault_mcp.db.media import MediaManager, media_list_counts, prepare_inline_image
 from chatvault_mcp.db.media_crypto import MediaDecodeError
-from chatvault_mcp.db.moments import MomentsReader
+from chatvault_mcp.db.moments import MAX_MOMENTS_BYTES, MomentsReader
 from chatvault_mcp.db.multimodal_index import MultimodalIndex
 from chatvault_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
 from chatvault_mcp.db.reader import HistoryReader
@@ -3485,17 +3486,33 @@ def create_mcp_server(
                 key = str(path_obj)
                 if key in file_md5_cache:
                     return file_md5_cache[key]
+                vals: List[str] = []
                 try:
-                    if path_obj.is_symlink() or not path_obj.is_file():
-                        file_md5_cache[key] = []
-                        return []
-                    raw = path_obj.read_bytes()
-                    vals = _content_md5s(raw)
-                    file_md5_cache[key] = vals
-                    return vals
+                    fd = os.open(path_obj, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                    with os.fdopen(fd, "rb") as fh:
+                        st = os.fstat(fh.fileno())
+                        if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= MAX_MOMENTS_BYTES:
+                            full_h, trim_h, tail, total = hashlib.md5(), hashlib.md5(), b"", 0
+                            while chunk := fh.read(65536):
+                                total += len(chunk)
+                                if total > MAX_MOMENTS_BYTES:
+                                    total = -1
+                                    break
+                                full_h.update(chunk)
+                                buf = tail + chunk
+                                if len(buf) > 24:
+                                    trim_h.update(buf[:-24])
+                                    tail = buf[-24:]
+                                else:
+                                    tail = buf
+                            if total > 0:
+                                vals.append(full_h.hexdigest().lower())
+                                if total > 24 and (td := trim_h.hexdigest().lower()) not in vals:
+                                    vals.append(td)
                 except OSError:
-                    file_md5_cache[key] = []
-                    return []
+                    pass
+                file_md5_cache[key] = vals
+                return vals
 
             def _filename_keys(path_obj: Path) -> set[str]:
                 keys = {k for k in (path_obj.name.lower(), path_obj.stem.lower()) if k}

@@ -684,10 +684,12 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
         shared_joint = server.call_tool_sync("wechat_core_search_all", {"query": "Team", "include_index": True})
         assert len(shared_joint["favorite_results"]) == 1 and len(shared_joint["index_results"]) == 1
         assert "SecretBeta" not in str(shared_joint)
-        # Semantic mode requires indexed content == current visible content
+        # R5-#2: Semantic mode reloads live visible favorite by local_id without requiring stale title/text equality
         stale_hit = {"doc_key": "fav:1", "source_kind": "favorite", "source_id": "1",
                      "backend": "favorite_xml", "title": "Team Sync Record", "text": "old"}
-        assert filter_index_hit(policy, stale_hit, meta, "semantic query", favorites_reader=fav_reader, semantic=True) is None
+        sem_reloaded = filter_index_hit(policy, stale_hit, meta, "semantic query", favorites_reader=fav_reader, semantic=True)
+        assert sem_reloaded is not None and sem_reloaded["title"] == "Team LiveTitle"
+        assert "SecretBeta" not in str(sem_reloaded) and "old" not in str(sem_reloaded)
         # P1-6: resource search computes has_more strictly from visible results (not hidden count)
         with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
             fdb.executemany(
@@ -708,4 +710,157 @@ def test_favorites_nested_chat_record_filtering_and_unattributed_hiding(tmp_path
 
         inexact = search_scoped_index(policy, _EndlessChatIdx(), fav_reader, meta, "EndlessTok", kind="chat", limit=5, offset=0)
         assert "total" not in inexact and inexact["total_omitted"] is True and inexact["has_more"] is True
+    reader.shards.close()
+
+
+def test_round5_mixed_deep_paging_semantic_fallback_inner_only_and_whitespace(tmp_path):
+    """R5 #1-#4: deep mixed paging (>1000), semantic live reload + session + fallback, inner-only type 17, whitespace query."""
+    import contextlib
+    import json
+    from click.testing import CliRunner
+
+    from chatvault_mcp.api.server import create_api_app
+    from chatvault_mcp.cli import main as cli_main
+    from chatvault_mcp.config import Config
+    from chatvault_mcp.db.multimodal_index import MultimodalIndex
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.mcp.server import create_mcp_server
+    from chatvault_mcp.privacy import _FORWARD_HIDDEN, PrivacyPolicy
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_favorite, search_scoped_index
+    from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+
+    dec = tmp_path / "decrypted"
+    for sub in ("contact", "session", "message", "favorite"):
+        (dec / sub).mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as cdb, cdb:
+        cdb.execute("CREATE TABLE contact(id INT, username TEXT, alias TEXT, remark TEXT, nick_name TEXT)")
+        cdb.executemany("INSERT INTO contact VALUES(?, ?, '', ?, ?)", [
+            (1, "wxid_alice", "Alice", "Alice"),
+            (2, "wxid_bob", "Bob", "Bob"),
+            (3, "wxid_secret", "Secret", "Secret"),
+        ])
+    with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as mdb, mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT)")
+    # Type 17 with EMPTY outer source and hidden inner first dataitem -> placeholder under policy, preserved in open mode
+    inner_only_xml = (
+        "<favitem type='17'><datalist>"
+        "<dataitem datatype='1'><dataitemsource><fromusr>wxid_secret</fromusr></dataitemsource>"
+        "<datadesc>HiddenInnerOnly</datadesc></dataitem></datalist></favitem>"
+    )
+    with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT,"
+            " content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT)"
+        )
+        # 3 visible favorites placed at start, middle, and past offset 1000
+        fdb.executemany(
+            "INSERT INTO fav_db_item VALUES(?, ?, 1, ?, ?, '', 'wxid_alice', '', 0)",
+            [
+                (1, 101, 1710005000, "<favitem type='1'><title>DeepTok FavTop</title><desc>body</desc></favitem>"),
+                (2, 102, 1710000600, "<favitem type='1'><title>DeepTok FavMid</title><desc>body</desc></favitem>"),
+                (3, 103, 1709999000, "<favitem type='1'><title>DeepTok FavTail</title><desc>body</desc></favitem>"),
+            ],
+        )
+        # 4: inner-only type 17 with hidden dataitem
+        fdb.execute("INSERT INTO fav_db_item VALUES(4, 104, 17, 1710000001, ?, '', '', '', 0)", (inner_only_xml,))
+        fdb.commit()
+
+    reader = HistoryReader(dec)
+    fav_reader = FavoritesReader(dec, reader=reader)
+    mm = MultimodalIndex(dec)
+    mm.index_favorites(fav_reader)
+    # Seed 1,200 visible chat entries spanning timestamps 1710000000..1710001199
+    with contextlib.closing(mm._connect_rw()) as conn, conn:
+        for i in range(1200):
+            mm._upsert_entry(
+                conn, doc_key=f"chat:t:main:{i}", source_kind="chat", session="wxid_alice",
+                source_id=str(i), title="Alice", text=f"DeepTok chat {i}",
+                created_at=1710000000 + i, backend="chat_history", metadata={"sender_wxid": "wxid_alice"},
+            )
+        conn.commit()
+
+    # R5 #3: inner-only hidden type 17 -> empty policy preserves from_user, active policy returns placeholder (not None)
+    raw4 = fav_reader.get_by_local_id(4)
+    assert raw4 is not None and raw4["from_user"] == "wxid_secret"
+    policy = PrivacyPolicy(excluded_contacts=("wxid_secret",))
+    meta = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+    ph4 = filter_favorite(policy, raw4, meta)
+    assert ph4 is not None and ph4.get("redacted") is True and ph4["title"] == _FORWARD_HIDDEN and "server_id" not in ph4
+
+    # R5 #1: deep mixed paging (1200 chats + 3 favs = 1203) across offset >= 1000 yields exact union without gaps/dupes
+    seen_keys: list[str] = []
+    offset = 0
+    while True:
+        pg = search_scoped_index(policy, mm, fav_reader, meta, "DeepTok", reader=reader, limit=20, offset=offset)
+        assert pg["total"] == 1203
+        seen_keys.extend(r["doc_key"] for r in pg["results"])
+        if not pg["has_more"]:
+            break
+        offset += 20
+        assert offset <= 1220
+    assert len(seen_keys) == 1203 and len(set(seen_keys)) == 1203
+    assert {"fav:1", "fav:2", "fav:3"}.issubset(set(seen_keys))
+    assert seen_keys[0] == "fav:1" and seen_keys[-1] == "fav:3"
+
+    # R5 #4: whitespace-only query returns empty results under active policy across lexical/hybrid/semantic
+    for mode in ("lexical", "hybrid", "semantic"):
+        ws = search_scoped_index(policy, mm, fav_reader, meta, "   ", reader=reader, mode=mode)
+        assert ws["results"] == [] and ws["total"] == 0 and ws["has_more"] is False
+
+    # R5 #2: edit fav:1 to new title/text AND new session ('wxid_bob') while index still has old 'wxid_alice' & old text
+    with contextlib.closing(sqlite3.connect(dec / "favorite" / "favorite.db")) as fdb, fdb:
+        fdb.execute(
+            "UPDATE fav_db_item SET fromusr='wxid_bob', content=? WHERE local_id=1",
+            ("<favitem type='1'><title>EditedSemTitle</title><desc>FreshHybridOnlyTok</desc></favitem>",),
+        )
+        fdb.commit()
+
+    class _FakeEmbed:
+        model = "fake-embed"
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    emb = _FakeEmbed()
+    assert mm.index_embeddings(emb, kind="favorite")["embedded"] >= 1
+    # Semantic search: returns edited live fields, filters session by CURRENT session (wxid_bob, not stale wxid_alice)
+    sem_old_sess = search_scoped_index(policy, mm, fav_reader, meta, "anything", reader=reader, mode="semantic", kind="favorite", session="wxid_alice", embed_client=emb)
+    assert all(r["source_id"] != "1" for r in sem_old_sess["results"])
+    sem_new_sess = search_scoped_index(policy, mm, fav_reader, meta, "anything", reader=reader, mode="semantic", kind="favorite", session="wxid_bob", embed_client=emb)
+    assert [r["source_id"] for r in sem_new_sess["results"]] == ["1"]
+    assert sem_new_sess["results"][0]["title"] == "EditedSemTitle" and sem_new_sess["results"][0]["session"] == "wxid_bob"
+
+    # Hybrid fallback when embed_client is None: REST, MCP, and CLI all use live favorites & report mode="lexical"
+    cfg = Config(
+        db_dir=tmp_path / "raw_db", wechat_base_dir=tmp_path / "container",
+        keys_file=tmp_path / "keys.json", decrypted_dir=dec,
+        decoded_image_dir=tmp_path / "decoded", runtime_dir=tmp_path / "runtime",
+        media_export_dir=tmp_path / "export", wxid="wxid_self", excluded_contacts=["wxid_secret"],
+    )
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"decrypted_dir": str(dec), "excluded_contacts": ["wxid_secret"]}), encoding="utf-8")
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+    app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
+    with authenticated_api_client(app) as client:
+        api_fb = client.get("/api/index/search", params={"q": "FreshHybridOnlyTok", "mode": "hybrid"}).json()
+        assert api_fb["mode"] == "lexical" and api_fb["requested_mode"] == "hybrid"
+        assert api_fb["fallback_reason"] == "embedding_client_unconfigured"
+        assert [r["source_id"] for r in api_fb["results"]] == ["1"]
+        assert client.get("/api/index/search", params={"q": "   "}).json()["results"] == []
+    mcp_fb = server.call_tool_sync("wechat_core_search_all", {"query": "FreshHybridOnlyTok", "semantic": True})
+    assert mcp_fb["index_mode"] == "lexical"
+    assert [r["source_id"] for r in mcp_fb["index_results"]] == ["1"]
+    cli_res = CliRunner().invoke(cli_main, ["find", "FreshHybridOnlyTok", "--mode", "hybrid", "--index-only", "--json", "-c", str(cfg_path)])
+    assert cli_res.exit_code == 0
+    cli_payload = json.loads(cli_res.output)
+    assert cli_payload["index_mode"] == "lexical" and cli_payload["index_fallback_reason"] == "embedding_client_unconfigured"
+    assert [r["source_id"] for r in cli_payload["index"]] == ["1"]
+    # Also verify hybrid fallback when embed_client is set but model has no embeddings
+    class _OtherEmbed:
+        model = "unbuilt-model"
+        def embed_texts(self, texts): return [[1.0, 0.0] for _ in texts]
+
+    fb_unbuilt = search_scoped_index(policy, mm, fav_reader, meta, "FreshHybridOnlyTok", reader=reader, mode="hybrid", embed_client=_OtherEmbed())
+    assert fb_unbuilt["mode"] == "lexical" and fb_unbuilt["requested_mode"] == "hybrid"
+    assert fb_unbuilt["fallback_reason"] == "no_embeddings_for_model"
+    assert [r["source_id"] for r in fb_unbuilt["results"]] == ["1"]
     reader.shards.close()

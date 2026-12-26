@@ -100,6 +100,7 @@ _INTERNAL_FAV_KEYS = frozenset({
     "_source_chats",
     "_source_person_ids",
     "_source_names",
+    "_outer_sources",
     "_raw_xml",
 })
 
@@ -186,6 +187,7 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         "chat": "",
         "outer_from_user": "",
         "outer_chat": "",
+        "outer_source_name": "",
         "location": None,
         "inline_tags": [],
         "items": [],
@@ -255,8 +257,8 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         val = (el.text or "").strip()
         if not val:
             continue
-        if el.tag == "srcdisplayname" and not result["source_name"]:
-            result["source_name"] = val
+        if el.tag == "srcdisplayname" and not result["outer_source_name"]:
+            result["outer_source_name"] = val
         elif el.tag == "fromusr":
             if _is_group_id(val):
                 if not result["outer_chat"]:
@@ -268,69 +270,35 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         elif el.tag in ("msgid", "fromnewmsgid") and not result["msg_id"]:
             result["msg_id"] = val
 
-    result["from_user"] = result["outer_from_user"]
-    result["chat"] = result["outer_chat"]
-    if not result["source_name"]:
-        el = root.find(".//srcdisplayname")
-        if el is not None and (el.text or "").strip():
-            result["source_name"] = el.text.strip()
-    if not result["from_user"]:
-        for el in root.iter("fromusr"):
-            val = (el.text or "").strip()
-            if val and not _is_group_id(val):
-                result["from_user"] = val
-                break
-    if not result["chat"]:
-        el = root.find(".//realchatname")
-        if el is not None and (el.text or "").strip():
-            result["chat"] = el.text.strip()
+    def _first_text(node: ET.Element, *paths: str) -> str:
+        for path in paths:
+            val = (node.findtext(path) or "").strip()
+            if val:
+                return val
+        return ""
 
-    if not result["msg_id"]:
-        msg_el = root.find(".//msgid")
-        if msg_el is None or not (msg_el.text or "").strip():
-            msg_el = root.find(".//fromnewmsgid")
-        if msg_el is not None and (msg_el.text or "").strip():
-            result["msg_id"] = msg_el.text.strip()
-
-    fmt_el = root.find(".//datafmt")
-    if fmt_el is not None and (fmt_el.text or "").strip():
-        result["data_format"] = fmt_el.text.strip()
-
-    size_el = root.find(".//fullsize")
-    if size_el is not None:
+    result["source_name"] = result["outer_source_name"] or _first_text(root, ".//srcdisplayname")
+    result["from_user"] = result["outer_from_user"] or next(
+        (v for el in root.iter("fromusr") if (v := (el.text or "").strip()) and not _is_group_id(v)),
+        "",
+    )
+    result["chat"] = result["outer_chat"] or _first_text(root, ".//realchatname")
+    result["msg_id"] = result["msg_id"] or _first_text(root, ".//msgid", ".//fromnewmsgid")
+    result["data_format"] = _first_text(root, ".//datafmt")
+    if (size_el := root.find(".//fullsize")) is not None:
         result["file_size"] = _safe_int(size_el.text)
+    result["duration"] = next(
+        (d for el in (*root.findall(".//datalist/dataitem/duration"), *root.findall(".//duration"))
+         if (d := _safe_int(el.text)) is not None and d > 0),
+        None,
+    )
+    result["full_md5"] = _first_text(root, ".//fullmd5")
+    if (loc_el := root.find(".//locitem")) is not None:
+        loc = {k: (loc_el.findtext(t) or "").strip() for k, t in (("name", "poiname"), ("label", "label"), ("lat", "lat"), ("lng", "lng"))}
+        if loc["name"] or loc["label"] or (loc["lat"] and loc["lng"]):
+            result["location"] = loc
 
-    dur_val: Optional[int] = None
-    for di_dur in root.findall(".//datalist/dataitem/duration"):
-        parsed_dur = _safe_int(di_dur.text)
-        if parsed_dur is not None and parsed_dur > 0:
-            dur_val = parsed_dur
-            break
-    if dur_val is None:
-        dur_el = root.find(".//duration")
-        if dur_el is not None:
-            parsed_dur = _safe_int(dur_el.text)
-            if parsed_dur is not None and parsed_dur > 0:
-                dur_val = parsed_dur
-    result["duration"] = dur_val
-
-    md5_el = root.find(".//fullmd5")
-    if md5_el is not None and (md5_el.text or "").strip():
-        result["full_md5"] = md5_el.text.strip()
-
-    loc_el = root.find(".//locitem")
-    if loc_el is not None:
-        poiname = (loc_el.findtext("poiname") or "").strip()
-        label = (loc_el.findtext("label") or "").strip()
-        lat = (loc_el.findtext("lat") or "").strip()
-        lng = (loc_el.findtext("lng") or "").strip()
-        if poiname or label or (lat and lng):
-            result["location"] = {
-                "name": poiname,
-                "label": label,
-                "lat": lat,
-                "lng": lng,
-            }
+    from chatvault_mcp.privacy import _forward_sources
 
     sub_items: List[Dict[str, Any]] = []
     for di in root.findall(".//datalist/dataitem"):
@@ -341,66 +309,31 @@ def _parse_fav_xml(content: Any, *, legacy: bool = False) -> Dict[str, Any]:
         item_type = (di.attrib.get("datatype") or "").strip()
         item_size = _safe_int(di.findtext("fullsize"))
         item_dur = _safe_int(di.findtext("duration"))
-        if item_dur is not None and item_dur <= 0:
-            item_dur = None
-
-        item_url = ""
-        for url_path, strip_q in (
-            ("link", False),
-            ("weburlitem/link", False),
-            ("stream_weburl", True),
-            ("weburlitem/stream_weburl", True),
-        ):
-            raw_u = (di.findtext(url_path) or "").strip()
-            if raw_u:
-                cleaned_u = _strip_sensitive_url(raw_u, strip_all_query=strip_q)
-                if cleaned_u:
-                    item_url = cleaned_u
-                    break
-
-        from chatvault_mcp.privacy import _forward_sources
-
+        item_dur = item_dur if (item_dur is not None and item_dur > 0) else None
+        item_url = next(
+            (u for p, sq in (("link", False), ("weburlitem/link", False), ("stream_weburl", True), ("weburlitem/stream_weburl", True))
+             if (raw_u := (di.findtext(p) or "").strip()) and (u := _strip_sensitive_url(raw_u, strip_all_query=sq))),
+            "",
+        )
         raw_people, raw_rooms, raw_names = _forward_sources(di, set())
         di_person_ids = list(dict.fromkeys(raw_people))
         di_chat_ids = list(dict.fromkeys(raw_rooms))
         di_names = list(dict.fromkeys(raw_names))
-
-        if (
-            item_title
-            or item_desc
-            or item_fmt
-            or item_md5
-            or item_type
-            or item_size is not None
-            or item_dur is not None
-            or item_url
-            or di_person_ids
-            or di_chat_ids
-            or di_names
-        ):
-            entry: Dict[str, Any] = {
-                "title": item_title,
-                "description": item_desc,
-                "data_format": item_fmt,
-                "full_md5": item_md5,
-            }
-            if item_type:
-                entry["data_type"] = item_type
+        if any((item_title, item_desc, item_fmt, item_md5, item_type, item_size is not None, item_dur is not None, item_url, di_person_ids, di_chat_ids, di_names)):
+            entry: Dict[str, Any] = {"title": item_title, "description": item_desc, "data_format": item_fmt, "full_md5": item_md5}
+            for k, v in (("data_type", item_type), ("url", item_url)):
+                if v:
+                    entry[k] = v
             if item_size is not None:
                 entry["file_size"] = item_size
             if item_dur is not None:
                 entry["duration"] = item_dur
-            if item_url:
-                entry["url"] = item_url
             if di_person_ids:
-                entry["from_user"] = di_person_ids[0]
-                entry["_source_person_ids"] = di_person_ids
+                entry["from_user"], entry["_source_person_ids"] = di_person_ids[0], di_person_ids
             if di_names:
-                entry["source_name"] = di_names[0]
-                entry["_source_names"] = di_names
+                entry["source_name"], entry["_source_names"] = di_names[0], di_names
             if di_chat_ids:
-                entry["chat"] = di_chat_ids[0]
-                entry["_source_chats"] = di_chat_ids
+                entry["chat"], entry["_source_chats"] = di_chat_ids[0], di_chat_ids
             sub_items.append(entry)
 
     result["title"] = titles[0] if titles else ""
@@ -641,8 +574,14 @@ class FavoritesReader:
             out["_source_from_users"] = extra_from_users
         if extra_chats:
             out["_source_chats"] = extra_chats
-        if fav_type in (14, 17) and parsed["raw_xml"]:
-            out["_raw_xml"] = parsed["raw_xml"]
+        if fav_type in (14, 17):
+            out["_outer_sources"] = {
+                "from_user": col_from or n2i_from or outer_xml_from,
+                "chat": col_chat or n2i_chat or (routed_chats[0] if routed_chats else "") or outer_xml_chat,
+                "source_name": parsed["outer_source_name"],
+            }
+            if parsed["raw_xml"]:
+                out["_raw_xml"] = parsed["raw_xml"]
         return out
 
     def _load_filtered_items(
