@@ -194,7 +194,12 @@ class SenderResolver:
 
     def resolve_message(self, shard_tag: str, real_sender_id: int, raw_type: int, content: str) -> Tuple[str, str]:
         """Resolve before filtering. Missing Name2Id entries can also return a numeric fallback."""
-        actor, display = self.resolve(shard_tag, real_sender_id)
+        return self.recover_message_sender(self.resolve(shard_tag, real_sender_id), real_sender_id, raw_type, content)
+
+    def recover_message_sender(
+        self, original: Tuple[str, str], real_sender_id: int, raw_type: int, content: str
+    ) -> Tuple[str, str]:
+        actor, display = original
         if (raw_type & 0xFFFFFFFF) == 43 and (not actor or actor == str(real_sender_id)):
             from chatvault_mcp.db.message_format import extract_video_sender
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from chatvault_mcp.companion.profile import ConnectionProblem
+from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.messaging.model import digest
 from chatvault_mcp.social.plan import Plan
 from chatvault_mcp.social.scope import require
@@ -67,7 +68,7 @@ def group_change(plan: Plan) -> None:
         plan.anchor = (group.id, cmd.message_id)
         msg = plan.before.scope.view.exact(*plan.anchor)
         require(msg["type"] != 10002, "source_unavailable")
-        plan.facts["message_fingerprint"] = digest(msg)
+        plan.facts["message_fingerprint"] = digest(binding_message(msg))
         plan.facts["message_time"] = msg["create_time"]
         pins = group.pins.copy()
         require((cmd.message_id in pins) == (cmd.kind == "group_unpin"), "pin_state_changed")
