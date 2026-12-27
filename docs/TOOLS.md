@@ -1,6 +1,6 @@
 # FastMCP & REST API Reference
 
-The default FastMCP server exposes 50 tools, 40 with `--core-only`, 34 with `--read-only`, or a chosen subset via `--toolsets`. The optional [connection profile](#connection-profile) has its own smaller catalog. The REST API is independent of both.
+The default FastMCP server exposes 50 tools, 40 with `--core-only`, 34 with `--read-only`, or a custom selection via `--toolsets`. The optional [connection profile](#connection-profile) has its own smaller catalog. The REST API is independent of both.
 
 > **API compatibility (v0.8.0):** Following the brand rename to **ChatVault MCP** (`chatvault-mcp` / `chatvault_mcp`), all legacy MCP tool names (`wechat_core_*`, `wechat_*`, `wechat_desktop_*`, `wechat_social_*`, `wechat_sandbox_*`), resource URIs (`wechat-core://`), response schemas (`wechat.*`), MCP server IDs, and upstream Desktop Chat 4.x client paths remain unchanged for backward API compatibility.
 
@@ -52,13 +52,25 @@ See the [desktop catalog](DESKTOP.md#read-only-stdio-tools) for the eight option
 
 ## Core FastMCP Tools (40 Tools)
 
-Three extra tools are opt-in and not part of the 40. Use `--toolsets moments`, `social`, `core` or `all` to include Moments interactions.
+The table includes 40 default core tools and three opt-in reads. With no toolset specified, the standard server adds ten legacy aliases unless you pass `--core-only`. Explicit toolsets select a union before `--core-only` removes aliases and `--read-only` filters on `readOnlyHint=True`. A combination that leaves no tools is rejected.
+
+| Standard server selection | Tools | With `--read-only` |
+| --- | ---: | ---: |
+| No flags | 50 | 34 |
+| `--core-only` | 40 | 27 |
+| `--toolsets default` (alias of `triage`) | 10 | 10 |
+| `--toolsets core` | 43 | 30 |
+| `--toolsets all` | 53 | 37 |
+
+The [connection profile](#connection-profile) has separate flags and rejects `--toolsets`. The Streamable HTTP demo applies an additional allowlist of local reads.
+
+Use `--toolsets moments`, `social`, `core` or `all` to include Moments interactions.
 
 Use `--toolsets read`, `core` or `all` to include group signups and friend requests. Both tools read local snapshots only. With `--read-only`, `refresh` never starts a sync for these tools. An unresolved group or a hidden participant hides the entire signup. Requests that repeat a ticket or encrypted identity in a public field are omitted. Search and paging use the visible text after optional redaction.
 
 A missing archive or table returns an empty page. If the hide list requires unavailable or incomplete contact data, both tools return `PrivacyMetadataError` without results. Other read failures return an error. Retry `snapshot_unstable` after the snapshot settles.
 
-All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
+The table lists result fields and specialized schemas. Tool errors use redacted `wechat.core.error.v1` envelopes.
 
 For media, decoded images, WAV files and Moments exports, follow the path in the result. The exporter separates different sources and content versions under the configured output directory. It checks existing bytes before reuse and preserves earlier files. A snapshot with no bound media directory cannot search the user's other account caches. These output protections do not isolate shared databases. Use the [local storage check](MAINTENANCE.md#compare-two-storage-configurations) for that comparison.
 
@@ -114,7 +126,7 @@ When Weixin has already cached a voice transcript, message, context and timeline
 
 > **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass `next_cursor` unchanged as `cursor` with the same filters and direction. Omit `offset` when using a cursor. Invalid or stale page tokens return `code="invalid_cursor"`. In `wechat_core_messages`, cursors are opaque process-local encrypted tokens bound to the active session, filters, recall ownership state, and privacy hide list: they expire on server restart, become invalid if the hide list changes, and are not portable across worker processes (multi-process deployments must pin pagination requests to the same worker process, or omit `cursor` to restart). Cross-request pagination on `wechat_core_messages` and `wechat_core_sessions` follows live snapshot order, so new messages or session reordering between separate requests may shift items across pages. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
-Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `chatvault-mcp serve` to advertise only the 40 `wechat_core_*` tools without legacy aliases. Pass `--read-only` (`CHATVAULT_MCP_READ_ONLY=1`) for fail-closed `readOnlyHint=True` filtering (34 full / 27 core tools), or `--toolsets` (`CHATVAULT_MCP_TOOLSETS`) with atomic sets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`/`default`, `social`, `ops`, `core`, `all`). Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
+For `chatvault-mcp mcp` and `chatvault-mcp serve`, pass a comma-separated list to `--toolsets`. Atomic sets are `read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin` and `legacy`. Presets are `minimal`, `triage`/`default`, `social`, `ops`, `core` and `all`. See [environment variables](CONFIG.md#environment-variables) for persistent settings. Spotlighting (`--spotlighting` / `--no-spotlighting`, `--spotlighting-mode envelope|delimited`) frames untrusted chat content by default.
 
 `--read-only` disables sending, exports, media derivation (`enrich_media="auto"` uses cached results), and changes to configuration or the delivery ledger. Pre-query sync, `refresh=True` and `wechat_core_recalls` may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`) to preserve withdrawn messages. Read-only demo tools write nothing.
 
@@ -128,9 +140,9 @@ Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `c
 | Legacy Tool | Alias Target | Notes |
 |---|---|---|
 | `wechat_stats` | `wechat_core_stats` | Direct pass-through |
-| `wechat_chats` | `wechat_core_sessions` | Direct pass-through |
+| `wechat_chats` | `wechat_core_sessions` | Accepts only `limit`, `offset` and `refresh`. Use the core tool for filters. |
 | `wechat_messages` | `wechat_core_messages` | Maps `username` to `session`; rejects non-zero or non-int `since_id` with `UnsafeLegacyCursor` error |
-| `wechat_search` | `wechat_core_search_all` | Maps `q` to `query` (does not accept `include_index`) |
+| `wechat_search` | `wechat_core_search_all` | Requires `q` (maps to `query`). Optional parameters are `limit`, `since`, `until`, `cursor` and `refresh`. |
 | `wechat_contacts` | `wechat_core_contacts` | Maps `q` to `query`; default `limit: int = 20` |
 | `wechat_sync` | `wechat_core_sync_history` | Direct pass-through |
 | `wechat_moments` | `wechat_core_moments` | Direct pass-through |
@@ -140,46 +152,46 @@ Pass `--core-only` (or `CHATVAULT_MCP_CORE_ONLY=1`) to `chatvault-mcp mcp` or `c
 
 ## Resource Push Protocol
 
-- **URI template:** `wechat-core://events/{group}`
+- **URI format:** `wechat-core://events/{group}` with a percent-encoded group identifier
 - **Schema:** `wechat.core.event-resource.v1`
-- Emits atomic notifications with updated `head_cursor` when `kqueue` detects database modifications.
+- The server polls subscribed journal heads and sends coalesced resource change hints. Read the resource for `head_cursor` and resume `wechat_core_events` from the last processed cursor. A notification does not acknowledge event delivery.
 
 ## REST API Endpoints (`:8300`)
 
 Every endpoint requires an `Authorization: Bearer <token>` header. Read the token
 from `api-token` in the [runtime directory](CONFIG.md#rest-authentication-and-private-files).
-Missing or invalid credentials return HTTP 401.
+Missing or invalid credentials return HTTP 401. Replace path placeholders and `<query>` with URL-encoded values. Omit unused filters. Empty numeric and boolean values return HTTP 422.
 
 > **Privacy scope (fail-closed):** The bearer-authenticated loopback REST API enforces canonical `privacy_scope` (`PrivacyPolicy`) hide-lists (`excluded_contacts`, `excluded_groups`, `excluded_tags`) across query endpoints (returning `excluded: true` on directly queried hidden targets) and fails closed with HTTP `503` if privacy metadata is unreadable (`PrivacyMetadataError`).
 
 - `GET /api/stats` — Total chats, messages, and contact statistics.
-- `GET /api/chats?limit=100&offset=0&q=&is_group=&unread_only=false&since_time=` — Paged chat session list with optional text/group/unread/recency filters.
+- `GET /api/chats?limit=100&offset=0&unread_only=false` — Paged chat session list with optional `q`, `is_group`, `unread_only` and `since_time` filters.
 - `GET /api/sessions/resolve?q=<query>&limit=10` — Resolve fuzzy name, remark, alias, or wxid into ranked session candidates with ambiguity detection.
 - `GET /api/chats/{username}/messages?limit=100&offset=0&since_id=0&order=asc&latest=false&compact=false&include_recalls=true&exclude_noise=false` — Conversation messages with optional in-place recall restoration and noise filtering (also accepts `type`, `since_time`, `until_time`, `sender`).
-- `GET /api/chats/{username}/threads?since=0&until=&limit=20&max_messages=500&time_gap_seconds=300&exclude_noise=false&include_acks=true&max_messages_per_thread=20&max_snippet_chars=240&min_messages=1&sort_by=recency` — Reconstructed reply threads (`<refermsg>` + time-gap clustering).
-- `GET /api/chats/{username}/context?server_id=&around_time=&before=10&after=10&compact=true&include_recalls=true` — Chronological context window around a `server_id` or timestamp anchor with optional in-place recall restoration (`include_recalls`).
-- `GET /api/contacts?q=&limit=50&offset=0` — Local contacts directory search.
+- `GET /api/chats/{username}/threads?since=0&limit=20&max_messages=500&time_gap_seconds=300&exclude_noise=false&include_acks=true&max_messages_per_thread=20&max_snippet_chars=240&min_messages=1&sort_by=recency` — Reconstructed reply threads with an optional `until` timestamp (`<refermsg>` + time-gap clustering).
+- `GET /api/chats/{username}/context?around_time=1700000000&before=10&after=10&compact=true&include_recalls=true` — Provide `around_time` (Unix seconds) or `server_id` to anchor the context window.
+- `GET /api/contacts?limit=50&offset=0` — Local contacts directory search with optional `q`.
 - `GET /api/search?q=<query>&limit=50` — Full-text message search (accepts `session`, `since_time`, `until_time`, `offset`, `type`, `sender`, and `compact`).
 - `GET /api/dossier/{contact}?days=90&max_messages=100` — Offline pre-meeting person dossier (DMs, shared groups, Moments, shared media/files, recalls, Favorites, open loops).
-- `GET /api/relationships?tag=&dormant_days=&min_messages=0&sort_by=recency&limit=50&between=&redact=false` — Local contact relationship signals and pairwise comparison.
-- `GET /api/favorites?q=&type=&tag=&limit=20&offset=0` — List or search parsed Favorites (`favorite.db`, secrets/CDN keys stripped).
+- `GET /api/relationships?min_messages=0&sort_by=recency&limit=50&redact=false` — Optional `tag` and `dormant_days` filters. For pairwise comparison pass two contacts, e.g. `between=Alice&between=Bob`.
+- `GET /api/favorites?limit=20&offset=0` — List or search parsed Favorites with optional `q`, `type` and `tag` filters (`favorite.db`, secrets/CDN keys stripped).
 - `GET /api/unread?limit=20&preview_messages=2&compact=true` — Unread sessions summary with optional compact message previews.
-- `GET /api/open-loops?days=14&limit=20&include_groups=true&session=` — Unanswered DMs, group `@mentions`, and open commitments.
-- `GET /api/recalls?limit=20&offset=0&chatroom=&session=&since=0` — Preserved recalled messages from the local anti-recall archive.
+- `GET /api/open-loops?days=14&limit=20&include_groups=true` — Unanswered DMs, group `@mentions` and open commitments, optionally filtered by `session`.
+- `GET /api/recalls?limit=20&offset=0&since=0` — Preserved recalled messages from the local anti-recall archive. Optional filters include `chatroom` and `session`.
 - `GET /api/index/stats` — Private FTS5 trigram index counts and freshness.
-- `GET /api/index/search?q=<query>&kind=&session=&mode=lexical&limit=20&offset=0` — Search indexed Favorites, Chats, Apple Vision OCR images, and Whisper voice transcripts (`q` required; `mode`: `lexical|semantic|hybrid`; `kind`: `favorite|chat|image_ocr|voice`).
+- `GET /api/index/search?q=<query>&mode=lexical&limit=20&offset=0` — Search the index by `q` with optional `session` and `kind` filters (`favorite|chat|image_ocr|voice|file`). Modes are `lexical`, `semantic` and `hybrid`.
 - `POST /api/sync` — Trigger on-demand WAL checkpoint and decryption.
 
 ## MCP Resources & Prompts (Offline Capabilities)
 
 To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimodal index views and prompts remain exposed as native MCP Resources and Prompts:
 
-- **Resources / Templates (5 static + 3 templates)**:
+- **Resources / Templates** (5 static + 3 templates in the default demo). Event resources vary with the journal and privacy settings.
   - `wechat-core://health`
   - `wechat-core://favorites`
   - `wechat-core://index/stats`
   - `wechat-core://open-loops`
-  - `wechat-core://events/{group}`
+  - `wechat-core://events/{group}` (a concrete URI per registered group in the default demo)
   - `wechat-core://dossier/{contact}`
   - `wechat-core://favorites/search/{query}`
   - `wechat-core://open-loops/{days}`
@@ -192,24 +204,29 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `group_digest(group, limit=50)`
   - `open_loops_triage(days=14)`
 - **CLI Commands** (global flags: `--version`, `-c`/`--config FILE`, `-v`/`--verbose`):
-  - `chatvault-mcp setup [--client claude-desktop|cursor|claude-code|codex|antigravity|windsurf|openclaw] [--transport stdio|streamable-http] [--http-url URL] [--demo] [--demo-dir DIR] [--core-only] [--toolsets LIST] [--read-only] [--print] [--write] [--config-path FILE] [--verify] [-i/--interactive] [--outbound] [--outbound-url URL] [--outbound-mode ilink|stage|send] [--approval-mode non_allowlist|all|off] [-c FILE] [--json]` — guided onboarding checklist, verification, optional outbound bridge setup, and safe JSON config merge (`--write` supports JSON clients `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw` with `.bak` backup; `codex` and `claude-code` use `--print`).
+  - `chatvault-mcp setup [--client claude-desktop|cursor|claude-code|codex|antigravity|windsurf|openclaw] [--transport stdio|streamable-http] [--http-url URL] [--demo] [--demo-dir DIR] [--core-only/--no-core-only] [--toolsets LIST] [--read-only/--no-read-only] [--print] [--write] [--replace] [--config-path FILE] [--verify] [-i/--interactive] [--outbound] [--outbound-url URL] [--outbound-mode ilink|stage|send] [--approval-mode non_allowlist|all|off] [-c FILE] [--json]` — guided onboarding checklist, verification, optional outbound bridge setup, and safe JSON config merge (`--write` supports JSON clients `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw` with `.bak` backup; `codex` and `claude-code` use `--print`).
   - `chatvault-mcp graph ACTION [TARGET] [--db-dir DIR] [-c FILE] [--limit N] [--offset N] [--history] [--json]` builds or queries the [local memory graph](MEMORY_GRAPH.md).
   - `chatvault-mcp demo [--dir DIR] [--reset] [--clean] [--json]` and `chatvault-mcp mcp --demo [--demo-dir DIR]` — create and serve an isolated synthetic sandbox with zero SIP changes or real data access.
   - `chatvault-mcp send-queue status --json` reports submitted, unknown and unbound work. `send-queue list --unbound [--limit N] [--json]` lists migration candidates without bodies. `send-queue bind KEY --account ACCOUNT --target TARGET` requires the configured account and exact target, removes earlier approval and places one local item in review. See [migration](REPLY.md#migrating-an-existing-ledger).
   - `chatvault-mcp doctor [-c FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, window-sharing, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` only when `overall == "fail"`).
-  - `chatvault-mcp keys [-m auto|lldb|vm] [-o FILE] [--db-dir DIR] [--pid PID] [--timeout SEC] [--image-keys-only] [--shadow-bootstrap] [--wechat-app APP] [--passphrase-file FILE | --passphrase-hex HEX] [--discover-external] [--import FILE] [--import-format auto|wxkey|wechat-cli|wcdb-key-tool|greenbubbles] [--save-passphrase] [--passphrase-store auto|keychain|file] [--clear-passphrase] [--json] [-c FILE]` — extract (macOS only: `lldb`, `vm`, `--shadow-bootstrap`), derive offline from passphrase (`--passphrase-file`), discover external BYOK sources, or import/verify SQLCipher and V2 `.dat` image keys. Linux and Windows have no built-in live extraction and require BYOK keys (`--import` / `--passphrase-file` / `--discover-external`) matching local databases.
+  - `chatvault-mcp keys [-m auto|lldb|vm] [-o FILE] [--db-dir DIR] [--pid PID] [--timeout SEC] [--image-keys-only] [--shadow-bootstrap] [--wechat-app APP] [--passphrase-file FILE | --passphrase-hex HEX] [--discover-external] [--import FILE] [--import-format auto|wxkey|wechat-cli|wcdb-key-tool|greenbubbles] [--save-passphrase] [--passphrase-store auto|keychain|file] [--clear-passphrase] [--json] [-c FILE]` — extract, derive offline from passphrase (`--passphrase-file`), discover external BYOK sources, or import/verify SQLCipher and V2 `.dat` image keys. Platform coverage varies by client build.
     - A failed shadow run with no verified databases exits with status 1. The `diagnostic_code` field distinguishes `permission_denied`, `debugger_failed`, `timeout`, `no_databases`, `no_output`, `invalid_output`, `operation_failed` and `unverified`. Share only the code and software versions, never raw logs or key files. Keep system protections enabled. ZIP import and `wechat_core_imported_search` cover only exported messages and do not enable live sync.
   - `chatvault-mcp timeline [--db-dir DIR] [-c FILE] [--session-type all|dm|group] [--since TS] [--until TS] [-q TEXT] [--sender NAME] [--limit 50] [--order desc|asc] [--cursor CUR] [--redact] [--include-hidden] [--include-recalls/--no-include-recalls] [--exclude-noise] [--json]` — unified cross-session timeline with `PrivacyPolicy` filtering, in-place recall restoration, and optional redaction.
   - `chatvault-mcp threads SESSION [--since TS] [--until TS] [--limit 20] [--max-messages 500] [--time-gap 300] [--exclude-noise] [--no-acks] [--min-messages 1] [--sort recency|activity] [--db-dir DIR] [-c FILE] [--json]` — reconstruct deterministic `<refermsg>` + time-gap reply threads.
   - `chatvault-mcp crm [--dormant-days N] [--tag TAG] [--min-messages 0] [--sort-by recency|volume|dormant|shared_groups] [--between PAIR] [--limit 50] [--redact] [--db-dir DIR] [-c FILE] [--json]` — local contact relationship signals and pairwise comparison.
-  - `chatvault-mcp open-loops [--days 14] [--limit 20] [--session ID] [--no-groups] [--db-dir DIR] [-c FILE] [--json]` — unanswered DMs, group `@mentions`, and open commitments.
+  - `chatvault-mcp open-loops [--days 14] [--limit 30] [--session ID] [--no-groups] [--db-dir DIR] [-c FILE] [--json]` — unanswered DMs, group `@mentions`, and open commitments.
   - `chatvault-mcp calls [--db-dir DIR] [-c FILE] [--days 30] [--since TS] [--until TS] [--missed/--all] [--session ID] [--limit 100] [--json]` — read-only local voice/video call records.
   - `chatvault-mcp calls --transcripts [--open ID] [--limit 100] [-c FILE] [--json]` — list or open saved assistant calls.
   - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|silent|loopback] [--mic-device NAME] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--view] [--save-transcript/--no-save-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
   - `chatvault-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c FILE] [--json]` — safely validate and import Desktop Chat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
-  - `chatvault-mcp report daily|favorites|portrait|style` (`--db-dir`, `-c`, `--session`, `--days`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden`, `--include-recalls`/`--no-include-recalls`, `--claims-file`, `--validate-evidence`, `--json`; `favorites` also accepts `-q`/`--type`/`--tag`; `style` accepts `--owner`/`--max-exemplars`) — generate offline HTML or JSON reports.
-  - `chatvault-mcp export obsidian|html|csv|jsonl` (`--db-dir`, `-c`, `--session`, `--days`, `--since`, `--until`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden`, `--include-recalls`/`--no-include-recalls`, `--json`; `obsidian` also accepts `--tags`, `--copy-media`, `--incremental`, `--watermark-file`, `--with-media`, `--clippings`, `--all-favorites`) — private (`0600`/`0700`) exports.
-  - `chatvault-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp favorites [-q TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `chatvault-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--files/--no-files] [--embed/--no-embed] [--embed-url URL] [--embed-model NAME] [--embed-provider auto|ollama|openai] [--embed-limit N] [--embed-force] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `chatvault-mcp resolve <query> [--limit 10] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp context <session> [--server-id ID | --around-time TS] [--before 10] [--after 10] [--raw] [--include-recalls/--no-include-recalls] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp find <query> [--kind KIND] [--session ID] [--since TS] [--until TS] [--sender NAME] [--compact] [--index-only] [--mode lexical|semantic|hybrid] [--semantic] [--embed-url URL] [--embed-model NAME] [--limit 20] [--db-dir DIR] [-c FILE] [--json]`.
+  - `chatvault-mcp report daily|favorites|portrait|style` — generate offline HTML or JSON reports. All accept `--db-dir`, `-c`, `--session`, `--days`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden` and `--json`.
+    - `chatvault-mcp report portrait --session CONTACT` requires a contact. Only `daily` and `portrait` accept `--claims-file` and `--validate-evidence`.
+    - `daily`, `portrait` and `style` accept `--include-recalls`/`--no-include-recalls`. `style` also accepts `--owner` and `--max-exemplars`.
+    - `favorites` adds `-q`/`--query`, `--type` and `--tag`.
+  - `chatvault-mcp export obsidian --output DIR` creates private notes. Use `chatvault-mcp export html --output FILE`, `chatvault-mcp export csv --output FILE` or `chatvault-mcp export jsonl --output FILE` for a single file. All require `-o`/`--output`.
+    - Shared options include `--db-dir`, `-c`, `--session`, `--days`, `--since`, `--until`, `--limit`, `--redact`, `--include-hidden`, `--include-recalls`/`--no-include-recalls` and `--json`.
+    - Obsidian adds `--tags`, `--copy-media`, `--incremental`, `--watermark-file`, `--with-media`, `--clippings` and `--all-favorites`.
+  - `chatvault-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp favorites [-q TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `chatvault-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--files/--no-files] [--embed/--no-embed] [--embed-url URL] [--embed-model NAME] [--embed-provider auto|ollama|openai] [--embed-limit N] [--embed-force] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `chatvault-mcp resolve <query> [--limit 10] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp context <session> (--server-id ID | --around-time TS) [--before 10] [--after 10] [--raw] [--include-recalls/--no-include-recalls] [--db-dir DIR] [-c FILE] [--json]`, `chatvault-mcp find <query> [--kind KIND] [--session ID] [--since TS] [--until TS] [--sender NAME] [--compact] [--index-only] [--mode lexical|semantic|hybrid] [--semantic] [--embed-url URL] [--embed-model NAME] [--limit 20] [--db-dir DIR] [-c FILE] [--json]`.
     (All CLI commands are exposed via both `chatvault-mcp` and `popcornnn-chatvault-mcp`.)
   - `chatvault-mcp info [-c FILE] [--db-dir DIR] [--wxid WXID]` — show resolved config, active account, and discovered storage paths.
   - `chatvault-mcp sync [-f] [--refresh] [-w] [--scheduled] [--core-only] [--debounce-ms N] [--fallback-interval N] [--full-sync-interval N] [--triggers/--no-triggers] [--triggers-file FILE] [--status-file FILE] [--db-dir DIR] [-k FILE] [-o DIR] [-c FILE]` — checkpoint WAL and decrypt database shards (one-shot or continuous `kqueue`/polling watch).

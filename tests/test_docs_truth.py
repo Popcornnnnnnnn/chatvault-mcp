@@ -18,14 +18,13 @@ from __future__ import annotations
 
 import ast
 from dataclasses import fields as dc_fields
-import inspect
 import json
 from pathlib import Path
 import re
 import shlex
-import tempfile
 
 import click
+from fastapi.testclient import TestClient
 
 from chatvault_mcp import cli, config
 from chatvault_mcp.api.server import create_api_app
@@ -88,7 +87,7 @@ def _collect_headings(path: Path) -> set[str]:
 def _collect_cli_options(
     cmd: click.BaseCommand, prefix: tuple[str, ...] = ()
 ) -> dict[str, set[str]]:
-    opts = {"--help", "-h"}
+    opts = {"--help"}
     for param in cmd.params:
         if isinstance(param, click.Option):
             opts.update(param.opts)
@@ -170,46 +169,54 @@ def test_docs_relative_links_and_anchors_exist() -> None:
     assert not broken, f"Broken doc links/anchors: {broken}"
 
 
-def test_docs_mcp_tools_and_params_match_server() -> None:
-    """Assert docs/TOOLS.md documents every live MCP tool and exact core parameters."""
-    full_srv = create_mcp_server(demo_mode=True, core_only=False)
-    core_srv = create_mcp_server(demo_mode=True, core_only=True)
-    full_tools = full_srv._tool_manager._tools
-    core_tools = core_srv._tool_manager._tools
+async def test_docs_mcp_tools_and_params_match_server(monkeypatch) -> None:
+    """Compare the reference with the input schemas advertised to clients, including opt-in reads."""
+    for name in env_names("CHATVAULT_MCP_TOOLSETS"):
+        monkeypatch.delenv(name, raising=False)
+    full_srv = create_mcp_server(demo_mode=True, core_only=False, read_only=False)
+    core_srv = create_mcp_server(demo_mode=True, core_only=True, read_only=False)
+    all_srv = create_mcp_server(demo_mode=True, toolsets="all", core_only=False, read_only=False)
+    full_tools = {tool.name for tool in await full_srv.list_tools()}
+    core_tools = {tool.name for tool in await core_srv.list_tools()}
+    all_tools = {tool.name: tool for tool in await all_srv.list_tools()}
 
     tools_md = (PROJECT_ROOT / "docs" / "TOOLS.md").read_text(encoding="utf-8")
     core_sec = tools_md.split("## Core FastMCP Tools")[1].split("## Legacy Alias Tools")[0]
+    rows = dict(re.findall(r"^\| `(wechat_core_\w+)` \| ([^|]+)\|", core_sec, re.MULTILINE))
+    assert rows.keys() == {name for name in all_tools if name.startswith("wechat_core_")}
+    legacy_sec = tools_md.split("## Legacy Alias Tools")[1].split("## Resource Push Protocol")[0]
+    assert set(re.findall(r"^\| `(wechat_\w+)` \|", legacy_sec, re.MULTILINE)) == full_tools - core_tools
 
-    missing_tools: list[str] = []
-    param_mismatches: list[str] = []
-    for name, tool in sorted(full_tools.items()):
-        if f"`{name}`" not in tools_md:
-            missing_tools.append(name)
-        if name.startswith("wechat_core_"):
-            sig = inspect.signature(tool.fn)
-            real_params = [p.name for p in sig.parameters.values() if p.name != "ctx"]
-            row = re.search(rf"^\|\s*`{re.escape(name)}`\s*\|\s*([^|]+)\|", core_sec, re.MULTILINE)
-            if not row:
-                param_mismatches.append(f"{name}: missing table row")
-                continue
-            doc_params = set(re.findall(r"`([a-zA-Z0-9_]+)(?::|\s*=|\s*`|`)", row.group(1)))
-            missing = [p for p in real_params if p not in doc_params]
-            extra = sorted(p for p in doc_params if p not in real_params)
-            if missing or extra:
-                param_mismatches.append(f"{name}: missing={missing} extra={extra}")
-
-    assert not missing_tools, f"MCP tools missing from docs/TOOLS.md: {missing_tools}"
-    assert not param_mismatches, f"MCP tool parameter drift in docs/TOOLS.md: {param_mismatches}"
+    for name, row in rows.items():
+        schema = all_tools[name].inputSchema
+        params = re.findall(r"`(\w+): ([^`]+)`( \(req\))?", row)
+        assert {key for key, _, _ in params} == schema["properties"].keys(), name
+        assert {key for key, _, req in params if req} == set(schema.get("required", [])), name
+        for key, spec, req in params:
+            if not req:
+                _, _, value = spec.partition(" = ")
+                default = ast.literal_eval(value) if value else None
+                assert default == schema["properties"][key]["default"], (name, key)
 
     # Verify tool counts in active front-door docs match live counts
     full_n = len(full_tools)
     core_n = len(core_tools)
+    for label, options in (
+        ("No flags", {}),
+        ("`--core-only`", {"core_only": True}),
+        ("`--toolsets default` (alias of `triage`)", {"toolsets": "default"}),
+        ("`--toolsets core`", {"toolsets": "core"}),
+        ("`--toolsets all`", {"toolsets": "all"}),
+    ):
+        count = len(mcp_meta.resolve_allowed_tools(**options))
+        reads = len(mcp_meta.resolve_allowed_tools(**options, read_only=True))
+        assert f"| {label} | {count} | {reads} |" in core_sec
     assert f"({core_n} Tools)" in tools_md
     assert f"{full_n}/{core_n}" in (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert f"{full_n}/{core_n}" in (PROJECT_ROOT / "README_EN.md").read_text(encoding="utf-8")
 
     # Verify no unknown wechat_* MCP tool names appear across docs and skills
-    known_tools = set(mcp_meta.TOOL_ANNOTATIONS.keys()) | set(full_tools.keys())
+    known_tools = set(mcp_meta.TOOL_ANNOTATIONS) | set(all_tools)
     tool_re = re.compile(
         r"\b(wechat_(?:core|media|sandbox|desktop|social)_[a-z0-9_]+|"
         r"wechat_(?:stats|chats|messages|search|contacts|sync|moments|"
@@ -225,22 +232,24 @@ def test_docs_mcp_tools_and_params_match_server() -> None:
     assert not unknown, f"Unknown MCP tool names in docs/skills: {unknown}"
 
 
-def test_docs_rest_routes_match_api_server() -> None:
-    """Assert every REST /api/* route on create_api_app is documented in docs/TOOLS.md."""
-    with tempfile.TemporaryDirectory() as td:
-        ws = create_demo_workspace(Path(td))
-        app = create_api_app(config=ws.config)
-        routes = sorted(
-            {
-                r.path
-                for r in app.routes
-                if getattr(r, "path", "").startswith("/api/") and getattr(r, "methods", None)
-            }
-        )
-
+def test_docs_rest_routes_match_api_server(tmp_path: Path) -> None:
+    """Exercise documented GET examples in-process. Never invoke the sync endpoint."""
+    ws = create_demo_workspace(tmp_path)
+    app = create_api_app(config=ws.config, api_token="demo")
     tools_md = (PROJECT_ROOT / "docs" / "TOOLS.md").read_text(encoding="utf-8")
-    missing = [route for route in routes if route not in tools_md]
-    assert not missing, f"REST routes missing from docs/TOOLS.md: {missing}"
+    examples = re.findall(r"`(GET|POST) (/api/[^`]+)`", tools_md)
+    routes = {
+        (method, route.path)
+        for route in app.routes
+        if route.path.startswith("/api/")
+        for method in route.methods
+    }
+    assert {(method, url.partition("?")[0]) for method, url in examples} == routes
+    with TestClient(app, headers={"Authorization": "Bearer demo"}) as client:
+        for method, url in examples:
+            if method == "GET":
+                path = url.format(username=ws.sessions[0], contact=ws.sessions[0]).replace("<query>", "demo")
+                assert client.get(path).status_code == 200, url
 
 
 def test_docs_config_keys_and_env_vars_match_code() -> None:
@@ -329,14 +338,20 @@ def test_docs_cli_invocations_match_click_commands() -> None:
                 issues.append(f"{rel}:{lineno}: unknown subcommand `{rest[j]}` in `{cmd_line}`")
             return
         valid_opts = cmd_opts[" ".join(path_parts)]
+        if rel == Path("docs/TOOLS.md") and len(path_parts) == 1:
+            cmd = cli.main.commands[path_parts[0]]
+            defaults = {opt: p.default for p in cmd.params if isinstance(p, click.Option) for opt in p.opts}
+            for opt, value in re.findall(r"\[(--?[\w-]+) (\d+(?:\.\d+)?)\]", cmd_line):
+                if defaults.get(opt) != float(value):
+                    issues.append(f"{rel}:{lineno}: {cmd.name} {opt} default is {defaults.get(opt)}, not {value}")
         while j < len(rest):
-            tok = rest[j]
+            tok = rest[j].lstrip("[(")
             if tok == "--":
                 break
             if tok.startswith("-") and tok != "-" and not re.match(r"^-\d", tok):
-                opt = tok.rstrip(".,;)]}").split("=", 1)[0]
-                if opt not in valid_opts and opt not in {"--...", "-..."}:
-                    issues.append(f"{rel}:{lineno}: unknown opt `{opt}` on `{' '.join(path_parts)}`")
+                for opt in re.split(r"[/|](?=-)", tok.rstrip(".,;)]}").split("=", 1)[0]):
+                    if opt not in valid_opts and opt not in {"--...", "-..."}:
+                        issues.append(f"{rel}:{lineno}: unknown opt `{opt}` on `{' '.join(path_parts)}`")
             j += 1
 
     inline_re = re.compile(r"`((?:uvx\s+[^`]*?)?(?:chatvault-mcp|wechat-mcp)\s+[^`]+)`")
@@ -344,7 +359,8 @@ def test_docs_cli_invocations_match_click_commands() -> None:
         rel = path.relative_to(PROJECT_ROOT)
         in_fence = False
         fence_lang = ""
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        lines = enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        for lineno, line in lines:
             stripped = line.strip()
             if stripped.startswith("```"):
                 if not in_fence:
@@ -357,6 +373,8 @@ def test_docs_cli_invocations_match_click_commands() -> None:
             if in_fence:
                 if fence_lang in {"", "bash", "sh", "zsh", "shell", "console", "powershell", "cmd"}:
                     if re.match(r"^\s*(?:\$\s*)?(?:uvx\s+.*?)?(?:chatvault-mcp|wechat-mcp)\b", line):
+                        while line.endswith("\\"):
+                            line = line[:-1] + next(lines, (None, ""))[1]
                         check_line(rel, lineno, re.sub(r"^\s*\$\s*", "", line).strip())
             else:
                 for m in inline_re.finditer(line):

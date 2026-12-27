@@ -32,6 +32,7 @@ from mcp.types import ImageContent, ListToolsResult, TextContent
 
 import pytest
 
+from chatvault_mcp import __version__
 from chatvault_mcp.config import Config, WeChatConfigError
 from chatvault_mcp.config import load_config
 from chatvault_mcp.crypto.sync import SyncManager
@@ -381,7 +382,11 @@ def test_blank_session_is_not_a_global_search(test_reader):
 
 async def test_wire_argument_hints_fit_catalog_budget(test_reader):
     tools = await create_mcp_server(reader=test_reader).list_tools()
+    assert all(t.description and t.inputSchema["additionalProperties"] is False for t in tools)
     params = {t.name: t.inputSchema["properties"] for t in tools}
+    assert params["wechat_core_messages"]["order"]["enum"] == ["asc", "desc"]
+    assert params["wechat_core_threads"]["sort_by"]["enum"] == ["recency", "activity"]
+    assert params["wechat_core_dossier"]["format"]["enum"] == ["markdown", "json"]
     for key in ("cursor", "offset", "latest", "order", "refresh", "enrich_media", "session"):
         assert params["wechat_core_messages"][key]["description"]
     assert params["wechat_core_send_text"]["idempotency_key"]["description"]
@@ -394,7 +399,64 @@ def test_removed_tools_cannot_run_via_sync_lookup(test_reader):
     server = create_mcp_server(reader=test_reader)
     for name in ("wechat_core_sessions", "wechat_core_search_all"):
         server.remove_tool(name)
+        assert name not in server.allowed_tools and name not in server.TOOL_REQUIRED
         assert server.call_tool_sync(name, {"query": "test"})["error_type"] == "ToolNotFound"
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_contact_page_uses_effective_bounds_and_visible_lookahead(test_reader, monkeypatch, filtered):
+    if filtered:
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "hidden")
+    with contextlib.closing(sqlite3.connect(test_reader.contact_db)) as db, db:
+        db.execute("INSERT INTO contact VALUES(2, 'hidden', '', '', '')")
+    server = create_mcp_server(reader=test_reader)
+    for name in ("wechat_core_contacts", "wechat_contacts"):
+        page = server.call_tool_sync(name, {"limit": 0, "offset": -1})
+        assert page["limit"] == page["total"] == 1 and page["offset"] == 0
+        assert page["has_more"] is (not filtered)
+        last = server.call_tool_sync(name, {"limit": 1, "offset": 0 if filtered else 1})
+        assert last["total"] == 1 and not last["has_more"]
+        assert server.call_tool_sync(name, {"limit": 1001})["limit"] == 1000
+
+
+@pytest.mark.parametrize("size", [1000, 1001])
+def test_full_page_needs_another_row_for_continuation(test_reader, monkeypatch, size):
+    rows = [{"username": f"demo_{i}", "content": "match"} for i in range(size)]
+
+    def fetch(*args, limit, offset, **kwargs):
+        assert 1 <= limit <= 1000
+        return rows[offset:offset + limit]
+
+    for method in ("list_chats", "list_contacts", "search_messages"):
+        monkeypatch.setattr(test_reader, method, fetch)
+    server = create_mcp_server(reader=test_reader, spotlighting=False)
+    for name, args in (
+        ("sessions", {}), ("contacts", {}), ("search", {"session": "demo", "query": "match"}),
+        ("search_all", {"query": "match"}),
+    ):
+        page = server.call_tool_sync("wechat_core_" + name, {**args, "limit": 1000})
+        assert page["has_more"] is (size > 1000)
+        if "query" in args:
+            assert page["next_cursor"] == ("cursor_1000" if size > 1000 else None)
+
+
+async def test_prompt_arguments_and_errors_hide_input_values(test_reader, caplog):
+    server = create_mcp_server(reader=test_reader)
+    for prompt in await server.list_prompts():
+        assert all(arg.description for arg in prompt.arguments)
+    with pytest.raises(ValueError, match="prompts/list") as error:
+        await server.get_prompt("group_digest", {"group": "demo", "limit": "synthetic-input"})
+    assert "synthetic-input" not in str(error.value) + caplog.text
+
+
+async def test_filtered_triage_prompt_only_suggests_available_tools(test_reader):
+    for preset in ("minimal", "search", "read"):
+        server = create_mcp_server(reader=test_reader, toolsets=preset)
+        prompt = await server.get_prompt("open_loops_triage")
+        text = prompt.messages[0].content.text
+        assert "do NOT send" in text
+        for name in ("wechat_core_unread", "wechat_core_dossier"):
+            assert (name in text) == (name in server.allowed_tools)
 
 
 def test_filtered_instructions_match_advertised_tools(test_reader: HistoryReader):
@@ -981,7 +1043,7 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     assert rec["status"] == "failed"
 
 
-def test_mcp_resources_prompts_and_include_index_preserve_49_tools(tmp_path: Path):
+def test_mcp_resources_prompts_and_include_index_preserve_default_catalog(tmp_path: Path):
     """MCP Resources, Prompts, and search include_index work while preserving exact 50 tools."""
     import time
     from chatvault_mcp.db.favorites import FavoritesReader
@@ -1370,6 +1432,17 @@ async def test_stdio_read_only_snapshot_and_cursors(tmp_path: Path) -> None:
             assert response.isError == (body.get("schema") == ERROR_SCHEMA)
             return body
 
+        assert init.serverInfo.version == __version__
+        for args in (
+            {"cursor": "synthetic-input"},
+            {"session": session, "limit": "synthetic-input"},
+            {"session": session, "order": "synthetic-input"},
+            {"session": session, "misspelled_filter": "synthetic-input"},
+        ):
+            error = await call("wechat_core_messages", **args)
+            assert error["error_type"] == "ValidationError"
+            assert "synthetic-input" not in str(error)
+
         first = await call("wechat_core_messages", session=session)
         assert any(row.get("restored_from_recall") for row in first["messages"])
         for name, field in (("wechat_core_messages", "session"), ("wechat_messages", "username")):
@@ -1449,6 +1522,7 @@ async def test_stdio_mcp_toolsets_and_read_only_enforcement(tmp_path: Path) -> N
                 {"target": "wxid_alice", "body": "blocked", "idempotency_key": "k1"},
             )
             assert blocked_res.isError
+            assert json.loads(blocked_res.content[0].text)["error_type"] == "ToolNotFound"
 
     # 2. WECHAT_MCP_READ_ONLY=1 overrides --toolsets outbound fail-closed
     params_ro_env = StdioServerParameters(
