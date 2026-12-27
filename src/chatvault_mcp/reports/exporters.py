@@ -34,6 +34,7 @@ from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstri
 from chatvault_mcp.db.media import _read_file_safe
 from chatvault_mcp.db.message_format import _safe_http_url, strip_group_sender_prefix
 from chatvault_mcp.privacy import PrivacyPolicy, map_card_text, redact_sensitive, redact_text
+from chatvault_mcp.privacy_scope import is_session_excluded
 from chatvault_mcp.private_files import (
     _make_private_directory,
     private_output,
@@ -150,7 +151,7 @@ def _safe_wikilink_label(raw: str) -> str:
 def _safe_relative_audio_path(raw_path: Any) -> str:
     """Allow only safe relative audio file paths (no traversal, absolute paths, or URIs)."""
     raw = str(raw_path or "").strip()
-    if not raw or "\x00" in raw or "\\" in raw:
+    if not raw or re.search(r"[\x00-\x1f\x7f\\?#]", raw):
         return ""
     lowered = raw.lower()
     if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
@@ -277,6 +278,26 @@ def _parse_rich_content(
     privacy_policy: Optional[PrivacyPolicy] = None,
     session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    if privacy_policy and not privacy_policy.is_empty and (msg.get("reply_to") or msg.get("merged_messages")):
+        meta = session_meta_map or {}
+        index = privacy_policy.build_name_meta_index(meta)
+
+        def visible(item: Mapping[str, Any]) -> bool:
+            uid = str(item.get("sender_wxid") or "")
+            name = str(item.get("speaker") or item.get("sender") or "")
+            return not privacy_policy.record_author_hidden(
+                [uid] if uid else [], [], [name] if name else [], meta, index,
+            )
+
+        msg = dict(msg)
+        reply = msg.get("reply_to")
+        if isinstance(reply, dict) and not visible(reply):
+            msg.pop("reply_to")
+        merged = msg.get("merged_messages")
+        if isinstance(merged, (list, tuple)):
+            kept = [item for item in merged if isinstance(item, dict) and visible(item)]
+            if len(kept) != len(merged):
+                msg.update(merged_messages=kept, title="Chat History")
     parsed = _extract_rich_content(msg, privacy_policy=privacy_policy, session_meta_map=session_meta_map)
     if redact:
         # XML decoding can reintroduce sensitive strings after upstream redaction.
@@ -421,7 +442,20 @@ def _extract_rich_content(
     return result
 
 
-def _sort_messages_chronologically(messages: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _visible_messages(
+    messages: Sequence[Dict[str, Any]],
+    name: str,
+    policy: Optional[PrivacyPolicy],
+    meta: Optional[Mapping[str, Mapping[str, Any]]],
+    session_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Apply the same hide list to library calls as to the CLI, before copying media."""
+    if policy and not policy.is_empty:
+        if is_session_excluded(policy, session_id or name, meta or {}, extra_display=name):
+            raise ValueError("Session is excluded by privacy policy")
+        messages = policy.filter_messages(
+            (m for m in messages if isinstance(m, dict)), session_meta_map=meta, session=session_id or "",
+        )
     indexed: List[Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = []
     for idx, raw in enumerate(messages):
         if not isinstance(raw, dict):
@@ -502,7 +536,7 @@ def export_obsidian_markdown(
     _make_private_directory(out_dir, None)
     out_dir_resolved = out_dir.resolve()
 
-    sorted_msgs = _sort_messages_chronologically(messages)
+    sorted_msgs = _visible_messages(messages, session_name, privacy_policy, session_meta_map, session_id)
     resolved_session = str(
         session_id
         or next((m.get("session") for m in sorted_msgs if m.get("session")), None)
@@ -723,7 +757,7 @@ def render_html_transcript(
     refresh: bool = False,
 ) -> str:
     """Render the shared bubble view without writing a file."""
-    sorted_msgs = _sort_messages_chronologically(messages)
+    sorted_msgs = _visible_messages(messages, session_name, privacy_policy, session_meta_map)
     resolved_audio_map = dict(audio_map or {})
     if redact:
         session_name = _redact_export_text(session_name)
@@ -801,7 +835,7 @@ def render_html_transcript(
             )
 
         audio_rel = _lookup_audio_for_message(msg, resolved_audio_map)
-        if redact and _redact_export_text(audio_rel) != audio_rel:
+        if redact and _redact_export_text(unquote(audio_rel)) != unquote(audio_rel):
             audio_rel = ""
         audio_html = (
             f'<div><audio controls preload="none" src="{_esc(audio_rel)}"></audio></div>'
@@ -881,7 +915,7 @@ def render_html_transcript(
 def export_jsonl(messages: Sequence[Dict[str, Any]], output_path: Path | str) -> Path:
     """Export messages atomically as private (0600) UTF-8 JSON Lines."""
     out_path = Path(output_path)
-    with private_output(out_path, "w") as out:
+    with private_output(out_path, "wb") as out:
         for msg in messages:
             record = dict(msg) if isinstance(msg, dict) else {"value": msg}
             line = (
@@ -890,7 +924,7 @@ def export_jsonl(messages: Sequence[Dict[str, Any]], output_path: Path | str) ->
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
             )
-            out.write(line + "\n")
+            out.write((line + "\n").encode("utf-8"))
     return out_path
 
 
@@ -902,13 +936,11 @@ def sanitize_csv_cell(value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=str)
     else:
         text = str(value)
-    if not text:
-        return ""
-    if (
-        text.lstrip(" \u00a0\v\f").startswith(_CSV_FORMULA_PREFIXES)
-        or text.lstrip().startswith(_CSV_FORMULA_PREFIXES)
-    ):
-        return f"'{text}"
+    for char in text:
+        if char in _CSV_FORMULA_PREFIXES or char in "＝＋－＠":
+            return f"'{text}"
+        if not (char.isspace() or char == "\ufeff"):
+            break
     return text
 
 
@@ -938,7 +970,8 @@ def export_safe_csv(messages: Sequence[Dict[str, Any]], output_path: Path | str)
     columns = list(_STANDARD_CSV_COLUMNS) + extra_cols
 
     with private_output(out_path, "w") as out:
-        writer = csv.writer(out, lineterminator="\n")
+        out.reconfigure(newline="")
+        writer = csv.writer(out, lineterminator="\r\n")
         writer.writerow([sanitize_csv_cell(col) for col in columns])
         for row in rows:
             writer.writerow([sanitize_csv_cell(row.get(col)) for col in columns])

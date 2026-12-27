@@ -912,9 +912,7 @@ def test_favorites_and_dossier_bytes_recursion_symlinks_and_malformed(tmp_path: 
 
     fake_favs = MagicMock()
     fake_favs.available.return_value = True
-    fake_favs.list_favorites.return_value = {
-        "favorites": [{"from_user": "wxid_alice", "title": "No Local ID"}]  # missing local_id
-    }
+    fake_favs.query_all.return_value = (True, [{"from_user": "wxid_alice", "title": "No Local ID"}])
 
     dossier = DossierBuilder(fake_reader, favorites_reader=fake_favs).build("wxid_alice", days=0)
     assert dossier["found"] is True

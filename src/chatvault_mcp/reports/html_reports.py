@@ -27,7 +27,7 @@ import statistics
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from chatvault_mcp.db.favorites import FAV_TYPE_NAMES
+from chatvault_mcp.db.favorites import FAV_TYPE_NAMES, strip_internal_favorite_fields
 from chatvault_mcp.reports.evidence import _parse_optional_bool
 
 SESSION_GAP_SECONDS = 6 * 3600
@@ -1016,7 +1016,9 @@ def _fav_type_label(item: Dict[str, Any]) -> str:
 
 def render_favorites_html(items: Sequence[Dict[str, Any]], *, title: str = "WeChat Favorites") -> str:
     """Render a zero-dependency interactive HTML viewer for WeChat Favorites."""
-    clean_items = [dict(it) for it in items if isinstance(it, dict)]
+    clean_items = [strip_internal_favorite_fields(it) for it in items if isinstance(it, dict)]
+    for item in clean_items:
+        item.pop("_legacy_favorite", None)
     type_counts: Counter[str] = Counter()
     source_counts: Counter[str] = Counter()
     tag_counts: Counter[str] = Counter()
