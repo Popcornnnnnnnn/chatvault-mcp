@@ -19,6 +19,7 @@ from http.client import HTTPConnection
 import json
 import os
 import stat
+import threading
 from urllib.parse import urlsplit
 
 from click.testing import CliRunner
@@ -107,7 +108,13 @@ def test_calls_transcripts_list_and_reopen(tmp_path, monkeypatch):
     call.text(0, "assistant", "Sample greeting")
     call.close()
     pages = []
-    monkeypatch.setattr(transcripts.webbrowser, "open", lambda url: pages.append(_get(url)[2]))
+    opened = threading.Event()
+
+    def open_page(url):
+        pages.append(_get(url)[2])
+        opened.set()
+
+    monkeypatch.setattr(transcripts.webbrowser, "open", open_page)
     runner = CliRunner()
     args = ["calls", "--transcripts"]
     result = runner.invoke(main, args + ["--json"])
@@ -125,6 +132,7 @@ def test_calls_transcripts_list_and_reopen(tmp_path, monkeypatch):
     result = runner.invoke(main, args + ["--open", call.id, "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["transcript"] == call.turns
+    assert opened.wait(5), "browser opener was not called"
     assert "Sample greeting" in pages[0] and "Saved on this Mac" in pages[0]
 
 
