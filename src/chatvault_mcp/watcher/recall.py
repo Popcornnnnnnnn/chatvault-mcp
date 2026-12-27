@@ -607,11 +607,27 @@ class RecallArchive:
         compact: bool = False,
     ) -> List[Dict[str, Any]]:
         """List preserved recalled messages."""
+        rows, _ = self.list_recalls_page(
+            limit=limit, chatroom=chatroom or session, since=since, offset=offset,
+            compact=compact, count_total=False,
+        )
+        return rows
+
+    def list_recalls_page(
+        self,
+        *,
+        limit: int,
+        chatroom: Optional[str],
+        since: Optional[int],
+        offset: int,
+        compact: bool,
+        count_total: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
+        """Read rows and an optional matching count from the same SQLite snapshot."""
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
         if not self._db_initialized and not self.archive_path.is_file():
-            return []
-        target_session = chatroom or session
+            return [], 0
         eff_limit = max(1, min(_safe_int(limit, 50), 1000))
         eff_offset = max(0, _safe_int(offset, 0))
         eff_since = _safe_int(since, 0) if since is not None else None
@@ -622,22 +638,24 @@ class RecallArchive:
             )
             params: List[Any] = []
             where: List[str] = []
-            if target_session:
+            if chatroom:
                 where.append("(session = ? OR chatroom_id = ?)")
-                params.extend([target_session, target_session])
+                params.extend([chatroom, chatroom])
             if eff_since is not None:
                 where.append("recalled_at >= ?")
                 params.append(eff_since)
-            if where:
-                sql += " WHERE " + " AND ".join(where)
-            sql += " ORDER BY recalled_at DESC, id DESC LIMIT ? OFFSET ?"
-            params.extend([eff_limit, eff_offset])
+            conditions = " WHERE " + " AND ".join(where) if where else ""
+            sql += conditions + " ORDER BY recalled_at DESC, id DESC LIMIT ? OFFSET ?"
 
             try:
-                cur = db.execute(sql, params)
+                total = None
+                if count_total:
+                    db.execute("BEGIN")
+                    total = db.execute("SELECT COUNT(*) FROM recalls" + conditions, params).fetchone()[0]
+                cur = db.execute(sql, (*params, eff_limit, eff_offset))
             except sqlite3.OperationalError:
                 if not self._db_initialized:
-                    return []
+                    return [], 0
                 raise
             rows = [
                 {
@@ -655,8 +673,8 @@ class RecallArchive:
                 for r in cur.fetchall()
             ]
             if compact:
-                return [self._sanitize_recall_record(row) for row in rows]
-            return rows
+                rows = [self._sanitize_recall_record(row) for row in rows]
+            return rows, total
 
     def get_recall_stats(self) -> Dict[str, Any]:
         """Return recall archive statistics."""

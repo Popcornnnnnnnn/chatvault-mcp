@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
@@ -33,7 +34,7 @@ from chatvault_mcp.db.shards import md5_table
 
 
 @pytest.fixture
-def api_test_client(tmp_path: Path) -> TestClient:
+def api_test_client(tmp_path: Path) -> Iterator[TestClient]:
     """Create FastAPI TestClient against synthetic decrypted WeChat storage."""
     db_storage = tmp_path / "decrypted"
     msg_dir = db_storage / "message"
@@ -76,7 +77,8 @@ def api_test_client(tmp_path: Path) -> TestClient:
 
     reader = HistoryReader(db_storage)
     app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
-    return authenticated_api_client(app)
+    with authenticated_api_client(app) as client:
+        yield client
 
 
 def test_get_stats_route(api_test_client: TestClient):
@@ -206,7 +208,13 @@ def test_cold_start_api_stats_on_empty_storage(tmp_path: Path):
     [
         ("GET", "/api/stats"),
         ("GET", "/api/chats"),
+        ("GET", "/api/sessions/resolve?q=Alice"),
         ("GET", "/api/chats/wxid_alice/messages"),
+        ("GET", "/api/chats/wxid_alice/context?server_id=101"),
+        ("GET", "/api/chats/wxid_alice/threads"),
+        ("GET", "/api/unread"),
+        ("GET", "/api/recalls"),
+        ("GET", "/api/open-loops"),
         ("GET", "/api/contacts"),
         ("GET", "/api/search?q=hello"),
         ("GET", "/api/dossier/wxid_alice"),
@@ -295,3 +303,126 @@ def test_new_dossier_favorites_and_index_endpoints(tmp_path: Path) -> None:
     assert r_idx.status_code == 200
     assert r_idx.json()["total"] == 1
     reader.shards.close()
+
+
+@pytest.mark.parametrize("filter_mode", ["noise", "privacy"])
+def test_latest_pages_respect_visible_offset(api_test_client, tmp_path, monkeypatch, filter_mode):
+    params = {"latest": True, "limit": 1}
+    if filter_mode == "noise":
+        params["exclude_noise"] = True
+        table = md5_table("wxid_alice")
+        with contextlib.closing(sqlite3.connect(tmp_path / "decrypted/message/message_0.db")) as db, db:
+            db.execute(
+                f'INSERT INTO "{table}" VALUES(3, 999, 47, 3, 1, 1709999500, 2, "", "Sticker", NULL, 0, 0)'
+            )
+    else:
+        monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_bob")
+    path = "/api/chats/wxid_alice/messages"
+    first, last, beyond = [
+        api_test_client.get(path, params={**params, "offset": off}).json()
+        for off in (0, 1, 7)
+    ]
+    assert [first["next_since_id"], last["next_since_id"]] == [102, 101]
+    assert first["has_more"] and first["total_is_exact"] is False
+    assert not last["has_more"] and last["total"] == 2
+    assert beyond["messages"] == [] and beyond["total"] == 2
+    if filter_mode == "noise":
+        assert [first["filtered_noise_count"], last["filtered_noise_count"]] == [0, 1]
+
+
+@pytest.fixture
+def archived_client(api_test_client, tmp_path):
+    from chatvault_mcp.watcher.recall import RecallArchive
+
+    archive = RecallArchive(tmp_path / "decrypted")
+    for sid, session, ts in [
+        (201, "wxid_alice", 1709998900),
+        (202, "wxid_alice", 1709999500),
+        (203, "wxid_alice", 1710000100),
+        (204, "wxid_bob", 1710000200),
+    ]:
+        archive._persist_recall({
+            "server_id": sid, "session": session, "sender": session, "sender_wxid": session,
+            "content": "Archived text", "recalled_at": ts, "created_at": ts, "source": "diff",
+        })
+    return api_test_client
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_latest_recall_windows_do_not_overlap(archived_client, filtered):
+    path = "/api/chats/wxid_alice/messages"
+    pages = [
+        archived_client.get(path, params={
+            "latest": True, "limit": 1, "offset": off, "exclude_noise": filtered,
+        }).json()
+        for off in (0, 1, 2, 10)
+    ]
+    assert [[m["server_id"] for m in page["messages"]] for page in pages] == [
+        [102, 203], [201, 101, 202], [], [],
+    ]
+    assert [p["has_more"] for p in pages] == [True, False, False, False]
+    assert [p["next_offset"] for p in pages] == [1, None, None, None]
+
+
+def test_recalls_filtered_total_independent_of_page(archived_client):
+    for offset, ids, more in [(0, [203], True), (1, [202], False), (8, [], False)]:
+        page = archived_client.get("/api/recalls", params={
+            "session": "wxid_alice", "since": 1709999500, "offset": offset, "limit": 1,
+        }).json()
+        assert [row["server_id"] for row in page["recalls"]] == ids
+        assert page["total"] == 2 and page["has_more"] is more
+
+
+def test_unread_counts_beyond_preview_limit(api_test_client, tmp_path, monkeypatch):
+    with contextlib.closing(sqlite3.connect(tmp_path / "decrypted/session/session.db")) as db, db:
+        db.executemany("INSERT INTO SessionTable VALUES(?, 1, 2, 'Hi', ?, ?)",
+                       [(f"user_{i}", i, f"user_{i}") for i in range(505)])
+
+    def check_counts(expected):
+        result = api_test_client.get("/api/unread?limit=1&preview_messages=0").json()
+        assert result["unread_session_count"] == expected
+        assert result["total_unread_messages"] == expected * 2
+        assert [s["username"] for s in result["sessions"]] == [f"user_{expected - 1}"]
+
+    check_counts(505)
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "user_504")
+    check_counts(504)
+
+
+def test_unread_retries_when_snapshot_changes_between_list_and_preview(api_test_client, tmp_path, monkeypatch):
+    session_db = tmp_path / "decrypted/session/session.db"
+    with contextlib.closing(sqlite3.connect(session_db)) as db, db:
+        db.execute("UPDATE SessionTable SET unread_count = 1 WHERE username = 'wxid_alice'")
+    get_messages = HistoryReader.get_messages
+    changed = False
+
+    def publish_before_preview(self, *args, **kwargs):
+        nonlocal changed
+        if not changed:
+            with contextlib.closing(sqlite3.connect(session_db)) as db, db:
+                db.execute("UPDATE SessionTable SET unread_count = 0")
+            # Make the snapshot change deterministic even on coarse timestamp filesystems.
+            timestamp = session_db.stat().st_mtime + 2
+            os.utime(session_db, (timestamp, timestamp))
+            changed = True
+        return get_messages(self, *args, **kwargs)
+
+    monkeypatch.setattr(HistoryReader, "get_messages", publish_before_preview)
+    result = api_test_client.get("/api/unread").json()
+    assert changed and result["sessions"] == [] and result["total_unread_messages"] == 0
+
+
+def test_unread_preview_preserves_metadata_failure(api_test_client, tmp_path, monkeypatch):
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
+    def unavailable(*args, **kwargs):
+        raise PrivacyMetadataError("synthetic diagnostic")
+
+    with contextlib.closing(sqlite3.connect(tmp_path / "decrypted/session/session.db")) as db, db:
+        db.execute("UPDATE SessionTable SET unread_count = 1")
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_bob")
+    monkeypatch.setattr("chatvault_mcp.api.server.recent_visible_messages", unavailable)
+    response = api_test_client.get("/api/unread")
+    assert response.status_code == 503
+    assert "synthetic diagnostic" not in response.text
+    assert response.headers["cache-control"] == "no-store"
