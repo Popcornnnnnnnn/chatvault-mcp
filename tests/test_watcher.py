@@ -361,6 +361,7 @@ class _FakeQueue:
         pass
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open watched file")
 def test_kqueue_watcher_rescan_rearms_same_name_replacement(tmp_path: Path):
     target = tmp_path / "message_0.db"
     target.write_bytes(b"v1")
