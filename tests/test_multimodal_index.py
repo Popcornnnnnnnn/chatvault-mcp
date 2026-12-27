@@ -399,6 +399,7 @@ def test_tesseract_uses_utf8_independent_of_windows_locale(monkeypatch, tmp_path
 
     executable = tmp_path / "tesseract.exe"
     executable.touch()
+    executable.chmod(0o755)
     image = tmp_path / "receipt.png"
     image.touch()
     monkeypatch.setattr(sys, "platform", "win32")
