@@ -237,7 +237,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
   - `chatvault-mcp open-loops [--days 14] [--limit 30] [--session ID] [--no-groups] [--db-dir DIR] [-c FILE] [--json]` — unanswered DMs, group `@mentions`, and open commitments.
   - `chatvault-mcp calls [--db-dir DIR] [-c FILE] [--days 30] [--since TS] [--until TS] [--missed/--all] [--session ID] [--limit 100] [--json]` — read-only local voice/video call records.
   - `chatvault-mcp calls --transcripts [--open ID] [--limit 100] [-c FILE] [--json]` — list or open saved assistant calls.
-  - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|silent|loopback] [--mic-device NAME] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--view] [--save-transcript/--no-save-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
+  - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|silent|loopback] [--mic-device NAME] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices | --check-audio] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--view] [--save-transcript/--no-save-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
   - `chatvault-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c FILE] [--json]` — safely validate and import Desktop Chat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
   - `chatvault-mcp report daily|favorites|portrait|style` — generate offline HTML or JSON reports. All accept `--db-dir`, `-c`, `--session`, `--days`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden` and `--json`.
     - `chatvault-mcp report portrait --session CONTACT` requires a contact. Only `daily` and `portrait` accept `--claims-file` and `--validate-evidence`.
@@ -261,7 +261,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
 
 ### Call assistant on macOS
 
-> GPT-Live, silent routing with a separate feed and the transcript viewer are development features beyond 0.9.2. Check [release notes](../CHANGELOG.md) and `chatvault-mcp call-assistant --help` for your installation.
+> GPT-Live, silent routing with a separate feed and the transcript viewer require 0.10.0. Check [release notes](../CHANGELOG.md) and `chatvault-mcp call-assistant --help` for your installation.
 
 Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
 
@@ -274,7 +274,7 @@ chatvault-mcp call-assistant --route speaker --caller test --wait --tts-voice Ti
   --whisper-model "$HOME/.local/share/chatvault-mcp/models/ggml-large-v3-turbo-q5_0.bin"
 ```
 
-- On macOS 14.2+ with CoreAudio process objects, `--wait` waits up to 120 seconds for WeChat to open its mic. It then switches only the default output and allows 12 seconds for WeChat to follow. Without `--wait`, answer first. New speech and uploads pause when the mic closes. A mic outage of 8 seconds during the first 30 seconds after switching defaults, or 1.5 seconds thereafter, ends screening with `ended_by_caller`. A change of mic process ends it immediately.
+- On macOS 14.2+ with CoreAudio process objects, speaker mode with `--wait` waits up to 120 seconds for WeChat to open its mic. It then switches only the default output and allows 12 seconds for WeChat to follow. Without `--wait`, answer first. New speech and uploads pause when the mic closes. A mic outage of 8 seconds during the first 30 seconds after switching defaults, or 1.5 seconds thereafter, ends screening with `ended_by_caller`. A change of mic process ends it immediately.
 - If process objects are unavailable, only the local speaker route can use this fallback. `--wait` listens for audio on the existing capture route. Route call output to BlackHole manually for that mode, or use `--no-wait` after answering to let the assistant switch output. Automatic hang-up detection is unavailable in this fallback. Press Ctrl+C to stop.
 - `--route speaker` uses the built-in speakers at `--speaker-volume 0.4` (above 0 through 1). Choose another speaker with `--playback-device`. The assistant sets BlackHole to full volume, applies `--capture-gain-db 32` (0–60 dB) and limits peaks before 16-bit conversion. The default speech threshold is `--vad-rms 350`. In local mode, wait for the assistant to finish speaking. Local mode discards audio during playback.
 - While BlackHole is the default output, volume and mute keys affect BlackHole. The assistant keeps this loopback unmuted at full volume and restores its prior mute state on exit. The assistant restores routing and volumes on exit or at the next launch after a crash. It respects later speaker volume and output selections. Use `--no-switch-defaults` for manual routing.
@@ -282,6 +282,8 @@ chatvault-mcp call-assistant --route speaker --caller test --wait --tts-voice Ti
 - Local mode removes private temporary audio files after use. Live audio stays in memory on the Mac. Plain output omits the transcript. `--json` includes it and `--log-transcript` prints it to stderr. The local notification includes the message unless you pass `--no-notify`.
 
 #### Silent route (separate driver required)
+
+Run `chatvault-mcp call-assistant --check-audio --route silent --json` first. The [audio check](SILENT_AUDIO.md#macos-silent-audio-check) inspects device configuration without changing settings, recording audio or connecting to a model. It cannot verify two-way sound.
 
 Both engines default to `--route silent`, which requires a separate driver **not shipped with this package**. It supplies an input-only mic (`--mic-device "ChatVault Mic"`) and a separate output-only feed (`--playback-device "ChatVault Mic Feed"`). The assistant never falls back to speakers. CoreAudio process monitoring is required.
 

@@ -257,7 +257,7 @@ args = ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"]
 
 ### Read-only connections and Streamable HTTP
 
-An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. The development build rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
+An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. Version 0.10.0 rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
 
 Streamable HTTP (`/mcp`) works in both single-account mode and isolated connection-profile mode. It binds strictly to loopback (`127.0.0.1` or `::1`), enforces exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, and requires `Authorization: Bearer <token>` (`401`) on every request.
 
@@ -366,7 +366,7 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 
 ## Silent call routing
 
-> The following call options describe the development branch. The 0.9.2 package does not include GPT-Live, silent routing with a separate feed, or the live transcript viewer. Check the [changelog](../CHANGELOG.md) before configuring calls.
+> GPT-Live, silent routing with a separate feed and live transcripts require 0.10.0. Check your version with `chatvault-mcp --version` and [verify audio devices](SILENT_AUDIO.md#macos-silent-audio-check) before setting up a call.
 
 Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
 
@@ -402,6 +402,6 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 - **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS Desktop Chat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `chatvault-mcp doctor`, `chatvault-mcp demo`, `chatvault-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading client container directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In Desktop Chat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
-- **Windows and Linux are in testing.** Compatibility depends on the OS, desktop client build and ChatVault version. See the [release notes](../CHANGELOG.md) for differences between 0.9.2 and the development branch. Start with the [read-only demo](#first-connection) or use `chatvault-mcp import-zip` for an authorized export.
+- **Windows and Linux are in testing.** Compatibility depends on the OS, desktop client build and ChatVault version. See the [release notes](../CHANGELOG.md) for differences between 0.9.2 and 0.10.0. Start with the [read-only demo](#first-connection) or use `chatvault-mcp import-zip` for an authorized export.
 - **`window_sharing` warning on macOS Desktop Chat 4.2.2 (`kCGWindowSharingState=0` / `NSWindowSharingNone`):** The main window blocks screenshots, which only affects screenshot/GUI tooling (such as `wxsend`); local database decryption, sync, search, MCP, and REST reads are unaffected.
 - **`database is locked` during decryption:** `chatvault-mcp` reads live WAL frames into memory snapshots; if contention persists, run `chatvault-mcp sync --force`.
