@@ -33,6 +33,11 @@ ROOT_FILES = frozenset(
         "README_CN.md",
         "README_EN.md",
         "config.example.json",
+        "reply-rules.example.json",
+        "docs/key-compatibility.json",
+        "mcpb/manifest.json",
+        ".claude-plugin/marketplace.json",
+        "legacy/popcornnn-wechat-mcp/pyproject.toml",
         "pyproject.toml",
         "server.json",
         "uv.lock",
@@ -41,6 +46,8 @@ ROOT_FILES = frozenset(
     }
 )
 ROOT_DIRS = (
+    ".agents/skills/verify-chatvault-mcp/",
+    "plugins/chatvault-mcp/",
     "src/chatvault_mcp/",
     "src/wechat_mcp/",
     "companion/Sources/",
@@ -136,13 +143,16 @@ def _metadata(raw: bytes, version: str) -> None:
 
 
 def verify_wheel(path: Path, source: Path, members: set[str], version: str) -> None:
-    expected = {
-        name.removeprefix("src/")
+    sources = {
+        name.removeprefix("src/"): name
         for name in members
         if name.startswith(("src/chatvault_mcp/", "src/wechat_mcp/"))
     }
+    if "tools/sck_ocr_probe.swift" in members:
+        sources["chatvault_mcp/vision/sck_ocr_probe.swift"] = "tools/sck_ocr_probe.swift"
     meta = f"{STEM}-{version}.dist-info/"
     record = meta + "RECORD"
+    expected = set(sources)
     expected.update(meta + name for name in ("METADATA", "WHEEL", "licenses/LICENSE", "entry_points.txt", "RECORD"))
     with zipfile.ZipFile(path) as z:
         check(len(z.namelist()) == len(expected) and set(z.namelist()) == expected, "Unexpected wheel contents")
@@ -164,7 +174,7 @@ def verify_wheel(path: Path, source: Path, members: set[str], version: str) -> N
             sha = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
             hashes[name] = ["sha256=" + sha, str(len(data))]
             if not name.startswith(meta):
-                check((source / "src" / name).read_bytes() == data, "Wheel differs from the commit")
+                check((source / sources[name]).read_bytes() == data, "Wheel differs from the commit")
             elif name.endswith("/METADATA"):
                 _metadata(data, version)
             elif name.endswith("/LICENSE"):

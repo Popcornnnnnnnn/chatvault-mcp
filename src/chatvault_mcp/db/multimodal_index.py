@@ -257,11 +257,24 @@ class VisionOCRBackend:
         if not paths or not self.available():
             return out
 
+        def _parse_output(stdout: str) -> Optional[Dict[str, str]]:
+            for line in reversed((stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        raw = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(raw, dict):
+                        return {str(k): str(v or "") for k, v in raw.items()}
+            return None
+
         compiled = self._ensure_compiled_binary()
 
         for start in range(0, len(paths), self.batch_size):
             chunk = paths[start : start + self.batch_size]
             proc: Optional[subprocess.CompletedProcess[str]] = None
+            parsed: Optional[Dict[str, str]] = None
             if compiled is not None:
                 from chatvault_mcp.maintenance.cache import discard_failed_vision
 
@@ -275,22 +288,25 @@ class VisionOCRBackend:
                         timeout=self.timeout_seconds,
                         check=False,
                     )
-                    if proc.returncode != 0:
+                    if proc.returncode == 0:
+                        parsed = _parse_output(proc.stdout)
+                    if proc.returncode != 0 or not parsed:
                         logger.debug(
-                            "Compiled Vision OCR exited with %s (%s), falling back to %s -",
-                            proc.returncode,
-                            proc.stderr.strip()[:200],
+                            "Compiled Vision OCR failed (%s), falling back to %s -",
+                            proc.returncode if proc.returncode != 0 else "empty output",
                             self.swift_bin,
                         )
                         discard_failed_vision(compiled, original, custom=self._cache_dir is not None)
                         compiled = None
                         proc = None
+                        parsed = None
                 except (OSError, subprocess.SubprocessError) as exc:
                     logger.debug("Compiled Vision OCR invocation failed, falling back: %s", exc)
                     if original is not None:
                         discard_failed_vision(compiled, original, custom=self._cache_dir is not None)
                     compiled = None
                     proc = None
+                    parsed = None
 
             if proc is None:
                 try:
@@ -310,17 +326,8 @@ class VisionOCRBackend:
                 logger.debug("Vision OCR exited with %s: %s", proc.returncode, proc.stderr.strip()[:200])
                 continue
 
-            parsed: Dict[str, str] = {}
-            for line in reversed(proc.stdout.splitlines()):
-                line = line.strip()
-                if line.startswith("{"):
-                    try:
-                        raw = json.loads(line)
-                        if isinstance(raw, dict):
-                            parsed = {str(k): str(v or "") for k, v in raw.items()}
-                            break
-                    except json.JSONDecodeError:
-                        continue
+            if parsed is None:
+                parsed = _parse_output(proc.stdout) or {}
             for p in chunk:
                 if p in parsed:
                     out[p] = parsed[p].strip()
@@ -343,7 +350,11 @@ class TesseractOCRBackend:
         self.timeout_seconds = max(5, int(timeout_seconds))
 
     def available(self) -> bool:
-        return bool(self.binary and Path(self.binary).is_file())
+        return bool(
+            self.binary
+            and Path(self.binary).is_file()
+            and os.access(self.binary, os.X_OK)
+        )
 
     def _pick_lang(self) -> str:
         if self._lang:
@@ -377,7 +388,7 @@ class TesseractOCRBackend:
         for p in paths:
             try:
                 proc = subprocess.run(
-                    [self.binary, p, "stdout", "-l", lang],
+                    [self.binary, str(Path(p).absolute()), "stdout", "-l", lang],
                     text=True,
                     capture_output=True,
                     timeout=self.timeout_seconds,

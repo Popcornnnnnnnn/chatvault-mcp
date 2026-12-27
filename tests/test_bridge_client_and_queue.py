@@ -17,11 +17,14 @@
 from __future__ import annotations
 
 import contextlib
+from io import BytesIO
 import http.server
 import json
 from pathlib import Path
 import threading
 from typing import Any, Dict, List
+from unittest.mock import Mock
+import urllib.error
 import urllib.parse
 
 from click.testing import CliRunner
@@ -571,3 +574,77 @@ def test_bridge_hardening_proxy_bypass_redaction_and_reconcile_edge_cases(
         proxy_srv.shutdown()
         proxy_srv.server_close()
         mock_srv.close()
+
+
+@pytest.mark.parametrize(
+    "payload, code",
+    [
+        ({}, 200),
+        ({"status": "error"}, 200),
+        ({"status": "ok", "sender": {"sender_id": "other", "status": "approved"}}, 200),
+        ({"status": "ok", "sender": {"sender_id": "peer", "status": "blocked"}}, 200),
+        ({"status": "ok", "sender": {"sender_id": "peer", "status": "approved"}}, 202),
+    ],
+)
+def test_ilink_decision_requires_matching_final_receipt(monkeypatch, payload, code):
+    client = Mock()
+    response = contextlib.nullcontext(Mock(status=code, read=Mock(return_value=json.dumps(payload).encode())))
+    client.open.return_value = response
+    monkeypatch.setattr("chatvault_mcp.bridge_client._build_safe_opener", lambda: client)
+    with pytest.raises(BridgeClientError, match="unconfirmed"):
+        resolve_ilink_sender("http://localhost/send", "peer", approve=True)
+    client.open.assert_called_once()
+
+
+def test_ilink_error_closes_response_and_omits_private_data(monkeypatch):
+    body = BytesIO(b'{"reason":"private fixture message"}')
+    client = Mock()
+    client.open.side_effect = urllib.error.HTTPError("http://localhost/", 429, "private fixture", {}, body)
+    monkeypatch.setattr("chatvault_mcp.bridge_client._build_safe_opener", lambda: client)
+    with pytest.raises(BridgeClientError, match="429") as error:
+        resolve_ilink_sender("http://localhost/send", "peer", approve=False)
+    assert "private" not in str(error.value)
+    assert body.closed
+    client.open.assert_called_once()
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_send_holds_truncated_and_redirected_receipts(tmp_path, redirect):
+    from chatvault_mcp.send import send_text
+
+    calls = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append("GET")
+            self.send_error(404)
+
+        def do_POST(self):
+            calls.append("POST")
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if redirect:
+                self.send_response(302)
+                self.send_header("Location", "/unexpected")
+                self.end_headers()
+            else:
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body) + 1))
+                self.end_headers()
+                self.wfile.write(body)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/send"
+            for _ in range(2):
+                result = send_text("filehelper", "sample", "key", api_url=url, ledger_path=tmp_path / "q")
+                assert result["state"] == "unknown"
+            assert calls == ["POST"]
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
