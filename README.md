@@ -13,6 +13,10 @@
 
 [安装并接入自己的记录](#安装) · [支持哪些功能](#支持哪些功能) · [平台与版本支持](#平台与版本支持)
 
+- **数据留在本机**：解密、索引和搜索都在本地完成，没有遥测。你接入的 AI 会看到它查到的内容，是否联网取决于你用的模型。
+- **默认只读**：不修改聊天客户端，不改原始数据。发送消息要你自己开启。
+- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 和 Linux 仍处于测试阶段：活体取钥与核心库同步已在真实客户端实测，其余功能仍主要用模拟数据测试。
+
 ## 先用演示数据试试
 
 把下面这段话发给能配置 MCP 的 Agent。无需登录聊天客户端、提供密钥或开放真实记录。
@@ -222,17 +226,22 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 **主要支持 macOS**，Windows 和 Linux 在测试阶段。下表是功能范围。使用 PyPI 0.9.2 时，Windows 和 Linux 接入本地数据库需自备获授权的匹配密钥，也可先使用演示数据或导入聊天 ZIP。
 
+**Windows 与 Linux 仍处于测试阶段，但活体取钥与核心库同步已在真实桌面客户端上验证。**
+
 **`main` 的实测范围**（[兼容性记录](docs/KEY_COMPATIBILITY.md)）：
 
 - **macOS 27.3.1，客户端 4.2.2（270861）**：全新配置完成核心库同步。[更新后检查](CONTRIBUTING.md#client-update-checks)
-- **Windows 11 ARM64，客户端 4.2.2.13**：已验证核心库同步。
-- **Ubuntu 24.04 ARM64，客户端 4.1.13.29**：已验证增量同步与重启后的读取。
+- **Windows 11 ARM64 / 桌面客户端 4.2.2.13**：`keys --method vm`（ctypes 进程内存扫描）实测 19/19 库 HMAC 通过；隔离配置 `sync --core-only` 核心库 3/3 成功。
+- **Ubuntu 24.04 arm64 / 桌面客户端 4.1.13.29**：`keys --method vm`（读取 `/proc/<pid>/mem`）实测 19/19 库 HMAC 通过；`check-linux.py --live` 通过导入、增量、重启与媒体读取。`kernel.yama.ptrace_scope=1` 下需要 `sudo` 或 `CAP_SYS_PTRACE` 助手。
+- 其余功能（搜索、导出、后台同步、外发、OCR 等）在这两个平台仍主要使用模拟数据测试；也可自备授权且匹配的密钥文件或 32 字节原始口令（`keys --import` / `--passphrase-file` / `--discover-external`），或使用 `demo` / `import-zip`。取钥版本与方法矩阵见 [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md)。
 
 这些结果仅适用于列出的组合，其他系统、架构和客户端版本仍需验证。
 
-| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中） | Linux（测试中） |
+| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，取钥/核心同步已实测） | Linux（测试中，取钥/核心同步已实测） |
 | --- | --- | --- | --- | --- | --- |
-| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持 | 支持 | 支持 |
+| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 仅验证已有配置读库） | 支持 | 支持 |
+| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | `lldb` 已实测（22/25） | `vm` 已实测；也可导入自备密钥 | `vm` 已实测；也可导入自备密钥 |
+| V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | 自备或手动指定 | 自备或手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 | 有 `sns.db` 可读 |
 | 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 | 轮询，暂无自启 |
 | Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel | 可用 Tesseract；`pilk` 可选 |
@@ -240,7 +249,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ### Windows 后台同步
 
-Windows 后台计划任务只用模拟数据做过测试。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
+核心库同步已在 Windows 11 / 桌面客户端 4.2.2.13 真机验证；后台 daemon 与计划任务自启仍仅通过合成数据测试，真实客户端长期运行尚未验证。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
 
 使用包含 `pythonw.exe` 的固定 Python 环境。普通用户运行
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"` 即可立即启动，并在登录时自动启动。

@@ -341,12 +341,17 @@ def _normalize_config_file_env(raw: str | None) -> str | None:
     return cleaned
 
 
+def config_path(config_file: Path | str | None = None) -> Path:
+    """Resolve the config location without reading it or discovering accounts."""
+    default = get_app_dirs(home=get_user_home()).config_file
+    env_cfg = _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
+    return Path(config_file or env_cfg or default).expanduser()
+
+
 def _read_config_file(
     config_file: Path | str | None = None,
 ) -> tuple[Path, Dict[str, Any]]:
-    default = get_app_dirs(home=get_user_home()).config_file
-    env_cfg = _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
-    path = Path(config_file or env_cfg or default).expanduser()
+    path = config_path(config_file)
     try:
         with path.open(encoding="utf-8") as source:
             data = json.load(source)
@@ -903,6 +908,21 @@ def configured_decrypted_dir(config_file: Path | str | None = None) -> Path | No
     if not isinstance(configured, str) or not configured:
         return None
     return Path(configured).expanduser().resolve()
+
+
+def load_scheduled_config(path: Path) -> Config:
+    """Pin background sync to one explicit account and its private storage."""
+    from chatvault_mcp.private_files import _reject_path_symlinks
+
+    target, data = _read_config_file_strict(_reject_path_symlinks(path), require_explicit=True)
+    for key in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir"):
+        if not isinstance(data.get(key), str) or not Path(data[key]).is_absolute():
+            raise WeChatConfigError(f"Scheduled sync requires an absolute {key} in config.json.")
+    return resolve_config(
+        target, data, db_dir=data["db_dir"], keys_file=data["keys_file"],
+        decrypted_dir=data["decrypted_dir"], runtime_dir=data["runtime_dir"],
+        wxid=data.get("wxid") or "",
+    )
 
 
 def load_config(

@@ -12,6 +12,10 @@
 
 [Connect your own chats](#install) · [Features](#features) · [Platform and version support](#platform-and-version-support)
 
+- **Your data stays on your machine:** Decryption, indexing and search run locally, with no telemetry. The AI you connect sees what it looks up, so whether that leaves your machine depends on your model.
+- **Read-only by default:** ChatVault never changes the chat client or its original data. Sending messages is something you turn on.
+- **Built for macOS** (client 4.0 / 4.1 / 4.2). Windows and Linux are still in testing: live key extraction and core sync have been verified on a real client, while other features remain mostly synthetic-tested.
+
 ## Try the demo data first
 
 Paste this into an agent that can configure MCP. The demo runs without a chat account, database key or access to your own messages.
@@ -223,17 +227,22 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 **macOS is the primary platform.** Windows and Linux are in testing. On Windows and Linux, the PyPI 0.9.2 release needs a matching, authorised key for local database access. You can also use the demo or import a chat ZIP.
 
+**Windows and Linux are still in testing, but live key extraction and core sync have been verified on a real desktop client.**
+
 The [compatibility record](docs/KEY_COMPATIBILITY.md) covers these **`main` checks**:
 
 - **macOS 27.3.1, client 4.2.2 (270861)**. A fresh setup synced the core databases. See [client update checks](CONTRIBUTING.md#client-update-checks).
-- **Windows 11 ARM64, client 4.2.2.13**. Core database sync was verified.
-- **Ubuntu 24.04 ARM64, client 4.1.13.29**. Incremental sync and reads after restart were verified.
+- **Windows 11 ARM64 / desktop client 4.2.2.13**: `keys --method vm` (ctypes process-memory scan) verified 19/19 database keys by HMAC; isolated `sync --core-only` synchronized 3/3 core databases.
+- **Ubuntu 24.04 arm64 / desktop client 4.1.13.29**: `keys --method vm` (`/proc/<pid>/mem` scan) verified 19/19 database keys by HMAC; `check-linux.py --live` passed import, increment, restart and media-byte checks. With `kernel.yama.ptrace_scope=1`, run with `sudo` or a `CAP_SYS_PTRACE` helper.
+- Other features (search, export, background sync, outbound send, OCR) remain mostly synthetic-tested on these platforms. You can also supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `--passphrase-file` / `--discover-external`), or use `demo` / `import-zip`. See [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md) for the version/method matrix.
 
 Other operating systems, architectures and client versions still need separate verification.
 
-| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing) | Linux (in testing) |
+| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing; key extraction/core sync verified) | Linux (in testing; key extraction/core sync verified) |
 | --- | --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported | Supported | Supported |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verification covers only database access with an existing setup) | Supported | Supported |
+| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | `lldb` verified (22/25) | `vm` verified; own key import also works | `vm` verified; own key import also works |
+| Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | Your own key or manual override | Your own key or manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present | Read `sns.db` if present |
 | Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup | Polling, no automatic startup yet |
 | Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel | Tesseract OCR, optional `pilk` |
@@ -241,7 +250,7 @@ Other operating systems, architectures and client versions still need separate v
 
 ### Background sync on Windows
 
-The Windows scheduled task has only been tested with synthetic data. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
+Core-only sync has been verified on Windows 11 / desktop client 4.2.2.13; the background daemon and Task Scheduler startup remain synthetic-tested only, and long-running use with a live client is unverified. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
 
 Use a persistent Python installation with `pythonw.exe`. From a standard account, run
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"`.

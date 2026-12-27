@@ -505,7 +505,7 @@ def test_serve_all_validates_flags_and_wires_secured_transports(
     # serve --mode all --insecure-no-auth wires LocalSSE with token_file=None and loud warning
     with (
         patch("chatvault_mcp.cli.load_config", side_effect=RuntimeError("no local account")),
-        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.api.server.create_api_app"),
         patch("chatvault_mcp.mcp.create_mcp_server", return_value=MagicMock()),
         patch("threading.Thread"),
         patch("uvicorn.run") as run,

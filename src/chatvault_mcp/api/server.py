@@ -28,6 +28,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.datastructures import Headers
@@ -51,7 +52,7 @@ from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.relationships import RelationshipAnalyzer
 from chatvault_mcp.db.shards import SnapshotUnstable
 from chatvault_mcp.db.threads import is_noise_message, reconstruct_threads
-from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
+from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import (
     excluded_search_sessions,
     PolicyProvider,
@@ -230,15 +231,28 @@ class _LoopbackGuardMiddleware:
                 await Response(status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
                 return
 
+        started = False
+
         async def _send_with_no_store(message: Any) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 hdrs = list(message.get("headers", []))
                 if not any(k.lower() == b"cache-control" for k, _ in hdrs):
                     hdrs.append((b"cache-control", b"no-store"))
                 message = {**message, "headers": hdrs}
             await send(message)
 
-        await self.app(scope, receive, _send_with_no_store)
+        try:
+            await self.app(scope, receive, _send_with_no_store)
+        except Exception as exc:
+            # Starlette re-raises errors from its outer 500 handler to the
+            # ASGI server, which can log raw exception text and request data.
+            logger.warning("Unhandled REST API error (%s)", type(exc).__name__)
+            if started:
+                raise RuntimeError("REST response interrupted") from None
+            response = JSONResponse(status_code=500, content={"detail": "Internal server error"})
+            await response(scope, receive, _send_with_no_store)
 
 
 def load_api_token(path: Path) -> str:
@@ -275,7 +289,7 @@ def create_api_app(
                 config = load_config()
                 reader = HistoryReader(config.decrypted_dir)
             except Exception as e:
-                logger.warning("Could not load config for HistoryReader: %s", redact_sensitive(str(e)))
+                logger.warning("Could not load config for HistoryReader (%s)", type(e).__name__)
                 reader = HistoryReader(Path("decrypted"))
         else:
             reader = HistoryReader(config.decrypted_dir)
@@ -363,9 +377,16 @@ def create_api_app(
 
     policy_provider = PolicyProvider(config)
 
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Keep field-level diagnostics for the scalar query and path parameters.
+        # FastAPI's default response also serializes the submitted input and context.
+        detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
+
     @app.exception_handler(PrivacyMetadataError)
     async def _handle_privacy_metadata_error(_request: Any, exc: PrivacyMetadataError) -> JSONResponse:
-        logger.warning("Privacy metadata unavailable (fail-closed): %s", redact_sensitive(str(exc)))
+        logger.warning("Privacy metadata unavailable (fail-closed): %s", type(exc).__name__)
         return JSONResponse(
             status_code=503,
             content={"detail": "Privacy metadata unavailable; request blocked fail-closed."},
@@ -374,18 +395,6 @@ def create_api_app(
     @app.exception_handler(SnapshotUnstable)
     async def _handle_unstable_snapshot(_request: Request, exc: SnapshotUnstable) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
-
-    @app.exception_handler(Exception)
-    async def _handle_unexpected_error(_request: Request, exc: Exception) -> JSONResponse:
-        logger.warning(
-            "Unhandled REST API error (%s): %s",
-            type(exc).__name__,
-            redact_sensitive(str(exc)),
-        )
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal server error"},
-        )
 
     def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
         return DossierBuilder(
@@ -407,8 +416,8 @@ def create_api_app(
             return reader.get_stats()
         except SnapshotUnstable:
             raise
-        except (FileNotFoundError, Exception) as e:
-            logger.debug("Stats fallback on empty storage: %s", e)
+        except Exception as e:
+            logger.debug("Stats fallback on empty storage (%s)", type(e).__name__)
             return {
                 "chats": 0,
                 "messages": 0,
@@ -1063,8 +1072,8 @@ def create_api_app(
                 between=parsed_between,
                 redact=redact,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=redact_sensitive(str(exc))) from exc
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid relationship parameters") from None
 
     @app.get("/api/favorites")
     def favorites_endpoint(
@@ -1337,7 +1346,7 @@ def create_api_app(
                     summary = sync_manager.sync_all()
                     logs = [f"Synced {summary.synced}/{summary.total} databases"]
                 except Exception as e:
-                    safe_err = redact_sensitive(str(e))
+                    safe_err = type(e).__name__
                     logger.error("Sync error: %s", safe_err)
                     logs.append(f"Sync error: {safe_err}")
 

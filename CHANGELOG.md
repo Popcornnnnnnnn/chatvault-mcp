@@ -24,6 +24,7 @@ This candidate adds live call transcripts on macOS, offline tools for reviewing 
 - **[Local triage](docs/LOCAL_TRIAGE.md) and [order workflows](docs/WORKFLOW.md)**. Filter JSONL messages into metadata-only alerts with duplicate suppression. Review and approve proposed order changes before exporting them to JSONL or CSV. Messages cannot approve changes.
 - **[Memory graph](docs/MEMORY_GRAPH.md)**. Run `graph update` to index relationships, topics and facts from a local snapshot. MCP access is opt-in.
 - **[Encrypted snapshots](docs/E2E_SYNC.md)**. Use `e2e-sync` to share a static export through a local relay. Review every file, including hidden ones, before sharing. Anyone with the passphrase can read the entire snapshot. Restoring it leaves live databases untouched.
+- **[Linux background sync](docs/CONFIG.md#linux-and-windows-background-sync)**. Run the polling watcher as a systemd user service. Use `daemon install --print-only` to preview the unit before installing it.
 - **[Media exports](docs/MEDIA_JOBS.md#sticker-messages-and-shared-notes)**. Export cached stickers from messages and attachments from shared notes.
 
 ### Changed

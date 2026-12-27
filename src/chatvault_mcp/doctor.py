@@ -91,7 +91,10 @@ def _make_check(
 
 def _check_wechat_app(wechat_app: Path, *, pid: Any = _UNSET) -> Dict[str, Any]:
     if sys.platform != "darwin":
-        return _make_check("wechat_app", "WeChat Client", "info", "macOS app bundle check skipped")
+        return _make_check(
+            "wechat_app", "WeChat Client", "info", "Client installation and process state not checked on this platform",
+            details={"installed": None, "running": None},
+        )
     resolved_pid: Optional[int] = find_wechat_pid() if pid is _UNSET else pid
     if not wechat_app.is_dir():
         return _make_check(
@@ -744,13 +747,17 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
         "stt_available": stt.available(),
     }
     opus_label = "ready" if libopus_avail else "missing"
-    if not pilk_avail and not ocr.available():
+    ocr_hint = (
+        "Enable Apple Vision with /usr/bin/swift or install Tesseract."
+        if sys.platform == "darwin" else "Install Tesseract on PATH with the chi_sim or eng language data."
+    )
+    if not pilk_avail and not details["ocr_available"]:
         return _make_check(
             "media_decoders",
             "Media Decoders",
             "warn",
             f"pilk and local OCR unavailable (libopus={opus_label})",
-            hint="Install `popcornnn-chatvault-mcp[media]` for SILK voice decode; Apple Vision OCR requires macOS /usr/bin/swift.",
+            hint=f"Install `popcornnn-chatvault-mcp[media]` for SILK voice decode. {ocr_hint}",
             details=details,
         )
     if not pilk_avail:
@@ -759,15 +766,18 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
             "Media Decoders",
             "warn",
             f"OCR={ocr.name}, pilk=missing (voice SILK->WAV disabled), libopus={opus_label}, STT={stt.name}",
-            hint="Upgrade via Homebrew (v0.2.1+ bundles pilk) or install `popcornnn-chatvault-mcp[media]`.",
+            hint="Install `popcornnn-chatvault-mcp[media]` for SILK voice decode.",
             details=details,
         )
+    hints = [] if details["ocr_available"] else [ocr_hint]
+    if not details["stt_available"]:
+        hints.append(stt.reason())
     return _make_check(
         "media_decoders",
         "Media Decoders",
         "ok",
         f"pilk=ready, libopus={opus_label}, OCR={ocr.name}, STT={stt.name if stt.available() else 'unconfigured'}",
-        hint=None if stt.available() else stt.reason(),
+        hint=" ".join(hints) or None,
         details=details,
     )
 

@@ -141,6 +141,16 @@ def test_get_contacts_search_filter(api_test_client: TestClient):
     assert contacts[0]["username"] == "wxid_alice"
 
 
+def test_rest_validation_reports_fields_without_echoing_values(api_test_client: TestClient):
+    response = api_test_client.get("/api/chats", params={"limit": "synthetic-private-input"})
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
+    error, = response.json()["detail"]
+    assert error["loc"] == ["query", "limit"]
+    assert error["type"] and error["msg"]
+    assert "synthetic-private-input" not in response.text
+
+
 def test_get_search_query_and_sql_injection_defense(api_test_client: TestClient):
     """Test GET /api/search finds content and safely neutralizes SQL injection attempts."""
     # Valid match

@@ -926,11 +926,11 @@ def sync(
     config_file = _resolve_config_path(ctx, config)
     try:
         if scheduled:
-            from chatvault_mcp.windows_task import task_config
+            from chatvault_mcp.config import load_scheduled_config
 
             if not config_file:
                 raise ValueError("Scheduled sync requires --config.")
-            cfg = task_config(Path(config_file))
+            cfg = load_scheduled_config(Path(config_file))
         else:
             cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
     except Exception as e:
@@ -2312,7 +2312,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir)
     except Exception as e:
-        logger.debug("Config load note: %s", e)
+        logger.debug("Config load note: %s", type(e).__name__)
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
@@ -2320,7 +2320,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     allowed_hosts = loopback_allowed_hosts(bind_host, bind_port)
     app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
-    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
+    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, access_log=False, ws="none")
 
 
 @main.command()
@@ -2533,7 +2533,7 @@ def serve(
         try:
             cfg = load_config(config_file=config_file, db_dir=db_dir)
         except Exception as e:
-            logger.debug("Config load note: %s", e)
+            logger.debug("Config load note: %s", type(e).__name__)
 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
@@ -2593,6 +2593,7 @@ def serve(
                 port=api_p,
                 log_level="warning",
                 proxy_headers=False,
+                access_log=False,
                 ws="none",
             ),
             daemon=True,
@@ -6777,7 +6778,7 @@ def export_jsonl_cmd(
 
 @main.group("daemon")
 def daemon_group() -> None:
-    """Manage continuous sync with macOS LaunchAgents or Windows Task Scheduler."""
+    """Manage continuous sync with macOS launchd, Linux systemd or Windows Task Scheduler."""
 
 
 @daemon_group.command("task")
@@ -6796,16 +6797,16 @@ def daemon_task(ctx, operation, label, config, as_json):
 
 
 @daemon_group.command("install")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory for LaunchAgent plist (default: ~/Library/LaunchAgents)")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
 @click.option("--core-only", is_flag=True, default=False, help="Sync only core query databases (session, contact, message shards)")
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts")
 @click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds)")
 @click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds)")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--print-only", is_flag=True, default=False, help="Print generated LaunchAgent plist XML without writing or loading")
-@click.option("--no-load", is_flag=True, default=False, help="Write plist file without calling launchctl bootstrap")
+@click.option("--print-only", is_flag=True, default=False, help="Print the service definition without writing or starting it")
+@click.option("--no-load", is_flag=True, default=False, help="Write the service file without contacting the service manager")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def daemon_install(
@@ -6822,7 +6823,7 @@ def daemon_install(
     no_load: bool,
     as_json: bool,
 ) -> None:
-    """Install (and start) a macOS LaunchAgent running `chatvault-mcp sync --watch`."""
+    """Install and start a macOS or Linux user service running `chatvault-mcp sync --watch`."""
     from chatvault_mcp.daemon import install_launchagent
 
     resolved_cfg = _resolve_config_path(ctx, config_file)
@@ -6846,17 +6847,18 @@ def daemon_install(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     if print_only:
-        click.echo(res["plist_xml"], nl=False)
+        click.echo(res.get("unit_text") or res["plist_xml"], nl=False)
         return
-    click.secho(f"Installed LaunchAgent {res['label']} -> {res['plist_path']}", fg="green")
+    kind = "systemd user service" if "unit_path" in res else "LaunchAgent"
+    click.secho(f"Installed {kind} {res['label']} -> {res.get('unit_path') or res['plist_path']}", fg="green")
     click.echo(f"  loaded={res['loaded']}  status_file={res['status_file']}")
 
 
 @daemon_group.command("uninstall")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
-@click.option("--no-unload", is_flag=True, default=False, help="Remove plist file without calling launchctl bootout")
-@click.option("--keep-plist", is_flag=True, default=False, help="Unload launchd job but keep plist file on disk")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
+@click.option("--no-unload", is_flag=True, default=False, help="Remove the file without contacting the service manager")
+@click.option("--keep-plist", "--keep-unit", is_flag=True, default=False, help="Disable the service but keep its file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 def daemon_uninstall(
     label: str,
@@ -6865,7 +6867,7 @@ def daemon_uninstall(
     keep_plist: bool,
     as_json: bool,
 ) -> None:
-    """Stop and remove the macOS sync LaunchAgent."""
+    """Stop and remove the macOS or Linux sync service."""
     from chatvault_mcp.daemon import uninstall_launchagent
 
     try:
@@ -6882,13 +6884,13 @@ def daemon_uninstall(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     click.echo(
-        f"Daemon {res['label']}: unloaded={res['unloaded']} removed={res['removed']} ({res['plist_path']})"
+        f"Daemon {res['label']}: unloaded={res['unloaded']} removed={res['removed']} ({res.get('unit_path') or res['plist_path']})"
     )
 
 
 @daemon_group.command("status")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 def daemon_status(
@@ -6897,7 +6899,7 @@ def daemon_status(
     status_file: str | None,
     as_json: bool,
 ) -> None:
-    """Inspect LaunchAgent status and last aggregate sync counts."""
+    """Inspect sync service status and last aggregate sync counts."""
     from chatvault_mcp.daemon import get_launchagent_status
 
     try:
@@ -6912,8 +6914,16 @@ def daemon_status(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
-    state_label = "running" if res["pid"] is not None else ("loaded" if res["loaded"] else "stopped")
-    click.echo(f"LaunchAgent {res['label']}: {state_label} (pid={res['pid']}, plist_exists={res['plist_exists']})")
+    if "unit_path" in res:
+        click.echo(
+            f"{res['unit_name']}: {res['active_state']} "
+            f"(pid={res['pid']}, enabled={res['enabled']}, unit_exists={res['unit_exists']})"
+        )
+        if res.get("manager_error"):
+            click.echo(res["manager_error"], err=True)
+    else:
+        state_label = "running" if res["pid"] is not None else ("loaded" if res["loaded"] else "stopped")
+        click.echo(f"LaunchAgent {res['label']}: {state_label} (pid={res['pid']}, plist_exists={res['plist_exists']})")
     last_sync = res.get("last_sync")
     if isinstance(last_sync, dict):
         click.echo(
