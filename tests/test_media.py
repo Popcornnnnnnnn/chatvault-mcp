@@ -140,6 +140,37 @@ def test_decode_dat_v2_missing_or_wrong_key_never_leaks_secret():
         media_crypto.decode_dat_bytes(media_crypto.V2_MAGIC + b"\x00\x01")
 
 
+def test_parse_webp_vp8l_minimal_header_and_dat_edge_variants():
+    vp8l = (
+        b"RIFF"
+        + struct.pack("<I", 17)
+        + b"WEBPVP8L"
+        + struct.pack("<I", 5)
+        + b"\x2f"
+        + struct.pack("<I", 15 | (9 << 14))
+    )
+    assert len(vp8l) == 25
+    assert media_crypto.parse_image_format_and_dimensions(vp8l) == ("WEBP", 16, 10)
+
+    # V2 with aes_size=0 needs no AES key: only the XOR tail is protected.
+    png = _make_png(32, 24, body_size=64)
+    xor_key = 0x33
+    enc_tail = bytes(b ^ xor_key for b in png)
+    header = media_crypto.V2_MAGIC + struct.pack("<II", 0, len(png)) + b"\x01"
+    decoded, container = media_crypto.decode_dat_bytes(header + enc_tail)
+    assert container == "dat_v2"
+    assert decoded == png
+
+    # V2 JPEG with the 8-byte metadata + MD5 trailer decodes without a configured XOR key.
+    body = _make_jpeg(320, 240, body_size=2048)
+    image = body + b"metadata" + hashlib.md5(body).digest()
+    aes_key = b"0123456789abcdef"
+    v2 = _encode_v_dat(image, media_crypto.V2_MAGIC, aes_key, aes_size=64, xor_size=512, xor_key=0x17)
+    decoded, container = media_crypto.decode_dat_bytes(v2, aes_key=aes_key)
+    assert container == "dat_v2"
+    assert decoded == image
+
+
 def test_decode_silk_to_wav_real_roundtrip_and_unavailable_error(tmp_path: Path, monkeypatch):
     with pytest.raises(media_crypto.MediaDecodeError):
         media_crypto.decode_silk_to_wav(b"not-silk", tmp_path / "bad.wav")

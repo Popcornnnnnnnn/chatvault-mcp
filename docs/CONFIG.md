@@ -171,6 +171,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
 | `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Remove legacy aliases from the selected tools. With no explicit toolset, this leaves 40 core tools. |
 | `CHATVAULT_MCP_TOOLSETS` | Unset (50 tools) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`). Explicit `default` means `triage` (10 tools). Explicit `core` and `all` include [three opt-in reads](TOOLS.md#core-fastmcp-tools-40-tools). |
+| `CHATVAULT_MCP_GRAPH` | `0` | Set to `1` to enable two read-only [memory graph](MEMORY_GRAPH.md) resource templates when the selected tools include `wechat_core_relationships`. Build the graph separately with `chatvault-mcp graph update`. |
 | `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Same as `--read-only` (`34` standard / `27` core when toolsets are unset). MCP tools may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`). Read-only demo tools write nothing. |
 | `CHATVAULT_MCP_DEMO` | `0` (`false`) | Start `chatvault-mcp mcp` against an isolated synthetic demo sandbox |
 | `CHATVAULT_MCP_SPOTLIGHTING` | `1` (`true`) | Frame untrusted chat content with Spotlighting metadata (`--spotlighting` / `--no-spotlighting`) |

@@ -1607,9 +1607,12 @@ class MediaManager:
             )
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
         warning = ""
+        fallback_from = ""
         try:
             decoded_bytes, container, fmt, width, height = self._decode_image(chosen)
-        except UnsupportedWXGFError as exc:
+        except MediaDecodeError as exc:
+            if isinstance(exc, ImageKeyRequiredError):
+                raise
             missing_key = None
             if (resource_id or "").strip() in ("", "default", "primary"):
                 for other in resources:
@@ -1623,12 +1626,16 @@ class MediaManager:
                     except (MediaDecodeError, OSError):
                         continue
                     chosen = other
+                    if isinstance(exc, UnsupportedWXGFError):
+                        fallback_from = "WXGF"
                     warning = f"Fallback image may have lower resolution. {exc}"
                     break
             if not warning:
-                if missing_key:
-                    raise missing_key from None
-                raise UnsupportedWXGFError(f"WXGF unavailable. {exc} Use export_media to save the original bytes.") from None
+                if isinstance(exc, UnsupportedWXGFError):
+                    if missing_key:
+                        raise missing_key from None
+                    raise UnsupportedWXGFError(f"WXGF unavailable. {exc} Use export_media to save the original bytes.") from None
+                raise
         ext = _format_extension(fmt)
 
         stem = _safe_token(Path(chosen["file_name"]).stem or chosen["md5"] or "image", "image")
@@ -1640,9 +1647,14 @@ class MediaManager:
         )
         publish_media(dest, decoded_bytes)
 
+        fallback_meta = {}
+        if warning:
+            if fallback_from:
+                fallback_meta["fallback_from"] = fallback_from
+            fallback_meta["warning"] = warning
         return {
             "schema": "wechat.core.media.image-derivation.v1",
-            **({"fallback_from": "WXGF", "warning": warning} if warning else {}),
+            **fallback_meta,
             "image_path": str(dest),
             "format": fmt,
             "width": width,
@@ -1837,6 +1849,13 @@ def prepare_inline_image(
             resizer_available = True
             with tempfile.TemporaryDirectory(prefix="wechat-sips-") as tmp_dir:
                 os.chmod(tmp_dir, 0o700)
+                # Resize the already-validated snapshot so a swapped/special source path is never followed.
+                sips_input = Path(tmp_dir) / f"input{_format_extension(fmt)}"
+                sips_input.write_bytes(raw)
+                try:
+                    os.chmod(sips_input, 0o600)
+                except OSError:
+                    pass
                 for idx, (target_dim, quality) in enumerate(attempts):
                     out_path = Path(tmp_dir) / f"inline_{idx}.jpg"
                     proc = subprocess.run(
@@ -1850,7 +1869,7 @@ def prepare_inline_image(
                             "-s",
                             "formatOptions",
                             str(quality),
-                            str(p),
+                            str(sips_input),
                             "--out",
                             str(out_path),
                         ],
