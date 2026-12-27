@@ -124,7 +124,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
         logging.getLogger().setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
 
-    def notify_on_close():
+    def notify_on_close() -> None:
         if not ctx.meta.get("skip_update_check"):
             _notify_update_safe(ctx.invoked_subcommand)
 
