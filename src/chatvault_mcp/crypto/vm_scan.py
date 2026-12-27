@@ -27,7 +27,15 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from chatvault_mcp.crypto.codec_ctx import CODEC_CTX_SIG as _CODEC_CTX_SIG, recover_codec_key_candidates as _recover_codec_key_candidates
+from chatvault_mcp.crypto.codec_recovery import (
+    CIPHER_CTX_KEYSPEC_PTR_OFFSET,
+    CIPHER_CTX_KEY_PTR_OFFSET,
+    CODEC_CTX_CIPHER_CTX_PTR_OFFSETS,
+    CODEC_CTX_MIN_READ,
+    CODEC_CTX_SALT_PTR_OFFSETS,
+    CODEC_CTX_SIG as _CODEC_CTX_SIG,
+    _recover_codec_key_candidates,
+)
 from chatvault_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, verify_page1_hmac
 from chatvault_mcp.crypto.lldb_keys import find_wechat_pid
 
@@ -353,9 +361,9 @@ class MachVMScanner:
                             pos = search_buf.find(_CODEC_CTX_SIG, start)
                             if pos < 0:
                                 break
-                            if pos + 112 <= len(search_buf):
+                            if pos + CODEC_CTX_MIN_READ <= len(search_buf):
                                 salt_bytes: Optional[bytes] = None
-                                for salt_off in (60, 56, 64):
+                                for salt_off in CODEC_CTX_SALT_PTR_OFFSETS:
                                     if pos + salt_off + 8 > len(search_buf):
                                         continue
                                     salt_ptr = struct.unpack_from("<Q", search_buf, pos + salt_off)[0]
@@ -369,15 +377,19 @@ class MachVMScanner:
                                         break
                                 if salt_bytes is not None:
                                     salt_hex = salt_bytes.hex().lower()
-                                    for ctx_off in (92, 100, 88, 96, 104, 108):
+                                    for ctx_off in CODEC_CTX_CIPHER_CTX_PTR_OFFSETS:
                                         if pos + ctx_off + 8 > len(search_buf):
                                             continue
                                         ctx_ptr = struct.unpack_from("<Q", search_buf, pos + ctx_off)[0]
                                         cipher_ctx = self._read_memory(ctx_ptr, 48)
                                         if not cipher_ctx or len(cipher_ctx) < 40:
                                             continue
-                                        key_ptr = struct.unpack_from("<Q", cipher_ctx, 8)[0]
-                                        ks_ptr = struct.unpack_from("<Q", cipher_ctx, 32)[0]
+                                        key_ptr = struct.unpack_from(
+                                            "<Q", cipher_ctx, CIPHER_CTX_KEY_PTR_OFFSET
+                                        )[0]
+                                        ks_ptr = struct.unpack_from(
+                                            "<Q", cipher_ctx, CIPHER_CTX_KEYSPEC_PTR_OFFSET
+                                        )[0]
                                         raw_key = self._read_memory(key_ptr, KEY_SZ)
                                         if not raw_key or len(raw_key) != KEY_SZ:
                                             continue

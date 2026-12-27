@@ -460,11 +460,12 @@ def test_cli_recall_init_failure(cli_runner: CliRunner, tmp_path: Path):
 
 def test_cli_keys_wechat_not_running(cli_runner: CliRunner):
     """wechat-mcp keys exits with code 1 when WeChat process is not found."""
-    pid_patch = (
-        patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=None)
-        if sys.platform == "win32"
-        else patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=None)
-    )
+    if sys.platform == "win32":
+        pid_patch = patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=None)
+    elif sys.platform.startswith("linux"):
+        pid_patch = patch("chatvault_mcp.crypto.linux_scan.discover_wechat_pid", return_value=None)
+    else:
+        pid_patch = patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=None)
     with pid_patch:
         result = cli_runner.invoke(main, ["keys"])
         assert result.exit_code == 1
@@ -472,8 +473,8 @@ def test_cli_keys_wechat_not_running(cli_runner: CliRunner):
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="LLDB key extraction is macOS-only; Windows routes to the ctypes memory scanner",
+    sys.platform != "darwin",
+    reason="LLDB key extraction is macOS-only; Linux/Windows route to platform scanners",
 )
 def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
     """wechat-mcp keys extracts keys via LLDB and prints database names without key material."""
@@ -494,14 +495,14 @@ def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
 
 
 def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
-    """wechat-mcp keys falls back to VM scan in auto mode if LLDB fails."""
+    """wechat-mcp keys routes auto extraction to the Linux scanner or VM scan fallback."""
     fake_keys = {
         "message/message_1.db": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
     }
     keys_out = tmp_path / "vm_keys.json"
 
     if sys.platform == "win32":
-        patches = (
+        patches = [
             patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=5678),
             patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value=fake_keys),
             patch(
@@ -512,18 +513,33 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
                 "chatvault_mcp.crypto.vm_scan.scan_process_keys",
                 side_effect=AssertionError("Mach VM scan must not run on Windows"),
             ),
-        )
+        ]
+    elif sys.platform.startswith("linux"):
+        patches = [
+            patch("chatvault_mcp.crypto.linux_scan.discover_wechat_pid", return_value=5678),
+            patch("chatvault_mcp.crypto.linux_scan.extract_linux_keys", return_value=fake_keys),
+            patch(
+                "chatvault_mcp.crypto.lldb_keys.run_lldb_extraction",
+                side_effect=AssertionError("lldb must not run on Linux"),
+            ),
+            patch(
+                "chatvault_mcp.crypto.vm_scan.scan_process_keys",
+                side_effect=AssertionError("vm_scan must not run on Linux"),
+            ),
+        ]
     else:
-        patches = (
+        patches = [
             patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=5678),
             patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", side_effect=Exception("LLDB attach disallowed")),
             patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value=fake_keys),
-        )
+        ]
 
     with contextlib.ExitStack() as stack:
         for key_patch in patches:
             stack.enter_context(key_patch)
-        result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
+        result = cli_runner.invoke(
+            main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)]
+        )
     assert result.exit_code == 0
     assert "Successfully extracted 1 keys" in result.output
     if sys.platform != "win32":
@@ -536,16 +552,29 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
 def test_cli_keys_no_keys_found(cli_runner: CliRunner, tmp_path: Path):
     """wechat-mcp keys warns when scan finishes with zero matches."""
     if sys.platform == "win32":
-        patches = (
+        patches = [
             patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=9999),
             patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value={}),
-        )
+        ]
+    elif sys.platform.startswith("linux"):
+        patches = [
+            patch("chatvault_mcp.crypto.linux_scan.discover_wechat_pid", return_value=9999),
+            patch("chatvault_mcp.crypto.linux_scan.extract_linux_keys", return_value={}),
+            patch(
+                "chatvault_mcp.crypto.lldb_keys.run_lldb_extraction",
+                side_effect=AssertionError("lldb must not run on Linux"),
+            ),
+            patch(
+                "chatvault_mcp.crypto.vm_scan.scan_process_keys",
+                side_effect=AssertionError("vm_scan must not run on Linux"),
+            ),
+        ]
     else:
-        patches = (
+        patches = [
             patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=9999),
             patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", return_value={}),
             patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={}),
-        )
+        ]
 
     with contextlib.ExitStack() as stack:
         for key_patch in patches:

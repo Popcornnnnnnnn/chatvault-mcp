@@ -673,6 +673,7 @@ def keys(
         return
 
     is_windows = sys.platform == "win32"
+    is_linux = sys.platform.startswith("linux")
     if is_windows and method == "lldb":
         err_msg = "LLDB key extraction is only supported on macOS; use --method vm or --method auto on Windows."
         if as_json:
@@ -683,9 +684,16 @@ def keys(
     if is_windows:
         from chatvault_mcp.crypto import windows_scan
 
-        target_pid = pid or windows_scan.discover_weixin_pid()
+    if pid is not None:
+        target_pid = pid
+    elif is_windows:
+        target_pid = windows_scan.discover_weixin_pid()
+    elif is_linux:
+        from chatvault_mcp.crypto.linux_scan import discover_wechat_pid
+
+        target_pid = discover_wechat_pid()
     else:
-        target_pid = pid or find_wechat_pid()
+        target_pid = find_wechat_pid()
 
     if not target_pid:
         msg = "Error: WeChat process is not running. Please start WeChat first."
@@ -707,6 +715,25 @@ def keys(
             if scan_db_dir is not None and scan_db_dir.is_dir():
                 discovered_keys = windows_scan.extract_windows_keys(
                     scan_db_dir,
+                    pid=target_pid,
+                    timeout_seconds=timeout,
+                )
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
+        elif is_linux:
+            if method == "lldb":
+                raise RuntimeError("LLDB key extraction is not supported on Linux; use --method vm or auto.")
+            if method in ("auto", "vm"):
+                from chatvault_mcp.crypto.linux_scan import discover_linux_db_storage, extract_linux_keys
+
+                linux_db_dir = target_db_dir
+                if linux_db_dir is None:
+                    linux_db_dir = discover_linux_db_storage()
+                if linux_db_dir is None:
+                    raise RuntimeError("No WeChat db_storage directory found; pass --db-dir.")
+                discovered_keys = extract_linux_keys(
+                    db_dir=linux_db_dir,
                     pid=target_pid,
                     timeout_seconds=timeout,
                 )
