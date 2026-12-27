@@ -511,3 +511,11 @@ def test_one_retry_per_generation_across_index_instances(tmp_path):
     idx.mark_media_processed(key, "image_ocr", "empty_ocr")
     assert idx.claim_ocr_retry(key, "", "unavailable")
     assert not MultimodalIndex(tmp_path).claim_ocr_retry(key, "", "unavailable")
+
+
+def test_corrupt_selected_dat_falls_back_to_readable_variant(tmp_path, monkeypatch):
+    mgr = manager(tmp_path, monkeypatch, b"not-an-image", b"GIF89a" + struct.pack("<HH", 8, 8))
+    result = mgr.derive_image("default", "sample", "1")
+    assert result["variant"] == "thumb"
+    assert "fallback_from" not in result
+    assert "lower resolution" in result["warning"]

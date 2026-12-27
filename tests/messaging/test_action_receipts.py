@@ -131,6 +131,7 @@ def test_ack_loss_resolves_only_by_independent_observation(sandbox, monkeypatch,
 @pytest.mark.parametrize(
     "column,bad",
     [
+        ("message_id", "invalid-private-id"),
         ("parent_id", "5004"),
         ("sender", "another"),
         ("session", BOB),
@@ -151,7 +152,7 @@ def test_reconcile_never_accepts_a_partial_match(sandbox, monkeypatch, column, b
         db.execute(f"UPDATE messages SET {column}=?", (bad,))
     observed = sandbox.get(ROOM, item.idempotency_key, reconcile=True)
     assert observed["state"] == "unknown" and not observed["receipt"]["fixture_verified"]
-    assert observed["receipt"]["last_observation"] == "evidence_mismatch"
+    assert observed["receipt"]["last_observation"] == ("not_observed" if column == "message_id" else "evidence_mismatch")
     assert observed["receipt"]["checked_at"]
     assert sandbox.simulate(item, review["confirmation"]) == observed
 
@@ -311,3 +312,20 @@ def test_revocation_after_commit_withholds_receipt_and_does_not_repeat(sandbox, 
     sandbox.profile.update(enabled=True)
     assert sandbox.simulate(item, token)["state"] == "simulated"
     assert len(sandbox.state(ROOM)["items"]) == 1
+
+def test_expired_attachment_attempt_rolls_back_before_commit(sandbox, monkeypatch):
+    from chatvault_mcp.messaging import sandbox as actions
+
+    item = intent("file", asset="note.txt")
+    token = sandbox.preview(item)["confirmation"]
+    original = fixture.apply
+
+    def slow_apply(*args):
+        original(*args)
+        monkeypatch.setattr(actions, "time", Mock(time=Mock(return_value=args[-1] + actions.LEASE)))
+
+    monkeypatch.setattr(fixture, "apply", slow_apply)
+    result = sandbox.simulate(item, token)
+    assert result["state"] == "rejected" and result["receipt"]["reason"] == "expired_attempt"
+    assert sandbox.simulate(item, token) == result
+    assert not sandbox.state(ROOM)["items"]

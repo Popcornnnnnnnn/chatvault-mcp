@@ -21,15 +21,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from chatvault_mcp.bridge_client import response_object
+from chatvault_mcp.bridge_client import (
+    _build_safe_opener,
+    read_adapter_response,
+    response_object,
+    validate_outbound_url,
+    validate_send_timeout,
+)
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
 from chatvault_mcp.reply.receipts import classify_command, classify_http, external_id, server_id
 
 
+def _open_send(request: urllib.request.Request, timeout: float):
+    return _build_safe_opener().open(request, timeout=timeout)
+
+
 def _echo_conflict(req: OutboundRequest, data: dict[str, object]) -> SendResult | None:
-    if "target" in data and data["target"] != req.target:
+    if any(data.get(field, req.target) != req.target for field in ("target", "user_id")):
         return SendResult(DeliveryState.UNKNOWN, "Mismatched target", "target_mismatch")
+    if data.get("body", req.body) != req.body:
+        return SendResult(DeliveryState.UNKNOWN, "Mismatched message", "body_mismatch")
     if "idempotency_key" in data:
         echo = data["idempotency_key"]
         if not echo or echo not in (req.idempotency_key, req.operation_id):
@@ -61,7 +73,7 @@ class CommandTransport:
         if not argv:
             raise ValueError("CommandTransport requires a non-empty argv")
         self.argv = list(argv)
-        self.timeout = float(timeout)
+        self.timeout = validate_send_timeout(timeout)
 
     def send(self, req: OutboundRequest) -> SendResult:
         payload = json.dumps(
@@ -85,12 +97,13 @@ class CommandTransport:
                 text=True,
                 timeout=self.timeout,
             )
-        except FileNotFoundError as e:
-            return SendResult(DeliveryState.FAILED, f"transport not found: {e}")
+        except FileNotFoundError:
+            return SendResult(DeliveryState.FAILED, "Helper not found", "command_missing", "before_dispatch")
         except subprocess.TimeoutExpired:
             return SendResult(DeliveryState.UNKNOWN, "Command timed out", "timeout", "after_dispatch")
-        except OSError as e:
-            return SendResult(DeliveryState.FAILED, f"transport error: {e}")
+        except OSError:
+            # I/O can fail after the child has consumed stdin.
+            return SendResult(DeliveryState.UNKNOWN, "Helper I/O failed", "command_io", "after_dispatch")
 
         if proc.returncode != 0:
             return SendResult(DeliveryState.UNKNOWN, f"exit {proc.returncode}", "command_exit", "after_dispatch")
@@ -98,7 +111,7 @@ class CommandTransport:
         out = (proc.stdout or "").strip()
         try:
             data = json.loads(out, object_pairs_hook=response_object)
-        except ValueError:
+        except (ValueError, RecursionError):
             return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
         if not isinstance(data, dict):
             return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
@@ -126,13 +139,11 @@ class HttpSendTransport:
         *,
         supports_quote: bool = False,
     ):
-        parsed = urllib.parse.urlparse(api_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("api_url must be a valid http:// or https:// URL")
-        self.api_url = api_url
+        validate_outbound_url(api_url)
+        self.api_url = api_url.strip()
         self.supports_quote = supports_quote
         self.token = token or None
-        self.timeout = float(timeout)
+        self.timeout = validate_send_timeout(timeout)
         self.allowed_targets = frozenset(t.strip() for t in allowed_targets if t and t.strip())
         self.blocked_targets = frozenset(t.strip() for t in blocked_targets if t and t.strip())
 
@@ -194,10 +205,10 @@ class HttpSendTransport:
 
         opened = False
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _open_send(request, timeout=self.timeout) as response:
                 opened = True
                 http_status = getattr(response, "status", None)
-                raw = response.read()
+                raw = read_adapter_response(response)
         except urllib.error.HTTPError as error:
             try:
                 return SendResult(DeliveryState.UNKNOWN, f"HTTP {error.code}", "http_uncertain", "after_dispatch")
@@ -212,7 +223,7 @@ class HttpSendTransport:
 
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=response_object)
-        except ValueError:
+        except (ValueError, RecursionError):
             return SendResult(DeliveryState.UNKNOWN, "Invalid JSON response", "invalid_response")
         if not isinstance(data, dict):
             return SendResult(DeliveryState.UNKNOWN, "Unexpected response payload", "invalid_response")

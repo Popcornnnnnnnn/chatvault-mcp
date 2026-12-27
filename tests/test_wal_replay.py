@@ -48,6 +48,7 @@ from chatvault_mcp.crypto.decrypt import (
     verify_page_hmac,
 )
 from chatvault_mcp.crypto.sync import (
+    DatabaseCatalog,
     DatabaseCategory,
     DatabaseEntry,
     SyncManager,
@@ -1109,3 +1110,101 @@ def test_sync_after_clock_rollback(tmp_path: Path):
     assert sync() == "up-to-date"
     with contextlib.closing(sqlite3.connect(dst)) as db:
         assert db.execute("SELECT n FROM t").fetchall() == [(2,)]
+
+
+def test_plaintext_database_and_wal_sync_with_clock_rollback(tmp_path: Path):
+    key = b"\x41" * 32
+    source_root = tmp_path / "src"
+    src_db = source_root / "message" / "message_0.db"
+    src_db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(src_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA wal_autocheckpoint=0;")
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT);")
+        conn.execute("INSERT INTO items VALUES(1, 'base');")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("INSERT INTO items VALUES(2, 'wal');")
+        conn.commit()
+
+        dst = tmp_path / "dec" / "message" / "message_0.db"
+        entry = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert entry.is_encrypted is False
+        assert entry.has_wal is True
+
+        result = sync_database_file(entry, dst, key, max_retries=1)
+        assert result.status == SyncStatus.SYNCED
+        with contextlib.closing(sqlite3.connect(f"{dst.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT id, body FROM items ORDER BY id").fetchall() == [
+                (1, "base"),
+                (2, "wal"),
+            ]
+        assert not any(Path(str(dst) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+
+        conn.execute("INSERT INTO items VALUES(3, 'later');")
+        conn.commit()
+        wal_path = Path(str(src_db) + "-wal")
+        os.utime(wal_path, ns=(1_000_000_000, 1_000_000_000))
+        entry_later = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert is_stale(entry_later, dst) is True
+        result_later = sync_database_file(entry_later, dst, key, max_retries=1)
+        assert result_later.status == SyncStatus.SYNCED
+        with contextlib.closing(sqlite3.connect(f"{dst.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT id, body FROM items ORDER BY id").fetchall() == [
+                (1, "base"),
+                (2, "wal"),
+                (3, "later"),
+            ]
+
+        fresh = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert sync_database_file(fresh, dst, key).status == SyncStatus.UP_TO_DATE
+    finally:
+        conn.close()
+
+
+def test_reap_staging_cleans_crash_leftovers_for_same_destination(wal_pair):
+    entry, dst, key, _, _ = wal_pair
+    dst.parent.mkdir()
+    orphan = dst.parent / f".wxmcp_sync_{dst.name}.abcd1234"
+    orphan.mkdir(mode=0o700)
+    (orphan / ".owner").write_bytes(os.fsencode(dst.name))
+    retired_with_owner = dst.parent / f".wxmcp_sync_{dst.name}.{'a' * 16}"
+    retired_with_owner.mkdir(mode=0o700)
+    (retired_with_owner / ".owner").write_bytes(os.fsencode(dst.name))
+    retired_empty = dst.parent / f".wxmcp_sync_{dst.name}.{'b' * 16}"
+    retired_empty.mkdir(mode=0o700)
+    unknown = dst.parent / f".wxmcp_sync_{dst.name}.unknown"
+    unknown.mkdir()
+    other_stage = sync._make_private_staging_dir(dst.with_name("other.db"))
+
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+
+    assert not orphan.exists()
+    assert not retired_with_owner.exists()
+    assert not retired_empty.exists()
+    assert unknown.exists()
+    assert other_stage.exists()
+
+
+def test_short_committed_wal_rewrite_rebuilds_instead_of_reusing_old_tail(tmp_path, wal_pair, monkeypatch):
+    entry, dst, key, wal, (first, second) = wal_pair
+    old_wal = _build_wal_bytes([(2, 3, first[56:]), (3, 3, second[56:])])
+    wal.write_bytes(old_wal)
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+    before = dst.read_bytes()
+
+    salt = entry.abs_path.read_bytes()[:SALT_SZ]
+    mac_key = derive_mac_key(key, salt)
+    replacement_page = encrypt_page(key, mac_key, b"R" * PAGE_SZ, 2)
+    short_wal = _build_wal_bytes([(2, 3, replacement_page)])
+    with wal.open("r+b") as handle:
+        handle.write(short_wal)
+    old_stat = wal.stat()
+    os.utime(wal, ns=(old_stat.st_atime_ns, 1_000_000_000))
+
+    full = tmp_path / "full" / dst.name
+    assert sync_database_file(entry, full, key, force=True, max_retries=1).status == SyncStatus.SYNCED
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+    assert dst.read_bytes() == full.read_bytes()
+    assert dst.read_bytes() != before
