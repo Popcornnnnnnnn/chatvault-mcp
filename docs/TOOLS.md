@@ -265,7 +265,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
 
 For the optional call agent, follow the [source install and device checks](CONFIG.md#call-agent).
 
-- `chatvault-mcp call-assistant --engine openai-live --agent FILE --view` enables the permissions chosen in the agent file.
+- `chatvault-mcp call-assistant --engine openai-live --caller test --wait --view --agent ./agent.json` enables the permissions chosen in the agent file.
 - `chatvault-mcp calls --tasks [--done ID] [--limit 100] [-c FILE] [--json]` — list pending private call follow-ups or mark one done.
 
 Use `chatvault-mcp call-assistant --check-audio` with your intended engine and route before a call. Add `--json` for the selected device names and monitoring support. The check reads device capabilities, checks the silent mic/feed pair and leaves any pending audio recovery untouched. It does not open a viewer, contact a model, check credentials or verify that WeChat will switch devices.

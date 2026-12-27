@@ -810,9 +810,9 @@ def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
     ok = _restore_state_payload(data)
     if ok:
         try:
-            path.unlink()
+            path.unlink(missing_ok=True)
         except OSError:
-            pass
+            return False
     else:
         _write_private_json(path, data)
     return ok
@@ -1250,6 +1250,15 @@ class VirtualAudioSession:
         self.check_call()
 
     def close(self) -> None:
+        try:
+            self._close_audio()
+        except (OSError, RuntimeError):
+            # Preserve the call result and let the next close or launch retry recovery.
+            warning = "Audio cleanup incomplete. Check your devices and restart the assistant after hang-up."
+            if warning not in self.warnings:
+                self.warnings.append(warning)
+
+    def _close_audio(self) -> None:
         try:
             if self._capture is not None:
                 capture, self._capture = self._capture, None

@@ -96,6 +96,58 @@ def test_one_direction_only_during_active_media_and_no_replay(monkeypatch):
         s.submit("ended")
 
 
+@pytest.mark.parametrize("ack, zh, en", [
+    (True, "服务已接收最后一条指示", "Last direction accepted by the service"),
+    (False, "最后一条指示发送失败", "Last direction failed"),
+    (None, "最后一条指示未确认送达", "Last direction delivery unconfirmed"),
+])
+def test_last_direction_result_survives_hangup(ack, zh, en):
+    steering = agent.Steering()
+    call = transcripts.Conversation("openai-live", steering=steering)
+    call.status("in_call")
+    steering.take(True)
+    event = steering.submit("Private test direction")
+    steering.take(True)
+    steering.sent(event)
+    steering.end()
+    with pytest.raises(RuntimeError):
+        steering.submit("after hangup")
+    steering.acknowledge("unrelated", accepted=True)
+    if ack is not None:
+        steering.acknowledge(event, accepted=ack)
+    steering.end()
+    call.close()
+    for chinese, label in ((True, zh), (False, en)):
+        page = transcripts.render_call(call, chinese, call.state)
+        assert label in page and 'data-status="ended"' in page
+        assert "Private test direction" not in page and event not in page
+
+
+def test_audio_cleanup_failure_preserves_caller_followup(live_call, tmp_path, monkeypatch):
+    from chatvault_mcp.voice import audio
+
+    original = audio._restore_state_payload
+    attempts = 0
+
+    def restore(data):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("private device name")
+        return original(data)
+
+    monkeypatch.setattr(audio, "_restore_state_payload", restore)
+    profile = tmp_path / "agent.json"
+    profile.write_text('{"follow_up":true}')
+    result, payload = live_call.invoke("--agent", str(profile), max_seconds=5)
+    assert attempts == 2 and payload["outcome"]["answered"]
+    assert "private device name" not in result.output
+    assert "Audio cleanup" in result.stderr and payload["session_warnings"]
+    task, = tasks.list_followups(tmp_path / "call-tasks", 10)
+    assert task["id"] == payload["follow_up_id"] and "快递到了" in task["text"]
+    assert not (tmp_path / "call-transcripts").exists()
+
+
 def test_call_followup_and_public_facts_are_separate_from_transcripts(live_call, tmp_path):
     profile = tmp_path / "demo.json"
     profile.write_text(json.dumps({"public_facts": ["Use the parcel locker."], "follow_up": True}))

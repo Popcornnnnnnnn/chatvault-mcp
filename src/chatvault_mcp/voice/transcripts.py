@@ -227,6 +227,14 @@ def render_call(call: Conversation, chinese: bool, state: str) -> str:
     else:
         subtitle = f"{count} messages · " + storage[chinese]
         empty = "No messages to display." if state == "ended" else "The conversation will appear here."
+    if state == "ended" and call.steering is not None:
+        delivery = {
+            "accepted": ("Last direction accepted by the service", "服务已接收最后一条指示"),
+            "failed": ("Last direction failed", "最后一条指示发送失败"),
+            "unknown": ("Last direction delivery unconfirmed", "最后一条指示未确认送达"),
+        }.get(call.steering.final_delivery)
+        if delivery:
+            subtitle += " · " + delivery[chinese]
     return render_html_transcript(
         title, messages, self_label=assistant, plain_text=True, title=title, subtitle=subtitle,
         chinese=chinese, empty=empty, refresh=state != "ended",

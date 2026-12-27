@@ -71,6 +71,7 @@ class Steering:
     def __init__(self):
         self._lock = threading.Lock()
         self._state = "inactive"
+        self._ended = False
         self._paused = False
         self._id = None
         self._text = ""
@@ -78,12 +79,19 @@ class Steering:
 
     def status(self) -> str:
         with self._lock:
+            if self._ended:
+                return "ended"
             return "paused" if self._paused else self._state
+
+    @property
+    def final_delivery(self) -> str | None:
+        with self._lock:
+            return self._state if self._ended and self._id else None
 
     def submit(self, text: str) -> str:
         text = _line(text, 120)
         with self._lock:
-            if self._paused or self._state not in ("ready", "accepted", "failed", "unknown"):
+            if self._ended or self._paused or self._state not in ("ready", "accepted", "failed", "unknown"):
                 raise RuntimeError("Call unavailable or instruction pending")
             self._id = "owner_" + secrets.token_hex(12)
             self._state, self._text, self._since = "queued", text, time.monotonic()
@@ -91,7 +99,7 @@ class Steering:
 
     def take(self, ready: bool) -> dict | None:
         with self._lock:
-            if self._state == "ended":
+            if self._ended:
                 return None
             self._paused = not ready
             now = time.monotonic()
@@ -130,5 +138,10 @@ class Steering:
 
     def end(self) -> None:
         with self._lock:
-            self._paused = False
-            self._state, self._text = "ended", ""
+            # Stop taking directions immediately, but let the receiver finish the last receipt.
+            self._ended = True
+            self._text = ""
+            if self._state == "queued":
+                self._state = "failed"
+            elif self._state in ("sending", "sent"):
+                self._state = "unknown"

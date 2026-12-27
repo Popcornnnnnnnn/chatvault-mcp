@@ -27,6 +27,7 @@ from chatvault_mcp.voice import transcripts
 
 class Steering:
     state = "ready"
+    final_delivery = None
     error = None
 
     def __init__(self):

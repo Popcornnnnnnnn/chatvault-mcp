@@ -627,6 +627,27 @@ def test_close_retries_failed_restore_and_clears_journal_on_success(route, monke
     _assert_restored(route)
 
 
+def test_unremovable_journal_warns_after_restoring_audio(route, monkeypatch):
+    session = route.session()
+    session.start()
+    original = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path == route.journal:
+            raise PermissionError("private journal path")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        session.close()
+        assert route.journal.exists()
+        assert any("Audio cleanup" in warning for warning in session.warnings)
+        assert "private journal path" not in str(session.warnings)
+        assert not restore_pending_audio_state(route.journal)
+    assert restore_pending_audio_state(route.journal)
+    _assert_restored(route)
+
+
 def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
 
