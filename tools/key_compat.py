@@ -36,6 +36,7 @@ if str(SRC_DIR) not in sys.path:
 
 MATRIX_PATH = ROOT / "docs" / "key-compatibility.json"
 DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
+DEFAULT_WINDOWS_WECHAT_APP = Path(r"C:\Program Files\Tencent\Weixin\Weixin.exe")
 SCHEMA_MATRIX = "chatvault.key-compatibility.v1"
 SCHEMA_STATUS = "chatvault.key-compat-status.v1"
 SCHEMA_CHECK = "chatvault.key-compat-check.v1"
@@ -73,6 +74,24 @@ def get_chatvault_version() -> str:
     return "unknown"
 
 
+def _windows_version() -> str:
+    try:
+        info_fn = getattr(sys, "getwindowsversion", None)
+        if callable(info_fn):
+            info = info_fn()
+            major = getattr(info, "major", None)
+            minor = getattr(info, "minor", None)
+            build = getattr(info, "build", None)
+            if major is not None and minor is not None and build is not None:
+                return f"{int(major)}.{int(minor)}.{int(build)}"
+    except Exception:
+        pass
+    try:
+        return platform.version()
+    except Exception:
+        return ""
+
+
 def current_platform() -> Tuple[str, Optional[str]]:
     """Return normalized platform name and OS version; never raises on non-macOS."""
     raw_platform = sys.platform or "unknown"
@@ -88,8 +107,8 @@ def current_platform() -> Tuple[str, Optional[str]]:
                 version = ""
         return "macos", version or None
     if raw_platform in ("win32", "cygwin"):
-        name = "windows"
-    elif raw_platform.startswith("linux"):
+        return "windows", _windows_version() or None
+    if raw_platform.startswith("linux"):
         name = "linux"
     else:
         name = raw_platform
@@ -100,8 +119,190 @@ def current_platform() -> Tuple[str, Optional[str]]:
     return name, version or None
 
 
-def read_wechat_bundle(app_path: Path = DEFAULT_WECHAT_APP) -> Dict[str, Any]:
-    """Read CFBundleShortVersionString and CFBundleVersion from a WeChat app bundle."""
+def default_wechat_app(platform_name: Optional[str] = None) -> Path:
+    if platform_name is None:
+        platform_name, _ = current_platform()
+    if platform_name == "windows":
+        return DEFAULT_WINDOWS_WECHAT_APP
+    return DEFAULT_WECHAT_APP
+
+
+def _find_windows_weixin_exe(app_path: Path) -> Optional[Path]:
+    path = Path(app_path).expanduser()
+
+    def _direct_exe(directory: Path) -> Optional[Path]:
+        try:
+            for entry in directory.iterdir():
+                if entry.name.lower() == "weixin.exe" and entry.is_file():
+                    return entry
+        except OSError:
+            return None
+        return None
+
+    try:
+        if path.is_file():
+            return path
+        if not path.is_dir():
+            return None
+    except OSError:
+        return None
+    direct = _direct_exe(path)
+    if direct is not None:
+        return direct
+    candidates: List[Tuple[Tuple[int, ...], str, Path]] = []
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        exe = _direct_exe(entry)
+        if exe is None:
+            continue
+        sort_key = tuple(int(part) for part in re.findall(r"\d+", entry.name)) or (0,)
+        candidates.append((sort_key, entry.name, exe))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2]
+
+
+def _read_windows_file_version(exe_path: Path) -> Optional[str]:
+    """Return the 4-part PE file version for *exe_path* on Windows, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        version_dll = (
+            win_dll("version", use_last_error=True)
+            if win_dll is not None
+            else ctypes.CDLL("version")
+        )
+
+        class _FixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwSignature", wintypes.DWORD),
+                ("dwStrucVersion", wintypes.DWORD),
+                ("dwFileVersionMS", wintypes.DWORD),
+                ("dwFileVersionLS", wintypes.DWORD),
+            ]
+
+        version_dll.GetFileVersionInfoSizeW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        version_dll.GetFileVersionInfoSizeW.restype = wintypes.DWORD
+        version_dll.GetFileVersionInfoW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        version_dll.GetFileVersionInfoW.restype = wintypes.BOOL
+        version_dll.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.UINT),
+        ]
+        version_dll.VerQueryValueW.restype = wintypes.BOOL
+
+        ignored_handle = wintypes.DWORD(0)
+        size = int(
+            version_dll.GetFileVersionInfoSizeW(
+                str(exe_path), ctypes.byref(ignored_handle)
+            )
+        )
+        if size <= 0:
+            return None
+        buffer = ctypes.create_string_buffer(size)
+        buffer_ptr = ctypes.cast(buffer, ctypes.c_void_p)
+        if not version_dll.GetFileVersionInfoW(str(exe_path), 0, size, buffer_ptr):
+            return None
+        info_ptr = ctypes.c_void_p()
+        info_len = wintypes.UINT(0)
+        if not version_dll.VerQueryValueW(
+            buffer_ptr, "\\", ctypes.byref(info_ptr), ctypes.byref(info_len)
+        ):
+            return None
+        if info_len.value < ctypes.sizeof(_FixedFileInfo) or not info_ptr.value:
+            return None
+        fixed = _FixedFileInfo.from_address(info_ptr.value)
+        if int(fixed.dwSignature) != 0xFEEF04BD:
+            return None
+        ms = int(fixed.dwFileVersionMS)
+        ls = int(fixed.dwFileVersionLS)
+        version = f"{ms >> 16}.{ms & 0xFFFF}.{ls >> 16}.{ls & 0xFFFF}"
+        return None if version == "0.0.0.0" else version
+    except Exception:
+        return None
+
+
+def read_windows_wechat_bundle(app_path: Path = DEFAULT_WINDOWS_WECHAT_APP) -> Dict[str, Any]:
+    path = Path(app_path).expanduser()
+    info: Dict[str, Any] = {
+        "path": str(path),
+        "found": False,
+        "version": None,
+        "build": None,
+        "error": None,
+    }
+    exe = _find_windows_weixin_exe(path)
+    if exe is None:
+        try:
+            path_exists = path.exists()
+        except OSError:
+            path_exists = False
+        info["error"] = "wechat_app_not_found" if not path_exists else "weixin_exe_not_found"
+        return info
+    info["found"] = True
+    try:
+        version = _read_windows_file_version(exe)
+    except Exception:
+        version = None
+    if isinstance(version, str) and version.strip():
+        text = version.strip()
+        info["version"] = text
+        info["build"] = text
+    else:
+        info["error"] = "file_version_unavailable"
+    return info
+
+
+def _apply_wechat_version_overrides(
+    bundle: Dict[str, Any],
+    wechat_version: Optional[str],
+    wechat_build: Optional[str],
+) -> Dict[str, Any]:
+    info = dict(bundle)
+    if wechat_version is not None:
+        text = str(wechat_version).strip()
+        if text:
+            info["version"] = text
+    if wechat_build is not None:
+        text = str(wechat_build).strip()
+        if text:
+            info["build"] = text
+    return info
+
+
+def read_wechat_bundle(
+    app_path: Path = DEFAULT_WECHAT_APP,
+    *,
+    platform_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Read WeChat version metadata from the platform-specific app location."""
+    if platform_name is None:
+        platform_name, _ = current_platform()
+    if platform_name == "windows":
+        return read_windows_wechat_bundle(app_path)
     path = Path(app_path).expanduser()
     info: Dict[str, Any] = {
         "path": str(path),
@@ -227,12 +428,20 @@ def _method_record(entry: Optional[Dict[str, Any]], method: str) -> Dict[str, An
 
 
 def build_status(
-    wechat_app: Path = DEFAULT_WECHAT_APP,
+    wechat_app: Optional[Path] = None,
     matrix_path: Optional[Path] = None,
+    wechat_version: Optional[str] = None,
+    wechat_build: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build the read-only key-compatibility status payload."""
     platform_name, platform_version = current_platform()
-    bundle = read_wechat_bundle(wechat_app)
+    app_path = (
+        Path(wechat_app).expanduser()
+        if wechat_app is not None
+        else default_wechat_app(platform_name)
+    )
+    bundle = read_wechat_bundle(app_path, platform_name=platform_name)
+    bundle = _apply_wechat_version_overrides(bundle, wechat_version, wechat_build)
     chatvault_version = get_chatvault_version()
     matrix, warnings = load_matrix(matrix_path)
     entry = find_entry(
@@ -247,7 +456,9 @@ def build_status(
         record = _method_record(entry, method)
         methods[method] = {field: record.get(field) for field in _METHOD_FIELDS if field != "duration_seconds"}
     verified_methods = [method for method in METHODS if methods[method].get("status") == "pass"]
-    if not bundle.get("found") or bundle.get("error"):
+    if (not bundle.get("found") or bundle.get("error")) and not (
+        bundle.get("version") and bundle.get("build")
+    ):
         warnings.append(str(bundle.get("error") or "wechat_app_not_found"))
     if entry is None:
         warnings.append("build_not_in_matrix")
@@ -262,7 +473,7 @@ def build_status(
         "schema": SCHEMA_STATUS,
         "platform": platform_name,
         "platform_version": platform_version,
-        "wechat_app": str(Path(wechat_app).expanduser()),
+        "wechat_app": str(app_path),
         "wechat_app_found": bool(bundle.get("found")),
         "wechat_version": bundle.get("version"),
         "wechat_build": bundle.get("build"),
@@ -284,6 +495,18 @@ def _load_config():
 
 
 def _discover_db_dir():
+    platform_name, _ = current_platform()
+    try:
+        if platform_name == "windows":
+            from chatvault_mcp.crypto import windows_scan
+
+            return windows_scan.discover_windows_db_storage()
+        if platform_name == "linux":
+            from chatvault_mcp.crypto import linux_scan
+
+            return linux_scan.discover_linux_db_storage()
+    except Exception:
+        return None
     from chatvault_mcp.config import discover_wechat_db_dir
 
     return discover_wechat_db_dir()
@@ -335,7 +558,21 @@ def _extract_lldb(db_dir: Path, keys_path: Path, timeout: int) -> Any:
     )
 
 
-def _extract_vm(db_dir: Path) -> Any:
+def _extract_vm(
+    db_dir: Path,
+    timeout: int = 60,
+    platform_name: Optional[str] = None,
+) -> Any:
+    if platform_name is None:
+        platform_name, _ = current_platform()
+    if platform_name == "windows":
+        from chatvault_mcp.crypto import windows_scan
+
+        return windows_scan.extract_windows_keys(db_dir, timeout_seconds=timeout)
+    if platform_name == "linux":
+        from chatvault_mcp.crypto import linux_scan
+
+        return linux_scan.extract_linux_keys(db_dir, timeout_seconds=timeout)
     from chatvault_mcp.crypto.vm_scan import scan_process_keys
 
     return scan_process_keys(db_dir=db_dir)
@@ -541,21 +778,32 @@ def _write_matrix_atomic(matrix: Dict[str, Any], path: Path) -> None:
         raise
 
 
+class _PlatformMethodUnsupported(Exception):
+    pass
+
+
 def run_check(
     *,
     method: str = "lldb",
     timeout: int = 60,
-    wechat_app: Path = DEFAULT_WECHAT_APP,
+    wechat_app: Optional[Path] = None,
     db_dir: Optional[Path] = None,
     notes: Optional[str] = None,
     write: bool = False,
     matrix_path: Optional[Path] = None,
+    wechat_version: Optional[str] = None,
+    wechat_build: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Attempt key extraction, verify HMACs, and optionally update the matrix on pass."""
     start = time.monotonic()
     platform_name, platform_version = current_platform()
-    app_path = Path(wechat_app).expanduser()
-    bundle = read_wechat_bundle(app_path)
+    app_path = (
+        Path(wechat_app).expanduser()
+        if wechat_app is not None
+        else default_wechat_app(platform_name)
+    )
+    bundle = read_wechat_bundle(app_path, platform_name=platform_name)
+    bundle = _apply_wechat_version_overrides(bundle, wechat_version, wechat_build)
     chatvault_version = get_chatvault_version()
     checked_at = _today_local()
     timeout_value = max(1, int(timeout))
@@ -567,6 +815,9 @@ def run_check(
     diagnostics: Optional[str] = None
 
     try:
+        if platform_name != "macos" and method in ("lldb", "shadow"):
+            error_code = f"{method}_unsupported"
+            raise _PlatformMethodUnsupported
         resolved_db = resolve_db_dir(db_dir)
         if resolved_db is None or resolved_db.is_symlink() or not resolved_db.is_dir():
             error_code = "db_dir_not_found"
@@ -589,7 +840,7 @@ def run_check(
                         if not mapping and not bad_entries:
                             mapping, bad_entries = _normalize_keys_mapping(_read_keys_file(keys_path))
                     elif method == "vm":
-                        raw = _extract_vm(resolved_db)
+                        raw = _extract_vm(resolved_db, timeout_value, platform_name)
                         mapping, bad_entries = _normalize_keys_mapping(raw)
                         if mapping:
                             _write_keys_file(keys_path, mapping)
@@ -648,6 +899,8 @@ def run_check(
                                 error_code = "core_db_keys_missing"
                             if diagnostics and not verified_names:
                                 error_code = _safe_code(diagnostics, error_code)
+    except _PlatformMethodUnsupported:
+        verified_names = []
     except Exception as exc:
         # Never echo raw exception text: it can contain paths, keys or account ids.
         error_code = type(exc).__name__
@@ -739,13 +992,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="Check WeChat version x key-extraction method compatibility.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    wechat_app_help = (
+        "Path to WeChat.app (macOS) or Weixin.exe/install/version dir (Windows)."
+    )
+    version_help = "Override detected WeChat version (e.g. on Linux)."
+    build_help = "Override detected WeChat build (e.g. on Linux)."
     status = sub.add_parser("status", help="Read-only compatibility check for this machine.")
     status.add_argument("--json", action="store_true", help="Emit stable JSON.")
-    status.add_argument("--wechat-app", default=str(DEFAULT_WECHAT_APP), help="Path to WeChat.app.")
+    status.add_argument("--wechat-app", default=None, help=wechat_app_help)
+    status.add_argument("--wechat-version", default=None, help=version_help)
+    status.add_argument("--wechat-build", default=None, help=build_help)
     check = sub.add_parser("check", help="Attempt key extraction and verify HMACs.")
     check.add_argument("--method", choices=METHODS, default="lldb")
     check.add_argument("--timeout", type=int, default=60)
-    check.add_argument("--wechat-app", default=str(DEFAULT_WECHAT_APP), help="Path to WeChat.app.")
+    check.add_argument("--wechat-app", default=None, help=wechat_app_help)
+    check.add_argument("--wechat-version", default=None, help=version_help)
+    check.add_argument("--wechat-build", default=None, help=build_help)
     check.add_argument("--db-dir", default=None, help="Path to WeChat db_storage.")
     check.add_argument("--json", action="store_true", help="Emit stable JSON.")
     check.add_argument("--write", action="store_true", help="Update the matrix on pass.")
@@ -755,8 +1017,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    wechat_app = Path(args.wechat_app) if args.wechat_app else None
     if args.command == "status":
-        payload = build_status(wechat_app=Path(args.wechat_app))
+        payload = build_status(
+            wechat_app=wechat_app,
+            wechat_version=args.wechat_version,
+            wechat_build=args.wechat_build,
+        )
         if args.json:
             _emit_json(payload)
         else:
@@ -766,10 +1033,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     payload = run_check(
         method=args.method,
         timeout=args.timeout,
-        wechat_app=Path(args.wechat_app),
+        wechat_app=wechat_app,
         db_dir=Path(args.db_dir) if args.db_dir else None,
         notes=args.notes,
         write=args.write,
+        wechat_version=args.wechat_version,
+        wechat_build=args.wechat_build,
     )
     if args.json:
         _emit_json(payload)

@@ -116,6 +116,39 @@ def make_matrix(tmp_path: Path, *, lldb_status: str = "pass") -> Path:
     return path
 
 
+def platform_entry(
+    platform: str,
+    platform_version: Optional[str],
+    wechat_version: str,
+    wechat_build: str,
+    methods: Dict[str, Any],
+) -> Dict[str, Any]:
+    return {
+        "platform": platform,
+        "platform_version": platform_version,
+        "wechat_version": wechat_version,
+        "wechat_build": wechat_build,
+        "methods": methods,
+    }
+
+
+def make_cross_platform_matrix(
+    tmp_path: Path,
+    entries: List[Dict[str, Any]],
+    name: str = "cross-platform-matrix.json",
+) -> Path:
+    path = tmp_path / name
+    path.write_text(
+        json.dumps(
+            {"schema": key_compat.SCHEMA_MATRIX, "entries": entries},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 @pytest.fixture
 def fake_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(key_compat, "current_platform", lambda: ("macos", "27.3.1"))
@@ -864,6 +897,475 @@ def test_today_local_and_run_check_use_local_date(
     payload = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
     assert payload["status"] == "pass"
     assert payload["checked_at"] == "2026-12-27"
+
+
+def test_current_platform_windows_reports_full_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(key_compat.sys, "platform", "win32")
+    monkeypatch.setattr(
+        key_compat.sys,
+        "getwindowsversion",
+        lambda: SimpleNamespace(major=10, minor=0, build=26200),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        key_compat.platform,
+        "version",
+        lambda: (_ for _ in ()).throw(AssertionError("getwindowsversion should win")),
+    )
+    assert key_compat.current_platform() == ("windows", "10.0.26200")
+
+    monkeypatch.setattr(
+        key_compat.sys,
+        "getwindowsversion",
+        lambda: (_ for _ in ()).throw(OSError("unavailable")),
+        raising=False,
+    )
+    monkeypatch.setattr(key_compat.platform, "version", lambda: "10.0.26100")
+    assert key_compat.current_platform() == ("windows", "10.0.26100")
+
+
+def test_windows_wechat_bundle_paths_missing_exe_and_version_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(key_compat, "_read_windows_file_version", lambda path: "4.2.2.13")
+    install = tmp_path / "Tencent" / "Weixin"
+    version_dir = install / "4.2.2.13"
+    version_dir.mkdir(parents=True)
+    exe = version_dir / "Weixin.exe"
+    exe.write_bytes(b"")
+
+    for custom in (exe, install, version_dir):
+        bundle = key_compat.read_wechat_bundle(custom, platform_name="windows")
+        assert bundle["found"] is True
+        assert bundle["version"] == "4.2.2.13"
+        assert bundle["build"] == "4.2.2.13"
+        assert bundle["error"] is None
+        assert bundle["path"] == str(custom.expanduser())
+
+    flat = tmp_path / "flat"
+    flat.mkdir()
+    flat_exe = flat / "Weixin.exe"
+    flat_exe.write_bytes(b"")
+    flat_bundle = key_compat.read_wechat_bundle(flat, platform_name="windows")
+    assert flat_bundle["found"] is True
+    assert flat_bundle["version"] == "4.2.2.13"
+
+    missing = tmp_path / "Missing" / "Weixin.exe"
+    missing_bundle = key_compat.read_wechat_bundle(missing, platform_name="windows")
+    assert missing_bundle["found"] is False
+    assert missing_bundle["version"] is None
+    assert missing_bundle["build"] is None
+    assert missing_bundle["error"] == "wechat_app_not_found"
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    empty_bundle = key_compat.read_wechat_bundle(empty_dir, platform_name="windows")
+    assert empty_bundle["found"] is False
+    assert empty_bundle["error"] == "weixin_exe_not_found"
+
+    monkeypatch.setattr(
+        key_compat,
+        "_read_windows_file_version",
+        lambda path: (_ for _ in ()).throw(RuntimeError(f"secret /Users/x {KEY_HEX}")),
+    )
+    failed_bundle = key_compat.read_wechat_bundle(flat_exe, platform_name="windows")
+    assert failed_bundle["found"] is True
+    assert failed_bundle["version"] is None
+    assert failed_bundle["build"] is None
+    assert failed_bundle["error"] == "file_version_unavailable"
+    assert "secret" not in json.dumps(failed_bundle)
+    assert KEY_HEX not in json.dumps(failed_bundle)
+
+    assert key_compat.default_wechat_app("windows") == Path(
+        r"C:\Program Files\Tencent\Weixin\Weixin.exe"
+    )
+
+
+def test_status_wechat_version_flags_override_detected_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_platform: None,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = make_app(tmp_path, version="4.2.2", build="270861")
+    matrix_path = make_cross_platform_matrix(
+        tmp_path,
+        [
+            platform_entry(
+                "macos",
+                "27.3.1",
+                "4.3.0",
+                "280001",
+                {
+                    "lldb": method_record("pass", notes="override lookup", verified=2, total=2),
+                    "vm": method_record("unverified", notes="vm unverified"),
+                    "shadow": method_record("unverified", notes="shadow unverified"),
+                },
+            )
+        ],
+        name="override-status-matrix.json",
+    )
+    monkeypatch.setattr(key_compat, "MATRIX_PATH", matrix_path)
+
+    detected = key_compat.build_status(wechat_app=app)
+    assert detected["wechat_version"] == "4.2.2"
+    assert detected["wechat_build"] == "270861"
+    assert detected["status"] == "unverified"
+    assert detected["matched"] is False
+
+    overridden = key_compat.build_status(
+        wechat_app=app,
+        wechat_version="4.3.0",
+        wechat_build="280001",
+    )
+    assert overridden["wechat_version"] == "4.3.0"
+    assert overridden["wechat_build"] == "280001"
+    assert overridden["status"] == "verified"
+    assert overridden["verified_methods"] == ["lldb"]
+    assert overridden["matched"] is True
+    assert "build_not_in_matrix" not in overridden["warnings"]
+
+    rc = key_compat.main(
+        [
+            "status",
+            "--wechat-app",
+            str(app),
+            "--wechat-version",
+            "4.3.0",
+            "--wechat-build",
+            "280001",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "verified"
+    assert output["wechat_version"] == "4.3.0"
+    assert output["wechat_build"] == "280001"
+
+
+def test_status_wechat_version_flags_on_linux_without_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(key_compat.sys, "platform", "linux")
+    monkeypatch.setattr(key_compat.platform, "release", lambda: "6.1.0")
+    matrix_path = make_cross_platform_matrix(
+        tmp_path,
+        [
+            platform_entry(
+                "linux",
+                "6.1.0",
+                "4.1.0",
+                "123456",
+                {
+                    "lldb": method_record("unverified", notes="linux lldb"),
+                    "vm": method_record("pass", notes="linux vm", verified=1, total=1),
+                    "shadow": method_record("unverified", notes="linux shadow"),
+                },
+            )
+        ],
+        name="linux-status-matrix.json",
+    )
+    payload = key_compat.build_status(
+        wechat_app=tmp_path / "missing",
+        matrix_path=matrix_path,
+        wechat_version="4.1.0",
+        wechat_build="123456",
+    )
+    assert payload["platform"] == "linux"
+    assert payload["platform_version"] == "6.1.0"
+    assert payload["wechat_version"] == "4.1.0"
+    assert payload["wechat_build"] == "123456"
+    assert payload["status"] == "verified"
+    assert payload["verified_methods"] == ["vm"]
+    assert payload["wechat_app_found"] is False
+    assert "wechat_app_not_found" not in payload["warnings"]
+
+
+def test_run_check_wechat_version_flags_override_and_write_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    app = make_app(tmp_path)
+    db_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db",),
+        plaintext=False,
+        name="override_check_db",
+    )
+    matrix_path = tmp_path / "override-check-matrix.json"
+    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX})
+
+    payload = key_compat.run_check(
+        method="lldb",
+        wechat_app=app,
+        db_dir=db_dir,
+        wechat_version="4.3.0",
+        wechat_build="280001",
+        write=True,
+        matrix_path=matrix_path,
+    )
+    assert payload["status"] == "pass"
+    assert payload["wechat_version"] == "4.3.0"
+    assert payload["wechat_build"] == "280001"
+    assert payload["matrix_updated"] is True
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    entry = key_compat.find_entry(matrix, "macos", "4.3.0", "280001", "27.3.1")
+    assert entry is not None
+    assert entry["wechat_version"] == "4.3.0"
+    assert entry["wechat_build"] == "280001"
+    assert entry["methods"]["lldb"]["status"] == "pass"
+
+
+def test_check_vm_routes_linux_scan_overrides_and_writes_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chatvault_mcp.crypto.linux_scan as linux_scan
+    import chatvault_mcp.crypto.windows_scan as windows_scan
+
+    monkeypatch.setattr(key_compat.sys, "platform", "linux")
+    monkeypatch.setattr(key_compat.platform, "release", lambda: "6.1.0")
+    db_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db",),
+        plaintext=False,
+        name="linux_db",
+    )
+    calls: Dict[str, Any] = {}
+
+    def fake_linux_extract(
+        db_dir_arg: Path,
+        pid: Optional[int] = None,
+        timeout_seconds: int = 45,
+        **kwargs: Any,
+    ) -> Dict[str, str]:
+        calls["db_dir"] = db_dir_arg
+        calls["pid"] = pid
+        calls["timeout_seconds"] = timeout_seconds
+        calls["kwargs"] = kwargs
+        return {"contact/contact.db": KEY_HEX}
+
+    monkeypatch.setattr(linux_scan, "extract_linux_keys", fake_linux_extract)
+    monkeypatch.setattr(
+        windows_scan,
+        "extract_windows_keys",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("windows scan must not run on linux")
+        ),
+    )
+    existing_entry = platform_entry(
+        "windows",
+        "10.0.26200",
+        "4.2.2.13",
+        "4.2.2.13",
+        {"vm": method_record("pass", notes="windows history", verified=19, total=19)},
+    )
+    matrix_path = make_cross_platform_matrix(
+        tmp_path,
+        [existing_entry],
+        name="linux-check-matrix.json",
+    )
+
+    payload = key_compat.run_check(
+        method="vm",
+        timeout=17,
+        wechat_app=tmp_path / "missing",
+        db_dir=db_dir,
+        wechat_version="4.1.0",
+        wechat_build="123456",
+        notes="linux vm test",
+        write=True,
+        matrix_path=matrix_path,
+    )
+    assert payload["status"] == "pass"
+    assert payload["method"] == "vm"
+    assert payload["platform"] == "linux"
+    assert payload["platform_version"] == "6.1.0"
+    assert payload["wechat_version"] == "4.1.0"
+    assert payload["wechat_build"] == "123456"
+    assert payload["verified_dbs"] == 1
+    assert payload["total_dbs"] == 1
+    assert payload["error_code"] is None
+    assert payload["matrix_updated"] is True
+    assert calls == {"db_dir": db_dir, "pid": None, "timeout_seconds": 17, "kwargs": {}}
+
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    assert matrix["entries"][0] == existing_entry
+    assert len(matrix["entries"]) == 2
+    entry = key_compat.find_entry(matrix, "linux", "4.1.0", "123456", "6.1.0")
+    assert entry is not None
+    assert entry["platform"] == "linux"
+    assert entry["platform_version"] == "6.1.0"
+    assert entry["wechat_version"] == "4.1.0"
+    assert entry["wechat_build"] == "123456"
+    record = entry["methods"]["vm"]
+    assert record["status"] == "pass"
+    assert record["notes"] == "linux vm test"
+    assert record["verified_dbs"] == 1
+
+
+def test_check_vm_routes_windows_scan_and_writes_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chatvault_mcp.crypto.linux_scan as linux_scan
+    import chatvault_mcp.crypto.windows_scan as windows_scan
+
+    monkeypatch.setattr(key_compat.sys, "platform", "win32")
+    monkeypatch.setattr(
+        key_compat.sys,
+        "getwindowsversion",
+        lambda: SimpleNamespace(major=10, minor=0, build=26200),
+        raising=False,
+    )
+    install = tmp_path / "Tencent" / "Weixin"
+    version_dir = install / "4.2.2.13"
+    version_dir.mkdir(parents=True)
+    (version_dir / "Weixin.exe").write_bytes(b"")
+    monkeypatch.setattr(key_compat, "_read_windows_file_version", lambda path: "4.2.2.13")
+    db_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db",),
+        plaintext=False,
+        name="windows_db",
+    )
+    calls: Dict[str, Any] = {}
+
+    def fake_windows_extract(
+        db_dir_arg: Path,
+        pid: Optional[int] = None,
+        timeout_seconds: int = 45,
+        **kwargs: Any,
+    ) -> Dict[str, str]:
+        calls["db_dir"] = db_dir_arg
+        calls["pid"] = pid
+        calls["timeout_seconds"] = timeout_seconds
+        calls["kwargs"] = kwargs
+        return {"contact/contact.db": KEY_HEX}
+
+    monkeypatch.setattr(windows_scan, "extract_windows_keys", fake_windows_extract)
+    monkeypatch.setattr(
+        windows_scan,
+        "discover_windows_db_storage",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("explicit db dir must win")
+        ),
+    )
+    monkeypatch.setattr(
+        linux_scan,
+        "extract_linux_keys",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("linux scan must not run on windows")
+        ),
+    )
+    matrix_path = tmp_path / "windows-check-matrix.json"
+
+    payload = key_compat.run_check(
+        method="vm",
+        timeout=23,
+        wechat_app=install,
+        db_dir=db_dir,
+        notes="windows vm test",
+        write=True,
+        matrix_path=matrix_path,
+    )
+    assert payload["status"] == "pass"
+    assert payload["method"] == "vm"
+    assert payload["platform"] == "windows"
+    assert payload["platform_version"] == "10.0.26200"
+    assert payload["wechat_version"] == "4.2.2.13"
+    assert payload["wechat_build"] == "4.2.2.13"
+    assert payload["verified_dbs"] == 1
+    assert payload["total_dbs"] == 1
+    assert payload["matrix_updated"] is True
+    assert calls == {"db_dir": db_dir, "pid": None, "timeout_seconds": 23, "kwargs": {}}
+
+    matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+    entry = key_compat.find_entry(matrix, "windows", "4.2.2.13", "4.2.2.13", "10.0.26200")
+    assert entry is not None
+    assert entry["methods"]["vm"]["status"] == "pass"
+    assert entry["methods"]["vm"]["notes"] == "windows vm test"
+    assert entry["methods"]["vm"]["verified_dbs"] == 1
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "platform_version"),
+    [("windows", "10.0.26200"), ("linux", "6.1.0")],
+)
+def test_non_macos_lldb_and_shadow_fail_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    platform_version: str,
+) -> None:
+    monkeypatch.setattr(
+        key_compat,
+        "current_platform",
+        lambda: (platform_name, platform_version),
+    )
+    db_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db",),
+        plaintext=False,
+        name=f"db_{platform_name}",
+    )
+    monkeypatch.setattr(
+        key_compat,
+        "_extract_lldb",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("lldb must not run")
+        ),
+    )
+    monkeypatch.setattr(
+        key_compat,
+        "_extract_shadow",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("shadow must not run")
+        ),
+    )
+    for method in ("lldb", "shadow"):
+        payload = key_compat.run_check(
+            method=method,
+            wechat_app=tmp_path / "missing",
+            db_dir=db_dir,
+        )
+        assert payload["status"] == "fail"
+        assert payload["error_code"] == f"{method}_unsupported"
+        assert payload["verified_dbs"] == 0
+        assert payload["matrix_updated"] is False
+        assert payload["platform"] == platform_name
+        assert payload["platform_version"] == platform_version
+
+
+def test_discover_db_dir_routes_windows_and_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chatvault_mcp.crypto.linux_scan as linux_scan
+    import chatvault_mcp.crypto.windows_scan as windows_scan
+
+    discovered = tmp_path / "discovered"
+    discovered.mkdir()
+    calls: List[str] = []
+
+    def fake_windows_discover() -> Path:
+        calls.append("windows")
+        return discovered
+
+    def fake_linux_discover() -> Path:
+        calls.append("linux")
+        return discovered
+
+    monkeypatch.setattr(windows_scan, "discover_windows_db_storage", fake_windows_discover)
+    monkeypatch.setattr(linux_scan, "discover_linux_db_storage", fake_linux_discover)
+    monkeypatch.setattr(
+        key_compat,
+        "_load_config",
+        lambda: SimpleNamespace(db_dir=tmp_path / "missing"),
+    )
+
+    monkeypatch.setattr(key_compat, "current_platform", lambda: ("windows", "10.0.26200"))
+    assert key_compat.resolve_db_dir(None) == discovered
+    monkeypatch.setattr(key_compat, "current_platform", lambda: ("linux", "6.1.0"))
+    assert key_compat.resolve_db_dir(None) == discovered
+    assert calls == ["windows", "linux"]
 
 
 _PLATFORM_LABELS = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}
