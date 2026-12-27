@@ -682,3 +682,50 @@ def test_randomized_against_unbounded_ledger(tmp_path, clock):
             reader, [RULE], state_path=path, messages_per_session=limit, backfill_seconds=10
         ).evaluate_once()
         check_delivery([int(e["sender"]) for e in result["events"]], expected)
+
+
+def test_invalid_identity_does_not_block_following_messages(tmp_path, clock):
+    reader = Reader()
+    reader.add("invalid")
+    reader.add(2)
+    reader.rows["a"][-1]["local_id"] = "invalid"
+    reader.add(3)
+    path = tmp_path / "state"
+    result = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=1).evaluate_once()
+    assert ids(result) == [3] and result["skipped_invalid"] == 2
+    assert not ids(WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once())
+
+
+def test_duplicate_rule_names_cannot_silently_share_cooldown_or_retries(tmp_path):
+    with pytest.raises(ValueError, match="unique"):
+        WatchTriggerEngine(Reader(), [RULE, TriggerRule(name=" one ", sessions=("a",))], state_path=tmp_path / "state")
+
+
+def test_invalid_unicode_in_state_is_quarantined_before_dispatch(tmp_path, clock):
+    reader = Reader()
+    reader.add(1, START - 1)
+    path = tmp_path / "state"
+    path.write_text(json.dumps({"cursors": {"\ud800": [START, 1]}}))
+    result = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=5).evaluate_once()
+    assert result["seeded"] and not ids(result)
+    assert list(tmp_path.glob("state.corrupt-*"))
+
+
+def test_bad_identity_does_not_abandon_retry_or_advance_floor(tmp_path, clock, monkeypatch):
+    reader = Reader()
+    reader.add(1)
+    path = tmp_path / "state"
+    engine = WatchTriggerEngine(reader, [RULE], state_path=path, backfill_seconds=600)
+
+    def fail(*args):
+        raise OSError
+
+    monkeypatch.setattr(engine, "_dispatch_action", fail)
+    initial = engine.evaluate_once()["events"][0]
+    reader.rows["a"][0].update(server_id="invalid", create_time=START + 900)
+    clock.now += 900
+    result = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()
+    assert result["skipped_invalid"] == 1 and not result["abandoned"]
+    reader.rows["a"][0].update(server_id=1, create_time=START)
+    retry, = WatchTriggerEngine(reader, [RULE], state_path=path).evaluate_once()["events"]
+    assert retry["event_id"] == initial["event_id"]

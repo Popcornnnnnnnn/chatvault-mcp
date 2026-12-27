@@ -30,7 +30,8 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 import urllib.request
 
 from chatvault_mcp.db.embeddings import _NoRedirectHandler, validate_loopback_embed_url
-from chatvault_mcp.db.open_loops import message_mentions_self, resolve_self_names
+from chatvault_mcp.db.open_loops import message_mentions_self, read_loop_messages, resolve_self_names
+from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.platform.notifier import send_notification
 from chatvault_mcp.privacy import PrivacyPolicy, redact_sensitive
 from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_session, is_session_excluded
@@ -299,6 +300,7 @@ def _decode_state(data: dict, now: int) -> dict:
         raise ValueError("Unknown trigger state version")
 
     _validate_state(data, now)
+    _encode(data)  # Reject unpaired Unicode surrogates before dispatch or checkpointing.
     return data
 
 
@@ -510,6 +512,8 @@ class WatchTriggerEngine:
         self._initialized = False
         self.reader = reader
         self.rules = [r for r in rules if r.enabled]
+        if len({r.name for r in self.rules}) != len(self.rules):
+            raise ValueError("Enabled trigger rule names must be unique")
         self.self_wxid = (self_wxid or getattr(reader, "wxid", "") or "").strip()
         self.self_names = resolve_self_names(reader, self.self_wxid, self_names)
         self.privacy_policy = privacy_policy
@@ -580,8 +584,9 @@ class WatchTriggerEngine:
         offset = 0
         while True:
             try:
-                page = self.reader.get_messages(
-                    name, limit=page_size, offset=offset, since_time=since,
+                page = read_loop_messages(
+                    self.reader, name, mentions=any(r.mentions_me for r in self.rules),
+                    limit=page_size, offset=offset, since_time=since,
                     order="asc", latest=False, compact=True,
                 )["messages"]
             except Exception as exc:
@@ -590,9 +595,10 @@ class WatchTriggerEngine:
                 return
             for msg in page:
                 try:
-                    value = msg.get("create_time")
+                    value = msg.get("create_time") if isinstance(msg, Mapping) else None
                     ts = _timestamp(int(value) if isinstance(value, str) else value)
                 except (TypeError, ValueError, OverflowError):
+                    missing.clear()
                     result["skipped_invalid"] += 1
                     continue
                 if ts >= since:
@@ -739,25 +745,26 @@ class WatchTriggerEngine:
             else SessionMetaIndex.empty()
         )
 
-        raw_chats = self.reader.list_chats(
-            limit=self.session_limit * 2 if has_policy else self.session_limit
-        )
-        chats = [dict(c) for c in (raw_chats or []) if isinstance(c, Mapping)]
-        if changed_sessions:
-            wanted = {str(s).strip() for s in changed_sessions if str(s).strip()}
-            if wanted:
-                chats = [c for c in chats if str(c.get("username") or "").strip() in wanted]
-
-        if has_policy and self.privacy_policy is not None:
-            meta_map = meta_index.meta_map
-            chats = [clean for c in chats if (clean := filter_session(self.privacy_policy, c, meta_index)) is not None]
+        wanted = frozenset(str(s).strip() for s in (changed_sessions or ()) if str(s).strip())
+        if has_policy:
+            # The privacy snapshot already contains all sessions in reader order.
+            raw_chats = meta_index.sessions.values()
+        elif wanted and isinstance(self.reader, HistoryReader):
+            raw_chats = self.reader.list_chats(limit=self.session_limit, allowed_sessions=wanted)
         else:
-            meta_map = {
-                str(c.get("username") or "").strip(): c
-                for c in chats
-                if c.get("username")
-            }
-        chats = chats[: self.session_limit]
+            raw_chats = self.reader.list_chats(limit=self.session_limit)
+
+        chats = []
+        for chat in raw_chats or ():
+            if not isinstance(chat, Mapping) or (wanted and str(chat.get("username") or "").strip() not in wanted):
+                continue
+            if has_policy:
+                chat = filter_session(self.privacy_policy, chat, meta_index)
+                if chat is None:
+                    continue
+            chats.append(chat)
+            if len(chats) == self.session_limit:
+                break
 
         state, seeded, warning = self._load_state(now_ts)
         result.update(seeded=seeded, scanned_sessions=len(chats))
@@ -817,8 +824,13 @@ class WatchTriggerEngine:
                     session["safe"] = deferred_at
                     if ts > last_retry:
                         break
+                try:
+                    keys = _message_keys(msg, ts)
+                except (TypeError, ValueError, OverflowError):
+                    missing.clear()  # A malformed identity cannot prove a retry was deleted.
+                    result["skipped_invalid"] += 1
+                    continue
                 latest = max(latest, ts)
-                keys = _message_keys(msg, ts)
                 done = session["done"]
                 if owners:
                     keys, room = _resolve_pending(session, owners, missing, keys, room)
@@ -851,7 +863,7 @@ class WatchTriggerEngine:
                 rules = self.rules
                 if has_policy and self.privacy_policy is not None:
                     filtered = self.privacy_policy.filter_message(
-                        msg, session_meta_map=meta_map, _name_index=meta_index.name_index, session=name
+                        msg, session_meta_map=meta_index.meta_map, _name_index=meta_index.name_index, session=name
                     )
                     if filtered is None:
                         rules = []

@@ -2335,23 +2335,28 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     """Run anti-recall watcher with dual-signal detection and message archiving."""
     import time
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_recall, scoped_recall_stats
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, scoped_recall_stats
     from chatvault_mcp.watcher.recall import RecallArchive
+    from chatvault_mcp.watcher.recall_merge import collect_known_usernames, filter_recall_dict
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as e:
-        if config_file:
-            raise click.ClickException("Cannot verify recall privacy settings.") from e
-        logger.debug("Config load note: %s", e)
-
-    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else Path("decrypted"))
-    if not db_dir and cfg is None and not target_db_dir.is_dir():
+        cfg = load_send_config_fallback(config_file=config_file)
+    except WeChatConfigError as exc:
+        raise click.ClickException("Cannot verify recall privacy settings.") from exc
+    if db_dir:
+        target_db_dir = Path(db_dir).expanduser()
+    else:
+        try:
+            target_db_dir = load_config(config_file=config_file).decrypted_dir
+        except WeChatConfigError:
+            target_db_dir = configured_decrypted_dir(config_file) or Path("decrypted")
+        except ValueError:
+            target_db_dir = Path("decrypted")
+    if not target_db_dir.is_dir():
         raise click.ClickException("No WeChat database directory found. Pass --db-dir or check your configuration.")
     archive_path = (Path(archive_dir) / "recall-archive.sqlite") if archive_dir else (
-        cfg.recall_archive_path if cfg and cfg.recall_archive_path else None
+        _resolve_cli_recall_archive_path(cfg, target_db_dir, db_dir=str(target_db_dir))
     )
 
     try:
@@ -2369,7 +2374,13 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
         if not rows or policy.is_empty:
             return rows
         meta = SessionMetaIndex.build(archive.reader, policy=policy)
-        return [clean for row in rows if (clean := filter_recall(policy, row, meta)) is not None]
+        known = collect_known_usernames(archive.reader, meta.meta_map)
+        return [
+            clean for row in rows
+            if (clean := filter_recall_dict(
+                row, reader=archive.reader, policy=policy, meta_index=meta, known_usernames=known
+            )) is not None
+        ]
 
     if once:
         click.echo("Running single scan...")
@@ -2883,15 +2894,11 @@ def dossier_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
-        recall_path = (
-            cfg.recall_archive_path
-            if cfg is not None and cfg.recall_archive_path is not None
-            else (data_dir / "recall-archive.sqlite")
-        )
+        recall_path = _resolve_cli_recall_archive_path(cfg, data_dir, db_dir=db_dir)
         recall_archive = None
         if recall_path.is_file():
             try:
-                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
+                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader, create_if_missing=False)
             except Exception:
                 recall_archive = None
         fav_reader = FavoritesReader(data_dir, reader=reader)

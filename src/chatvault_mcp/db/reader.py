@@ -1367,6 +1367,8 @@ class HistoryReader:
         compact: bool = False,
         sender: Optional[str] = None,
         max_content_bytes: int = MAX_CONTENT_BYTES,
+        *,
+        _include_mention_targets: bool = False,
     ) -> Dict[str, Any]:
         """Fetch messages for a conversation across all shards via TEMP VIEW union."""
         if order not in ("asc", "desc"):
@@ -1582,6 +1584,13 @@ class HistoryReader:
             messages, batch_max_sid = self._rows_to_messages(
                 tagged_rows, session=username, compact=compact, max_content_bytes=max_content_bytes
             )
+            if _include_mention_targets:
+                # Only internal mention scans need recipients. Never return raw source XML.
+                from chatvault_mcp.db.open_loops import extract_at_userlist
+
+                for msg, (row, _) in zip(messages, tagged_rows):
+                    if row[7]:
+                        msg["_mention_targets"] = extract_at_userlist(_fast_decode(row[7]))
             max_server_id = max(since_id, batch_max_sid)
 
             return {

@@ -856,3 +856,117 @@ def test_open_loops_privacy_scope_contact_tags_aliases_stub_and_cli_help(
     help_res = CliRunner().invoke(cli_main, ["open-loops", "--help"])
     assert help_res.exit_code == 0, help_res.output
     assert "Lookback window in days (1-365)" in help_res.output
+
+
+def test_mention_targets_survive_compact_reads_without_exposing_source(tmp_path):
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    room = "room_eng@chatroom"
+    table = md5_table(room)
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as db, db:
+        db.execute(f'UPDATE "{table}" SET message_content = "@Room alias review"')
+        db.execute(
+            f'INSERT INTO "{table}" VALUES(2, 302, 1, 2, 2, ?, 3, ?, "@Owner review", NULL, 0, 0)',
+            (now - 60, "<msgsource><atuserlist>wxid_other</atuserlist></msgsource>"),
+        )
+        db.execute(
+            f'INSERT INTO "{table}" VALUES(3, 303, 1, 3, 2, ?, 3, "", "mail@Owner.test", NULL, 0, 0)',
+            (now - 30,),
+        )
+    with HistoryReader(db_dir) as reader:
+        tracker = OpenLoopsTracker(reader, self_wxid="wxid_me_f1a6")
+        loops = tracker.scan(session_filter=room)
+        assert [i["server_id"] for i in loops["items"]] == [301]
+        result = WatchTriggerEngine(
+            reader, [TriggerRule(name="mention", mentions_me=True, cooldown_seconds=0)],
+            self_wxid="wxid_me_f1a6", dry_run=True, backfill_seconds=600,
+        ).evaluate_once()
+        assert [e["server_id"] for e in result["events"]] == [301]
+        for data in (reader.get_messages(room), loops, result):
+            assert "atuserlist" not in json.dumps(data) and "wxid_other" not in json.dumps(data)
+
+
+def test_open_loops_honors_reader_order_and_inclusive_time_window(tmp_path, monkeypatch):
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    monkeypatch.setattr(time, "time", lambda: now)
+    table = md5_table("wxid_alice")
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as db, db:
+        db.execute(f'DELETE FROM "{table}"')
+        db.executemany(
+            f'INSERT INTO "{table}" VALUES(?, ?, 1, ?, ?, ?, 3, "", ?, NULL, 0, 0)',
+            [
+                (1, 9, 1, 2, now - 86400, "I will send the file"),
+                (2, 8, 2, 2, now, "Ready?"),
+                (3, 7, 3, 1, now, "Yes"),
+                (4, 6, 4, 2, now + 1, "Done"),
+            ],
+        )
+    with HistoryReader(db_dir) as reader:
+        tracker = OpenLoopsTracker(reader, self_wxid="wxid_me")
+        items = tracker.scan(days=1, messages_per_session=3, session_filter="wxid_alice")["items"]
+        assert [i["server_id"] for i in items] == [9]
+
+
+def test_room_alias_exclusion_is_scoped_to_the_room(tmp_path):
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    room = "room_eng@chatroom"
+    with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as db, db:
+        db.execute("CREATE TABLE chat_room(id INTEGER, username TEXT)")
+        db.execute("INSERT INTO chat_room VALUES(1, ?)", (room,))
+        db.execute("CREATE TABLE chatroom_member(room_id INTEGER, member_id INTEGER, alias TEXT)")
+        db.execute("INSERT INTO chatroom_member VALUES(1, 4, 'Room Alias')")
+
+    class Reader:
+        contact_db = db_dir / "contact" / "contact.db"
+
+        def list_chats(self, limit, offset=0):
+            return [{"username": name} for name in (room, "other@chatroom")][offset:offset + limit]
+
+        def get_messages(self, session, **kwargs):
+            return {"messages": [dict(sender="Room Alias", content="@Owner hello", create_time=now)]}
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_hidden",))
+    items = OpenLoopsTracker(Reader(), self_names=("Owner",)).scan(privacy_policy=policy)["items"]
+    assert [i["session"] for i in items] == ["other@chatroom"]
+
+
+def test_group_members_with_same_name_have_separate_identities(tmp_path):
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    room = "room_eng@chatroom"
+    with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as db, db:
+        db.execute("UPDATE contact SET remark='Owner' WHERE username='wxid_alice'")
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as db, db:
+        table = md5_table(room)
+        db.execute(f'UPDATE "{table}" SET message_content="@Owner I will send the report"')
+        db.execute(f'INSERT INTO "{table}" VALUES(2, 302, 1, 2, 3, ?, 3, "", "Done", NULL, 0, 0)', (now - 30,))
+    with HistoryReader(db_dir) as reader:
+        result = OpenLoopsTracker(reader, self_wxid="wxid_me").scan(session_filter=room)
+        assert [i["kind"] for i in result["items"]] == ["group_mention", "their_commitment"]
+
+
+def test_cli_readout_hides_unverified_group_recall_under_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    room = "room_eng@chatroom"
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as db, db:
+        table = md5_table(room)
+        db.execute(f'UPDATE "{table}" SET real_sender_id=99, message_content="unverified body"')
+        db.execute(f'INSERT INTO "{table}" VALUES(2, 302, 10000, 2, 99, ?, 3, "", "撤回", NULL, 0, 0)', (now - 30,))
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "wxid_hidden")
+    result = CliRunner().invoke(cli_main, ["recall", "--db-dir", str(db_dir), "--session", room, "--once"])
+    assert result.exit_code == 0, result.output
+    assert "unverified body" not in result.output and "Detected 0 recalled messages" in result.output
+
+
+def test_excluded_chats_do_not_consume_scan_limit(tmp_path):
+    db_dir, _ = _seed_synthetic_workspace(tmp_path)
+    policy = PrivacyPolicy(excluded_contacts=("wxid_hidden",), excluded_groups=("room_eng@chatroom",))
+    with HistoryReader(db_dir) as reader:
+        result = OpenLoopsTracker(reader, self_wxid="wxid_me").scan(session_limit=1, privacy_policy=policy)
+        assert [i["session"] for i in result["items"]] == ["wxid_alice", "wxid_alice"]
+        rule = TriggerRule(name="budget", keywords=("budget",))
+        for scope in (policy, None):
+            engine = WatchTriggerEngine(
+                reader, [rule], session_limit=1, dry_run=True, backfill_seconds=600, privacy_policy=scope,
+            )
+            checked = engine.evaluate_once(changed_sessions=["wxid_alice"] if scope is None else None)
+            assert [e["server_id"] for e in checked["events"]] == [103]

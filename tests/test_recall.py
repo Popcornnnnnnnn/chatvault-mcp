@@ -820,9 +820,101 @@ def test_recall_skip_unchanged_avoids_rescanning_static_dbs(tmp_path: Path) -> N
     assert list_calls == 2
 
 
+def test_in_place_tip_preserves_indexed_body_and_never_archives_xml(tmp_path):
+    session = "room@im.chatroom"
+    original = dict(server_id=11, type=1, content="original", create_time=10)
+    reader = MockHistoryReader({session: [original]})
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive.index_current_messages(session)
+    tip = dict(original, type=10002, content="<revokemsg><newmsgid>11</newmsgid></revokemsg>")
+    reader._messages[session] = [tip]
+    assert RecallArchive(tmp_path / "cold", reader=reader).scan(session) == []
+    rec, = archive.scan(session)
+    assert rec["content"] == "original" and rec["chatroom_id"] == session
+    assert RecallArchive(tmp_path, reader=reader).scan(session) == []
 
 
+def test_plain_tip_matches_vanished_body_not_survivor_or_later_message(tmp_path):
+    session = "chat"
+    rows = [dict(server_id=i, type=1, create_time=i, content=str(i)) for i in (1, 2)]
+    reader = MockHistoryReader({session: rows})
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive.index_current_messages(session)
+    tip = dict(server_id=3, type=10000, create_time=3, content="撤回")
+    reader._messages[session] = [rows[0], tip, dict(rows[1], server_id=4, create_time=3)]
+    assert [r["server_id"] for r in archive.scan(session)] == [2]
+    assert [r["server_id"] for r in archive.list_recalls()] == [2]
 
 
+def test_sliding_window_ties_are_not_recalls(tmp_path):
+    rows = [dict(server_id=i, local_id=i, type=1, create_time=10) for i in range(1, 1002)]
+    reader = MockHistoryReader({"chat": rows[:1000]})
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive.index_current_messages("chat")
+    reader._messages["chat"] = rows[1:]
+    assert archive.scan("chat") == []
 
 
+def test_cli_recall_db_override_does_not_write_other_archive(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    other = tmp_path / "other.sqlite"
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"decrypted_dir": str(tmp_path / "other"), "recall_archive_path": str(other)}))
+    result = CliRunner().invoke(main, ["recall", "--config", str(cfg), "--db-dir", str(tmp_path), "--once"])
+    assert result.exit_code == 0, result.output
+    assert not other.exists()
+    assert (tmp_path / "recall-archive.sqlite").is_file()
+
+
+def test_recall_tip_and_body_are_one_transaction(tmp_path):
+    rows = [dict(server_id=i, type=1, create_time=i, content=str(i)) for i in (1, 2)]
+    rows.append(dict(server_id=3, type=10000, create_time=3, content="撤回"))
+    reader = MockHistoryReader({"chat": rows})
+    archive = RecallArchive(tmp_path, reader=reader)
+    stale = RecallArchive(tmp_path, reader=reader)
+    with contextlib.closing(sqlite3.connect(archive.archive_path)) as db:
+        db.execute("CREATE TRIGGER fail BEFORE INSERT ON processed_tips BEGIN SELECT RAISE(ABORT, 'stop'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="stop"):
+            archive.scan("chat")
+        assert archive.list_recalls() == []
+        db.execute("DROP TRIGGER fail")
+    assert [r["server_id"] for r in archive.scan("chat")] == [2]
+    assert stale.scan("chat") == []
+    assert [r["server_id"] for r in archive.list_recalls()] == [2]
+
+
+def test_recall_legacy_read_only_then_upgrade(tmp_path):
+    path = tmp_path / "recall-archive.sqlite"
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE recalls(id INTEGER PRIMARY KEY, server_id INTEGER UNIQUE, session TEXT, "
+                   "sender TEXT, content TEXT, recalled_at INTEGER, source TEXT)")
+        db.execute("INSERT INTO recalls VALUES(1, 1, 'chat', 'A', 'older', 10, 'tip')")
+    original = path.read_bytes()
+    reader = MockHistoryReader()
+    readonly = RecallArchive(tmp_path, reader=reader, create_if_missing=False)
+    assert [r["server_id"] for r in readonly.list_recalls(session="chat")] == [1]
+    assert path.read_bytes() == original
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive._persist_recall(dict(server_id=2, session="chat", content="newer", recalled_at=20, source="tip"))
+    assert [r["server_id"] for r in archive.list_recalls()] == [2, 1]
+
+
+def test_recall_rejects_malformed_privacy_config_before_creating_archive(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = tmp_path / "config.json"
+    cfg.write_text("{")
+    result = CliRunner().invoke(main, ["recall", "--config", str(cfg), "--db-dir", str(tmp_path), "--once"])
+    assert result.exit_code != 0
+    assert not (tmp_path / "recall-archive.sqlite").exists()
+
+
+def test_plain_tip_without_identity_cannot_cascade_across_restarts(tmp_path):
+    rows = [dict(server_id=i, type=1, create_time=i, content=str(i)) for i in (1, 2)]
+    rows.append(dict(server_id=0, type=10000, create_time=3, content="撤回"))
+    reader = MockHistoryReader({"chat": rows})
+    for _ in range(2):
+        assert RecallArchive(tmp_path, reader=reader).scan("chat") == []
+    rows[-1]["content"] = "<revokemsg><newmsgid>2</newmsgid></revokemsg>"
+    assert [r["server_id"] for r in RecallArchive(tmp_path, reader=reader).scan("chat")] == [2]

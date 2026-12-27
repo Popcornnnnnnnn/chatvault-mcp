@@ -27,8 +27,9 @@ from chatvault_mcp.db.dossier import (
     _coerce_text,
     _safe_int,
 )
+from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
+from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_session
 
 _AT_USERLIST_RE = re.compile(
     r"<atuserlist>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</atuserlist>",
@@ -70,6 +71,12 @@ def canonical_self_wxids(self_wxid: str) -> Tuple[str, ...]:
     return (clean,)
 
 
+def read_loop_messages(reader: Any, session: str, *, mentions: bool, **kwargs: Any) -> dict:
+    if mentions and isinstance(reader, HistoryReader):
+        kwargs["_include_mention_targets"] = True
+    return reader.get_messages(session, **kwargs)
+
+
 def message_mentions_self(
     msg: Mapping[str, Any],
     *,
@@ -79,9 +86,9 @@ def message_mentions_self(
     """Return True if a message directly @mentions the owner via <atuserlist> or @name text."""
     self_wxids_low = {w.lower() for w in canonical_self_wxids(self_wxid)}
     if self_wxids_low:
-        at_users = {u.lower() for u in extract_at_userlist(msg.get("source"))}
-        if self_wxids_low & at_users:
-            return True
+        targets = msg.get("_mention_targets") or extract_at_userlist(msg.get("source"))
+        if targets:
+            return any(u.lower() in self_wxids_low for u in targets)
 
     text = _coerce_text(msg.get("content"))
     if text and self_names:
@@ -94,22 +101,11 @@ def message_mentions_self(
             idx = text_cf.find(token)
             while idx >= 0:
                 after = idx + len(token)
-                # Require delimiter/space/punctuation after @name to avoid prefix collisions
-                if after >= len(text_cf) or text_cf[after] in (
-                    " ",
-                    "\t",
-                    "\n",
-                    "\u2005",
-                    ",",
-                    "，",
-                    ":",
-                    "：",
-                    ".",
-                    "。",
-                    "!",
-                    "！",
-                    "?",
-                    "？",
+                # Reject email addresses and longer names sharing the same prefix.
+                before = text_cf[idx - 1] if idx else " "
+                in_address = before.isascii() and (before.isalnum() or before in "._%+-")
+                if not in_address and (
+                    after == len(text_cf) or text_cf[after].isspace() or text_cf[after] in ",，:：.。!！?？"
                 ):
                     return True
                 idx = text_cf.find(token, idx + 1)
@@ -172,7 +168,10 @@ class OpenLoopsTracker:
         if self._self_wxids_low:
             if sender_wxid and sender_wxid.lower() in self._self_wxids_low:
                 return True
-            if sender_wxid and not is_group and sender_wxid.lower() == session_id.lower():
+            if sender_wxid and (
+                sender_wxid.lower() == session_id.lower()
+                or (is_group and getattr(msg.get("sender_wxid"), "verified", not sender_wxid.isdecimal()))
+            ):
                 return False
         if sender_name and sender_name.casefold() in self._self_names_cf:
             return True
@@ -194,54 +193,46 @@ class OpenLoopsTracker:
         eff_limit = max(1, min(_safe_int(limit, 30), 200))
         eff_sess_lim = max(1, min(_safe_int(session_limit, 40), 200))
         eff_msg_lim = max(1, min(_safe_int(messages_per_session, 60), 500))
-        cutoff = int(time.time()) - eff_days * 86400
+        now = int(time.time())
+        cutoff = now - eff_days * 86400
 
-        raw_chats = self.reader.list_chats(limit=eff_sess_lim * 2 if privacy_policy else eff_sess_lim)
-        chats = [dict(c) for c in (raw_chats or []) if isinstance(c, Mapping)]
+        has_policy = privacy_policy is not None and not privacy_policy.is_empty
+        if has_policy:
+            meta_index = SessionMetaIndex.build(self.reader, include_chats=True, policy=privacy_policy)
+            raw_chats = meta_index.sessions.values()
+        else:
+            meta_index = SessionMetaIndex.empty()
+            options = {}
+            if isinstance(self.reader, HistoryReader):
+                if session_filter:
+                    options["query"] = session_filter.strip()
+                if not include_groups:
+                    options["is_group"] = False
+            raw_chats = self.reader.list_chats(limit=eff_sess_lim, **options)
+        chats = (c for c in (raw_chats or ()) if isinstance(c, Mapping))
         if session_filter:
             filt = session_filter.strip()
             filt_cf = filt.casefold()
-            chats = [
+            chats = (
                 c
                 for c in chats
                 if str(c.get("username") or "").strip().casefold() == filt_cf
                 or filt_cf in str(c.get("display_name") or "").casefold()
                 or filt_cf in str(c.get("remark") or "").casefold()
                 or filt_cf in str(c.get("nick_name") or "").casefold()
-            ]
-
-        meta_map: Dict[str, Dict[str, Any]] = {}
-        name_index: Dict[str, List[Mapping[str, Any]]] = {}
-        if privacy_policy is not None and not privacy_policy.is_empty:
-            meta_index = SessionMetaIndex.build(
-                self.reader, include_chats=True, policy=privacy_policy
             )
-            meta_map = meta_index.meta_map
-            name_index = meta_index.name_index
-            chats = [
-                c
-                for c in chats
-                if not is_session_excluded(
-                    privacy_policy,
-                    str(c.get("username") or "").strip(),
-                    meta_index,
-                    extra_display=str(c.get("display_name") or ""),
-                    extra_remark=str(c.get("remark") or ""),
-                    extra_nick=str(c.get("nick_name") or c.get("nickname") or ""),
-                    extra_alias=str(c.get("alias") or ""),
-                    extra_tags=(
-                        None
-                        if str(c.get("username") or "").strip() in meta_map
-                        else (c.get("tags") or None)
-                    ),
-                    is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
-                )
-            ]
 
         items: List[Dict[str, Any]] = []
         scanned_sessions = 0
 
-        for chat in chats[:eff_sess_lim]:
+        remaining = eff_sess_lim
+        for chat in chats:
+            if not remaining:
+                break
+            if has_policy:
+                chat = filter_session(privacy_policy, chat, meta_index)
+                if chat is None:
+                    continue
             uname = str(chat.get("username") or "").strip()
             if not uname:
                 continue
@@ -254,10 +245,12 @@ class OpenLoopsTracker:
             if is_group and not include_groups:
                 continue
 
+            remaining -= 1
             display_name = str(chat.get("display_name") or uname).strip() or uname
             try:
-                resp = self.reader.get_messages(
-                    uname,
+                resp = read_loop_messages(
+                    self.reader, uname, mentions=is_group and bool(self.self_wxid),
+                    until_time=now,
                     limit=eff_msg_lim,
                     since_time=cutoff,
                     latest=True,
@@ -267,20 +260,21 @@ class OpenLoopsTracker:
                 continue
 
             raw_msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
-            if privacy_policy is not None and not privacy_policy.is_empty:
+            if has_policy:
                 raw_msgs = privacy_policy.filter_messages(
                     raw_msgs,
-                    session_meta_map=meta_map,
-                    name_index=name_index,
+                    session=uname,
+                    session_meta_map=meta_index.meta_map,
+                    name_index=meta_index.name_index,
                 )
-            if not raw_msgs:
-                continue
-
-            scanned_sessions += 1
+            # Preserve the reader's sequence order within a second. Server IDs are not ordered.
             msgs = sorted(
-                raw_msgs,
-                key=lambda m: (_safe_int(m.get("create_time")), _safe_int(m.get("server_id"))),
+                (m for m in raw_msgs if cutoff <= _safe_int(m.get("create_time")) <= now),
+                key=lambda m: _safe_int(m.get("create_time")),
             )
+            if not msgs:
+                continue
+            scanned_sessions += 1
             n = len(msgs)
             session_loops: List[Dict[str, Any]] = []
 
@@ -297,8 +291,6 @@ class OpenLoopsTracker:
                 for idx in range(n - 1, -1, -1):
                     msg = msgs[idx]
                     ts = _safe_int(msg.get("create_time"))
-                    if ts < cutoff:
-                        continue
                     if has_self_after[idx]:
                         # Owner already replied after all older DM questions
                         break
@@ -333,7 +325,7 @@ class OpenLoopsTracker:
                 for idx in range(n - 1, -1, -1):
                     msg = msgs[idx]
                     ts = _safe_int(msg.get("create_time"))
-                    if ts < cutoff or has_self_after[idx]:
+                    if has_self_after[idx]:
                         continue
                     if self._is_self_message(msg, uname, is_group=True):
                         continue
@@ -343,11 +335,6 @@ class OpenLoopsTracker:
                         continue
                     speaker = _coerce_text(msg.get("sender")).strip()
                     speaker_wxid = _coerce_text(msg.get("sender_wxid")).strip()
-                    if privacy_policy is not None and not privacy_policy.is_empty:
-                        if privacy_policy._is_person_excluded(
-                            speaker_wxid, speaker, meta_map, name_index
-                        ):
-                            continue
                     text = _coerce_text(msg.get("content")).strip()
                     session_loops.append(
                         {
@@ -371,8 +358,6 @@ class OpenLoopsTracker:
             for idx in range(n - 1, -1, -1):
                 msg = msgs[idx]
                 ts = _safe_int(msg.get("create_time"))
-                if ts < cutoff:
-                    continue
                 text = _coerce_text(msg.get("content")).strip()
                 if not text:
                     continue
@@ -396,9 +381,14 @@ class OpenLoopsTracker:
                     if not later_text:
                         continue
                     later_self = self._is_self_message(later, uname, is_group=is_group)
-                    if later_self == by_self and _CLOSURE_RE.search(later_text):
-                        closed = True
-                        break
+                    if later_self != by_self or not _CLOSURE_RE.search(later_text):
+                        continue
+                    if is_group and not by_self:
+                        actor = msg.get("sender_wxid") or msg.get("sender")
+                        if not actor or actor != (later.get("sender_wxid") or later.get("sender")):
+                            continue
+                    closed = True
+                    break
                 if closed:
                     continue
 
@@ -406,16 +396,6 @@ class OpenLoopsTracker:
                     "me" if by_self else display_name
                 )
                 speaker_wxid = _coerce_text(msg.get("sender_wxid")).strip()
-                if (
-                    not by_self
-                    and privacy_policy is not None
-                    and not privacy_policy.is_empty
-                    and privacy_policy._is_person_excluded(
-                        speaker_wxid, speaker, meta_map, name_index
-                    )
-                ):
-                    continue
-
                 seen_commitment_keys.add((kind, _safe_int(msg.get("server_id"))))
                 session_loops.append(
                     {

@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.reader import HistoryReader
-
+from chatvault_mcp.privacy import _is_group_session_id
 from chatvault_mcp.private_files import _reject_path_symlinks, prepare_private_database
 
 logger = logging.getLogger("chatvault_mcp.watcher.recall")
@@ -38,6 +38,10 @@ TYPE_REVOKE = 10002
 TIP_MARKS = ("撤回", "recalled a message", "revokemsg")
 
 _DBFileSignature = Tuple[str, int, int, int, int, int]
+_ARCHIVE_COLUMNS = {
+    "media_path": "TEXT", "sender_wxid": "TEXT", "chatroom_id": "TEXT",
+    "seq": "INTEGER", "created_at": "INTEGER", "detected_at": "INTEGER",
+}
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -128,6 +132,7 @@ class RecallArchive:
             prepare_private_database(self.archive_path)
             with contextlib.closing(self._connect_rw()) as db:
                 with db:
+                    db.execute("BEGIN IMMEDIATE")
                     db.execute(
                         """
                         CREATE TABLE IF NOT EXISTS recalls (
@@ -147,6 +152,10 @@ class RecallArchive:
                         )
                         """
                     )
+                    columns = {row[1] for row in db.execute("PRAGMA table_info(recalls)")}
+                    for name, kind in _ARCHIVE_COLUMNS.items():
+                        if name not in columns:
+                            db.execute(f"ALTER TABLE recalls ADD COLUMN {name} {kind}")
                     db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_session ON recalls(session);")
                     db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_recalled_at ON recalls(recalled_at);")
                     db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_source ON recalls(source);")
@@ -348,8 +357,28 @@ class RecallArchive:
         )
         curr_map = {m["server_id"]: m for m in current_msgs if m.get("server_id")}
 
+        old_map = self._indexed_msgs.get(session, {})
+        # A full page can split a second. Rows before the first overlapping
+        # message in that second may have slid off the page.
+        boundary = 0
+        evicted = set()
+        if len(current_msgs) >= 1000:
+            boundary = min((t for m in current_msgs if (t := _safe_int(m.get("create_time"))) > 0), default=0)
+            for sid, old in old_map.items():
+                if sid in curr_map and _safe_int(old.get("create_time")) == boundary:
+                    break
+                if _safe_int(old.get("create_time")) == boundary:
+                    evicted.add(sid)
+
+        vanished = {
+            sid: old for sid, old in old_map.items()
+            if sid not in curr_map and sid not in evicted
+            and _safe_int(old.get("create_time")) >= boundary
+            and old.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE)
+        }
+
         # Signal 1: SysMsg tip detection
-        for m in current_msgs:
+        for index, m in enumerate(current_msgs):
             m_type = m.get("type", 0)
             if m_type not in (TYPE_SYSMSG, TYPE_REVOKE):
                 continue
@@ -362,130 +391,87 @@ class RecallArchive:
                 if tip_sid and tip_sid in self._processed_tip_ids:
                     continue
 
-                target = None
-                # Exact match via newmsgid if present
-                if tip_info["newmsgid"]:
-                    target = curr_map.get(tip_info["newmsgid"])
-                    if not target and session in self._indexed_msgs:
-                        target = self._indexed_msgs[session].get(tip_info["newmsgid"])
+                target_id = tip_info["newmsgid"]
+                if target_id:
+                    target = curr_map.get(target_id)
+                    # A revoke may overwrite the original row with the same server ID.
+                    if not target or target.get("type") in (TYPE_SYSMSG, TYPE_REVOKE):
+                        target = old_map.get(target_id)
+                else:
+                    # Without a stable tip ID each rescan could claim another prior message.
+                    # Exact XML targets and vanished bodies remain independently detectable.
+                    if not tip_sid:
+                        continue
+                    tip_time = _safe_int(m.get("create_time"))
+                    target = old_map.get(tip_sid)
+                    if not target or target.get("type") in (TYPE_SYSMSG, TYPE_REVOKE):
+                        # Prefer actual disappearances over unrelated surviving messages.
+                        target = next((
+                            x for candidates in (vanished.values(), current_msgs[:index])
+                            for x in reversed(candidates)
+                            if x.get("server_id") and x.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE)
+                            and 0 <= tip_time - _safe_int(x.get("create_time")) <= 300
+                            and not self._is_recalled(x["server_id"])
+                        ), None)
 
-                # Fallback: preceding message before tip timestamp (only when newmsgid is absent)
-                if target is None and not tip_info["newmsgid"]:
-                    tip_time = _safe_int(m.get("create_time"), 0)
-                    prev_msgs = [
-                        x
-                        for x in current_msgs
-                        if 0 <= (tip_time - _safe_int(x.get("create_time"), 0)) <= 300
-                        and x.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE)
-                        and x.get("server_id") != m.get("server_id")
-                        and not self._is_recalled(x.get("server_id"))
-                    ]
-                    if prev_msgs:
-                        target = prev_msgs[-1]
-                    elif session in self._indexed_msgs:
-                        prev_indexed = [
-                            x
-                            for x in self._indexed_msgs[session].values()
-                            if 0 <= (tip_time - _safe_int(x.get("create_time"), 0)) <= 300
-                            and x.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE)
-                            and x.get("server_id") != m.get("server_id")
-                            and not self._is_recalled(x.get("server_id"))
-                        ]
-                        if prev_indexed:
-                            target = sorted(
-                                prev_indexed,
-                                key=lambda x: (
-                                    _safe_int(x.get("create_time"), 0),
-                                    _safe_int(x.get("local_id"), 0),
-                                ),
-                            )[-1]
-
-                if target is not None:
-                    sid = target.get("server_id")
-                    if sid and not self._is_recalled(sid):
-                        now_ts = int(time.time())
-                        _raw_wxid = target.get("sender_wxid") or ""
-                        rec = {
-                            "server_id": sid,
-                            "session": session,
-                            "sender": target.get("sender", ""),
-                            "sender_wxid": str(_raw_wxid) if getattr(_raw_wxid, "verified", True) else "",
-                            "chatroom_id": session if "@chatroom" in session else None,
-                            "content": target.get("content", ""),
-                            "media_path": self._extract_media_path(target.get("content", "")),
-                            "recalled_at": _safe_int(m.get("create_time"), now_ts),
-                            "source": "tip",
-                            "seq": _safe_int(target.get("local_id") or target.get("sort_seq"), 0),
-                            "created_at": _safe_int(target.get("create_time"), 0) if target.get("create_time") is not None else None,
-                            "detected_at": now_ts,
-                        }
+                if target and target.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE):
+                    rec = self._record(session, target, "tip", m.get("create_time"))
+                    if self._persist_recall(rec, tip_sid):
                         detected.append(rec)
-                        self._persist_recall(rec)
-                    if tip_sid:
-                        self._persist_processed_tip(tip_sid)
 
         # Signal 2: Vanished diff detection
-        if session in self._indexed_msgs:
-            old_map = self._indexed_msgs[session]
-            # Safety guard: prevent treating entire emptied database as mass recall
-            if len(curr_map) == 0 and len(old_map) > 0:
-                logger.warning(
-                    "Session %s messages were completely cleared; skipping mass recall diff",
-                    session,
-                )
-                self._indexed_msgs[session] = curr_map
-                return detected
-
-            is_sliding_window = len(current_msgs) >= 1000 or len(old_map) >= 1000
-            valid_times = [
-                _safe_int(m.get("create_time"), 0)
-                for m in current_msgs
-                if _safe_int(m.get("create_time"), 0) > 0
-            ]
-            min_curr_time = min(valid_times) if valid_times else 0
-
-            for sid, old_m in old_map.items():
-                if sid not in curr_map and old_m.get("type") not in (TYPE_SYSMSG, TYPE_REVOKE):
-                    if is_sliding_window and _safe_int(old_m.get("create_time"), 0) < min_curr_time:
-                        continue
-                    if not self._is_recalled(sid):
-                        now_ts = int(time.time())
-                        _raw_wxid = old_m.get("sender_wxid") or ""
-                        rec = {
-                            "server_id": sid,
-                            "session": session,
-                            "sender": old_m.get("sender", ""),
-                            "sender_wxid": str(_raw_wxid) if getattr(_raw_wxid, "verified", True) else "",
-                            "chatroom_id": session if "@chatroom" in session else None,
-                            "content": old_m.get("content", ""),
-                            "media_path": self._extract_media_path(old_m.get("content", "")),
-                            "recalled_at": now_ts,
-                            "source": "diff",
-                            "seq": _safe_int(old_m.get("local_id") or old_m.get("sort_seq"), 0),
-                            "created_at": _safe_int(old_m.get("create_time"), 0) if old_m.get("create_time") is not None else None,
-                            "detected_at": now_ts,
-                        }
+        if not curr_map and old_map:
+            logger.warning("Session messages were completely cleared; skipping mass recall diff")
+        else:
+            for sid, old in vanished.items():
+                if not self._is_recalled(sid):
+                    rec = self._record(session, old, "diff")
+                    if self._persist_recall(rec):
                         detected.append(rec)
-                        self._persist_recall(rec)
 
         self._indexed_msgs[session] = curr_map
         return detected
 
-    def _persist_recall(self, rec: Dict[str, Any]) -> None:
-        """Persist recall record to SQLite database. OperationalError propagates."""
+    def _record(self, session: str, target: dict, source: str, recalled_at: Any = None) -> dict:
+        now = int(time.time())
+        actor = target.get("sender_wxid") or ""
+        return {
+            "server_id": target["server_id"],
+            "session": session,
+            "sender": target.get("sender", ""),
+            "sender_wxid": str(actor) if getattr(actor, "verified", True) else "",
+            "chatroom_id": session if _is_group_session_id(session) else None,
+            "content": target.get("content", ""),
+            "media_path": self._extract_media_path(target.get("content", "")),
+            "recalled_at": _safe_int(recalled_at, now),
+            "source": source,
+            "seq": _safe_int(target.get("local_id") or target.get("sort_seq")),
+            "created_at": _safe_int(target["create_time"]) if target.get("create_time") is not None else None,
+            "detected_at": now,
+        }
+
+    def _persist_recall(self, rec: Dict[str, Any], tip_sid: Optional[int] = None) -> bool:
+        """Commit the tip and original together so a retry cannot select another body."""
         with self._lock:
             self._ensure_db()
             if self.archive_path.is_symlink():
                 raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
             with contextlib.closing(self._connect_rw()) as db:
                 with db:
-                    db.execute(
+                    if tip_sid:
+                        claimed = db.execute(
+                            "INSERT OR IGNORE INTO processed_tips(tip_server_id) VALUES(?)", (tip_sid,)
+                        )
+                        if not claimed.rowcount:
+                            self._processed_tip_ids.add(tip_sid)
+                            return False
+                    inserted = db.execute(
                         """
-                        INSERT OR IGNORE INTO recalls(
+                        INSERT INTO recalls(
                             server_id, session, sender, content, recalled_at, source,
                             media_path, sender_wxid, chatroom_id, seq, created_at, detected_at
                         )
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(server_id) DO NOTHING
                         """,
                         (
                             rec.get("server_id"),
@@ -499,7 +485,7 @@ class RecallArchive:
                             rec.get("chatroom_id")
                             or (
                                 rec.get("session")
-                                if "@chatroom" in str(rec.get("session", ""))
+                                if _is_group_session_id(rec.get("session", ""))
                                 else None
                             ),
                             _safe_int(rec.get("seq"), 0),
@@ -509,22 +495,9 @@ class RecallArchive:
                     )
                 if rec.get("server_id"):
                     self._archived_server_ids.add(rec["server_id"])
-
-    def _persist_processed_tip(self, tip_server_id: int) -> None:
-        """Record processed tip server_id to SQLite database."""
-        if not tip_server_id:
-            return
-        with self._lock:
-            self._ensure_db()
-            if self.archive_path.is_symlink():
-                raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-            with contextlib.closing(self._connect_rw()) as db:
-                with db:
-                    db.execute(
-                        "INSERT OR IGNORE INTO processed_tips(tip_server_id) VALUES(?)",
-                        (tip_server_id,),
-                    )
-            self._processed_tip_ids.add(tip_server_id)
+                if tip_sid:
+                    self._processed_tip_ids.add(tip_sid)
+                return bool(inserted.rowcount)
 
     @staticmethod
     def _sanitize_media_path(media_path: Any) -> Any:
@@ -616,15 +589,21 @@ class RecallArchive:
         eff_offset = max(0, _safe_int(offset, 0))
         eff_since = _safe_int(since, 0) if since is not None else None
         with contextlib.closing(self._connect_ro()) as db:
-            sql = (
-                "SELECT server_id, session, sender, content, recalled_at, source, "
-                "media_path, sender_wxid, chatroom_id, seq FROM recalls"
+            # Read older archives without upgrading them on a query-only path.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(recalls)")}
+            optional = ", ".join(
+                name if name in columns else "NULL" for name in ("media_path", "sender_wxid", "chatroom_id", "seq")
             )
+            sql = f"SELECT server_id, session, sender, content, recalled_at, source, {optional} FROM recalls"
             params: List[Any] = []
             where: List[str] = []
             if target_session:
-                where.append("(session = ? OR chatroom_id = ?)")
-                params.extend([target_session, target_session])
+                if "chatroom_id" in columns:
+                    where.append("(session = ? OR chatroom_id = ?)")
+                    params.extend([target_session, target_session])
+                else:
+                    where.append("session = ?")
+                    params.append(target_session)
             if eff_since is not None:
                 where.append("recalled_at >= ?")
                 params.append(eff_since)
