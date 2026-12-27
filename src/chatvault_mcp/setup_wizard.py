@@ -883,8 +883,15 @@ def write_outbound_config(
     if target.is_symlink():
         raise ValueError(f"Refusing to follow symlink config path: {target}")
 
+    with cross_process_file_lock(target):
+        return _merge_outbound_config(target, clean_url, norm_mode, norm_approval, allowed_targets)
+
+
+def _merge_outbound_config(
+    target: Path, clean_url: str, norm_mode: str, norm_approval: str, allowed_targets: Optional[Sequence[str]],
+) -> Dict[str, Any]:
     data: Dict[str, Any] = {}
-    raw_text: Optional[str] = None
+    original: Optional[bytes] = None
     backup_path: Optional[Path] = None
     if os.path.lexists(target):
         if target.is_symlink():
@@ -892,9 +899,9 @@ def write_outbound_config(
         if target.is_dir():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
         try:
-            with open_private_input(target, mode="r") as src:
-                raw_text = src.read()
-            loaded = json.loads(raw_text)
+            with open_private_input(target, mode="rb") as src:
+                original = src.read()
+            loaded = json.loads(original.decode("utf-8"))
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise ValueError(
                 f"Refusing to overwrite unreadable or corrupt JSON config: {target}"
@@ -913,21 +920,24 @@ def write_outbound_config(
         else:
             resolved_targets = ["filehelper"]
 
+    updated = {
+        **data,
+        "send_api_url": clean_url,
+        "send_outbound_mode": norm_mode,
+        "send_require_allowlist": True,
+        "send_approval_mode": norm_approval,
+        "send_allowed_targets": resolved_targets,
+    }
     try:
-        if raw_text is not None:
-            backup_path = target.with_name(target.name + ".bak")
-            with private_output(backup_path, "w") as bak:
-                bak.write(raw_text)
+        if updated != data or data.get("send_require_allowlist") is not True:
+            if original is not None:
+                backup_path = target.with_name(target.name + ".bak")
+                with private_output(backup_path) as bak:
+                    bak.write(original)
 
-        data["send_api_url"] = clean_url
-        data["send_outbound_mode"] = norm_mode
-        data["send_require_allowlist"] = True
-        data["send_approval_mode"] = norm_approval
-        data["send_allowed_targets"] = resolved_targets
-
-        with private_output(target, "w") as out:
-            json.dump(data, out, indent=2, ensure_ascii=False)
-            out.write("\n")
+            with private_output(target, "w", replace=original is not None) as out:
+                json.dump(updated, out, indent=2, ensure_ascii=False)
+                out.write("\n")
     except OSError as exc:
         raise ValueError(f"Failed writing private outbound config {target}: {exc}") from exc
 

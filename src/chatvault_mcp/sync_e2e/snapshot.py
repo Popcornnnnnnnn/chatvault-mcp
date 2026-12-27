@@ -228,5 +228,5 @@ class SnapshotClient:
             head, _ = self._load(passphrase)
             if not head.history:
                 raise SyncError("No snapshot published yet.")
-            head.tree.restore(output)
-            return self._save(head)
+            with head.tree.restoring(output):
+                return self._save(head)

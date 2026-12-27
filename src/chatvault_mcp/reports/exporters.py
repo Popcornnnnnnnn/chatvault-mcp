@@ -18,19 +18,28 @@ from __future__ import annotations
 
 import csv
 import datetime
+import hashlib
 import html as _html
 import json
 from pathlib import Path, PurePosixPath
 import re
+import stat
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 
 from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
-from chatvault_mcp.db.message_format import strip_group_sender_prefix
-from chatvault_mcp.privacy import PrivacyPolicy, redact_text
-from chatvault_mcp.private_files import _make_private_directory, private_output
+from chatvault_mcp.db.media import _read_file_safe
+from chatvault_mcp.db.message_format import _safe_http_url, strip_group_sender_prefix
+from chatvault_mcp.privacy import PrivacyPolicy, map_card_text, redact_sensitive, redact_text
+from chatvault_mcp.private_files import (
+    _make_private_directory,
+    private_output,
+    reject_path_symlinks,
+    windows_reserved_name,
+)
 from chatvault_mcp.reports.html_reports import (
     _esc,
     _extract_msg_text,
@@ -84,7 +93,53 @@ def _safe_filename_stem(raw: str, fallback: str = "wechat-session") -> str:
     cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
     if not cleaned or cleaned in (".", ".."):
         return fallback
-    return cleaned[:96]
+    if windows_reserved_name(cleaned):
+        cleaned = "_" + cleaned
+    # Leave room for extensions and collision suffixes on byte-limited filesystems.
+    encoded = cleaned.encode("utf-8")
+    if len(cleaned) > 96 or len(encoded) > 210:
+        prefix = encoded[:200].decode("utf-8", errors="ignore")[:87]
+        return f"{prefix}-{hashlib.sha256(encoded).hexdigest()[:8]}"
+    return cleaned
+
+
+def _vault_file(directory: Path, filename: str) -> Path:
+    if Path(filename).name != filename or windows_reserved_name(filename):
+        raise ValueError("Unsafe vault filename")
+    try:
+        return reject_path_symlinks(directory / filename)
+    except OSError as exc:
+        raise ValueError("Unsafe vault path") from exc
+
+
+def _redact_export_text(text: str) -> str:
+    return redact_text(redact_sensitive(text))[0]
+
+
+def sanitize_clipping_url(raw_url: Any, *, redact: bool = False) -> str:
+    """Validate HTTP(S) URL, strip sensitive query params, and optionally redact embedded PII."""
+    safe = _safe_url(raw_url)
+    if not safe:
+        return ""
+    cleaned = _safe_http_url(safe)
+    if not cleaned:
+        return ""
+    if redact:
+        parts = urlsplit(cleaned)
+        decoded_path = unquote(parts.path)
+        redacted_path = _redact_export_text(decoded_path)
+        final_path = parts.path if redacted_path == decoded_path else quote(redacted_path, safe="/[]_")
+        if parts.query:
+            redacted_pairs = [
+                (_redact_export_text(k), _redact_export_text(v))
+                for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            ]
+            final_query = urlencode(redacted_pairs, safe="[]_")
+        else:
+            final_query = ""
+        cleaned = urlunsplit((parts.scheme, parts.netloc, final_path, final_query, ""))
+        cleaned = _redact_export_text(cleaned)
+    return cleaned
 
 
 def _safe_wikilink_label(raw: str) -> str:
@@ -176,7 +231,6 @@ def _xml_fallback_summary(
     limit_bytes: int = MAX_MESSAGE_XML_BYTES,
     title_hint: str = "",
     force_merged: bool = False,
-    redact: bool = False,
     privacy_policy: Optional[PrivacyPolicy] = None,
     session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
 ) -> Tuple[str, str]:
@@ -185,8 +239,6 @@ def _xml_fallback_summary(
     title = title_hint.strip() or _extract_safe_xml_title(raw)
     if _title_mentions_excluded(title, privacy_policy, session_meta_map):
         title = ""
-    if redact and title:
-        title = redact_text(title)[0]
     type_m = _XML_TYPE_SNIPPET_RE.search(head)
     app_type = type_m.group(1) if type_m else ""
     head_low = head.lower()
@@ -224,6 +276,20 @@ def _parse_rich_content(
     redact: bool = False,
     privacy_policy: Optional[PrivacyPolicy] = None,
     session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    parsed = _extract_rich_content(msg, privacy_policy=privacy_policy, session_meta_map=session_meta_map)
+    if redact:
+        # XML decoding can reintroduce sensitive strings after upstream redaction.
+        parsed["url"] = sanitize_clipping_url(parsed["url"], redact=True)
+        return map_card_text(parsed, _redact_export_text)
+    return parsed
+
+
+def _extract_rich_content(
+    msg: Dict[str, Any],
+    *,
+    privacy_policy: Optional[PrivacyPolicy],
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]],
 ) -> Dict[str, Any]:
     """Extract structured reply quote, merged-forward items, or link info from XML/dict."""
     raw = clean_content(_extract_msg_text(msg)).strip()
@@ -266,7 +332,6 @@ def _parse_rich_content(
             xml_candidate,
             oversized=True,
             limit_bytes=MAX_MESSAGE_XML_BYTES,
-            redact=redact,
             privacy_policy=privacy_policy,
             session_meta_map=session_meta_map,
         )
@@ -282,7 +347,6 @@ def _parse_rich_content(
                 xml_candidate,
                 oversized=False,
                 limit_bytes=MAX_MESSAGE_XML_BYTES,
-                redact=redact,
                 privacy_policy=privacy_policy,
                 session_meta_map=session_meta_map,
             )
@@ -336,7 +400,6 @@ def _parse_rich_content(
                 limit_bytes=MAX_MESSAGE_XML_BYTES,
                 title_hint=title,
                 force_merged=True,
-                redact=redact,
                 privacy_policy=privacy_policy,
                 session_meta_map=session_meta_map,
             )
@@ -371,10 +434,23 @@ def _sort_messages_chronologically(messages: Sequence[Dict[str, Any]]) -> List[D
     return [pair[1] for pair in indexed]
 
 
+def _read_export_media(path: Path) -> Optional[bytes]:
+    try:
+        path = reject_path_symlinks(path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        return _read_file_safe(path, _MAX_MEDIA_COPY_BYTES)
+    except (OSError, ValueError):
+        return None
+
+
 def _copy_safe_media_file(
     msg: Dict[str, Any],
     attachments_dir: Path,
     idx: int,
+    *,
+    redact: bool,
 ) -> Optional[str]:
     raw_path = None
     for key in ("media_path", "file_path", "local_path", "audio_path", "image_path"):
@@ -384,32 +460,28 @@ def _copy_safe_media_file(
     if not raw_path:
         return None
     src = Path(raw_path)
-    if not src.exists() or src.is_symlink() or not src.is_file():
-        return None
-    try:
-        size = src.stat().st_size
-    except OSError:
-        return None
-    if size > _MAX_MEDIA_COPY_BYTES:
+    data = _read_export_media(src)
+    if data is None:
         return None
 
     ext = src.suffix.lower()
     if not re.fullmatch(r"\.[a-z0-9]{1,10}", ext):
         ext = ""
-    stem = _safe_filename_stem(src.stem, fallback=f"media_{idx}")
-    dest = (attachments_dir / f"{stem}{ext}").resolve()
-    attach_resolved = attachments_dir.resolve()
-    if not dest.is_relative_to(attach_resolved):
-        return None
-    if dest.exists():
-        dest = (attachments_dir / f"{stem}_{idx}{ext}").resolve()
-        if not dest.is_relative_to(attach_resolved):
-            return None
-
-    data = src.read_bytes()
-    with private_output(dest, "wb") as out:
-        out.write(data)
-    return dest.name
+    stem = _safe_filename_stem(_redact_export_text(src.stem) if redact else src.stem, fallback=f"media_{idx}")
+    _make_private_directory(attachments_dir, None)
+    for suffix in ("", f"_{idx}", f"_{idx}_{hashlib.sha256(data).hexdigest()[:12]}"):
+        dest = _vault_file(attachments_dir, f"{stem}{suffix}{ext}")
+        if dest.exists():
+            if _read_export_media(dest) == data:
+                return dest.name
+            continue
+        try:
+            with private_output(dest, "wb", replace=False) as out:
+                out.write(data)
+        except FileExistsError:
+            continue
+        return dest.name
+    return None
 
 
 def export_obsidian_markdown(
@@ -430,11 +502,6 @@ def export_obsidian_markdown(
     _make_private_directory(out_dir, None)
     out_dir_resolved = out_dir.resolve()
 
-    safe_stem = _safe_filename_stem(filename_stem or session_name, fallback="wechat-session")
-    md_path = (out_dir_resolved / f"{safe_stem}.md").resolve()
-    if not md_path.is_relative_to(out_dir_resolved):
-        raise ValueError("Unsafe output path outside output_dir")
-
     sorted_msgs = _sort_messages_chronologically(messages)
     resolved_session = str(
         session_id
@@ -442,6 +509,17 @@ def export_obsidian_markdown(
         or session_name
     )
     tags_list = _normalize_tags(tags, default=["wechat"])
+    stem = filename_stem or session_name
+    if redact:
+        session_name = _redact_export_text(session_name)
+        tags_list = [_redact_export_text(tag) for tag in tags_list]
+        clean_stem = _redact_export_text(stem)
+        if clean_stem != stem:
+            suffix = hashlib.sha256(resolved_session.encode("utf-8")).hexdigest()[:8]
+            stem = f"{clean_stem}-{suffix}"
+        resolved_session = _redact_export_text(resolved_session)
+    safe_stem = _safe_filename_stem(stem, fallback="wechat-session")
+    md_path = _vault_file(out_dir_resolved, f"{safe_stem}.md")
     exported_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     lines: List[str] = [
@@ -484,6 +562,9 @@ def export_obsidian_markdown(
                 dt = _safe_dt_utc(ts)
                 hm = dt.strftime("%H:%M:%S") if dt is not None else (str(msg.get("time") or "--:--"))
                 speaker_raw = str(msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown")
+                if redact:
+                    speaker_raw = _redact_export_text(speaker_raw)
+                    hm = _redact_export_text(hm)
                 speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
                 recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
                 parsed = _parse_rich_content(
@@ -523,7 +604,7 @@ def export_obsidian_markdown(
                         out.write(f"> - {t_label}{sp_link}: {content_line}\n")
 
                 if copy_media:
-                    copied_name = _copy_safe_media_file(msg, attachments_dir, idx)
+                    copied_name = _copy_safe_media_file(msg, attachments_dir, idx, redact=redact)
                     if copied_name:
                         copied_media.append(copied_name)
                         prefix = "!" if Path(copied_name).suffix.lower() in _IMAGE_EXTS else ""
@@ -644,6 +725,10 @@ def render_html_transcript(
     """Render the shared bubble view without writing a file."""
     sorted_msgs = _sort_messages_chronologically(messages)
     resolved_audio_map = dict(audio_map or {})
+    if redact:
+        session_name = _redact_export_text(session_name)
+        title = _redact_export_text(title) if title else title
+        subtitle = _redact_export_text(subtitle) if subtitle else subtitle
 
     rows_html: List[str] = []
     safe_records: List[Dict[str, Any]] = []
@@ -670,6 +755,12 @@ def render_html_transcript(
             privacy_policy=privacy_policy,
             session_meta_map=session_meta_map,
         )
+        if redact:
+            speaker = _redact_export_text(speaker)
+            time_str = _redact_export_text(time_str)
+            msg_id = _redact_export_text(msg_id)
+            if plain_text:
+                parsed["text"] = _redact_export_text(parsed["text"])
         msg.pop("content", None)
 
         quote_html = ""
@@ -710,6 +801,8 @@ def render_html_transcript(
             )
 
         audio_rel = _lookup_audio_for_message(msg, resolved_audio_map)
+        if redact and _redact_export_text(audio_rel) != audio_rel:
+            audio_rel = ""
         audio_html = (
             f'<div><audio controls preload="none" src="{_esc(audio_rel)}"></audio></div>'
             if audio_rel

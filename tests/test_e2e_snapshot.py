@@ -244,3 +244,51 @@ def test_size_limit_prevents_publication(tmp_path, source, monkeypatch):
     with pytest.raises(SyncError, match="size limit"):
         client.push(PASSPHRASE, source)
     assert client.status(PASSPHRASE) == initial
+
+
+def test_restore_cleanup_leaves_unrelated_files_alone(tmp_path, monkeypatch):
+    output = tmp_path / "copy"
+    other = output / "other"
+
+    def fail(fd):
+        other.write_bytes(b"keep")
+        raise OSError("synthetic write failure")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(SyncError, match="remaining plaintext"):
+        FileTree([["file", 1]], b"x").restore(output)
+    assert other.read_bytes() == b"keep"
+    assert not (output / "file").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink privilege")
+def test_tree_checks_linked_root_even_when_used_directly(tmp_path, source):
+    link = tmp_path / "link"
+    link.symlink_to(source, target_is_directory=True)
+    with pytest.raises(OSError):
+        FileTree.capture(link)
+    with pytest.raises(OSError):
+        FileTree([], b"").restore(link / "new")
+    assert not (source / "new").exists()
+
+
+def test_checkpoint_write_failure_rolls_back_and_allows_retry(tmp_path, source, monkeypatch):
+    relay = DirectoryTransport(tmp_path / "relay")
+    writer = SnapshotClient(tmp_path / "writer", relay)
+    writer.init(PASSPHRASE)
+    pushed = writer.push(PASSPHRASE, source)
+    reader = SnapshotClient(tmp_path / "reader", relay)
+    joined = reader.init(PASSPHRASE)
+    output = tmp_path / "copy"
+
+    def fail(head):
+        assert (output / "资料" / FILENAME).read_bytes() == PAYLOAD
+        raise OSError("synthetic checkpoint failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "_save", fail)
+        with pytest.raises(OSError, match="checkpoint failure"):
+            reader.pull(PASSPHRASE, output)
+    assert not output.exists()
+    assert reader.status(PASSPHRASE) == joined
+    assert reader.pull(PASSPHRASE, output) == pushed
