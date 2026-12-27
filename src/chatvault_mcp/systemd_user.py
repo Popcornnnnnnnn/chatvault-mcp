@@ -81,7 +81,9 @@ def _check_unit_config(path: Path, config_file: Path | None) -> None:
 def _managed(path: Path) -> bool:
     if not path.exists():
         return False
-    if path.is_file() and path.stat().st_uid == os.geteuid():
+    geteuid = getattr(os, "geteuid", None)
+    owned = geteuid is None or path.stat().st_uid == geteuid()
+    if path.is_file() and owned:
         with path.open("rb") as stream:
             if stream.readline(128) == (_MARKER + "\n").encode():
                 return True
