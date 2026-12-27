@@ -49,7 +49,7 @@ chatvault-mcp setup --client claude-code --demo --read-only --toolsets triage --
 chatvault-mcp setup --client cursor --demo --read-only --toolsets triage --print
 ```
 
-- `codex` prints TOML and `claude-code` prints a registration command. Apply the preview using the client's supported configuration mechanism after approval.
+- `codex` prints TOML and `claude-code` prints a POSIX shell command. On Windows, replace `--print` with `--json` for Claude Code. Pass `server_name`, `--`, `entry.command` and each item in `entry.args` as separate arguments to `claude mcp add` for stdio. Do not paste POSIX quoting into cmd.exe. Apply the preview only after approval.
 - `cursor`, `claude-desktop`, `antigravity`, `windsurf` and `openclaw` support JSON writes. After approval, replace `--print` with `--write` in the matching preview command. Stop on a conflict. Preserve existing restrictions and other servers.
 - Verify the executable path is available to the client, especially when launched outside a terminal. Avoid registering an ephemeral package cache path. For a real source, omit `--demo` only after section 4. Generated entries use `wechat-demo` and `wechat` respectively. The README uses the custom IDs `chatvault-demo` and `chatvault`. Reuse a matching registration, including one supplied by a plugin.
 - For Streamable HTTP, the client points to an existing endpoint. Confirm the data source and permissions on the server. The client-side name alone cannot select demo data.

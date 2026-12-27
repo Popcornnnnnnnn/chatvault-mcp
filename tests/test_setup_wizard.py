@@ -71,19 +71,37 @@ def test_codex_toml_preserves_non_bmp_paths(tmp_path: Path):
 
 
 @pytest.mark.parametrize("flags", [
-    ["--read-only"], ["--toolsets", "triage"], ["--core-only"], ["--demo", "--demo-dir", "sample"],
+    ["--read-only"], ["--no-read-only"], ["--core-only"], ["--no-core-only"],
+    ["--toolsets", "triage"], ["--demo", "--demo-dir", "sample"],
 ])
 def test_setup_http_cannot_apply_server_launch_flags(tmp_path, flags):
     target = tmp_path / "cursor.json"
     runner = CliRunner()
+    args = ["setup", "--transport", "streamable-http", *flags]
+    preview = runner.invoke(main, [*args, "--client", "codex", "--print"])
+    assert preview.exit_code != 0 and "use --transport stdio" in preview.output
     result = runner.invoke(main, [
-        "setup", "--client", "cursor", "--transport", "streamable-http", *flags,
-        "--write", "--config-path", str(target), "--json",
+        *args, "--client", "cursor", "--write", "--config-path", str(target), "--json",
     ])
     assert result.exit_code != 0
     error = json.loads(result.stdout)["error"]
     assert "stdio" in error and "streamable-http" in error
     assert not target.exists()
+
+
+def test_claude_code_json_exposes_unquoted_windows_arguments(monkeypatch):
+    exe = r"C:\Program Files\ChatVault\chatvault-mcp.exe"
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.resolve_cli_command", lambda **kwargs: exe)
+    result = CliRunner().invoke(main, [
+        "setup", "--client", "claude-code", "--demo", "--read-only", "--toolsets", "triage", "--json",
+    ])
+    assert result.exit_code == 0
+    config = json.loads(result.stdout)
+    assert config["server_name"] == "wechat-demo"
+    assert config["entry"] == {
+        "command": exe,
+        "args": ["mcp", "--transport", "stdio", "--toolsets", "triage", "--read-only", "--demo"],
+    }
 
 
 def test_setup_http_demo_explains_alias_without_polluting_snippets(tmp_path, monkeypatch):

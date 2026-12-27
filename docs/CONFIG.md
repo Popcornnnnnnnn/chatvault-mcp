@@ -227,6 +227,17 @@ Use the same JSON entry as Claude Desktop. To generate a client-specific entry, 
 
 ### Claude Code
 
+The generated `--print` command uses POSIX shell quoting. For Windows paths with spaces, use the structured entry in PowerShell. Preview the first two lines and run the final two only after reviewing the executable and arguments.
+
+```powershell
+$registration = chatvault-mcp setup --client claude-code --read-only --toolsets triage --json | ConvertFrom-Json
+$registration.entry
+$serverArgs = @($registration.server_name, '--', $registration.entry.command) + $registration.entry.args
+claude mcp add @serverArgs
+```
+
+For a POSIX shell with ChatVault on the client’s PATH, use
+
 ```bash
 claude mcp add wechat -- chatvault-mcp mcp --transport stdio --read-only --toolsets triage
 ```
@@ -241,7 +252,7 @@ args = ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"]
 
 ### Read-only connections and Streamable HTTP
 
-An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. The development build rejects them. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
+An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. The development build rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
 
 Streamable HTTP (`/mcp`) works in both single-account mode and isolated connection-profile mode. It binds strictly to loopback (`127.0.0.1` or `::1`), enforces exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, and requires `Authorization: Bearer <token>` (`401`) on every request.
 

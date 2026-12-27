@@ -4477,7 +4477,7 @@ class _SetupCommand(click.Command):
     default=None,
     help=_MCP_READ_ONLY_HELP + " Keep the current setting if omitted.",
 )
-@click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
+@click.option("--print", "print_only", is_flag=True, default=False, help="Print the raw snippet. Claude Code uses POSIX shell syntax. On Windows use --json for the entry.")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
     help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",

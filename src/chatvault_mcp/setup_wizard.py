@@ -151,9 +151,9 @@ def build_client_snippet(
     command: Optional[str] = None,
     config_file: Optional[str] = None,
     demo: bool = False,
-    core_only: bool = False,
+    core_only: Optional[bool] = None,
     toolsets: Optional[str | Sequence[str]] = None,
-    read_only: bool = False,
+    read_only: Optional[bool] = None,
     demo_dir: Optional[str] = None,
     transport: str = "stdio",
     http_url: Optional[str] = None,
@@ -181,10 +181,10 @@ def build_client_snippet(
                 "Claude Desktop `claude_desktop_config.json` only supports `stdio` transport; "
                 "use `--transport stdio` or configure remote HTTP servers in Claude Desktop's Connectors UI."
             )
-        if core_only or read_only or normalized_toolsets is not None or demo_dir:
+        if core_only is not None or read_only is not None or normalized_toolsets is not None or demo_dir:
             raise ValueError(
-                "A streamable-http client connects to an existing server. Set --read-only, --toolsets, "
-                "--core-only or --demo-dir on the server itself, or use --transport stdio."
+                "A streamable-http client connects to an existing server. Configure read-only mode, "
+                "toolsets, core-only mode and the demo directory on the server, or use --transport stdio."
             )
         resolved_url = _validate_http_url(
             http_url or DEFAULT_STREAMABLE_HTTP_URL,
@@ -434,9 +434,9 @@ def write_client_config(
         command=command,
         config_file=config_file,
         demo=demo,
-        core_only=bool(core_only),
+        core_only=core_only,
         toolsets=toolsets,
-        read_only=bool(read_only),
+        read_only=read_only,
         demo_dir=demo_dir,
         transport=transport or "stdio",
         http_url=http_url,
