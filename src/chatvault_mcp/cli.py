@@ -116,6 +116,51 @@ main.add_command(companion)
 main.add_command(maintenance)
 
 
+@main.command("vision")
+@click.option("--check", is_flag=True, help="Check local setup and Screen Recording permission without capturing.")
+@click.option("--list-windows", is_flag=True, help="List visible WeChat window IDs and sizes without titles.")
+@click.option("--once", is_flag=True, help="Read the visible chat pane once (default).")
+@click.option("--watch", is_flag=True, help="Stream changes from the same window until Ctrl-C.")
+@click.option("--interval", type=click.IntRange(1, 3600), help="Seconds between polls (default 2).")
+@click.option("--max-polls", type=click.IntRange(1, 2**31 - 1), help="Stop watching after this many polls.")
+@click.option("--window-id", type=click.IntRange(1, 2**32 - 1), help="Select a listed window (default largest).")
+@click.option("--viewport", type=float, nargs=4, metavar="LEFT TOP RIGHT BOTTOM", help="Normalized pane bounds (0–1).")
+@click.option("--show-text", is_flag=True, help="Include private OCR text in stdout, including any visible UI in the crop.")
+@click.pass_context
+def vision(
+    ctx: click.Context,
+    check: bool,
+    list_windows: bool,
+    once: bool,
+    watch: bool,
+    interval: int | None,
+    max_polls: int | None,
+    window_id: int | None,
+    viewport: tuple[float, ...] | None,
+    show_text: bool,
+) -> None:
+    """Read visible WeChat bubbles locally on macOS 14+ without keys or DB access.
+
+    Outputs one JSON object per poll. Text is omitted unless --show-text is set.
+    Keep a single chat visible. Window tracking cannot detect chat switches.
+    """
+    from chatvault_mcp.vision.runtime import run_vision
+
+    if sum((check, list_windows, once, watch)) > 1:
+        raise click.UsageError("Choose one of --check, --list-windows, --once or --watch.")
+    if not watch and (max_polls is not None or interval is not None):
+        raise click.UsageError("--max-polls and --interval require --watch.")
+    if (check or list_windows) and (window_id or viewport or show_text):
+        raise click.UsageError("--window-id, --viewport and --show-text require capture mode.")
+    if viewport:
+        left, top, right, bottom = viewport
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            raise click.BadParameter("Use 0 <= left < right <= 1 and 0 <= top < bottom <= 1.", param_hint="--viewport")
+
+    mode = "check" if check else "list" if list_windows else "watch" if watch else "once"
+    ctx.exit(run_vision(mode, interval or 2, max_polls, window_id, viewport, show_text))
+
+
 def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | None:
     """Resolve config file path from local subcommand option or global context."""
     if local_config:
