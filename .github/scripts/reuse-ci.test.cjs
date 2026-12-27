@@ -18,14 +18,17 @@ function candidate() {
     id: 123, conclusion: "success", event: "pull_request", head_repository: repo,
     head_sha: "head", updated_at: new Date().toISOString(),
   };
+  const proof = `Verify macOS for refs/pull/17/merge tree ${tree}`;
+  const job = (name, ...steps) => ({
+    name, conclusion: "success", steps: steps.map(name => ({ name, conclusion: "success" })),
+  });
   const jobs = [
-    "changes", "lint-and-packaging", "test-linux", "test-windows", "macos-suite",
-    "test-macos (3.10)", "test-macos (3.13)",
-  ].map(name => ({
-    name, conclusion: "success",
-    steps: name.startsWith("test-macos") ?
-      [{ name: `Verify macOS for refs/pull/17/merge tree ${tree}`, conclusion: "success" }] : [],
-  }));
+    job("changes"), job("lint-and-packaging"),
+    job("test-linux", "Run pytest on Linux"),
+    job("test-windows", "Run pytest suite on Windows", "Build wheel"),
+    job("macos-suite", "Run full pytest suite on Python 3.10", "Run full pytest suite on Python 3.13"),
+    job("test-macos (3.10)", proof), job("test-macos (3.13)", proof),
+  ];
   const github = { rest: {
     repos: { listPullRequestsAssociatedWithCommit: async ({ commit_sha }) => {
       assert.equal(commit_sha, push.sha);
@@ -64,6 +67,17 @@ test("a missing, skipped, cancelled or failed job never counts as a full pass", 
       jobs.find(j => j.name === job.name).conclusion = conclusion;
       assert.equal(await previousRun(github, push, tree), null, job.name);
     }
+  }
+});
+
+test("successful jobs cannot mask skipped platform tests", async () => {
+  const { github, jobs } = candidate();
+  const tests = jobs.flatMap(job => job.steps).filter(step => step.name.includes("pytest"));
+  assert.equal(tests.length, 4);
+  for (const step of tests) {
+    step.conclusion = "skipped";
+    assert.equal(await previousRun(github, push, tree), null, step.name);
+    step.conclusion = "success";
   }
 });
 

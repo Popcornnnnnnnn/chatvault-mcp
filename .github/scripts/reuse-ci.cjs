@@ -1,10 +1,5 @@
 // Only a successful GitHub run for this merge can replace the post-merge suites.
 // The two existing macOS checks record the tested Git tree in their step names.
-const jobsRequired = [
-  "changes", "lint-and-packaging", "test-linux", "test-windows", "macos-suite",
-  "test-macos (3.10)", "test-macos (3.13)",
-];
-
 module.exports = async function previousRun(github, context, tree) {
   if (context.eventName !== "push" || context.ref !== "refs/heads/main" ||
       !/^[0-9a-f]{40}$/.test(tree)) return null;
@@ -30,13 +25,21 @@ module.exports = async function previousRun(github, context, tree) {
   const { data } = await github.rest.actions.listJobsForWorkflowRun({
     ...repo, run_id: run.id, filter: "latest",
   });
-  if (data.total_count !== jobsRequired.length || data.jobs.length !== jobsRequired.length) return null;
-  const verified = jobsRequired.every(name => {
+  const proof = `Verify macOS for refs/pull/${pr.number}/merge tree ${tree}`;
+  const required = Object.entries({
+    changes: [],
+    "lint-and-packaging": [],
+    "test-linux": ["Run pytest on Linux"],
+    "test-windows": ["Run pytest suite on Windows"],
+    "macos-suite": ["Run full pytest suite on Python 3.10", "Run full pytest suite on Python 3.13"],
+    "test-macos (3.10)": [proof],
+    "test-macos (3.13)": [proof],
+  });
+  if (data.total_count !== required.length || data.jobs.length !== required.length) return null;
+  const verified = required.every(([name, steps]) => {
     const job = data.jobs.find(j => j.name === name);
-    if (job?.conclusion !== "success") return false;
-    if (!name.startsWith("test-macos (")) return true;
-    return job.steps?.some(step => step.conclusion === "success" &&
-      step.name === `Verify macOS for refs/pull/${pr.number}/merge tree ${tree}`);
+    return job?.conclusion === "success" && steps.every(expected =>
+      job.steps?.some(step => step.name === expected && step.conclusion === "success"));
   });
   return verified ? run.id : null;
 };
