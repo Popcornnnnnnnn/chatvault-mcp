@@ -211,6 +211,28 @@ def _unpad_pkcs7(block: bytes, expected_len: int) -> bytes:
     return unpadded
 
 
+def _verified_jpeg_trailer_key(
+    encrypted_tail: bytes,
+    plain_head: bytes,
+    raw_middle: bytes,
+) -> Optional[int]:
+    """Infer a JPEG XOR-tail key from an appended 8-byte metadata + MD5 trailer."""
+    if len(encrypted_tail) < 26:
+        return None
+    x0 = encrypted_tail[-26] ^ 0xFF
+    x1 = encrypted_tail[-25] ^ 0xD9
+    if x0 != x1:
+        return None
+    candidate = x0
+    plain_tail = _xor_bytes(encrypted_tail, candidate)
+    checksum = hashlib.md5(plain_head)
+    checksum.update(raw_middle)
+    checksum.update(plain_tail[:-24])
+    if checksum.digest() != plain_tail[-16:]:
+        return None
+    return candidate
+
+
 def decode_dat_bytes(
     data: bytes,
     aes_key: Optional[Union[str, bytes]] = None,
@@ -234,19 +256,22 @@ def decode_dat_bytes(
         if 15 + aes_enc_len + xor_size > len(data):
             raise MediaDecodeError("Invalid V1/V2 DAT section bounds")
 
-        if container == "dat_v1":
-            key_bytes = V1_AES_KEY
-        else:
-            key_bytes = parse_aes_key(aes_key)
-            if key_bytes is None:
-                raise ImageKeyRequiredError(
-                    "V2 DAT image requires a configured AES key (CHATVAULT_IMAGE_AES_KEY or config.image_aes_key)"
-                )
-
-        if aes_enc_len > 0:
-            cipher = AES.new(key_bytes, AES.MODE_ECB)
-            decrypted_block = cipher.decrypt(data[15 : 15 + aes_enc_len])
-            plain_head = _unpad_pkcs7(decrypted_block, aes_size)
+        # A header-only V2 still reports a missing key; empty bodies are never valid images.
+        if aes_enc_len > 0 or (container == "dat_v2" and len(data) == 15):
+            if container == "dat_v1":
+                key_bytes = V1_AES_KEY
+            else:
+                key_bytes = parse_aes_key(aes_key)
+                if key_bytes is None:
+                    raise ImageKeyRequiredError(
+                        "V2 DAT image requires a configured AES key (CHATVAULT_IMAGE_AES_KEY or config.image_aes_key)"
+                    )
+            if aes_enc_len > 0:
+                cipher = AES.new(key_bytes, AES.MODE_ECB)
+                decrypted_block = cipher.decrypt(data[15 : 15 + aes_enc_len])
+                plain_head = _unpad_pkcs7(decrypted_block, aes_size)
+            else:
+                plain_head = b""
         else:
             plain_head = b""
 
@@ -260,15 +285,22 @@ def decode_dat_bytes(
             xk = detected_tail_xk if detected_tail_xk is not None else xor_key
             # Some V2 JPEGs append eight metadata bytes and the JPEG's MD5.
             # The last two digest bytes can accidentally look like encrypted EOI.
-            if (container == "dat_v2" and xor_key is not None and xk != xor_key
-                    and sniff_plain_image_format(plain_head) == "JPEG" and xor_size >= 26
-                    and _xor_bytes(encrypted_tail[-26:-24], xor_key) == b"\xff\xd9"):
-                configured_tail = _xor_bytes(encrypted_tail, xor_key)
-                checksum = hashlib.md5(plain_head)
-                checksum.update(raw_middle)
-                checksum.update(configured_tail[:-24])
-                if checksum.digest() == configured_tail[-16:]:
-                    xk = xor_key
+            if sniff_plain_image_format(plain_head) == "JPEG" and xor_size >= 26:
+                verified = _verified_jpeg_trailer_key(encrypted_tail, plain_head, raw_middle)
+                candidates = []
+                for candidate in (xor_key, verified, detected_tail_xk):
+                    if candidate is not None and candidate not in candidates:
+                        candidates.append(candidate & 0xFF)
+                for candidate in candidates:
+                    plain_candidate = _xor_bytes(encrypted_tail, candidate)
+                    checksum = hashlib.md5(plain_head)
+                    checksum.update(raw_middle)
+                    checksum.update(plain_candidate[:-24])
+                    if checksum.digest() == plain_candidate[-16:]:
+                        xk = candidate
+                        break
+                if xk is None and verified is not None:
+                    xk = verified
             if xk is None:
                 raise ImageKeyRequiredError(
                     "Unable to auto-detect DAT XOR tail key; configure CHATVAULT_IMAGE_XOR_KEY"
@@ -311,7 +343,7 @@ def parse_image_format_and_dimensions(data: bytes) -> Tuple[str, int, int]:
         w, h = struct.unpack("<ii", data[18:26])
         return fmt, abs(int(w)), abs(int(h))
 
-    if fmt == "WEBP" and len(data) >= 30:
+    if fmt == "WEBP" and len(data) >= 16:
         chunk = data[12:16]
         if chunk == b"VP8 " and len(data) >= 30:
             w, h = struct.unpack("<HH", data[26:30])

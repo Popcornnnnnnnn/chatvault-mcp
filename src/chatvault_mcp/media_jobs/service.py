@@ -15,7 +15,7 @@ from typing import Iterator
 from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.media_jobs import materialize
 from chatvault_mcp.media_jobs.library import Library
-from chatvault_mcp.media_jobs.model import MAX_READ, Reference, Request, Rule
+from chatvault_mcp.media_jobs.model import MAX_READ, Inventory, Reference, Request, Rule
 from chatvault_mcp.media_jobs.source import Sources
 from chatvault_mcp.media_jobs.store import ACTIVE, PUBLISHED, Job, Store
 from chatvault_mcp.messaging.model import Target, digest
@@ -43,13 +43,13 @@ class Jobs:
         with self.library(target) as lib:
             return lib.inspect(reference)
 
-    def stickers(self, target: Target, offset: int = 0, limit: int = 50) -> dict:
+    def stickers(self, target: Target, offset: int = 0, limit: int = 50, inventory: Inventory = "saved") -> dict:
         with self.library(target) as lib:
-            return lib.list_stickers(offset, limit)
+            return lib.list_stickers(offset, limit, inventory)
 
-    def preview(self, target: Target, sticker_id: str) -> dict:
+    def preview(self, target: Target, sticker_id: str, inventory: Inventory = "saved") -> dict:
         with self.library(target) as lib:
-            return lib.preview(sticker_id)
+            return lib.preview(sticker_id, inventory)
 
     def authorize(self, request: Request) -> dict:
         """Bind a one-use local approval to the complete request. No bearer secret leaves the process."""

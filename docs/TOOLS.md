@@ -183,6 +183,9 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `wechat-core://dossier/{contact}`
   - `wechat-core://favorites/search/{query}`
   - `wechat-core://open-loops/{days}`
+- **Optional [memory graph](MEMORY_GRAPH.md) templates** with `CHATVAULT_MCP_GRAPH=1` and `wechat_core_relationships` enabled
+  - `wechat-core://graph/{view}`
+  - `wechat-core://graph/{view}/{target}`
 - **Prompts (4)**:
   - `pre_meeting_brief(contact, days=90)`
   - `search_multimodal_recall(query)`
@@ -190,6 +193,7 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `open_loops_triage(days=14)`
 - **CLI Commands** (global flags: `--version`, `-c`/`--config FILE`, `-v`/`--verbose`):
   - `chatvault-mcp setup [--client claude-desktop|cursor|claude-code|codex|antigravity|windsurf|openclaw] [--transport stdio|streamable-http] [--http-url URL] [--demo] [--demo-dir DIR] [--core-only] [--toolsets LIST] [--read-only] [--print] [--write] [--config-path FILE] [--verify] [-i/--interactive] [--outbound] [--outbound-url URL] [--outbound-mode ilink|stage|send] [--approval-mode non_allowlist|all|off] [-c FILE] [--json]` — guided onboarding checklist, verification, optional outbound bridge setup, and safe JSON config merge (`--write` supports JSON clients `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw` with `.bak` backup; `codex` and `claude-code` use `--print`).
+  - `chatvault-mcp graph ACTION [TARGET] [--db-dir DIR] [-c FILE] [--limit N] [--offset N] [--history] [--json]` builds or queries the [local memory graph](MEMORY_GRAPH.md).
   - `chatvault-mcp demo [--dir DIR] [--reset] [--clean] [--json]` and `chatvault-mcp mcp --demo [--demo-dir DIR]` — create and serve an isolated synthetic sandbox with zero SIP changes or real data access.
   - `chatvault-mcp send-queue status --json` reports submitted, unknown and unbound work. `send-queue list --unbound [--limit N] [--json]` lists migration candidates without bodies. `send-queue bind KEY --account ACCOUNT --target TARGET` requires the configured account and exact target, removes earlier approval and places one local item in review. See [migration](REPLY.md#migrating-an-existing-ledger).
   - `chatvault-mcp doctor [-c FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, window-sharing, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` only when `overall == "fail"`).

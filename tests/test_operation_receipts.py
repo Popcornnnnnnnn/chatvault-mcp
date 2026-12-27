@@ -17,7 +17,6 @@ import threading
 import time
 from unittest.mock import Mock
 import urllib.error
-import urllib.request
 
 from click.testing import CliRunner
 import pytest
@@ -68,7 +67,7 @@ class Response:
 @pytest.fixture
 def adapter(monkeypatch):
     call = Mock(side_effect=AssertionError("unscripted adapter call"))
-    monkeypatch.setattr(urllib.request, "urlopen", call)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", call)
     return call
 
 
@@ -130,6 +129,15 @@ def test_adapter_states_are_explicit(payload, http_status, expected):
         (Response({"status": "ok"}, 202), "submitted"),
         (Response(b'{"status":"ok"'), "unknown"),
         (Response([]), "unknown"),
+        (Response({"status": "ok", "success": False}), "unknown"),
+        (Response({"status": "ok", "error": "private fixture message"}), "unknown"),
+        (Response({"status": "failed", "approval_id": "pending-review"}), "unknown"),
+        (Response({"status": "failed", "delivery": "accepted"}), "unknown"),
+        (Response({"status": "ok", "state": "staged", "server_id": 7001}), "unknown"),
+        (Response({"status": "ok", "state": "staged"}, 202), "unknown"),
+        (Response({"status": "ok", "user_id": "another"}), "unknown"),
+        (Response({"status": "ok", "body": "different body"}), "unknown"),
+        (Response({"status": "ok", "padding": "x" * 1_048_576}), "unknown"),
         (Response({"status": "approval_required"}, 202), "unknown"),
         (Response({"status": "ok", "retcode": 1001}), "unknown"),
         (urllib.error.HTTPError(URL, 429, "busy", {}, None), "unknown"),
@@ -510,6 +518,8 @@ def test_attempt_token_is_single_use_and_bound_to_exact_request(tmp_path):
     transport.send.return_value = SendResult(DeliveryState.SUBMITTED)
     with pytest.raises(ValueError, match="claim"):
         dispatch(ledger, claim, replace(req, body="changed"), transport)
+    with pytest.raises(ValueError, match="claim"):
+        dispatch(ledger, claim, replace(req, metadata={"display_name": "Another"}), transport)
     transport.send.assert_not_called()
     dispatch(ledger, claim, req, transport)
     with pytest.raises(ValueError, match="claim"):
@@ -626,7 +636,7 @@ def test_linked_bridge_decision_cannot_be_repeated(tmp_path, adapter, monkeypatc
     else:
         remote.return_value = {"status": "ok", "state": state, "approval": {"id": "a1", "target": PEER}}
     monkeypatch.setattr("chatvault_mcp.bridge_client.resolve_bridge_approval", remote)
-    config = SendAdapterConfig(api_url=URL)
+    config = SendAdapterConfig(api_url=URL, timeout=2.5)
     with pytest.raises(ValueError, match="another account"):
         resolve_approval(config, "a1", approve=True, ledger=ledger, account_id="wxid_test_other")
     remote.assert_not_called()
@@ -640,6 +650,7 @@ def test_linked_bridge_decision_cannot_be_repeated(tmp_path, adapter, monkeypatc
         with pytest.raises(ValueError, match="already been attempted"):
             resolve_approval(config, "a1", approve=decision, ledger=ledger, account_id=ACTOR)
     assert remote.call_count == 1 and adapter.call_count == 1
+    assert remote.call_args.kwargs["timeout"] == config.timeout
 
 
 def test_bridge_mismatched_echo_never_counts_as_success(tmp_path, adapter, monkeypatch):
@@ -762,6 +773,9 @@ def test_uncertain_draft_and_noisy_helper_do_not_reopen(tmp_path, adapter, monke
         {"state": "unwired", "phase": "after_dispatch"},
         {"state": "unwired", "code": "result_unknown"},
         {"state": "unwired", "server_id": "721"},
+        {"state": "failed", "approval_id": "hold"},
+        {"state": "failed", "delivery": "accepted"},
+        {"state": "sent", "body": "different body"},
         {"state": "failed", "reason": "timeout"},
         {"state": "failed", "delivery": "unknown"},
         {"state": "failed", "phase": " AFTER_DISPATCH "},
@@ -1062,3 +1076,54 @@ def test_bridge_decision_checks_http_envelope_before_saving(
     with pytest.raises(ValueError, match="already been attempted"):
         resolve_approval(config, "a1", approve=approve, ledger=ledger)
     client.open.assert_called_once()
+
+
+def test_unconfirmed_helper_io_failure_is_not_retryable(tmp_path, monkeypatch):
+    command = Mock(side_effect=OSError("private helper diagnostics"))
+    monkeypatch.setattr(subprocess, "run", command)
+    ledger = OutboundLedger(tmp_path / "q")
+    req = OutboundRequest("key", PEER, "test", account_id=ACTOR)
+    ledger.enqueue(req)
+    engine = ReplyEngine(ledger, RuleSet([]), ACTOR, CommandTransport(["fixture"]))
+    assert engine.flush().get("unknown") == 1
+    assert ledger.claim_for_send(req)[0] == "unknown"
+    assert "private" not in ledger.get("key")["last_error"]
+    command.assert_called_once()
+
+
+def test_routing_label_is_pinned_across_retry_and_cannot_be_overridden(tmp_path, adapter):
+    ledger = OutboundLedger(tmp_path / "q")
+    adapter.side_effect = [ConnectionRefusedError(), Response({"status": "ok"})]
+    submit(ledger, display_name="First", approval_metadata={"display_name": "Other"})
+    assert json.loads(adapter.call_args.args[0].data)["display_name"] == "First"
+    with pytest.raises(IdempotencyConflictError):
+        submit(ledger, display_name="Changed")
+    assert adapter.call_count == 1
+    assert submit(ledger, display_name="First")["status"] == "ok"
+
+
+@pytest.mark.parametrize("url", ["http://example.org/send", "https://example.org/send?key=test"])
+def test_invalid_endpoint_fails_before_claim(tmp_path, adapter, url):
+    path = tmp_path / "q"
+    with pytest.raises(ValueError):
+        send_text("filehelper", "hello", "key", ledger_path=path, api_url=url)
+    adapter.assert_not_called()
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
+def test_invalid_timeout_fails_before_dispatch(adapter, timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        HttpSendTransport(URL, timeout=timeout)
+    with pytest.raises(ValueError, match="timeout"):
+        CommandTransport(["fixture"], timeout=timeout)
+    adapter.assert_not_called()
+
+
+@pytest.mark.parametrize("target, body", [("peer\nother", "hello"), (PEER, " \n"), (PEER, "invalid\x00body")])
+def test_invalid_text_never_claimed(tmp_path, adapter, target, body):
+    path = tmp_path / "q"
+    with pytest.raises(ValueError):
+        send_text(target, body, "key", ledger_path=path, api_url=URL, policy=POLICY)
+    adapter.assert_not_called()
+    assert not path.exists()

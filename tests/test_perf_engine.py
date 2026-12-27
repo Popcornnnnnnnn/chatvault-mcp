@@ -631,3 +631,45 @@ def test_multimodal_index_chats_partial_limit_and_overflow_shards(tmp_path: Path
     assert len(patched_hits) == 4
 
     reader.shards.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS Vision OCR requires POSIX uid/permissions")
+@pytest.mark.parametrize("bad_stdout", ["", "not-json", "{}"])
+def test_vision_ocr_compiled_empty_output_falls_back_and_discards(tmp_path: Path, bad_stdout: str):
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"PNG")
+    fake_swift = tmp_path / "swift"
+    fake_swift.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_swift.chmod(0o755)
+    fake_swiftc = tmp_path / "swiftc"
+    fake_swiftc.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_swiftc.chmod(0o755)
+    cache_dir = tmp_path / "cache"
+    backend = VisionOCRBackend(
+        swift_bin=str(fake_swift),
+        cache_dir=cache_dir,
+        swiftc_bin=str(fake_swiftc),
+    )
+    cached_path = backend._cache_binary_path()
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[0] == str(fake_swiftc):
+            out_bin = Path(argv[argv.index("-o") + 1])
+            out_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[0] == str(cached_path):
+            return subprocess.CompletedProcess(argv, 0, stdout=bad_stdout, stderr="")
+        assert argv[:2] == [str(fake_swift), "-"]
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({str(img): "RECOVERED"}), stderr="")
+
+    with (
+        patch("chatvault_mcp.db.multimodal_index.sys.platform", "darwin"),
+        patch("chatvault_mcp.db.multimodal_index.subprocess.run", side_effect=run),
+    ):
+        assert backend.extract_batch([img]) == {str(img): "RECOVERED"}
+
+    assert not cached_path.exists()
+    assert sum(1 for argv in calls if argv[0] == str(cached_path)) == 1
+    assert sum(1 for argv in calls if argv[:2] == [str(fake_swift), "-"]) == 1

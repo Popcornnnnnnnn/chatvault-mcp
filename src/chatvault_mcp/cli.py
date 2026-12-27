@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime
+from io import TextIOWrapper
 from ipaddress import ip_address
 import json
 import logging
@@ -58,6 +59,7 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -103,6 +105,17 @@ class _ChatVaultGroup(click.Group):
 @click.pass_context
 def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
     """Unified macOS WeChat MCP server, database decryptor, and history service."""
+    # Windows pipes and redirected files can inherit a legacy ANSI code page.
+    stdout = sys.stdout
+    if isinstance(stdout, TextIOWrapper) and not stdout.isatty() and stdout.encoding != "utf-8":
+        encoding, errors = stdout.encoding, stdout.errors
+        stdout.reconfigure(encoding="utf-8", errors=errors)
+
+        @ctx.call_on_close
+        def restore_stdout() -> None:
+            if not stdout.closed:
+                stdout.reconfigure(encoding=encoding, errors=errors)
+
     ctx.ensure_object(dict)
     ctx.obj["config_file"] = config
     ctx.obj["verbose"] = verbose
@@ -113,7 +126,53 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
+
+
+@main.command("vision")
+@click.option("--check", is_flag=True, help="Check local setup and Screen Recording permission without capturing.")
+@click.option("--list-windows", is_flag=True, help="List visible WeChat window IDs and sizes without titles.")
+@click.option("--once", is_flag=True, help="Read the visible chat pane once (default).")
+@click.option("--watch", is_flag=True, help="Stream changes from the same window until Ctrl-C.")
+@click.option("--interval", type=click.IntRange(1, 3600), help="Seconds between polls (default 2).")
+@click.option("--max-polls", type=click.IntRange(1, 2**31 - 1), help="Stop watching after this many polls.")
+@click.option("--window-id", type=click.IntRange(1, 2**32 - 1), help="Select a listed window (default largest).")
+@click.option("--viewport", type=float, nargs=4, metavar="LEFT TOP RIGHT BOTTOM", help="Normalized pane bounds (0–1).")
+@click.option("--show-text", is_flag=True, help="Include private OCR text in stdout, including any visible UI in the crop.")
+@click.pass_context
+def vision(
+    ctx: click.Context,
+    check: bool,
+    list_windows: bool,
+    once: bool,
+    watch: bool,
+    interval: int | None,
+    max_polls: int | None,
+    window_id: int | None,
+    viewport: tuple[float, ...] | None,
+    show_text: bool,
+) -> None:
+    """Read visible WeChat bubbles locally on macOS 14+ without keys or DB access.
+
+    Outputs one JSON object per poll. Text is omitted unless --show-text is set.
+    Keep a single chat visible. Window tracking cannot detect chat switches.
+    """
+    from chatvault_mcp.vision.runtime import run_vision
+
+    if sum((check, list_windows, once, watch)) > 1:
+        raise click.UsageError("Choose one of --check, --list-windows, --once or --watch.")
+    if not watch and (max_polls is not None or interval is not None):
+        raise click.UsageError("--max-polls and --interval require --watch.")
+    if (check or list_windows) and (window_id or viewport or show_text):
+        raise click.UsageError("--window-id, --viewport and --show-text require capture mode.")
+    if viewport:
+        left, top, right, bottom = viewport
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            raise click.BadParameter("Use 0 <= left < right <= 1 and 0 <= top < bottom <= 1.", param_hint="--viewport")
+
+    mode = "check" if check else "list" if list_windows else "watch" if watch else "once"
+    ctx.exit(run_vision(mode, interval or 2, max_polls, window_id, viewport, show_text))
 
 
 def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | None:
@@ -2738,6 +2797,55 @@ def _load_reader_context(
         )
     reader = HistoryReader(target_db_dir)
     return cfg, target_db_dir, reader
+
+
+@main.command("graph")
+@click.argument("action", metavar="ACTION", type=click.Choice([
+    "update", "rebuild", "stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts",
+]))
+@click.argument("target", required=False, default="")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Path to config.json")
+@click.option("--db-dir", type=click.Path(file_okay=False), help="Decrypted database directory")
+@click.option("--limit", type=click.IntRange(1, 500), default=50, show_default=True)
+@click.option("--offset", type=click.IntRange(min=0), default=0, help="Skip this many matching rows")
+@click.option("--history", is_flag=True, help="Include superseded facts")
+@click.option("--json", "as_json", is_flag=True, help="Emit compact JSON")
+@click.pass_context
+def graph_cmd(
+    ctx: click.Context, action: str, target: str, config: str | None, db_dir: str | None,
+    limit: int, offset: int, history: bool, as_json: bool,
+) -> None:
+    """Build or query the local memory graph. TARGET is an exact ID or unique display name.
+
+    Run update after sync or rebuild to start over. Use stats, people and
+    groups for an overview. Use members or neighbors with a TARGET.
+    The interactions, topics and facts views optionally filter by TARGET.
+    """
+    from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
+    from chatvault_mcp.privacy_scope import PolicyProvider, PrivacyMetadataError
+
+    if history and action != "facts":
+        raise click.UsageError("--history only applies to facts.")
+    if target and action in ("update", "rebuild", "stats"):
+        raise click.UsageError("This action does not take a target.")
+    if action in ("neighbors", "members") and not target.strip():
+        raise click.UsageError("Supply a person or group ID or display name.")
+    try:
+        cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
+        with reader:
+            graph = LocalGraph(reader, PolicyProvider(cfg))
+            if action in ("update", "rebuild"):
+                result = graph.update(rebuild=action == "rebuild")
+            else:
+                result = graph.query(action, target, limit=limit, offset=offset, history=history)
+    except PrivacyMetadataError:
+        raise
+    except MemoryGraphError as exc:
+        raise click.ClickException(str(exc)) from None
+    except Exception:
+        raise click.ClickException("Cannot access the graph. Check config, privacy settings and decrypted databases.") from None
+    click.echo(json.dumps({"schema": "wechat.graph.v1", "view": action, **result},
+                          ensure_ascii=False, indent=None if as_json else 2))
 
 
 @main.command("dossier")

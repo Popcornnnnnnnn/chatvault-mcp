@@ -2,7 +2,7 @@
 
 Export an authorized local snapshot and inspect each result before saving files. The optional tools run over stdio with a selected profile and the [read-only Companion](COMPANION.md). They never open a client, send a message, install a worker or use the network. Ordinary history tools and their defaults are unchanged.
 
-**Evidence boundary.** A registered profile supports local search, chat transcripts, cached media and voice exports. The fixture publisher for missing originals, supplied voice transcripts, saved stickers and shared notes exists only in a newly created synthetic profile. Each synthetic cache success requires a fresh readback and reports `synthetic_cache_verified=true`. Native support remains unverified. The ordinary `wechat_core_download_original` and `wechat_core_media_operation` tools remain unavailable.
+**Evidence boundary.** A registered profile supports local search, chat transcripts, cached media and voice exports, [sticker messages and shared notes](#sticker-messages-and-shared-notes). Only a newly created synthetic profile supplies the demo saved-sticker catalog, fixture notes, missing originals and sample transcripts. Each synthetic cache success requires a fresh readback and reports `synthetic_cache_verified=true`. Native support remains unverified. The ordinary `wechat_core_download_original` and `wechat_core_media_operation` tools remain unavailable.
 
 ## Try a local export
 
@@ -41,8 +41,8 @@ Pass one JSON object on stdin to `companion media-job OPERATION`. The CLI operat
 | --- | --- | --- |
 | `wechat_media_search` | `search` | `login`, `query` and optional `limit`, `offset`. Search message text, attachment titles and attributable favorites, newest first. No OCR, file-body scan or external index |
 | `wechat_media_info` | `info` | `target` and `reference`. Inspect variants, voice transcript origin or note revision and slots |
-| `wechat_media_stickers` | `stickers` | `target` with optional `offset` and `limit`. Page the inventory, indicate availability and link duplicate content |
-| `wechat_media_sticker_preview` | `preview` | `target` and `sticker_id`. Return up to 256 KiB of verified image bytes as base64 |
+| `wechat_media_stickers` | `stickers` | `target` with optional `offset` and `limit`. Use `inventory` of `saved` (default, demo only) or `chat` (visible sticker messages) |
+| `wechat_media_sticker_preview` | `preview` | `target`, `sticker_id` and the same `inventory` as the list. Return up to 256 KiB of verified image bytes as base64 |
 | `wechat_media_scan` | `scan` | `target`, optional `offset`, `limit` and `advance`. Apply the owner's rule to a page of up to 100 items and optionally process each eligible item |
 | `wechat_media_job_start` | `start` | `request`. Reserve a job with one stable idempotency key |
 | `wechat_media_job_run` | `run` | `job_id` and optional `steps`, 1–100. Process bounded batches and return the new state |
@@ -63,11 +63,33 @@ Each `request` includes `target`, `idempotency_key`, `method` and optional `time
 | `chat` | `format` of `jsonl` (default), `txt` or `md`. Optional `include_media` | UTF-8 chronological transcript. TXT separates UTC time, message ID, sender, type, text and attachment with tabs and escapes embedded delimiters. Markdown keeps untrusted content literal |
 | `media` | `reference`, optional `variant` | Unmodified available bytes. `preview` favors a thumbnail. `normal` and `thumbnail` require their exact variant. `default` selects an available resource. `original` requires a matching HD candidate or a verified fixture original. Check `variant` and `source`. An opaque DAT stays opaque |
 | `wav` | `reference` | 16 kHz mono PCM WAV from local voice bytes. A missing decoder yields `codec_unavailable`. Voice stores without a verifiable conversation mapping are unavailable |
-| `stickers` | `stickers` as an array of 1–500 distinct IDs or the string `all` | Preserve selected bytes, including GIF frames. A batch reports each missing or invalid file |
+| `stickers` | `stickers` as an array of 1–500 distinct IDs or the string `all` | Export from the demo saved catalog. Keep GIF frames and report each missing or invalid file |
+| `chat_stickers` | `stickers` as an array of 1–500 distinct message IDs or the string `all` | Export visible sticker messages in the selected conversation, with per-item results |
 | `note` | `reference` including `revision` and optional zero-based `index` | Export the document plus its items or one exact attachment. Optional name and size must match unambiguously |
 | `acquire` | `reference` for an exact missing source or note slot | Copy a matching synthetic input to a newly verified private cache entry after owner authorization |
 
 The demo offers a cached file `5300`, a sample video container `5301`, two small image variants `5302` and missing file/video `5303` and `5304`. Use `{"source_id":"5305","revision":1,"index":1}` for the note image. Slot 2 is the video. Slots 0 and 3 intentionally share a name and length. The group `demo_team@chatroom` has a separate image `5401`. Voice references `5002`, `5310` and `5311` demonstrate supplied, local and absent text. No transcription service runs.
+
+## Sticker messages and shared notes
+
+Use an authorized snapshot with `read` and `media` grants. The following examples use the helper above. Substitute your selected target and message IDs. The demo catalog IDs such as `blink` belong to a separate inventory. A snapshot without type-47 messages returns an empty chat inventory.
+
+```sh
+printf '{"target":%s,"inventory":"chat","limit":20}\n' "$target" | profile_media_job stickers
+printf '{"target":%s,"inventory":"chat","sticker_id":"8002"}\n' "$target" | profile_media_job preview
+printf '{"request":{"target":%s,"method":"chat_stickers","stickers":["8002","8004"],"idempotency_key":"images-1"}}\n' "$target" | profile_media_job start
+
+info="$(printf '{"target":%s,"reference":{"source_id":"8000"}}\n' "$target" | profile_media_job info)"
+revision="$(printf '%s\n' "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')"
+# Omit index for the full document and its attachments.
+printf '{"request":{"target":%s,"method":"note","reference":{"source_id":"8000","revision":%s,"index":0},"idempotency_key":"note-1"}}\n' "$target" "$revision" | profile_media_job start
+```
+
+Advance each job with `run`, inspect `get`, then use `read` or the owner's `save`. The MCP equivalents accept the same arguments. Keep each returned `job_id` separate.
+
+- **Chat stickers.** The list shows one entry per visible sticker message with a positive server ID, oldest first. Repeated messages retain their IDs. `same_reference_as` links to the first matching message digest. `cache_candidate` means a matching local index or cache entry exists. Preview and export separately check exact message identity, byte length when supplied, digest and image structure. They support plain PNG, JPEG and GIF up to 8 MiB, preserve GIF frames and enforce the 256 KiB preview limit. A chat occurrence gives no evidence of saved status.
+- **Notes.** `info` reads type-24 app messages containing a direct or XML-escaped record with up to 1,000 blocks and 65,536 body characters. It returns the filtered title, joined text and ordered non-text slots. `block_index` refers to the original block position. Use the returned `index` to select an attachment. The numeric `revision` identifies this local message snapshot. It is independent of any client revision number. Ambiguous optional name or size hints fail. A changed note invalidates an in-progress job.
+- **Files.** The note document is a JSON projection. Binary export requires full MD5 and length from the record plus a unique matching candidate in the existing local media index or conversation image cache. Files use generated `.bin` names. Images use the supported plain formats above, and video requires a recognized MP4 container. Unsupported slots, missing bytes and failed checks have separate item outcomes. Only a successful export establishes the artifact size and SHA-256. The reader never follows a URL, opens a path supplied in the message or downloads missing data.
 
 ## Owner-only decisions
 

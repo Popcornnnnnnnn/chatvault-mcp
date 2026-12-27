@@ -69,6 +69,9 @@ popcornnn-wechat-mcp = "chatvault_mcp.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/chatvault_mcp", "src/wechat_mcp"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"tools/sck_ocr_probe.swift" = "chatvault_mcp/vision/sck_ocr_probe.swift"
+
 [tool.hatch.build.targets.sdist]
 include = [
     "/src/chatvault_mcp",
@@ -81,15 +84,22 @@ include = [
     "/desktop/Fixtures",
     "/docs/*.md",
     "/docs/assets/*.svg",
+    "/docs/key-compatibility.json",
     "/tests",
     "/tools/*.py",
+    "/tools/*.swift",
     "/uv.lock",
     "/skills",
+    "/.agents/skills/verify-chatvault-mcp",
+    "/.claude-plugin/marketplace.json",
+    "/plugins/chatvault-mcp",
+    "/legacy/popcornnn-wechat-mcp/pyproject.toml",
     "/README.md",
     "/README_CN.md",
     "/README_EN.md",
     "/LICENSE",
     "/config.example.json",
+    "/reply-rules.example.json",
     "/server.json",
     "/mcpb/manifest.json",
     "/CHANGELOG.md",

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 from typing import Any
@@ -84,6 +85,8 @@ def readback(db: sqlite3.Connection, operation: str, action: str) -> tuple[str, 
         action = row["kind"]
         actor = row["sender"]
         result_id = row["message_id"]
+        if not isinstance(result_id, str) or not re.fullmatch(r"sim-[a-f0-9]{32}", result_id):
+            return None
         draft = bool(row["draft"])
         source, source_hash = row["parent_id"], row["parent_hash"]
         body = row["text"]
