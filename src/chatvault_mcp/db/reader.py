@@ -247,6 +247,37 @@ _RED_ENVELOPE_RECEIVE_LABELS: Dict[int, str] = {
 }
 
 
+def _ordered_rows(
+    source: Tuple[sqlite3.Connection, str, Optional[str], str],
+    position: tuple | None,
+    size: int,
+    earlier: bool = False,
+    message_type: int | None = None,
+) -> Iterator[Tuple[Any, str]]:
+    db, table, forced, shard = source
+    where, params = "", ()
+    if position is not None:
+        fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced is None else "?"))
+        where = f"WHERE ({fields}) {'<' if earlier else '>'} (?, ?, ?, ?, ?)"
+        params = (() if forced is None else (forced,)) + position
+    if message_type is not None:
+        where += (" AND " if where else "WHERE ") + "(local_type & 4294967295) = ?"
+        params += (message_type,)
+    order = _message_order(earlier, attached=forced is None)
+    packed_col = voice_column(db, table)
+    rows = db.execute(
+        f"""
+        SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+               create_time, status, source, message_content, compress_content,
+               WCDB_CT_message_content, {shard}, {packed_col}
+        FROM {table} {where} {order} LIMIT ?;
+        """,
+        (*params, size),
+    )
+    for row in rows:
+        yield row, forced or row[11] or "main"
+
+
 def _ordered_window(
     sources: List[Tuple[sqlite3.Connection, str, Optional[str], str]],
     position: tuple | None,
@@ -259,27 +290,8 @@ def _ordered_window(
     if not size:
         return []
     pool: List[Tuple[Any, str]] = []
-    for db, table, forced, shard in sources:
-        where, params = "", ()
-        if position is not None:
-            fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced is None else "?"))
-            where = f"WHERE ({fields}) {'<' if earlier else '>'} (?, ?, ?, ?, ?)"
-            params = (() if forced is None else (forced,)) + position
-        if message_type is not None:
-            where += (" AND " if where else "WHERE ") + "(local_type & 4294967295) = ?"
-            params += (message_type,)
-        order = _message_order(earlier, attached=forced is None)
-        packed_col = voice_column(db, table)
-        rows = db.execute(
-            f"""
-            SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
-                   create_time, status, source, message_content, compress_content,
-                   WCDB_CT_message_content, {shard}, {packed_col}
-            FROM {table} {where} {order} LIMIT ?;
-            """,
-            (*params, size),
-        ).fetchall()
-        pool.extend((row, forced or row[11] or "main") for row in rows)
+    for source in sources:
+        pool.extend(_ordered_rows(source, position, size, earlier, message_type))
         pool.sort(key=_message_key)
         pool = pool[-size:] if earlier else pool[:size]
     return pool
@@ -1574,6 +1586,28 @@ class HistoryReader:
     # Alias for legacy core protocol
     messages = get_messages
 
+    def _transcript_sources(self, session: str) -> List[Tuple[sqlite3.Connection, str, Optional[str], str]]:
+        table = md5_table(session)
+        if not self.shards.inventory_complete():
+            raise sqlite3.DatabaseError("Incomplete snapshot")
+        sources = [(db, f'"{table}"', tag, "NULL") for tag, db in self.shards.get_overflow_tables().get(table, ())]
+        if self.shards.table_exists(table):
+            if not self.shards.ensure_table_view(table):
+                raise sqlite3.DatabaseError("Unavailable message view")
+            sources.append((self.shards.get_connection(), f'"v_{table}"', None, "_shard"))
+        return sources
+
+    def iter_transcript(self, session: str) -> Iterator[dict]:
+        """Stream one chronological pass. The caller must check source revisions before publishing results."""
+        self.sender.reload_if_changed()
+        with self.shards.pinned():
+            sources = self._transcript_sources(session)
+            streams = (_ordered_rows(source, None, -1) for source in sources)
+            merged = heapq.merge(*streams, key=_message_key)
+            while batch := list(itertools.islice(merged, 128)):
+                messages, _ = self._rows_to_messages(batch, session=session)
+                yield from messages
+
     @consistent_read
     def export_page(
         self, session: str, position: tuple | None, limit: int = 128, *, message_type: int | None = None
@@ -1581,16 +1615,9 @@ class HistoryReader:
         """Read a bounded transcript page. Reject ties that would skip a row at a page boundary."""
         if not 1 <= limit <= 1000:
             raise ValueError("Invalid export page size")
-        table = md5_table(session)
         self.sender.reload_if_changed()
         with self.shards.pinned():
-            if not self.shards.inventory_complete():
-                raise sqlite3.DatabaseError("Incomplete snapshot")
-            sources = [(db, f'"{table}"', tag, "NULL") for tag, db in self.shards.get_overflow_tables().get(table, ())]
-            if self.shards.table_exists(table):
-                if not self.shards.ensure_table_view(table):
-                    raise sqlite3.DatabaseError("Unavailable message view")
-                sources.append((self.shards.get_connection(), f'"v_{table}"', None, "_shard"))
+            sources = self._transcript_sources(session)
             rows = _ordered_window(sources, position, limit + 1, message_type=message_type)
             next_position = None
             if len(rows) > limit:

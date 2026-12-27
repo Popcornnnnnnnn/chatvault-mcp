@@ -20,7 +20,6 @@ import json
 import sys
 import threading
 import time
-import urllib.request
 
 import pytest
 
@@ -41,7 +40,7 @@ class _FakeResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
+    def read(self, size=None) -> bytes:
         return self._body
 
 
@@ -67,7 +66,7 @@ def test_send_text_posts_dedupes_and_uses_configured_token(tmp_path, monkeypatch
         calls.append(request)
         return _FakeResponse(b'{"status":"ok","retcode":0}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
 
     first = send_mod.send_text("filehelper", "hello", "k1")
     assert first["status"] == "ok"
@@ -108,7 +107,7 @@ def test_send_text_without_token_omits_auth_header(tmp_path, monkeypatch):
         calls.append(request)
         return _FakeResponse(b'{"status":"ok"}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
     res = send_mod.send_text("filehelper", "hi", "k_notok")
     assert res["status"] == "ok"
     assert calls[0].get_header("Authorization") is None
@@ -121,8 +120,7 @@ def test_send_text_target_allowlist_and_blocklist(tmp_path, monkeypatch):
     monkeypatch.setenv("WECHAT_SEND_BLOCKED_TARGETS", "wxid_blocked")
     calls = []
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: calls.append(req) or _FakeResponse(b'{"status":"ok"}'),
     )
 
@@ -153,8 +151,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
     # Non-JSON string containing '"ok"' must NOT be treated as success
     monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "badjson.sqlite"))
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: _FakeResponse(b'not json "status" "ok"'),
     )
     bad_json = send_mod.send_text("filehelper", "hi", "k_badjson")
@@ -164,8 +161,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
     # A conflicting retcode cannot establish success or safely authorize a retry.
     monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "badrc.sqlite"))
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: _FakeResponse(b'{"status":"ok","retcode":1400}'),
     )
     bad_rc = send_mod.send_text("filehelper", "hi", "k_badrc")
@@ -176,7 +172,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
     def boom(request, timeout):
         raise ConnectionRefusedError("no listener")
 
-    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", boom)
     failed = send_mod.send_text("filehelper", "hi", "k2")
     assert failed["status"] == "failed"
     assert "ConnectionRefusedError" in failed["result"]
@@ -217,7 +213,7 @@ def test_send_text_concurrent_retry_of_failed_key_claims_atomically(tmp_path, mo
             loser_finished.wait(timeout=5.0)
         return _FakeResponse(b'{"status":"ok","retcode":0}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", slow_urlopen)
 
     def worker():
         barrier.wait()
@@ -248,7 +244,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
         seen.append(json.loads(request.data.decode("utf-8")))
         return _FakeResponse(b'{"status":"ok","retcode":0}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_ok_only)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_ok_only)
     bridge = HttpSendTransport("http://127.0.0.1:19999/send", allowed_targets=["filehelper"])
     rejected = bridge.send(
         OutboundRequest(
@@ -263,8 +259,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
 
     # Explicit state="sent" with echoed draft_only=true must STILL fail closed
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda *_a, **_kw: _FakeResponse(
             b'{"status":"ok","state":"sent","draft_only":true}'
         ),
@@ -290,7 +285,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
         seen.append(json.loads(request.data.decode("utf-8")))
         return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":true}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_staged)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_staged)
     staged_res = bridge.send(
         OutboundRequest(
             idempotency_key="k2",
@@ -309,7 +304,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
 
     # Non-/send OneBot endpoint preserves legacy OneBot payload schema
     onebot = HttpSendTransport("http://127.0.0.1:5700/send_private_msg", allowed_targets=["filehelper"])
-    monkeypatch.setattr(urllib.request, "urlopen", fake_ok_only)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_ok_only)
     sent = onebot.send(OutboundRequest(idempotency_key="k4", target="filehelper", body="hi"))
     assert sent.state == DeliveryState.SENT
     assert seen[-1] == {
@@ -332,7 +327,7 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
         calls.append(json.loads(request.data.decode("utf-8")))
         return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":true}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_bridge)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_bridge)
 
     policy = SendSafetyPolicy(max_per_minute=1, min_target_interval_seconds=10.0)
     r1 = send_mod.send_text(
@@ -381,7 +376,7 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
         global_calls.append(json.loads(request.data.decode("utf-8")))
         return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":false}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_global_stage)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_global_stage)
     gs1 = send_mod.send_text("filehelper", "global staged", "stage_global_1", draft_only=False, policy=policy)
     assert gs1["status"] == "staged"
     assert gs1["deduplicated"] is False
@@ -395,7 +390,7 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
     with pytest.raises(send_mod.IdempotencyConflictError, match="different draft_only mode"):
         send_mod.send_text("filehelper", "global staged", "stage_global_1", draft_only=True, policy=policy)
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_bridge)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_bridge)
 
     # Staged rows must not persist raw adapter payloads in last_error
     assert row["last_error"] is None
@@ -407,7 +402,7 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
     def fake_send_ok(request, timeout):
         return _FakeResponse(b'{"status":"ok","state":"sent","draft_only":false}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_send_ok)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_send_ok)
     real_sent = send_mod.send_text("filehelper", "real msg", "send_k1", policy=policy)
     assert real_sent["status"] == "ok"
 
@@ -460,7 +455,7 @@ def test_mcp_and_cli_stage_draft_workflow(tmp_path, monkeypatch):
     def fake_staged(request, timeout):
         return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":true}')
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_staged)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_staged)
 
     class _DummyReader:
         shards = None
@@ -545,7 +540,7 @@ def test_bridge_202_approval_required_and_is_group_forwarding(tmp_path, monkeypa
             status=202,
         )
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_202)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_202)
     policy = SendSafetyPolicy(
         allowed_targets=("filehelper", "12345@chatroom", "67890@im.chatroom"),
         allow_groups=True,
@@ -593,8 +588,7 @@ def test_bridge_202_approval_required_and_is_group_forwarding(tmp_path, monkeypa
 
     # @im.chatroom also sets is_group=True
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: (
             seen_payloads.append(json.loads(req.data.decode("utf-8")))
             or _FakeResponse(b'{"status":"ok","state":"sent","draft_only":false}')

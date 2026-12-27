@@ -51,6 +51,7 @@ def test_should_check_updates_suppresses_mcp_serve_and_non_tty() -> None:
 
     assert update.should_check_updates("info", env={}, stderr=tty_err) is True
     assert update.should_check_updates(None, env={}, stderr=tty_err) is False
+    assert update.should_check_updates("graph", env={}, stderr=tty_err) is False
     assert update.should_check_updates("mcp", env={}, stderr=tty_err) is False
     assert update.should_check_updates("serve", env={}, stderr=tty_err) is False
     assert update.should_check_updates("upgrade", env={}, stderr=tty_err) is False

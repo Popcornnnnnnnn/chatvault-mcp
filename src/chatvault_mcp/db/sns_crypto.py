@@ -352,16 +352,15 @@ def decode_sns_cache_image(
         if 15 + aes_enc_len + xor_size > len(data):
             raise media_crypto.MediaDecodeError("Invalid V1/V2 DAT section bounds")
 
-        if container == "dat_v1":
-            key_bytes = media_crypto.V1_AES_KEY
-        else:
-            key_bytes = media_crypto.parse_aes_key(aes_key)
-            if key_bytes is None:
-                raise media_crypto.ImageKeyRequiredError(
-                    "V2 DAT Moments media requires a configured AES key"
-                )
-
         if aes_enc_len > 0:
+            if container == "dat_v1":
+                key_bytes = media_crypto.V1_AES_KEY
+            else:
+                key_bytes = media_crypto.parse_aes_key(aes_key)
+                if key_bytes is None:
+                    raise media_crypto.ImageKeyRequiredError(
+                        "V2 DAT Moments media requires a configured AES key"
+                    )
             cipher = AES.new(key_bytes, AES.MODE_ECB)
             decrypted_block = cipher.decrypt(data[15 : 15 + aes_enc_len])
             plain_head = media_crypto._unpad_pkcs7(decrypted_block, aes_size)
