@@ -39,6 +39,7 @@ def accounts(tmp_path, monkeypatch):
         if name.startswith(("CHATVAULT_", "WECHAT_", "SUDO_")):
             monkeypatch.delenv(name)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("CHATVAULT_MCP_NO_UPDATE_CHECK", "1")
     monkeypatch.chdir(tmp_path)
     paths = []
@@ -190,8 +191,17 @@ def test_daemon_cli_pins_env_and_checks_config_before_launchctl(accounts, monkey
     with patch("chatvault_mcp.daemon._run_launchctl") as launchctl:
         result = runner.invoke(main, ["daemon", "install", "--label", "alpha", "--no-load", "--json"])
         assert result.exit_code == 0, result.output
-        plist = Path(json.loads(result.output)["plist_path"])
-        assert plistlib.loads(plist.read_bytes())["ProgramArguments"][-2:] == ["--config", str(a)]
+        payload = json.loads(result.output)
+        plist = Path(payload.get("plist_path") or payload["unit_path"])
+        if "plist_path" in payload:
+            install_args = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+        else:
+            exec_line = next(
+                line for line in plist.read_text(encoding="utf-8").splitlines()
+                if line.startswith("ExecStart=")
+            )
+            install_args = [json.loads(token) for token in re.findall(r'"(?:\\.|[^"\\])*"', exec_line)]
+        assert install_args[install_args.index("--config") + 1] == str(a)
         for args in (["-c", str(b), "daemon", "status"], ["daemon", "uninstall", "-c", str(b)]):
             result = runner.invoke(main, [*args, "--label", "alpha"])
             assert result.exit_code == 1 and "configuration differs" in result.output
