@@ -669,6 +669,7 @@ def test_rest_sync_checks_origin_before_work_and_omits_private_diagnostics(
         response = client.post("/api/sync", headers={"Origin": f"http://{authority}"})
         sync.assert_called_once()
         assert response.status_code == 200
+        assert response.json()["status"] == "sync_failed"
         assert response.json()["log"] == ["Sync error: OSError"]
         assert "synthetic-private-diagnostic" not in caplog.text
 

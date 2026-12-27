@@ -211,3 +211,18 @@ def test_moments_import_order_and_readonly_api_cold_start(tmp_path: Path):
     assert not (empty_dir / "recall-archive.sqlite").exists()
     assert not (empty_dir / INDEX_FILENAME).exists()
     reader.shards.close()
+
+
+def test_dossier_finds_contact_favorites_beyond_recent_global_page(tmp_path):
+    db_dir = _build_dossier_fixture(tmp_path)
+    with contextlib.closing(sqlite3.connect(db_dir / "favorite" / "favorite.db")) as db, db:
+        db.executemany(
+            "INSERT INTO fav_db_item VALUES(?, 0, 5, ?, 'Other', '', 'wxid_other', '', 0)",
+            [(n, int(time.time())) for n in range(2, 203)],
+        )
+    reader = HistoryReader(db_dir)
+    try:
+        builder = DossierBuilder(reader, favorites_reader=FavoritesReader(db_dir, reader=reader))
+        assert [fav["title"] for fav in builder.build("wxid_alice")["favorites"]] == ["Roadmap"]
+    finally:
+        reader.shards.close()

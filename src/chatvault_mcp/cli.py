@@ -5419,19 +5419,12 @@ def _safe_cli_error(exc: Exception) -> str:
     return redact_sensitive(str(exc) or type(exc).__name__)
 
 
-def _redact_favorite_value(value: Any, redact_fn: Any) -> Any:
-    """Recursively redact PII strings across nested favorite dicts/lists."""
-    if isinstance(value, str):
-        return redact_fn(value)[0]
-    if isinstance(value, list):
-        return [_redact_favorite_value(item, redact_fn) for item in value]
-    if isinstance(value, dict):
-        skip_keys = {"data_format", "full_md5", "type", "fav_id", "local_id"}
-        return {
-            k: (v if k in skip_keys else _redact_favorite_value(v, redact_fn))
-            for k, v in value.items()
-        }
-    return value
+def _redact_report_fields(value: Any) -> Any:
+    """Redact nested report text after filtering and evidence validation."""
+    from chatvault_mcp.privacy import map_card_text
+    from chatvault_mcp.reports.exporters import _redact_export_text
+
+    return map_card_text(value, _redact_export_text)
 
 
 def _write_private_text(output_path: Path, text: str) -> Path:
@@ -5760,6 +5753,8 @@ def report_daily_cmd(
     if val_res is not None and claims_file:
         digest_data["evidence_validation"] = val_res
 
+    if redact:
+        digest_data = _redact_report_fields(digest_data)
     html_doc = render_daily_digest_html(digest_data)
     _emit_report_output(
         as_json=as_json,
@@ -5805,7 +5800,6 @@ def report_favorites_cmd(
 
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import redact_message, redact_text
     from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
     from chatvault_mcp.reports.html_reports import render_favorites_html
 
@@ -5885,25 +5879,7 @@ def report_favorites_cmd(
 
                 clean_fav = strip_internal_favorite_fields(dict(fav))
                 if redact:
-                    clean_fav, _ = redact_message(clean_fav)
-                    for fld in (
-                        "from_name",
-                        "chat_name",
-                        "source",
-                        "source_name",
-                        "title",
-                        "description",
-                        "snippet",
-                        "url",
-                        "items",
-                        "location",
-                        "inline_tags",
-                        "tags",
-                    ):
-                        if clean_fav.get(fld) is not None:
-                            clean_fav[fld] = _redact_favorite_value(
-                                clean_fav[fld], redact_text
-                            )
+                    clean_fav = _redact_report_fields(clean_fav)
                 kept.append(clean_fav)
                 if len(kept) >= eff_limit:
                     break
@@ -5934,7 +5910,7 @@ def report_favorites_cmd(
         "available": available,
         "favorites": kept,
         "total": len(kept),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     html_doc = render_favorites_html(kept, title="WeChat Favorites")
     _emit_report_output(
@@ -6021,10 +5997,12 @@ def report_portrait_cmd(
     if val_res is not None and claims_file:
         payload["evidence_validation"] = val_res
 
+    if redact:
+        payload = _redact_report_fields(payload)
     needs_html = (not as_json) or (
         bool(output) and Path(output).expanduser().suffix.lower() != ".json"
     )
-    html_doc = _render_portrait_html_from_metrics(metrics) if needs_html else ""
+    html_doc = _render_portrait_html_from_metrics({key: payload[key] for key in metrics}) if needs_html else ""
     _emit_report_output(
         as_json=as_json,
         output=output,
@@ -6099,9 +6077,11 @@ def report_style_cmd(
         **profile,
         "meta": meta,
     }
+    if redact:
+        payload = _redact_report_fields(payload)
     text_summary = json.dumps(payload, ensure_ascii=False, indent=2)
     if not as_json:
-        sp = profile["style_prompt"]
+        sp = payload["style_prompt"]
         lines = [
             f"Style Profile ({profile['message_count']} message(s))",
             f"Summary: {sp['summary']}",
@@ -6266,7 +6246,7 @@ def export_obsidian_cmd(
                 exported_files.append(res)
             else:
                 used_stems: set[str] = set()
-                for sid, sess_msgs in grouped.items():
+                for sid, sess_msgs in sorted(grouped.items()):
                     sname = str(sess_msgs[0].get("session_display_name") or sid)
                     base_stem = _safe_filename_stem(sname, fallback="wechat-session")
                     stem = base_stem
@@ -6301,7 +6281,7 @@ def export_obsidian_cmd(
         "path": exported_files[0]["path"] if len(exported_files) == 1 else str(out_dir),
         "files": exported_files,
         "message_count": len(messages),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -6350,6 +6330,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_session
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
+        is_new_sync_message,
         load_obsidian_watermark,
         pending_image_ids,
         sync_obsidian_vault,
@@ -6449,8 +6430,12 @@ def _run_obsidian_incremental_cmd(
             cursor: Optional[str] = None
             has_more = False
 
-            while len(collected) < eff_limit:
-                batch_limit = min(1000, eff_limit - len(collected))
+            seen_ids = set((stored_wm or {}).get("last_second_ids", ()))
+            # The timeline starts at the watermark second inclusively. Keep already
+            # exported rows for pending media and legacy ID migration, outside the limit.
+            new_count = 0
+            while new_count < eff_limit:
+                batch_limit = min(1000, eff_limit - new_count + len(seen_ids))
                 res = tl.query_timeline(
                     since=sess_since,
                     until=until_val,
@@ -6463,8 +6448,14 @@ def _run_obsidian_incremental_cmd(
                     max_content_bytes=MAX_MESSAGE_XML_BYTES,
                 )
                 batch = list(res.get("messages") or [])
-                collected.extend(batch)
                 has_more = bool(res.get("has_more"))
+                for msg in batch:
+                    if is_new_sync_message(msg, stored_wm, seen_ids):
+                        if new_count == eff_limit:
+                            has_more = True
+                            break
+                        new_count += 1
+                    collected.append(msg)
                 cursor = res.get("next_cursor")
                 if not has_more or not cursor or not batch:
                     break
@@ -6492,9 +6483,14 @@ def _run_obsidian_incremental_cmd(
                         ),
                         reader=reader,
                     )
-                    if len(collected) > eff_limit:
-                        collected = collected[:eff_limit]
-                        has_more = True
+                    new_count = 0
+                    for index, msg in enumerate(collected):
+                        if is_new_sync_message(msg, stored_wm, seen_ids):
+                            new_count += 1
+                            if new_count > eff_limit:
+                                del collected[index:]
+                                has_more = True
+                                break
 
             if has_more:
                 truncated = True
@@ -6597,7 +6593,7 @@ def _run_obsidian_incremental_cmd(
         "incremental": True,
         **sync_res,
         "message_count": int(sync_res["new_message_count"]),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -6677,10 +6673,9 @@ def _run_file_export_cmd(
                 privacy_policy=active_policy,
                 session_meta_map=meta_map,
             )
-        elif fmt == "csv":
-            export_safe_csv(messages, out_path)
-        elif fmt == "jsonl":
-            export_jsonl(messages, out_path)
+        elif fmt in ("csv", "jsonl"):
+            writer = export_safe_csv if fmt == "csv" else export_jsonl
+            writer(_redact_report_fields(messages) if redact else messages, out_path)
         else:
             raise ValueError(f"Unsupported export format: {fmt}")
     except (OSError, ValueError) as exc:
@@ -6695,7 +6690,7 @@ def _run_file_export_cmd(
         "format": fmt,
         "output_path": str(out_path),
         "message_count": len(messages),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+from functools import wraps
 from ipaddress import ip_address
 import logging
 import os
@@ -394,7 +395,11 @@ def create_api_app(
 
     @app.exception_handler(SnapshotUnstable)
     async def _handle_unstable_snapshot(_request: Request, exc: SnapshotUnstable) -> JSONResponse:
-        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Databases kept changing during the read. Try again."},
+            headers={"Retry-After": "1"},
+        )
 
     def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
         return DossierBuilder(
@@ -406,6 +411,17 @@ def create_api_app(
             privacy_policy=policy,
         )
 
+    def _consistent_history(endpoint):
+        """Retry the entire read if history changes between batches or preview lookups."""
+        if not hasattr(type(reader), "read_consistently"):
+            return endpoint
+
+        @wraps(endpoint)
+        def read(*args, **kwargs):
+            return reader.read_consistently(lambda: endpoint(*args, **kwargs))
+
+        return read
+
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
         """Aggregate statistics across chats, messages, and contacts."""
@@ -414,7 +430,7 @@ def create_api_app(
             return scoped_history_stats(policy, reader)
         try:
             return reader.get_stats()
-        except SnapshotUnstable:
+        except (SnapshotUnstable, PrivacyMetadataError):
             raise
         except Exception as e:
             logger.debug("Stats fallback on empty storage (%s)", type(e).__name__)
@@ -428,6 +444,7 @@ def create_api_app(
             }
 
     @app.get("/api/chats")
+    @_consistent_history
     def get_chats(
         limit: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0, le=_INT64_MAX),
@@ -472,6 +489,7 @@ def create_api_app(
         return resolve_visible_session(reader, policy, q, limit)
 
     @app.get("/api/chats/{username}/messages")
+    @_consistent_history
     def get_chat_messages(
         username: str,
         limit: int = Query(100, ge=_INT64_MIN, le=_INT64_MAX),
@@ -502,6 +520,9 @@ def create_api_app(
                 "count": 0,
                 "total": 0,
                 "messages": [],
+                "has_more": False,
+                "next_offset": None,
+                "next_since_id": since_id,
                 "excluded": True,
             }
             if exclude_noise:
@@ -518,56 +539,34 @@ def create_api_app(
         }
         if until_time is not None:
             base_kw["until_time"] = until_time
-        if order != "asc":
-            base_kw["order"] = order
-        if latest:
-            base_kw["latest"] = True
+        scan_order = "desc" if latest else order
+        if scan_order != "asc":
+            base_kw["order"] = scan_order
         if compact:
             base_kw["compact"] = True
         if sender is not None:
             base_kw["sender"] = sender
 
         filtered_noise_count = 0
+        prev_tail_ts: Optional[int] = None
         if not exclude_noise and policy.is_empty:
-            msg_kw = dict(base_kw, limit=limit, offset=offset)
-            res = reader.get_messages(**msg_kw)
+            res = reader.get_messages(limit=limit, offset=offset, **base_kw)
             if not isinstance(res, dict) or not isinstance(res.get("messages"), list):
                 return res
             messages = list(res["messages"])
             raw_total = int(res.get("total", len(messages)))
-            has_more = (
-                (raw_total > len(messages))
-                if latest
-                else ((offset + len(messages)) < raw_total)
-            )
-            changed = False
+            has_more = offset + len(messages) < raw_total
         else:
             def _fetch_rest_page(lim: int, off: int) -> List[Dict[str, Any]]:
                 page_res = reader.get_messages(limit=lim, offset=off, **base_kw)
                 return list(page_res.get("messages") or []) if isinstance(page_res, dict) else []
 
-            def _transform_rest_no_count(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                if not policy.is_empty:
-                    fm = policy.filter_message(
-                        m,
-                        session=username, session_meta_map=meta_index.meta_map,
-                        _name_index=meta_index.name_index,
-                    )
-                    if fm is None:
-                        return None
-                else:
-                    fm = dict(m)
-                if exclude_noise and is_noise_message(fm):
-                    return None
-                return fm
-
             visible_seen = 0
             trailing_noise_count = 0
-            count_start = 0 if latest else offset
-            count_end = count_start + limit
+            count_end = offset + limit
 
             def _transform_rest_counting(m: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-                nonlocal visible_seen, filtered_noise_count, trailing_noise_count
+                nonlocal visible_seen, filtered_noise_count, trailing_noise_count, prev_tail_ts
                 if not policy.is_empty:
                     fm = policy.filter_message(
                         m,
@@ -579,51 +578,28 @@ def create_api_app(
                 else:
                     fm = dict(m)
                 if exclude_noise and is_noise_message(fm):
-                    if count_start <= visible_seen < count_end:
+                    if offset <= visible_seen < count_end:
                         filtered_noise_count += 1
                     elif visible_seen == count_end:
                         trailing_noise_count += 1
                     return None
                 visible_seen += 1
+                if visible_seen == offset:
+                    prev_tail_ts = _safe_int(fm.get("create_time") or fm.get("ts"), 0) or None
                 return fm
 
-            if latest:
-                desc_kw = {k: v for k, v in base_kw.items() if k not in ("latest", "order")}
-                desc_kw["order"] = "desc"
-
-                def _fetch_rest_desc(lim: int, off: int) -> List[Dict[str, Any]]:
-                    page_res = reader.get_messages(limit=lim, offset=off, **desc_kw)
-                    return (
-                        list(page_res.get("messages") or [])
-                        if isinstance(page_res, dict)
-                        else []
-                    )
-
-                paged = filter_transform_paged_items(
-                    _fetch_rest_desc,
-                    _transform_rest_counting,
-                    limit=limit,
-                    offset=0,
-                    max_batch=1000,
-                )
-                messages = list(reversed(paged.items)) if order == "asc" else paged.items
-                has_more = paged.has_more
-                if not has_more:
-                    filtered_noise_count += trailing_noise_count
-                visible_total = len(messages)
-            else:
-                paged = filter_transform_paged_items(
-                    _fetch_rest_page,
-                    _transform_rest_counting,
-                    limit=limit,
-                    offset=offset,
-                    max_batch=1000,
-                )
-                messages = paged.items
-                has_more = paged.has_more
-                if not has_more:
-                    filtered_noise_count += trailing_noise_count
-                visible_total = offset + len(messages)
+            paged = filter_transform_paged_items(
+                _fetch_rest_page,
+                _transform_rest_counting,
+                limit=limit,
+                offset=offset,
+                max_batch=1000,
+            )
+            messages = paged.items
+            has_more = paged.has_more
+            if not has_more:
+                filtered_noise_count += trailing_noise_count
+            visible_total = paged.total if paged.total_is_exact else offset + len(messages)
 
             max_sid = max(
                 [since_id] + [_safe_int(m.get("server_id"), 0) for m in messages]
@@ -634,15 +610,23 @@ def create_api_app(
                 "total": visible_total,
                 "offset": offset,
                 "limit": limit,
-                "has_more": has_more,
                 "next_since_id": max_sid,
                 "username": username,
             }
+            if not paged.total_is_exact:
+                res["total_is_exact"] = False
             if exclude_noise:
                 res["exclude_noise"] = True
                 res["filtered_count"] = filtered_noise_count
                 res["filtered_noise_count"] = filtered_noise_count
-            changed = True
+
+        # Scan latest pages newest-first and only reverse the selected visible rows.
+        if latest and order == "asc":
+            messages.reverse()
+        # Inline recalls do not consume positions in the underlying message query.
+        out = dict(res, messages=messages, has_more=has_more, next_offset=offset + len(messages) if has_more else None)
+        if offset and not messages:
+            return out
 
         if include_recalls and recall_path.is_file() and not recall_path.is_symlink():
             recalls = load_recalls_readonly(
@@ -654,36 +638,18 @@ def create_api_app(
             if since_id > 0:
                 recalls = [r for r in recalls if r.server_id > since_id]
             if recalls:
-                prev_tail_ts: Optional[int] = None
-                if not latest and offset > 0:
-                    if not exclude_noise and policy.is_empty:
-                        prev_res = reader.get_messages(limit=1, offset=offset - 1, **base_kw)
-                        prev_msgs = (
-                            list(prev_res.get("messages") or [])
-                            if isinstance(prev_res, dict)
-                            else []
-                        )
-                    else:
-                        prev_paged = filter_transform_paged_items(
-                            _fetch_rest_page,
-                            _transform_rest_no_count,
-                            limit=1,
-                            offset=offset - 1,
-                            max_batch=1000,
-                        )
-                        prev_msgs = prev_paged.items
+                if offset and not exclude_noise and policy.is_empty:
+                    prev_res = reader.get_messages(limit=1, offset=offset - 1, **base_kw)
+                    prev_msgs = prev_res.get("messages") or []
                     if prev_msgs:
-                        pts = _safe_int(
+                        prev_tail_ts = _safe_int(
                             prev_msgs[0].get("create_time") or prev_msgs[0].get("ts"), 0
-                        )
-                        if pts > 0:
-                            prev_tail_ts = pts
+                        ) or None
                 window_bounds = compute_page_window_bounds(
                     messages,
-                    order=order,
+                    order=scan_order,
                     offset=offset,
                     has_more=has_more,
-                    latest=latest,
                     prev_page_tail_ts=prev_tail_ts,
                 )
                 messages = merge_recalls_inline(
@@ -711,18 +677,16 @@ def create_api_app(
                     messages = policy.filter_messages(
                         messages, session=username, session_meta_map=meta_index.meta_map
                     )
-                changed = True
-
-        if changed:
-            out = dict(res)
-            out["messages"] = messages
-            out["count"] = len(messages)
-            if "total" in out and isinstance(out["total"], int) and len(messages) > out["total"]:
-                out["total"] = len(messages)
-            return out
-        return res
+                out["messages"] = messages
+                out["count"] = len(messages)
+                if has_more or offset:
+                    out["total_is_exact"] = False
+                if isinstance(out.get("total"), int) and len(messages) > out["total"]:
+                    out["total"] = len(messages)
+        return out
 
     @app.get("/api/chats/{username}/threads")
+    @_consistent_history
     def get_chat_threads(
         username: str,
         since: int = Query(0, ge=0, le=_INT64_MAX),
@@ -817,6 +781,7 @@ def create_api_app(
         return {"schema": "wechat.core.v1", **built}
 
     @app.get("/api/chats/{username}/context")
+    @_consistent_history
     def get_chat_context(
         username: str,
         server_id: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
@@ -920,6 +885,7 @@ def create_api_app(
         return res
 
     @app.get("/api/contacts")
+    @_consistent_history
     def get_contacts(
         q: str = "",
         limit: int = Query(50, ge=1, le=1000),
@@ -949,6 +915,7 @@ def create_api_app(
         return paged.items
 
     @app.get("/api/search")
+    @_consistent_history
     def search_endpoint(
         q: str = Query(..., min_length=1),
         limit: int = Query(50, ge=1, le=1000),
@@ -1203,6 +1170,7 @@ def create_api_app(
         )
 
     @app.get("/api/unread")
+    @_consistent_history
     def unread_endpoint(
         limit: int = Query(20, ge=1, le=100),
         preview_messages: int = Query(2, ge=0, le=5),
@@ -1211,16 +1179,21 @@ def create_api_app(
         """List unread authorized sessions with bounded recent message previews."""
         policy = policy_provider.get()
         meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
-        if policy.is_empty:
-            visible_unread = reader.list_chats(limit=500, unread_only=True)
-        else:
-            visible_unread = filter_transform_paged_items(
-                lambda lim, off: reader.list_chats(limit=lim, offset=off, unread_only=True),
-                lambda sess: filter_session(policy, sess, meta_index, require_visible_preview=True),
-                limit=500, offset=0,
-            ).items
+        visible_unread = []
+        session_count = unread_count = 0
+        for batch in reader.iter_chats_snapshot(unread_only=True):
+            for sess in batch:
+                if not policy.is_empty:
+                    sess = filter_session(policy, sess, meta_index, require_visible_preview=True)
+                    if sess is None:
+                        continue
+                session_count += 1
+                unread_count += int(sess.get("unread_count") or 0)
+                if len(visible_unread) < limit:
+                    visible_unread.append(sess)
+
         sessions_out: List[Dict[str, Any]] = []
-        for sess in visible_unread[:limit]:
+        for sess in visible_unread:
             entry = dict(sess)
             uname = str(entry.get("username") or "").strip()
             recent: List[Dict[str, Any]] = []
@@ -1233,7 +1206,7 @@ def create_api_app(
                         recent = recent_visible_messages(
                             reader, policy, uname, meta_index, preview_messages, compact=compact,
                         )
-                except SnapshotUnstable:
+                except (SnapshotUnstable, PrivacyMetadataError):
                     raise
                 except Exception:
                     recent = []
@@ -1241,14 +1214,13 @@ def create_api_app(
             sessions_out.append(entry)
         return {
             "schema": "wechat.core.v1",
-            "unread_session_count": len(visible_unread),
-            "total_unread_messages": sum(
-                int(s.get("unread_count") or 0) for s in visible_unread
-            ),
+            "unread_session_count": session_count,
+            "total_unread_messages": unread_count,
             "sessions": sessions_out,
         }
 
     @app.get("/api/recalls")
+    @_consistent_history
     def recalls_endpoint(
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0, le=_INT64_MAX),
@@ -1286,7 +1258,7 @@ def create_api_app(
             }
         since_arg = since if since > 0 else None
         if policy.is_empty:
-            raw_recalls = arch.list_recalls(
+            raw_recalls, total = arch.list_recalls_page(
                 limit=limit,
                 chatroom=chat_filter,
                 since=since_arg,
@@ -1297,7 +1269,8 @@ def create_api_app(
                 "schema": "wechat.core.v1",
                 "available": True,
                 "recalls": raw_recalls,
-                "total": len(raw_recalls),
+                "total": total,
+                "has_more": offset + len(raw_recalls) < total,
                 "limit": limit,
                 "offset": offset,
             }
@@ -1330,6 +1303,7 @@ def create_api_app(
             "available": True,
             "recalls": paged.items,
             "total": paged.total,
+            "total_is_exact": paged.total_is_exact,
             "limit": limit,
             "offset": offset,
             "has_more": paged.has_more,
@@ -1340,19 +1314,21 @@ def create_api_app(
         """Trigger database sync and return execution summary."""
         with sync_lock:
             logs = []
+            status = "sync_completed"
             summary = None
             if sync_manager is not None:
                 try:
                     summary = sync_manager.sync_all()
                     logs = [f"Synced {summary.synced}/{summary.total} databases"]
                 except Exception as e:
+                    status = "sync_failed"
                     safe_err = type(e).__name__
                     logger.error("Sync error: %s", safe_err)
                     logs.append(f"Sync error: {safe_err}")
 
             reader.refresh()
             return {
-                "status": "sync_completed",
+                "status": status,
                 "timestamp": int(time.time()),
                 "log": logs,
                 "source_busy": getattr(summary, "source_busy", 0),

@@ -1106,3 +1106,61 @@ def test_cli_report_portrait_computes_metrics_once_and_honors_json_and_html(
     assert compute_calls == 5
     assert html_in_json_path.read_text(encoding="utf-8") == expected_html
 
+
+
+def test_csv_round_trips_mixed_line_endings(tmp_path):
+    content = 'one\rtwo\r\nthree\nfour, "五"'
+    path = export_safe_csv([{"content": content, "extra\rfield": "value"}], tmp_path / "chat.csv")
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 1
+    assert rows[0]["content"] == content
+    assert rows[0]["extra\rfield"] == "value"
+    assert path.read_bytes().endswith(b"\r\n")
+    assert sanitize_csv_cell("\ufeff +12") == "'\ufeff +12"
+    assert sanitize_csv_cell("＠Team") == "'＠Team"
+    line = export_jsonl([{"content": content}], tmp_path / "chat.jsonl").read_bytes()
+    assert line.count(b"\n") == 1 and b"\r" not in line
+    assert json.loads(line)["content"] == content
+
+
+def test_render_favorites_only_embeds_public_fields():
+    item = {"title": "Project", "_raw_xml": "private metadata", "_legacy_favorite": {"title": "old title"},
+            "items": [{"_source_names": ["internal name"], "title": "Planning"}]}
+    doc = render_favorites_html([item])
+    assert "Planning" in doc
+    assert all(value not in doc for value in ("private metadata", "internal name", "old title"))
+
+
+def test_direct_exports_respect_visibility_before_rendering_and_copying(tmp_path):
+    from chatvault_mcp.privacy import PrivacyPolicy
+
+    policy = PrivacyPolicy(excluded_contacts=("wxid_bob",))
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(b"image")
+    hidden = {"sender_wxid": "wxid_bob", "sender": "Bob", "content": "Hidden message"}
+    messages = [
+        dict(hidden, media_path=str(photo)),
+        {"sender": "Alice", "content": "Public message", "reply_to": hidden,
+         "merged_messages": [hidden, {"sender": "Carol", "content": "Public reply"}]},
+    ]
+    vault = tmp_path / "vault"
+    result = export_obsidian_markdown("Team", messages, vault, privacy_policy=policy, copy_media=True)
+    html = export_offline_html_transcript("Team", messages, tmp_path / "chat.html", privacy_policy=policy)
+    assert result["message_count"] == 1
+    assert not (vault / "attachments").exists()
+    for text in (Path(result["path"]).read_text(), html.read_text()):
+        assert "Public message" in text and "Public reply" in text
+        assert "Hidden message" not in text and "Bob" not in text
+
+
+def test_redacted_media_uses_stable_filename_and_preserves_existing_copy(tmp_path):
+    photo = tmp_path / "info@example.org.png"
+    photo.write_bytes(b"synthetic")
+    vault = tmp_path / "vault"
+    messages = [{"media_path": str(photo), "content": "Photo"}]
+    first = export_obsidian_markdown("Team", messages, vault, redact=True, copy_media=True)
+    second = export_obsidian_markdown("Team", messages, vault, redact=True, copy_media=True)
+    assert first["copied_media"] == second["copied_media"]
+    assert "info@example.org" not in Path(first["path"]).read_text()
+    assert (vault / "attachments" / first["copied_media"][0]).read_bytes() == b"synthetic"

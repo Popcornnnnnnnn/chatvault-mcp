@@ -33,10 +33,11 @@ from chatvault_mcp.db.message_format import (
 )
 from chatvault_mcp.db.reader import binding_message
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
+from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite, is_session_excluded
 from chatvault_mcp.private_files import (
     _make_private_directory,
     _reject_path_symlinks,
+    cross_process_file_lock,
     open_private_input,
     private_output,
 )
@@ -61,7 +62,6 @@ logger = logging.getLogger("chatvault_mcp.reports.obsidian_sync")
 
 WATERMARK_SCHEMA = "chatvault.obsidian.sync.v1"
 DEFAULT_WATERMARK_FILENAME = ".chatvault-obsidian-state.json"
-_MAX_LAST_SECOND_IDS = 1024
 
 MANAGED_START = "<!-- chatvault-mcp:start -->"
 MANAGED_END = "<!-- chatvault-mcp:end -->"
@@ -170,7 +170,7 @@ def load_obsidian_watermark(watermark_path: Path | str) -> Dict[str, Any]:
                 if isinstance(raw_ids, list):
                     entry["last_second_ids"] = [
                         str(x) for x in raw_ids if str(x)
-                    ][-_MAX_LAST_SECOND_IDS:]
+                    ]
                 else:
                     entry.pop("last_second_ids", None)
             sessions_clean[str(k)] = entry
@@ -244,36 +244,22 @@ def _message_canonical_id(msg: Mapping[str, Any]) -> str:
     return f"h:{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
 
 
-def _is_newer_than_watermark(
-    msg_wm: Tuple[int, int, int],
-    stored: Optional[Mapping[str, Any]],
-    *,
-    msg_id: Optional[str] = None,
-    seen_last_second_ids: Optional[set[str]] = None,
+def is_new_sync_message(
+    msg: Mapping[str, Any], stored: Optional[Mapping[str, Any]], seen_ids: set[str],
 ) -> bool:
-    if stored is None:
+    """Apply the same inclusive timestamp boundary during CLI paging and note rendering."""
+    if not stored:
         return True
+    msg_wm = _message_watermark(msg)
     last_ts = _safe_int(stored.get("last_create_time"), 0)
-    ts = msg_wm[0]
-    if ts > last_ts:
-        return True
-    if ts < last_ts:
-        return False
-    raw_ids = stored.get("last_second_ids")
-    if isinstance(raw_ids, list) and msg_id:
-        id_set = (
-            seen_last_second_ids
-            if seen_last_second_ids is not None
-            else {str(x) for x in raw_ids if str(x)}
-        )
-        return msg_id not in id_set
-    # Backwards compatibility for legacy watermark files without last_second_ids
-    prev = (
-        last_ts,
-        _safe_int(stored.get("last_server_id"), 0),
-        _safe_int(stored.get("last_local_id"), 0),
+    if msg_wm[0] != last_ts:
+        return msg_wm[0] > last_ts
+    if isinstance(stored.get("last_second_ids"), list):
+        return _message_canonical_id(msg) not in seen_ids
+    # Legacy files only tracked the largest server/local ID.
+    return msg_wm > (
+        last_ts, _safe_int(stored.get("last_server_id"), 0), _safe_int(stored.get("last_local_id"), 0),
     )
-    return msg_wm > prev
 
 
 def _sort_messages_for_sync(messages: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -1065,7 +1051,7 @@ def _sync_favorites_into_vault(
         raw_from = str(fav.get("from_name") or fav.get("from_user") or "Unknown").strip() or "Unknown"
         raw_chat = str(fav.get("chat_name") or fav.get("chat") or "").strip()
         raw_type = str(fav.get("type_name") or fav.get("type") or "favorite").strip()
-        raw_tags = list(fav.get("tags") or [])
+        raw_tags = _normalize_tags(fav.get("tags"))
         safe_url = sanitize_clipping_url(fav.get("url") or "", redact=redact)
 
         if redact:
@@ -1193,6 +1179,7 @@ def _resolve_session_note_path(
         ):
             used_filenames.add(stored_name.casefold())
             return _vault_file(out_dir_resolved, stored_name)
+        raise ValueError("Invalid session filename in Obsidian watermark")
 
     base_stem = _safe_filename_stem(session_name, fallback="wechat-session")
     stem = base_stem
@@ -1207,6 +1194,53 @@ def _resolve_session_note_path(
             counter += 1
     used_filenames.add(fname.casefold())
     return _vault_file(out_dir_resolved, fname)
+
+
+def _note_digest(text: Optional[str]) -> Optional[str]:
+    if text is None:
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _recover_note_write(vault: Path, wm_path: Path, pending_path: Path, state: Dict[str, Any]) -> bool:
+    """Resolve a crash between publishing a note and committing its watermark."""
+    try:
+        with open_private_input(pending_path, require_owner=True) as fh:
+            pending = json.load(fh)
+    except FileNotFoundError:
+        return False
+
+    if (
+        not isinstance(pending, dict) or pending.get("schema") != WATERMARK_SCHEMA
+        or "previous" not in pending or "before" not in pending
+        or not isinstance(pending.get("after"), str) or not isinstance(pending.get("clippings"), dict)
+    ):
+        raise ValueError("Invalid pending Obsidian sync record")
+    sid = pending.get("session")
+    entry = pending.get("entry")
+    if not isinstance(sid, str) or not isinstance(entry, dict) or not entry.get("filename"):
+        raise ValueError("Invalid pending Obsidian session")
+    note = _resolve_session_note_path(vault, sid, "", entry, set())
+    try:
+        with open_private_input(note) as fh:
+            digest = _note_digest(fh.read())
+    except FileNotFoundError:
+        digest = None
+    applied = False
+    current = state["sessions"].get(sid)
+    if current != entry:
+        if current != pending["previous"]:
+            raise ValueError("Watermark changed during interrupted Obsidian sync")
+        if digest == pending["after"]:
+            state["sessions"][sid] = entry
+            state["clippings"]["dedup_keys"].update(pending["clippings"])
+            save_obsidian_watermark(wm_path, state)
+            applied = True
+        elif digest != pending["before"]:
+            raise ValueError("Note changed during interrupted Obsidian sync")
+    pending_path.unlink()
+    return applied
 
 
 def sync_obsidian_vault(
@@ -1240,8 +1274,36 @@ def sync_obsidian_vault(
         if watermark_file is not None
         else (out_dir_resolved / DEFAULT_WATERMARK_FILENAME)
     )
-    _reject_path_symlinks(wm_path, check_leaf=True)
+    wm_path = _reject_path_symlinks(wm_path, check_leaf=True)
+    with cross_process_file_lock(wm_path):
+        return _sync_locked(
+            sessions_messages, out_dir_resolved, wm_path, session_names=session_names, tags=tags,
+            with_media=with_media, clippings=clippings, all_favorites=all_favorites, favorites=favorites,
+            media_manager=media_manager, multimodal_index=multimodal_index, privacy_policy=privacy_policy,
+            session_meta_map=session_meta_map, redact=redact,
+        )
+
+
+def _sync_locked(
+    sessions_messages: Mapping[str, Sequence[Mapping[str, Any]]],
+    out_dir_resolved: Path,
+    wm_path: Path,
+    *,
+    session_names: Optional[Mapping[str, str]],
+    tags: Optional[Sequence[str] | str],
+    with_media: bool,
+    clippings: bool,
+    all_favorites: bool,
+    favorites: Optional[Sequence[Mapping[str, Any]]],
+    media_manager: Optional[Any],
+    multimodal_index: Optional[Any],
+    privacy_policy: Optional[PrivacyPolicy | PolicyProvider],
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]] | SessionMetaIndex],
+    redact: bool,
+) -> Dict[str, Any]:
     state = load_obsidian_watermark(wm_path)
+    pending_path = wm_path.with_name(f".{wm_path.name}.pending")
+    state_dirty = _recover_note_write(out_dir_resolved, wm_path, pending_path, state)
 
     def _current_policy() -> PrivacyPolicy:
         if isinstance(privacy_policy, PolicyProvider):
@@ -1291,9 +1353,8 @@ def sync_obsidian_vault(
     total_new_messages = 0
     sessions_updated = 0
     sessions_unchanged = 0
-    state_dirty = False
 
-    for raw_sid, raw_msgs in sessions_messages.items():
+    for raw_sid, raw_msgs in sorted(sessions_messages.items(), key=lambda pair: str(pair[0])):
         sid = str(raw_sid or "").strip()
         if not sid:
             continue
@@ -1313,15 +1374,7 @@ def sync_obsidian_vault(
             )
             or sid
         )
-        if not policy.is_empty and policy.is_excluded(
-            sid,
-            display_name=resolved_name,
-            remark=str(s_meta.get("remark") or ""),
-            tags=s_meta.get("tags"),
-            nick_name=str(s_meta.get("nick_name") or s_meta.get("nickname") or ""),
-            alias=str(s_meta.get("alias") or ""),
-            is_group=s_meta.get("is_group") if isinstance(s_meta.get("is_group"), bool) else None,
-        ):
+        if is_session_excluded(policy, sid, meta_index, extra_display=resolved_name):
             continue
 
         # Filter individual messages fail-closed before watermark check/rendering
@@ -1346,23 +1399,18 @@ def sync_obsidian_vault(
         display_title = _redact_export_text(resolved_name) if redact else resolved_name
         display_sid = _redact_export_text(sid) if redact else sid
         stored_entry = sessions_state.get(sid)
+        if redact and stored_entry:
+            stored_name = Path(str(stored_entry.get("filename") or "")).stem
+            if _redact_export_text(stored_name) != stored_name:
+                raise ValueError("Existing note filename contains personal data. Use a separate redacted vault.")
         raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
         stored_ids: Optional[List[str]] = (
             [str(x) for x in raw_stored_ids if str(x)]
             if isinstance(raw_stored_ids, list)
             else None
         )
-        seen_last_second_ids = set(stored_ids) if stored_ids is not None else None
-        new_msgs = [
-            m
-            for m in sorted_msgs
-            if _is_newer_than_watermark(
-                _message_watermark(m),
-                stored_entry,
-                msg_id=_message_canonical_id(m),
-                seen_last_second_ids=seen_last_second_ids,
-            )
-        ]
+        seen_last_second_ids = set(stored_ids or ())
+        new_msgs = [m for m in sorted_msgs if is_new_sync_message(m, stored_entry, seen_last_second_ids)]
 
         # Retry only previously skipped, still-visible images in the managed block.
         repaired = None
@@ -1432,6 +1480,8 @@ def sync_obsidian_vault(
             used_filenames,
         )
 
+        if md_path == wm_path:
+            raise ValueError("Obsidian watermark and session note must be different files")
         existing_text: Optional[str] = None
         last_existing_date: Optional[str] = None
         if md_path.exists():
@@ -1491,9 +1541,6 @@ def sync_obsidian_vault(
                 total_count=total_synced,
             )
 
-        with private_output(md_path, "w") as out:
-            out.write(final_text)
-
         # Advance watermark monotonically and track canonical IDs seen at max create_time
         prev_ts = _safe_int(stored_entry.get("last_create_time"), 0) if stored_entry else 0
         max_wm = (
@@ -1518,11 +1565,8 @@ def sync_obsidian_vault(
                     next_last_second_ids.append(f"l:{prev_lid}")
                 for existing_m in sorted_msgs:
                     existing_wm = _message_watermark(existing_m)
-                    if existing_wm[0] == prev_ts and not _is_newer_than_watermark(
-                        existing_wm,
-                        stored_entry,
-                        msg_id=_message_canonical_id(existing_m),
-                        seen_last_second_ids=None,
+                    if existing_wm[0] == prev_ts and not is_new_sync_message(
+                        existing_m, stored_entry, seen_last_second_ids,
                     ):
                         existing_cid = _message_canonical_id(existing_m)
                         if existing_cid not in next_last_second_ids:
@@ -1545,9 +1589,6 @@ def sync_obsidian_vault(
                     next_last_second_ids.append(cand_id)
                     next_last_second_set.add(cand_id)
 
-        if len(next_last_second_ids) > _MAX_LAST_SECOND_IDS:
-            next_last_second_ids = next_last_second_ids[-_MAX_LAST_SECOND_IDS:]
-
         pending.update(render_stats["pending_images"])
         sessions_state[sid] = {
             "session_name": display_title,
@@ -1559,8 +1600,19 @@ def sync_obsidian_vault(
             "synced_count": total_synced,
             **({"pending_images": sorted(pending)} if pending else {}),
         }
-        # Persist immediately after each session note write so a later crash never duplicates this session
+        # Each file is replaced atomically. Journal the transition so a retry can
+        # recognize either committed version of the note without storing its text.
+        with private_output(pending_path, "w", replace=False) as out:
+            json.dump({
+                "schema": WATERMARK_SCHEMA, "session": sid, "previous": stored_entry,
+                "entry": sessions_state[sid], "clippings": dedup_keys if clippings else {},
+                "before": _note_digest(original if repaired is not None else existing_text),
+                "after": _note_digest(final_text),
+            }, out, ensure_ascii=False)
+        with private_output(md_path, "w") as out:
+            out.write(final_text)
         save_obsidian_watermark(wm_path, state)
+        pending_path.unlink()
         state_dirty = True
         sessions_updated += 1
         total_new_messages += len(new_msgs)

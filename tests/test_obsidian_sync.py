@@ -1385,3 +1385,97 @@ def test_cli_retries_wxgf_behind_watermark(tmp_path, monkeypatch):
     assert second.exit_code == 0, second.output
     assert "pending-image:" not in note.read_text()
     assert note.read_text().count("attachments/") == 1
+
+
+def test_incremental_limit_counts_only_new_messages(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    dec = _build_cli_sync_db(tmp_path / "db")
+    with contextlib.closing(sqlite3.connect(dec / "message" / "message_0.db")) as db, db:
+        table = md5_table("wxid_alice")
+        db.execute(f'UPDATE "{table}" SET create_time=1710000100')
+        db.execute(f'INSERT INTO "{table}" VALUES(3, 1003, 1, 3, 2, 1710000200, 3, "", "Later", NULL, 0, 0)')
+    vault = tmp_path / "vault"
+    args = ["export", "obsidian", "--incremental", "--db-dir", str(dec), "--limit", "1",
+            "--session", "wxid_alice", "--days", "0", "-o", str(vault), "--json"]
+    runner = CliRunner()
+    for expected in (1, 1, 1, 0):
+        result = runner.invoke(main, args)
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output)["new_message_count"] == expected
+    note = (vault / "Alice.md").read_text()
+    assert "message_count: 3" in note
+    assert note.count("Later") == 1
+
+
+def test_incremental_busy_second_is_idempotent(tmp_path):
+    messages = [{"server_id": n, "create_time": 1710000100, "content": str(n)} for n in range(1, 1027)]
+    first = export_obsidian_incremental("Batch", messages, tmp_path)
+    assert first["new_message_count"] == len(messages)
+    assert not export_obsidian_incremental("Batch", messages, tmp_path)["changed"]
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_cli_redacts_display_names_in_artifacts_and_metadata(tmp_path, monkeypatch, incremental):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    dec = _build_cli_sync_db(tmp_path / "db")
+    label = "Team contact@example.org"
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as db, db:
+        db.execute("UPDATE contact SET remark=? WHERE id=2", (label,))
+    args = ["--db-dir", str(dec), "--session", "wxid_alice", "--days", "0", "--redact", "--json"]
+    runner = CliRunner()
+    vault = tmp_path / "vault"
+    extra = ["--incremental"] if incremental else []
+    result = runner.invoke(main, ["export", "obsidian", *args, *extra, "-o", str(vault)])
+    assert result.exit_code == 0, result.output
+    note = next(vault.glob("*.md"))
+    assert label not in result.output + note.name + note.read_text()
+    assert "wxid_alice" not in result.output + note.read_text()
+    if not incremental:
+        for command, fmt in [("report", "daily"), ("report", "portrait"), ("export", "html"),
+                             ("export", "csv"), ("export", "jsonl")]:
+            path = tmp_path / f"{fmt}.out"
+            result = runner.invoke(main, [command, fmt, *args, "-o", str(path)])
+            assert result.exit_code == 0, result.output
+            assert label not in result.output + path.read_text()
+            assert "wxid_alice" not in result.output + path.read_text()
+
+
+def test_resume_after_note_published_but_watermark_not_saved(tmp_path, monkeypatch):
+    from chatvault_mcp.reports import obsidian_sync
+
+    first = {"server_id": 1, "create_time": 1710000100, "content": "Original"}
+    second = {"server_id": 2, "create_time": 1710000101, "content": "Added once"}
+    export_obsidian_incremental("Team", [first], tmp_path)
+    note = tmp_path / "Team.md"
+    note.write_text(note.read_text() + "\nMy annotation\n")
+    wm = tmp_path / DEFAULT_WATERMARK_FILENAME
+    original_state = wm.read_bytes()
+
+    def fail_save(path, state):
+        raise OSError("simulated watermark failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(obsidian_sync, "save_obsidian_watermark", fail_save)
+        with pytest.raises(OSError, match="simulated watermark"):
+            export_obsidian_incremental("Team", [first, second], tmp_path)
+    assert wm.read_bytes() == original_state
+    assert "Added once" in note.read_text()
+    export_obsidian_incremental("Team", [first, second], tmp_path)
+    assert note.read_text().count("Added once") == 1
+    assert "My annotation" in note.read_text()
+    assert load_obsidian_watermark(wm)["sessions"]["Team"]["synced_count"] == 2
+
+
+def test_long_duplicate_names_keep_distinct_notes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    dec = _build_cli_sync_db(tmp_path / "db")
+    with contextlib.closing(sqlite3.connect(dec / "contact" / "contact.db")) as db, db:
+        db.execute("UPDATE contact SET remark=? WHERE id IN (2, 3)", ("合成数据" * 40,))
+    vault = tmp_path / "vault"
+    result = CliRunner().invoke(main, ["export", "obsidian", "--db-dir", str(dec), "-o", str(vault), "--json"])
+    assert result.exit_code == 0, result.output
+    files = json.loads(result.output)["files"]
+    notes = [Path(f["path"]) for f in files]
+    assert len(set(notes)) == len(files) == 4
+    for file in files:
+        assert file["session"] in Path(file["path"]).read_text()
