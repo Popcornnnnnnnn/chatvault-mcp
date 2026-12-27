@@ -78,6 +78,44 @@
       }
     },
     {
+      "platform": "linux",
+      "platform_version": "6.8.0-155-generic",
+      "wechat_version": "4.1.13.29",
+      "wechat_build": "4.1.13.29",
+      "methods": {
+        "lldb": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "Linux 不支持 LLDB；check --method lldb 返回 lldb_unsupported。"
+        },
+        "vm": {
+          "status": "pass",
+          "checked_at": "2026-12-27",
+          "chatvault_version": "0.9.2",
+          "verified_dbs": 19,
+          "total_dbs": 19,
+          "duration_seconds": 3.753,
+          "error_code": null,
+          "notes": "Ubuntu 24.04 arm64 真机：Linux /proc 内存扫描，19/19 全库 HMAC verified；check-linux.py --live 9/9 阶段通过（increment messages=12、restart=12、containers=1）。"
+        },
+        "shadow": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "Linux 尚未实现/实测 shadow。"
+        }
+      }
+    },
+    {
       "platform": "macos",
       "platform_version": null,
       "wechat_version": "4.2.1",

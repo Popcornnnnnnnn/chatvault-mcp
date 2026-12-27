@@ -20,7 +20,7 @@ python tools/key_compat.py status --wechat-version <版本> --wechat-build <buil
 
 `check` 会真正尝试取钥。它使用临时目录中的 keys 文件，不会覆盖用户配置的 `keys.json`，也不会写入用户的 decrypted 目录；输出的 JSON 摘要包含平台/系统版本、微信版本与 build、`wechat_app` 路径、数量、耗时、错误码与脱敏说明，不打印密钥或密钥哈希。`check` 与 `status` 一样支持 `--wechat-version` / `--wechat-build` 覆盖检测到的版本。在真机运行前需取得用户授权，尤其是 `shadow` 可能启动 shadow WeChat。
 
-`--method vm` 按平台路由：macOS 使用纯 Python Mach VM 扫描，Windows 使用 ctypes 读取 `Weixin` 进程内存，Linux 读取 `/proc/<pid>/mem`。省略 `--db-dir` 时依次使用配置与平台发现（Windows `discover_windows_db_storage()`、Linux `discover_linux_db_storage()`）。`lldb` 与 `shadow` 仅面向 macOS；在 Windows/Linux 上会直接失败并返回稳定错误码 `lldb_unsupported` / `shadow_unsupported`，不会运行 macOS 模块。Linux 真机取钥尚未在矩阵中实测。
+`--method vm` 按平台路由：macOS 使用纯 Python Mach VM 扫描，Windows 使用 ctypes 读取 `Weixin` 进程内存，Linux 读取 `/proc/<pid>/mem`。省略 `--db-dir` 时依次使用配置与平台发现（Windows `discover_windows_db_storage()`、Linux `discover_linux_db_storage()`）。`lldb` 与 `shadow` 仅面向 macOS；在 Windows/Linux 上会直接失败并返回稳定错误码 `lldb_unsupported` / `shadow_unsupported`，不会运行 macOS 模块。Linux 真机取钥已在 Ubuntu 24.04 arm64 / 微信 4.1.13.29 实测通过。
 
 ```bash
 python tools/key_compat.py check --method lldb --timeout 60 --json
@@ -35,7 +35,7 @@ python tools/key_compat.py check --method vm --wechat-version <版本> --wechat-
 ## 更新工作流
 
 1. 微信更新后运行 `python tools/key_compat.py status --json`。
-2. 若为 `unverified`（矩阵中当前版本/build 没有 `pass` 方法），经用户允许后在真机运行 `python tools/key_compat.py check --method lldb --write`（可按需加 `--notes`）；Windows/Linux 运行 `check --method vm --write`，Linux 需先在真机验证并可通过 `--wechat-version` / `--wechat-build` 声明版本。
+2. 若为 `unverified`（矩阵中当前版本/build 没有 `pass` 方法），经用户允许后在真机运行 `python tools/key_compat.py check --method lldb --write`（可按需加 `--notes`）；Windows/Linux 运行 `check --method vm --write`，Linux 可用 `--wechat-version` / `--wechat-build` 声明已安装版本。
 3. 检查并提交更新后的 `docs/key-compatibility.json`，并同步 `docs/KEY_COMPATIBILITY.md` 的当前矩阵表（测试会校验两者一致）。
 4. 若 `check` 失败，保留失败错误码并把问题交给逆向负责人，不要只改状态为通过。
 
@@ -44,7 +44,7 @@ python tools/key_compat.py check --method vm --wechat-version <版本> --wechat-
 | 方法 | 做什么 | SIP / root 情况 |
 | --- | --- | --- |
 | `lldb` | 通过 LLDB 附加微信进程，利用断点钩子或初始内存扫描捕获密钥，并用数据库 Page 1 HMAC 验证；仅支持 macOS，Windows/Linux 返回 `lldb_unsupported`。 | 取决于签名、Hardened Runtime 与系统调试权限；SIP 可能阻止附加，是否可用以矩阵实测为准。 |
-| `vm` | 扫描微信进程内存中的密钥候选并与数据库匹配：macOS 用纯 Python Mach VM API，Windows 用 ctypes 读取进程内存，Linux 读取 `/proc/<pid>/mem`。Windows 的 `--wechat-app` 可指向 exe、安装目录或版本目录；Linux 无稳定版本元数据时用 `--wechat-version` / `--wechat-build` 声明版本，真机尚未验证。 | macOS `task_for_pid` 通常需要 root 或相应调试权限；Windows 一般用户进程权限；Linux `ptrace_scope=1` 下通常需 sudo 或 `cap_sys_ptrace` 助手。 |
+| `vm` | 扫描微信进程内存中的密钥候选并与数据库匹配：macOS 用纯 Python Mach VM API，Windows 用 ctypes 读取进程内存，Linux 读取 `/proc/<pid>/mem`。Windows 的 `--wechat-app` 可指向 exe、安装目录或版本目录；Linux 无稳定版本元数据时用 `--wechat-version` / `--wechat-build` 声明版本，已在 Ubuntu 24.04 arm64 / 微信 4.1.13.29 实测通过。 | macOS `task_for_pid` 通常需要 root 或相应调试权限；Windows 一般用户进程权限；Linux `ptrace_scope=1` 下通常需 sudo 或 `cap_sys_ptrace` 助手。 |
 | `shadow` | 复制并临时启动 shadow WeChat，通过 LLDB 捕获 passphrase 后离线派生并验证各库密钥；仅支持 macOS，Windows/Linux 返回 `shadow_unsupported`。 | 不需要放宽 SIP，但会启动 shadow 客户端且步骤较重。 |
 
 ## 当前矩阵
@@ -59,6 +59,9 @@ python tools/key_compat.py check --method vm --wechat-version <版本> --wechat-
 | Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `lldb` | unverified | - | - | - | Windows 不支持 LLDB；CLI --method lldb 返回明确错误。 |
 | Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `vm` | pass | 2026-12-27 | 0.9.2 | 19/19 | Windows 11 26200 ARM64 真机：keys --method vm 路由 ctypes 内存扫描，19/19 全库 HMAC verified；隔离配置 sync --core-only 3/3 成功。 |
 | Windows 10.0.26200 | 4.2.2.13 (4.2.2.13) | `shadow` | unverified | - | - | - | Windows 尚未实现/实测 shadow。 |
+| Linux 6.8.0-155-generic | 4.1.13.29 (4.1.13.29) | `lldb` | unverified | - | - | - | Linux 不支持 LLDB；check --method lldb 返回 lldb_unsupported。 |
+| Linux 6.8.0-155-generic | 4.1.13.29 (4.1.13.29) | `vm` | pass | 2026-12-27 | 0.9.2 | 19/19 | Ubuntu 24.04 arm64 真机：Linux /proc 内存扫描，19/19 全库 HMAC verified；check-linux.py --live 9/9 阶段通过（increment messages=12、restart=12、containers=1）。 |
+| Linux 6.8.0-155-generic | 4.1.13.29 (4.1.13.29) | `shadow` | unverified | - | - | - | Linux 尚未实现/实测 shadow。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `lldb` | pass | 2026-12-13 | - | 19/19 | 历史记录：lldb 已成功；docs/PROGRESS.md 记录 2026-12-13 在 4.2.1 (270604) 上提取并 HMAC 验证全部 19 个 SQLCipher 数据库；chatvault 版本未记录。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `vm` | unverified | - | - | - | 历史未记录。 |
 | macOS（版本未记录） | 4.2.1 (270604) | `shadow` | unverified | - | - | - | 历史未记录。 |
