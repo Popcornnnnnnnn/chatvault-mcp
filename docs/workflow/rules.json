@@ -1,0 +1,26 @@
+{
+  "approvers": ["ops_owner", "reviewer_b"],
+  "min_confidence": 0.8,
+  "adapters": {
+    "orders": {"type": "jsonl"},
+    "packing": {"type": "csv"}
+  },
+  "rules": [
+    {
+      "session": "sample-sales",
+      "sender": "buyer_a",
+      "adapter": "orders",
+      "target": "orders/ORD-1001",
+      "initial": {"quantity": 300, "color": "蓝色", "quote_status": "quoted", "quote_version": 3},
+      "yesterday_quantity": 500
+    },
+    {
+      "session": "sample-warehouse",
+      "sender": "planner_b",
+      "contains": "PK-02",
+      "adapter": "packing",
+      "target": "packing/PK-02",
+      "initial": {"quantity": 40, "size": "M"}
+    }
+  ]
+}

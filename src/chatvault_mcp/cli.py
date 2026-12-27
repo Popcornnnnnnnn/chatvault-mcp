@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime
+from io import TextIOWrapper
 from ipaddress import ip_address
 import json
 import logging
@@ -58,7 +59,9 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
+from chatvault_mcp.workflow.cli import workflow
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("chatvault_mcp.cli")
@@ -103,6 +106,17 @@ class _ChatVaultGroup(click.Group):
 @click.pass_context
 def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
     """Unified macOS WeChat MCP server, database decryptor, and history service."""
+    # Windows pipes and redirected files can inherit a legacy ANSI code page.
+    stdout = sys.stdout
+    if isinstance(stdout, TextIOWrapper) and not stdout.isatty() and stdout.encoding != "utf-8":
+        encoding, errors = stdout.encoding, stdout.errors
+        stdout.reconfigure(encoding="utf-8", errors=errors)
+
+        @ctx.call_on_close
+        def restore_stdout() -> None:
+            if not stdout.closed:
+                stdout.reconfigure(encoding=encoding, errors=errors)
+
     ctx.ensure_object(dict)
     ctx.obj["config_file"] = config
     ctx.obj["verbose"] = verbose
@@ -118,7 +132,54 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
+main.add_command(workflow)
+
+
+@main.command("vision")
+@click.option("--check", is_flag=True, help="Check local setup and Screen Recording permission without capturing.")
+@click.option("--list-windows", is_flag=True, help="List visible WeChat window IDs and sizes without titles.")
+@click.option("--once", is_flag=True, help="Read the visible chat pane once (default).")
+@click.option("--watch", is_flag=True, help="Stream changes from the same window until Ctrl-C.")
+@click.option("--interval", type=click.IntRange(1, 3600), help="Seconds between polls (default 2).")
+@click.option("--max-polls", type=click.IntRange(1, 2**31 - 1), help="Stop watching after this many polls.")
+@click.option("--window-id", type=click.IntRange(1, 2**32 - 1), help="Select a listed window (default largest).")
+@click.option("--viewport", type=float, nargs=4, metavar="LEFT TOP RIGHT BOTTOM", help="Normalized pane bounds (0–1).")
+@click.option("--show-text", is_flag=True, help="Include private OCR text in stdout, including any visible UI in the crop.")
+@click.pass_context
+def vision(
+    ctx: click.Context,
+    check: bool,
+    list_windows: bool,
+    once: bool,
+    watch: bool,
+    interval: int | None,
+    max_polls: int | None,
+    window_id: int | None,
+    viewport: tuple[float, ...] | None,
+    show_text: bool,
+) -> None:
+    """Read visible WeChat bubbles locally on macOS 14+ without keys or DB access.
+
+    Outputs one JSON object per poll. Text is omitted unless --show-text is set.
+    Keep a single chat visible. Window tracking cannot detect chat switches.
+    """
+    from chatvault_mcp.vision.runtime import run_vision
+
+    if sum((check, list_windows, once, watch)) > 1:
+        raise click.UsageError("Choose one of --check, --list-windows, --once or --watch.")
+    if not watch and (max_polls is not None or interval is not None):
+        raise click.UsageError("--max-polls and --interval require --watch.")
+    if (check or list_windows) and (window_id or viewport or show_text):
+        raise click.UsageError("--window-id, --viewport and --show-text require capture mode.")
+    if viewport:
+        left, top, right, bottom = viewport
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            raise click.BadParameter("Use 0 <= left < right <= 1 and 0 <= top < bottom <= 1.", param_hint="--viewport")
+
+    mode = "check" if check else "list" if list_windows else "watch" if watch else "once"
+    ctx.exit(run_vision(mode, interval or 2, max_polls, window_id, viewport, show_text))
 
 
 def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | None:
@@ -244,7 +305,7 @@ def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
 @click.option("--output", "-o", type=click.Path(), default=None, help="Path to output keys.json")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory to verify keys against")
 @click.option("--pid", type=int, default=None, help="WeChat process PID (auto-discovered if omitted)")
-@click.option("--timeout", type=int, default=180, help="Timeout in seconds for LLDB extraction")
+@click.option("--timeout", type=int, default=180, help="Timeout in seconds for live key extraction")
 @click.option("--image-keys-only", is_flag=True, default=False, help="Derive V2 DAT image keys offline and merge into keys.json")
 @click.option("--shadow-bootstrap", is_flag=True, default=False, help="Capture SQLCipher passphrase/keys via no-SIP shadow WeChat bundle")
 @click.option("--wechat-app", type=click.Path(), default=None, help="Source WeChat.app bundle path for --shadow-bootstrap")
@@ -677,7 +738,28 @@ def keys(
                 click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
-    target_pid = pid or find_wechat_pid()
+    is_windows = sys.platform == "win32"
+    is_linux = sys.platform.startswith("linux")
+    if is_windows and method == "lldb":
+        err_msg = "LLDB key extraction is only supported on macOS; use --method vm or --method auto on Windows."
+        if as_json:
+            click.echo(json.dumps({"schema": "wechat.core.keys-extract.v1", "method": method, "error": f"Error extracting keys: {err_msg}"}))
+        else:
+            click.secho(f"Error extracting keys: {err_msg}", fg="red", err=True)
+        sys.exit(1)
+    if is_windows:
+        from chatvault_mcp.crypto import windows_scan
+
+    if pid is not None:
+        target_pid = pid
+    elif is_windows:
+        target_pid = windows_scan.discover_weixin_pid()
+    elif is_linux:
+        from chatvault_mcp.crypto.linux_scan import discover_wechat_pid
+
+        target_pid = discover_wechat_pid()
+    else:
+        target_pid = find_wechat_pid()
 
     if not target_pid:
         msg = "Error: WeChat process is not running. Please start WeChat first."
@@ -692,32 +774,65 @@ def keys(
     discovered_keys: dict[str, str] = {}
 
     try:
-        if method in ("lldb", "auto"):
-            try:
-                lldb_kwargs: dict[str, Any] = {}
-                if save_passphrase:
-                    lldb_kwargs["on_passphrase"] = _on_captured_passphrase
-                discovered_keys = run_lldb_extraction(
-                    db_dir=target_db_dir or Path("."),
-                    output_keys_file=target_output,
+        if is_windows:
+            scan_db_dir = target_db_dir
+            if scan_db_dir is None or not scan_db_dir.is_dir():
+                scan_db_dir = windows_scan.discover_windows_db_storage()
+            if scan_db_dir is not None and scan_db_dir.is_dir():
+                discovered_keys = windows_scan.extract_windows_keys(
+                    scan_db_dir,
                     pid=target_pid,
                     timeout_seconds=timeout,
-                    **lldb_kwargs,
                 )
-            except Exception as e:
-                if method == "auto":
-                    logger.info(
-                        "LLDB extraction failed (%s); falling back to Mach VM scan",
-                        _redact_key_cli_error(e),
-                    )
-                else:
-                    raise
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
+        elif is_linux:
+            if method == "lldb":
+                raise RuntimeError("LLDB key extraction is not supported on Linux; use --method vm or auto.")
+            if method in ("auto", "vm"):
+                from chatvault_mcp.crypto.linux_scan import discover_linux_db_storage, extract_linux_keys
 
-        if not discovered_keys and method in ("vm", "auto"):
-            discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
-            if discovered_keys:
-                formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
-                _merge_keys_file(target_output, formatted)
+                linux_db_dir = target_db_dir
+                if linux_db_dir is None:
+                    linux_db_dir = discover_linux_db_storage()
+                if linux_db_dir is None:
+                    raise RuntimeError("No WeChat db_storage directory found; pass --db-dir.")
+                discovered_keys = extract_linux_keys(
+                    db_dir=linux_db_dir,
+                    pid=target_pid,
+                    timeout_seconds=timeout,
+                )
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
+        else:
+            if method in ("lldb", "auto"):
+                try:
+                    lldb_kwargs: dict[str, Any] = {}
+                    if save_passphrase:
+                        lldb_kwargs["on_passphrase"] = _on_captured_passphrase
+                    discovered_keys = run_lldb_extraction(
+                        db_dir=target_db_dir or Path("."),
+                        output_keys_file=target_output,
+                        pid=target_pid,
+                        timeout_seconds=timeout,
+                        **lldb_kwargs,
+                    )
+                except Exception as e:
+                    if method == "auto":
+                        logger.info(
+                            "LLDB extraction failed (%s); falling back to Mach VM scan",
+                            _redact_key_cli_error(e),
+                        )
+                    else:
+                        raise
+
+            if not discovered_keys and method in ("vm", "auto"):
+                discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
 
         derived_img = _merge_v2_image_keys()
 
@@ -971,6 +1086,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_TOOLSETS_HELP = (
+    "Comma-separated toolsets (read, search, favorites, moments, recalls, media, outbound, admin, legacy) "
+    "or presets (minimal, triage, default, social, ops, core, all). "
+    "Explicit 'default' means triage. 'core' and 'all' include extra opt-in reads."
+)
+
 _MCP_READ_ONLY_HELP = (
     "MCP tools may update only the local decrypted snapshot, sync state and recall archive "
     "(the read-only demo writes nothing). Sends, exports, media derivation, ledger and config changes are disabled."
@@ -1013,7 +1134,7 @@ _MCP_READ_ONLY_HELP = (
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets (e.g. minimal, triage, read,search, media, moments, favorites, recalls, outbound, admin, legacy, core, all)",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
@@ -1068,7 +1189,7 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 50 tools, 40 core tools, composable --toolsets, or a read-only connection profile."""
+    """Run FastMCP with 50 tools by default, 40 with --core-only, or a separate connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
@@ -2321,7 +2442,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets to expose on the MCP server",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
@@ -2688,6 +2809,55 @@ def _load_reader_context(
         )
     reader = HistoryReader(target_db_dir)
     return cfg, target_db_dir, reader
+
+
+@main.command("graph")
+@click.argument("action", metavar="ACTION", type=click.Choice([
+    "update", "rebuild", "stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts",
+]))
+@click.argument("target", required=False, default="")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Path to config.json")
+@click.option("--db-dir", type=click.Path(file_okay=False), help="Decrypted database directory")
+@click.option("--limit", type=click.IntRange(1, 500), default=50, show_default=True)
+@click.option("--offset", type=click.IntRange(min=0), default=0, help="Skip this many matching rows")
+@click.option("--history", is_flag=True, help="Include superseded facts")
+@click.option("--json", "as_json", is_flag=True, help="Emit compact JSON")
+@click.pass_context
+def graph_cmd(
+    ctx: click.Context, action: str, target: str, config: str | None, db_dir: str | None,
+    limit: int, offset: int, history: bool, as_json: bool,
+) -> None:
+    """Build or query the local memory graph. TARGET is an exact ID or unique display name.
+
+    Run update after sync or rebuild to start over. Use stats, people and
+    groups for an overview. Use members or neighbors with a TARGET.
+    The interactions, topics and facts views optionally filter by TARGET.
+    """
+    from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
+    from chatvault_mcp.privacy_scope import PolicyProvider, PrivacyMetadataError
+
+    if history and action != "facts":
+        raise click.UsageError("--history only applies to facts.")
+    if target and action in ("update", "rebuild", "stats"):
+        raise click.UsageError("This action does not take a target.")
+    if action in ("neighbors", "members") and not target.strip():
+        raise click.UsageError("Supply a person or group ID or display name.")
+    try:
+        cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
+        with reader:
+            graph = LocalGraph(reader, PolicyProvider(cfg))
+            if action in ("update", "rebuild"):
+                result = graph.update(rebuild=action == "rebuild")
+            else:
+                result = graph.query(action, target, limit=limit, offset=offset, history=history)
+    except PrivacyMetadataError:
+        raise
+    except MemoryGraphError as exc:
+        raise click.ClickException(str(exc)) from None
+    except Exception:
+        raise click.ClickException("Cannot access the graph. Check config, privacy settings and decrypted databases.") from None
+    click.echo(json.dumps({"schema": "wechat.graph.v1", "view": action, **result},
+                          ensure_ascii=False, indent=None if as_json else 2))
 
 
 @main.command("dossier")
@@ -4535,7 +4705,11 @@ class _SetupCommand(click.Command):
     default=None,
     help="Streamable HTTP endpoint URL when --transport streamable-http is used",
 )
-@click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
+@click.option(
+    "--demo", is_flag=True, default=False,
+    help="Launch synthetic data over stdio. With streamable-http, only name the entry wechat-demo. "
+         "Verify that the HTTP server is running in demo mode separately.",
+)
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
 @click.option("--core-only/--no-core-only", default=None, help="Omit legacy tool aliases; keep existing setting if omitted")
 @click.option(
@@ -4548,7 +4722,7 @@ class _SetupCommand(click.Command):
     default=None,
     help=_MCP_READ_ONLY_HELP + " Keep the current setting if omitted.",
 )
-@click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
+@click.option("--print", "print_only", is_flag=True, default=False, help="Print the raw snippet. Claude Code uses POSIX shell syntax. On Windows use --json for the entry.")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
     help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
@@ -4692,6 +4866,12 @@ def setup_cmd(
         if result.get("backup_path"):
             click.echo(f"Backup saved: {result['backup_path']}")
 
+    if demo and transport == "streamable-http" and not (as_json or print_only):
+        click.echo(
+            "HTTP setup only names the entry wechat-demo. Local checks cannot verify the HTTP server. "
+            "Confirm that it runs with --demo before connecting."
+        )
+
     if interactive or do_verify or not (client or configure_outbound):
         if demo:
             demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
@@ -4716,7 +4896,8 @@ def setup_cmd(
         click.secho("chatvault-mcp interactive setup wizard", fg="cyan", bold=True)
         click.echo("=" * 60)
         if demo:
-            click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
+            if transport != "streamable-http":
+                click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
         else:
             click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
             click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
@@ -4762,7 +4943,7 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            if core_only is None:
+            if core_only is None and transport != "streamable-http":
                 client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
                 snip = build_client_snippet(chosen_client, **client_options)
@@ -4866,6 +5047,9 @@ def setup_cmd(
     outbound_res: Optional[dict[str, Any]] = None
     if configure_outbound:
         try:
+            if client and transport == "streamable-http":
+                # Validate the URL and requested scope before changing outbound settings.
+                build_client_snippet(client, **client_options)
             outbound_res = write_outbound_config(
                 api_url=outbound_url,
                 mode=outbound_mode,
@@ -7012,6 +7196,68 @@ def open_loops_cmd(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     click.echo(format_open_loops_markdown(res))
+
+
+@main.command("triage")
+@click.argument("input_file", default="-")
+@click.option("--rules", type=click.Path(path_type=Path), help="JSON triage settings.")
+@click.option("--state-file", type=click.Path(path_type=Path), help="Dedicated private SQLite history (default in memory).")
+@click.option("--stats", is_flag=True, help="Write disposition counts to stderr at EOF.")
+@click.pass_context
+def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None, stats: bool) -> None:
+    """Filter message or trigger archive JSONL into local, metadata-only alerts on stdout.
+
+    Read INPUT_FILE or stdin (-). No notifications, network, model or account discovery.
+    Use the root --config option for privacy exclusions.
+    """
+    from collections import Counter
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    from chatvault_mcp.config import _extract_privacy_and_live_settings, _read_config_file_strict
+    from chatvault_mcp.maintenance.common import MaintenanceError, document
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.superagent.local import LocalTriage, Settings, alert_history
+
+    try:
+        _, config = _read_config_file_strict(ctx.obj["config_file"])
+        privacy = PrivacyPolicy.from_env_and_config(_extract_privacy_and_live_settings(config))
+        if privacy.excluded_tags:
+            raise click.ClickException("Cannot resolve excluded tags from JSONL. Triage stopped.")
+        settings = Settings()
+        if rules:
+            with rules.expanduser().open("rb") as source:
+                settings = Settings.model_validate(document(source.read(65537)))
+    except ValidationError as exc:
+        location = exc.errors(include_input=False)[0]["loc"]
+        label = location[0] if location and location[0] in Settings.model_fields else "unknown field"
+        raise click.ClickException(f"Invalid triage rules ({label}).") from None
+    except (WeChatConfigError, OSError, ValueError, MaintenanceError, RecursionError):
+        raise click.ClickException("Invalid or unreadable triage rules or privacy configuration.") from None
+
+    def emit(alert: dict) -> None:
+        click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
+
+    counts: Counter[str] = Counter()
+    limit = 1024 * 1024
+    try:
+        path = state_file.expanduser() if state_file else None
+        if path and path.exists() and input_file != "-" and path.samefile(input_file):
+            raise click.ClickException("Use separate input and state files.")
+        with click.open_file(input_file, "rb") as stream, alert_history(path) as history:
+            pipeline = LocalTriage(settings, privacy, history)
+            for number, line in enumerate(iter(lambda: stream.readline(limit + 1), b""), 1):
+                if len(line) <= limit and not line.strip():
+                    continue
+                try:
+                    counts[pipeline.process(document(line, limit), emit)] += 1
+                except (ValueError, MaintenanceError, RecursionError, OverflowError):
+                    raise click.ClickException(f"Invalid triage input on line {number}.") from None
+    except (OSError, sqlite3.Error, ValueError):
+        raise click.ClickException("Cannot read input, write alerts or access triage state.") from None
+    if stats:
+        click.echo(json.dumps(counts, sort_keys=True), err=True)
 
 
 @main.group("triggers")

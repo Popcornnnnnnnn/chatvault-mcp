@@ -264,6 +264,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "export obsidian",
     "favorites",
     "find",
+    "graph",
     "index",
     "info",
     "open-loops",
@@ -274,7 +275,9 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "resolve",
     "threads",
     "timeline",
+    "triage",
     "triggers check",
+    "workflow evaluate",
 }
 
 NON_READ_CLI_COMMANDS: Dict[str, str] = {
@@ -303,6 +306,10 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "daemon uninstall": "macOS LaunchAgent uninstaller",
     "decrypt": "raw SQLCipher file decryptor",
     "demo": "demo sandbox management",
+    "e2e-sync init": "encrypted snapshot vault initialization",
+    "e2e-sync pull": "restore authenticated files to a new directory",
+    "e2e-sync push": "encrypt an explicit static export tree",
+    "e2e-sync status": "compare authenticated snapshot versions",
     "import-zip": "write/import mutation (imported archive tested via MCP imported_search)",
     "keys": "key extraction/management",
     "maintenance about": "static version metadata",
@@ -335,6 +342,13 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "setup": "onboarding wizard",
     "sync": "live WeChat DB sync",
     "upgrade": "package upgrade check",
+    "vision": "local screen OCR outside the archive, redacted by default (see test_vision_cli)",
+    "workflow approve": "local workflow decision",
+    "workflow dry-run": "local workflow export preview",
+    "workflow execute": "approved local workflow export",
+    "workflow list": "local workflow ledger list",
+    "workflow reject": "local workflow decision",
+    "workflow show": "local workflow ledger detail",
 }
 
 COVERED_EXPORT_FORMATS: Set[str] = {
@@ -946,6 +960,28 @@ def test_connection_and_social_clean_exits_and_zip_export(
         asyncio.run(_check_social_mcp())
 
 
+async def test_local_graph_clean_exits(corpus: PrivacyCorpus, reader: HistoryReader, monkeypatch):
+    runner = CliRunner()
+    monkeypatch.setenv("CHATVAULT_MCP_GRAPH", "1")
+    server = create_mcp_server(config=corpus.hidden_config, reader=reader, read_only=True, spotlighting=False)
+    templates = {t.uriTemplate for t in await server.list_resource_templates()}
+    assert templates == COVERED_MCP_RESOURCE_TEMPLATES | {"wechat-core://graph/{view}", "wechat-core://graph/{view}/{target}"}
+    for view in ("update", "stats", "people", "groups", "interactions", "members", "neighbors", "topics", "facts"):
+        target = [VISIBLE_GROUP] if view in ("members", "neighbors") else []
+        args = ["graph", view, *target, "--config", str(corpus.hidden_config_path), "--json"]
+        res = runner.invoke(cli_main, args)
+        assert res.exit_code == 0, view
+        payload = json.loads(res.output)
+        _assert_no_leaks(payload, label=f"CLI:graph:{view}")
+        if view == "update":
+            assert payload["messages"] > 0
+            continue
+        uri = "wechat-core://graph/" + "/".join([view, *target])
+        response = json.loads((await server.read_resource(uri))[0].content)
+        _assert_no_leaks(response, label=f"MCP:graph:{view}")
+        assert response == payload
+
+
 def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
     runner = CliRunner()
     cfg = str(corpus.hidden_config_path)
@@ -983,6 +1019,15 @@ def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
             txt = fpath.read_text(encoding="utf-8", errors="replace")
             _assert_no_leaks(txt, label=f"CLI_FILE:{fpath.name}")
 
+    # JSONL cannot resolve the corpus's excluded contact tags, even for a visible sender.
+    row = json.dumps({"session": VISIBLE_USER, "create_time": 1800000000, "content": "urgent"})
+    visible = runner.invoke(cli_main, ["--config", str(corpus.baseline_config_path), "triage"], input=row)
+    assert visible.exit_code == 0 and json.loads(visible.output)["priority"] == "P2"
+    _assert_no_leaks(visible.output, label="CLI:triage")
+    blocked = runner.invoke(cli_main, ["--config", cfg, "triage"], input=row)
+    assert blocked.exit_code != 0 and not blocked.stdout and "excluded tags" in blocked.stderr
+    _assert_no_leaks(blocked.output, label="CLI:triage_tag_exclusion")
+
     # Triggers check CLI (dry-run on hidden DM keyword must match 0)
     rules_file = tmp_path / "rules.json"
     rules_file.write_text(
@@ -997,6 +1042,31 @@ def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
     tr_payload = json.loads(tr_res.output)
     assert tr_payload["matched"] == 0
     _assert_no_leaks(tr_payload, label="CLI:triggers_check")
+
+
+def test_workflow_excludes_hidden_sessions_and_group_senders(corpus: PrivacyCorpus, tmp_path: Path):
+    rules = {
+        "approvers": ["reviewer"],
+        "adapters": {"orders": {"type": "jsonl"}},
+        "rules": [
+            {"target": target, "session": session, "sender": sender, "adapter": "orders", "initial": {"quantity": 1}}
+            for target, session, sender in (
+                ("direct", HIDDEN_USER, HIDDEN_USER),
+                ("group", VISIBLE_GROUP, HIDDEN_MEMBER),
+            )
+        ],
+    }
+    rules_path = tmp_path / "workflow.json"
+    rules_path.write_text(json.dumps(rules), encoding="utf-8")
+    args = ["workflow", "--rules", str(rules_path), "evaluate", "--db-dir", str(corpus.decrypted_dir),
+            "--since", "0", "--dry-run"]
+    runner = CliRunner()
+    for config, expected in ((corpus.baseline_config_path, {"direct", "group"}), (corpus.hidden_config_path, set())):
+        result = runner.invoke(cli_main, ["--config", str(config), *args])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert {p["target"] for p in payload["proposals"]} == expected
+        _assert_no_leaks(payload, label="CLI:workflow_evaluate")
 
 
 def test_direct_exporters_clean_on_filtered_messages(

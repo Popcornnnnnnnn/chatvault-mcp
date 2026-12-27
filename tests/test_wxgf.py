@@ -203,7 +203,10 @@ def test_empty_ocr_legacy_then_better_image(tmp_path, monkeypatch, auto_first):
 
     def run(auto):
         if auto:
-            enrich_messages([msg], multimodal_index=idx, media_manager=mgr, mode="auto", ocr_backend=ocr)
+            enrich_messages(
+                [msg], multimodal_index=idx, media_manager=mgr, mode="auto", ocr_backend=ocr,
+                wall_clock_budget_seconds=60, per_item_timeout_seconds=30,
+            )
         else:
             idx.index_images(Reader(), mgr, ocr_backend=ocr)
 
@@ -241,7 +244,10 @@ def test_new_local_variant_invalidates_empty_ocr_once(tmp_path, monkeypatch):
             self.seen.extend(p.name.split("_")[-1] for p in paths)
             return {str(p): "" for p in paths}
 
-    opts = dict(multimodal_index=MultimodalIndex(tmp_path), media_manager=mgr, mode="auto", ocr_backend=OCR())
+    opts = dict(
+        multimodal_index=MultimodalIndex(tmp_path), media_manager=mgr, mode="auto", ocr_backend=OCR(),
+        wall_clock_budget_seconds=60, per_item_timeout_seconds=30,
+    )
     for available in (False, False, True, True, False):
         resources[0]["exists_locally"] = available
         enrich_messages([dict(session="sample", server_id=1, type=3)], **opts)
@@ -333,20 +339,41 @@ def test_decoder_concurrency_limit(monkeypatch):
     import concurrent.futures
     import threading
 
-    active = peak = 0
+    active = peak = attempts = acquired = 0
     lock = threading.Lock()
+    condition = threading.Condition(lock)
     start = threading.Barrier(6)
     release = threading.Event()
+
+    class ObservedSlots:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def acquire(self, *args, **kwargs):
+            nonlocal attempts, acquired
+            with condition:
+                attempts += 1
+                condition.notify_all()
+            result = self._inner.acquire(*args, **kwargs)
+            if result:
+                with condition:
+                    acquired += 1
+                    condition.notify_all()
+            return result
+
+        def release(self, *args, **kwargs):
+            return self._inner.release(*args, **kwargs)
 
     def run(cmd, **opts):
         nonlocal active, peak
         with lock:
             active += 1
             peak = max(active, peak)
-        release.wait(0.2)
-        release.set()
+            condition.notify_all()
+        release.wait(5)
         with lock:
             active -= 1
+            condition.notify_all()
         return subprocess.CompletedProcess(cmd, 1)
 
     def decode(_):
@@ -356,8 +383,19 @@ def test_decoder_concurrency_limit(monkeypatch):
 
     monkeypatch.setattr(wxgf, "find_ffmpeg_binary", lambda: Path("ffmpeg"))
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(wxgf, "_SLOTS", ObservedSlots(wxgf._SLOTS))
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(decode, range(6)))
+        futures = [pool.submit(decode, i) for i in range(6)]
+        try:
+            with condition:
+                assert condition.wait_for(
+                    lambda: attempts == 6 and active == acquired, timeout=5
+                ), "expected all six decoders to reach the concurrency limit"
+                assert active == 3 and peak == 3
+        finally:
+            release.set()
+        for future in futures:
+            future.result(timeout=5)
     assert peak == 3
 
 
@@ -479,3 +517,11 @@ def test_one_retry_per_generation_across_index_instances(tmp_path):
     idx.mark_media_processed(key, "image_ocr", "empty_ocr")
     assert idx.claim_ocr_retry(key, "", "unavailable")
     assert not MultimodalIndex(tmp_path).claim_ocr_retry(key, "", "unavailable")
+
+
+def test_corrupt_selected_dat_falls_back_to_readable_variant(tmp_path, monkeypatch):
+    mgr = manager(tmp_path, monkeypatch, b"not-an-image", b"GIF89a" + struct.pack("<HH", 8, 8))
+    result = mgr.derive_image("default", "sample", "1")
+    assert result["variant"] == "thumb"
+    assert "fallback_from" not in result
+    assert "lower resolution" in result["warning"]

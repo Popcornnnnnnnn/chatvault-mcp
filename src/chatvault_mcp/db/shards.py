@@ -356,7 +356,7 @@ class ShardManager:
     def ensure_table_view(self, table_name: str) -> bool:
         """Lazily materialize TEMP VIEWs for a conversation table in attached shards."""
         with self._lock:
-            if not self.discover_shards():
+            if not self._pin_fresh and not self.discover_shards():
                 return False
             conn = self.get_connection()
             raw_name = table_name[2:] if table_name.startswith("v_") else table_name
@@ -477,15 +477,7 @@ class ShardManager:
 
     def table_exists(self, table_name: str) -> bool:
         """Check if conversation table exists in any attached shard and ensure its view."""
-        with self._lock:
-            if not self.discover_shards():
-                return False
-            self.get_connection()
-            raw_name = table_name[2:] if table_name.startswith("v_") else table_name
-            if raw_name not in self._table_shards:
-                return False
-            self.ensure_table_view(raw_name)
-            return True
+        return self.ensure_table_view(table_name)
 
     def table_exists_anywhere(self, table_name: str) -> bool:
         """Check if conversation table exists in attached or overflow shards."""
@@ -495,7 +487,7 @@ class ShardManager:
                 return True
             return raw_name in self.get_overflow_tables()
 
-    def table_stats(self) -> Dict[str, TableStats]:
+    def table_stats(self, *, cached_only: bool = False) -> Dict[str, TableStats]:
         """Measure actual message times, independent of session metadata or sort_seq."""
         with self._lock:
             conn = self.get_connection()
@@ -517,6 +509,8 @@ class ShardManager:
             before = version()
             if before and self._stats_version == before:
                 return self._stats_cache.copy()
+            if cached_only:
+                return {}
 
             stats = {}
             complete = not self._inventory_incomplete

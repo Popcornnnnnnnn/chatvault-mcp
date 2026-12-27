@@ -1,36 +1,34 @@
 # ChatVault MCP Plugin
 
-One-command plugin bundle for Claude Code and Antigravity.
+This bundle connects Claude Code or Antigravity to ChatVault and includes two agent skills. Use [setup](skills/chatvault-mcp-setup/SKILL.md) to connect a client and [daily queries](skills/chatvault-mcp/SKILL.md) to find messages, summarize a group or prepare a meeting brief.
 
-## Install
+## Try the demo first
 
-- **Claude Code (in-session)**:
-  ```text
-  /plugin marketplace add Popcornnnnnnnn/chatvault-mcp
-  /plugin install chatvault-mcp@chatvault-mcp
-  ```
-- **Claude Code (CLI)**:
-  ```bash
-  claude plugin install chatvault-mcp --marketplace Popcornnnnnnnn/chatvault-mcp
-  ```
-- **Antigravity (from a local clone)**:
-  ```bash
-  agy plugin install ./plugins/chatvault-mcp
-  ```
+Use the quick start’s `chatvault-demo` stdio connection or reuse the CLI’s `wechat-demo` entry. The client launches this command using `uvx` from uv.
 
-## What This Plugin Installs
+```bash
+uvx --from popcornnn-chatvault-mcp==0.9.2 chatvault-mcp mcp --demo --read-only --toolsets triage
+```
 
-- **MCP server (`wechat`, server ID kept for API compatibility)**: Runs `uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --transport stdio --core-only` (40 on-device Desktop Chat 4.x core tools).
-- **Agent skills**:
-  - `chatvault-mcp-setup`: Read-only environment probe and interactive onboarding guide.
-  - `chatvault-mcp`: Daily workflows for search, timelines, dossiers, Favorites, Moments, exports, and privacy redaction.
+The demo uses synthetic data and requires no desktop account. Confirm `wechat_core_health` returns `demo_mode: true`. Ask **“Where and when did Alice suggest meeting?”** The standard demo has three conversations and one match for “Coffee Lab” at 3 pm tomorrow.
 
-## Prerequisites
+## Install the plugin
 
-- **macOS Full Disk Access**: Grant Full Disk Access to your terminal or IDE in **System Settings > Privacy & Security** so `chatvault-mcp` can read local Desktop Chat 4.x storage.
-- **`uv` / `uvx`**: Required to launch `popcornnn-chatvault-mcp` on demand via `uvx`.
-- **SQLCipher 4 keys**: Run `chatvault-mcp doctor` or follow the `chatvault-mcp-setup` skill to bootstrap local keys.
+The bundled [server configuration](mcp_config.json) uses the existing `wechat` ID and launches `uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --transport stdio --core-only`. It targets a configured local account and exposes 40 core tools. Some tools can change state. For a read-only connection, follow the setup skill with `--read-only --toolsets triage` instead. Do not register a second copy of an existing server.
 
-## Documentation
+In a Claude Code session, run both commands.
 
-See the [main README](https://github.com/Popcornnnnnnnn/chatvault-mcp#readme) for full capabilities, platform support, privacy controls, and CLI reference.
+```text
+/plugin marketplace add Popcornnnnnnnn/chatvault-mcp
+/plugin install chatvault-mcp@chatvault-mcp
+```
+
+For Antigravity, run this from the repository root.
+
+```bash
+agy plugin install ./plugins/chatvault-mcp
+```
+
+Make sure the host can find `uvx`. After reloading the client, check `tools/list`, verify the intended account and run a small authorized query. On macOS the host may need Full Disk Access for personal data. Query results are visible to the connected model. Keep credentials and private diagnostics out of the conversation.
+
+See the [project README](https://github.com/Popcornnnnnnnn/chatvault-mcp#readme) for platform support and the [tool reference](https://github.com/Popcornnnnnnnn/chatvault-mcp/blob/main/docs/TOOLS.md) for the full catalog.

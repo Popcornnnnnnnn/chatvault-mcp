@@ -37,6 +37,7 @@ from chatvault_mcp.crypto.decrypt import (
     HMAC_SZ,
     IV_SZ,
     PAGE_SZ,
+    RESERVE_SZ,
     SALT_SZ,
     decrypt_database,
     decrypt_page,
@@ -47,6 +48,7 @@ from chatvault_mcp.crypto.decrypt import (
     verify_page_hmac,
 )
 from chatvault_mcp.crypto.sync import (
+    DatabaseCatalog,
     DatabaseCategory,
     DatabaseEntry,
     SyncManager,
@@ -238,6 +240,73 @@ def test_parse_wal_frame_boundaries_salt_cksum_uncommitted_pgno0_and_shrink(tmp_
     assert wal_shrink.stat().st_size == 0
 
 
+def test_parse_wcdb_current_generation_ignores_stale_tail(tmp_path: Path):
+    p1 = b"1" * PAGE_SZ
+    p2 = b"2" * PAGE_SZ
+    p3 = b"3" * PAGE_SZ
+    p4 = b"4" * PAGE_SZ
+    wal = tmp_path / "wcdb-mixed-generations.wal"
+    wal.write_bytes(
+        _build_wal_bytes(
+            [
+                (1, 2, p1),
+                (1, 2, p2),
+                (2, 2, p3),
+                (1, 2, p4),
+            ],
+            salt=(0x1000, 0x2000),
+            frame_salts=[
+                (0x1000, 0x2000),
+                (0x1000, 0x2000),
+                (0x1000, 0x2000),
+                (0x0FFF, 0xAAAA),
+            ],
+        )
+    )
+
+    pages, db_size = parse_committed_wal_frames(wal, page_size=PAGE_SZ)
+
+    assert db_size == 2
+    assert pages == {1: p2, 2: p3}
+
+
+def test_parse_wal_reset_and_mixed_generations_do_not_replay_stale_frames(
+    tmp_path: Path,
+):
+    page = b"X" * PAGE_SZ
+    header_salt = (0x1000, 0x2000)
+
+    reset_wal = tmp_path / "reset.wal"
+    reset_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 2, page), (2, 2, page)],
+            salt=header_salt,
+            frame_salts=[(0x0FFF, 0xAAAA), (0x0FFF, 0xAAAA)],
+        )
+    )
+    assert parse_committed_wal_frames(reset_wal, page_size=PAGE_SZ) == ({}, 0)
+
+    mixed_wal = tmp_path / "mixed.wal"
+    mixed_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 1, page), (2, 2, page)],
+            salt=header_salt,
+            frame_salts=[(0x0FFF, 0xAAAA), (0x0FFE, 0xBBBB)],
+        )
+    )
+    assert parse_committed_wal_frames(mixed_wal, page_size=PAGE_SZ) == ({}, 0)
+
+    corrupt_wal = tmp_path / "corrupt-current.wal"
+    corrupt_wal.write_bytes(
+        _build_wal_bytes(
+            [(1, 1, page)],
+            salt=header_salt,
+            corrupt_frame_idx=0,
+        )
+    )
+    assert parse_committed_wal_frames(corrupt_wal, page_size=PAGE_SZ) == ({}, 0)
+
+
 def test_incremental_wal_sync_equivalence_growth_and_fallback(tmp_path: Path):
     key = b"\x77" * 32
     salt = b"\x12" * SALT_SZ
@@ -391,6 +460,42 @@ def test_crypto_custom_page_size_reserve_and_strict_checks(tmp_path: Path):
     partial = tmp_path / "partial.db"
     partial.write_bytes(enc_4k.read_bytes()[:-10])
     assert decrypt_database(partial, tmp_path / "badpartial.db", key) is False
+
+
+def test_decrypt_database_ignores_preallocated_zero_tail(tmp_path: Path):
+    key = b"\x5A" * 32
+    salt = b"\xA5" * SALT_SZ
+    plain = tmp_path / "plain.db"
+    create_empty_sqlite_db_with_reserve(plain)
+    enc = tmp_path / "enc.db"
+    encrypt_database(plain, enc, key, salt=salt)
+    with enc.open("ab") as stream:
+        stream.write(b"\x00" * (PAGE_SZ * 3))
+
+    dec = tmp_path / "dec.db"
+
+    assert decrypt_database(enc, dec, key) is True
+    assert dec.read_bytes() == plain.read_bytes()
+
+
+def test_decrypt_database_ignores_stale_header_page_count(tmp_path: Path):
+    key = b"\x6B" * 32
+    salt = b"\xB6" * SALT_SZ
+    plain = tmp_path / "plain.db"
+    create_empty_sqlite_db_with_reserve(plain)
+    with plain.open("ab") as stream:
+        stream.write(b"V" * (PAGE_SZ - RESERVE_SZ) + b"\x00" * RESERVE_SZ)
+    raw = bytearray(plain.read_bytes())
+    raw[24:28] = (2).to_bytes(4, "big")
+    raw[92:96] = (1).to_bytes(4, "big")
+    plain.write_bytes(raw)
+    enc = tmp_path / "enc.db"
+    encrypt_database(plain, enc, key, salt=salt)
+
+    dec = tmp_path / "dec.db"
+
+    assert decrypt_database(enc, dec, key) is True
+    assert dec.read_bytes() == plain.read_bytes()
 
 
 def test_sync_audit_hardening(tmp_path: Path):
@@ -615,7 +720,9 @@ def test_wal_reset_never_overlays_unrelated_generation(wal_pair):
         stamp = dst.stat().st_mtime_ns + 1_000_000
         os.utime(wal, ns=(stamp, stamp))
         current = sync.DatabaseCatalog(entry.abs_path.parent).scan()[entry.rel_path]
-        assert sync_database_file(current, dst, key).status == SyncStatus.SYNCED
+        with patch.object(sync, "_capture_wal", wraps=sync._capture_wal) as capture:
+            assert sync_database_file(current, dst, key).status == SyncStatus.SYNCED
+            assert capture.call_count == 1
         assert _counts(dst) == counts
 
 
@@ -1005,3 +1112,122 @@ def test_sync_after_clock_rollback(tmp_path: Path):
     assert sync() == "up-to-date"
     with contextlib.closing(sqlite3.connect(dst)) as db:
         assert db.execute("SELECT n FROM t").fetchall() == [(2,)]
+
+
+@pytest.mark.parametrize("length", [1, 2])
+def test_rewritten_wal_prefix_does_not_retain_old_pages(wal_pair, length):
+    entry, dst, key, wal, (first, second) = wal_pair
+    wal.write_bytes(_build_wal_bytes([(2, 3, first[56:])]))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+    # Same inode and salts, but a different first commit. Replaying onto dst
+    # would retain the row in a, which is absent from both the base and WAL.
+    wal.write_bytes(_build_wal_bytes([(3, 3, second[56:])] * length))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 1)
+
+
+def test_checkpoint_flush_failure_leaves_wal_replayable(wal_pair):
+    entry, _, _, wal, (first, _) = wal_pair
+    wal.write_bytes(first)
+    with patch.object(os, "fsync", side_effect=OSError("write failed")):
+        assert not checkpoint_wal_pure_python(entry.abs_path, wal)
+    assert wal.read_bytes() == first
+    assert checkpoint_wal_pure_python(entry.abs_path, wal)
+    assert wal.stat().st_size == 0
+def test_plaintext_database_and_wal_sync_with_clock_rollback(tmp_path: Path):
+    key = b"\x41" * 32
+    source_root = tmp_path / "src"
+    src_db = source_root / "message" / "message_0.db"
+    src_db.parent.mkdir(parents=True)
+    conn = sqlite3.connect(src_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA wal_autocheckpoint=0;")
+        conn.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT);")
+        conn.execute("INSERT INTO items VALUES(1, 'base');")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("INSERT INTO items VALUES(2, 'wal');")
+        conn.commit()
+
+        dst = tmp_path / "dec" / "message" / "message_0.db"
+        entry = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert entry.is_encrypted is False
+        assert entry.has_wal is True
+
+        result = sync_database_file(entry, dst, key, max_retries=1)
+        assert result.status == SyncStatus.SYNCED
+        with contextlib.closing(sqlite3.connect(f"{dst.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT id, body FROM items ORDER BY id").fetchall() == [
+                (1, "base"),
+                (2, "wal"),
+            ]
+        assert not any(Path(str(dst) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
+
+        conn.execute("INSERT INTO items VALUES(3, 'later');")
+        conn.commit()
+        wal_path = Path(str(src_db) + "-wal")
+        os.utime(wal_path, ns=(1_000_000_000, 1_000_000_000))
+        entry_later = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert is_stale(entry_later, dst) is True
+        result_later = sync_database_file(entry_later, dst, key, max_retries=1)
+        assert result_later.status == SyncStatus.SYNCED
+        with contextlib.closing(sqlite3.connect(f"{dst.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT id, body FROM items ORDER BY id").fetchall() == [
+                (1, "base"),
+                (2, "wal"),
+                (3, "later"),
+            ]
+
+        fresh = DatabaseCatalog(source_root).scan()["message/message_0.db"]
+        assert sync_database_file(fresh, dst, key).status == SyncStatus.UP_TO_DATE
+    finally:
+        conn.close()
+
+
+def test_reap_staging_cleans_crash_leftovers_for_same_destination(wal_pair):
+    entry, dst, key, _, _ = wal_pair
+    dst.parent.mkdir()
+    orphan = dst.parent / f".wxmcp_sync_{dst.name}.abcd1234"
+    orphan.mkdir(mode=0o700)
+    (orphan / ".owner").write_bytes(os.fsencode(dst.name))
+    retired_with_owner = dst.parent / f".wxmcp_sync_{dst.name}.{'a' * 16}"
+    retired_with_owner.mkdir(mode=0o700)
+    (retired_with_owner / ".owner").write_bytes(os.fsencode(dst.name))
+    retired_empty = dst.parent / f".wxmcp_sync_{dst.name}.{'b' * 16}"
+    retired_empty.mkdir(mode=0o700)
+    unknown = dst.parent / f".wxmcp_sync_{dst.name}.unknown"
+    unknown.mkdir()
+    other_stage = sync._make_private_staging_dir(dst.with_name("other.db"))
+
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+
+    assert not orphan.exists()
+    assert not retired_with_owner.exists()
+    assert not retired_empty.exists()
+    assert unknown.exists()
+    assert other_stage.exists()
+
+
+def test_short_committed_wal_rewrite_rebuilds_instead_of_reusing_old_tail(tmp_path, wal_pair, monkeypatch):
+    entry, dst, key, wal, (first, second) = wal_pair
+    old_wal = _build_wal_bytes([(2, 3, first[56:]), (3, 3, second[56:])])
+    wal.write_bytes(old_wal)
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+    before = dst.read_bytes()
+
+    salt = entry.abs_path.read_bytes()[:SALT_SZ]
+    mac_key = derive_mac_key(key, salt)
+    replacement_page = encrypt_page(key, mac_key, b"R" * PAGE_SZ, 2)
+    short_wal = _build_wal_bytes([(2, 3, replacement_page)])
+    with wal.open("r+b") as handle:
+        handle.write(short_wal)
+    old_stat = wal.stat()
+    os.utime(wal, ns=(old_stat.st_atime_ns, 1_000_000_000))
+
+    full = tmp_path / "full" / dst.name
+    assert sync_database_file(entry, full, key, force=True, max_retries=1).status == SyncStatus.SYNCED
+    assert sync_database_file(entry, dst, key, max_retries=1).status == SyncStatus.SYNCED
+    assert dst.read_bytes() == full.read_bytes()
+    assert dst.read_bytes() != before

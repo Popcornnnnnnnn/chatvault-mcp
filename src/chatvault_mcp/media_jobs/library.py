@@ -10,10 +10,10 @@ import base64
 import json
 
 from chatvault_mcp.companion.profile import ConnectionProblem
-from chatvault_mcp.media_jobs import export
+from chatvault_mcp.media_jobs import embedded, export
 from chatvault_mcp.media_jobs.catalog import Catalog, Note, Offer, Sticker, Transcript
 from chatvault_mcp.media_jobs.gif import frames
-from chatvault_mcp.media_jobs.model import MAX_READ, Output, Reference, Request
+from chatvault_mcp.media_jobs.model import MAX_READ, Inventory, Output, Reference, Request
 from chatvault_mcp.media_jobs.publisher import Item, suffix
 from chatvault_mcp.media_jobs.source import View
 from chatvault_mcp.media_jobs.store import Batch, Job, Plan, Store
@@ -52,6 +52,8 @@ class Library:
             entry.check(msg)
         if isinstance(entry, Note):
             return self.note_info(ref)
+        if note := embedded.SharedNote.parse(msg, ref):
+            return note.info(ref)
         if ref.revision is not None:
             raise ConnectionProblem("not_a_note")
         status = self.view.media.media_status(room, ref.source_id)
@@ -60,7 +62,13 @@ class Library:
             "kind": status["media_type"],
             "original_verified": False,
             "variants": [
-                {"variant": r["variant"], "source": "local_snapshot", "size": r["size"]}
+                {
+                    "variant": r["variant"],
+                    "source": "local_snapshot",
+                    "size": r["size"],
+                    "container": r["encrypted_container"],
+                    **({"content_verified": r["content_verified"]} if "content_verified" in r else {}),
+                }
                 for r in status["resources"]
                 if r["exists_locally"]
             ],
@@ -108,9 +116,11 @@ class Library:
         except KeyError:
             raise ConnectionProblem("sticker_unavailable") from None
 
-    def list_stickers(self, offset: int, limit: int) -> dict:
+    def list_stickers(self, offset: int, limit: int, inventory: Inventory) -> dict:
         if offset < 0 or not 1 <= limit <= 100:
             raise ConnectionProblem("invalid_page")
+        if inventory == "chat":
+            return embedded.inventory(self.view, self.target.session, offset, limit)
         available = self.stickers()
         page = []
         known = {}
@@ -151,31 +161,39 @@ class Library:
             data,
         )
 
-    def preview(self, sticker_id: str) -> dict:
-        row = self.stickers([sticker_id])[0]
-        if row.asset.size > MAX_READ:
-            raise ConnectionProblem("preview_too_large")
-        output = self.sticker(row, 0)
+    def preview(self, sticker_id: str, inventory: Inventory) -> dict:
+        if inventory == "chat":
+            output = embedded.sticker(self.view, self.target.session, sticker_id, 0, preview=True)
+        else:
+            row = self.stickers([sticker_id])[0]
+            if row.asset.size > MAX_READ:
+                raise ConnectionProblem("preview_too_large")
+            output = self.sticker(row, 0)
         return {
             **output.info,
-            "format": suffix(row.asset)[1:],
+            "format": output.name.rsplit(".", 1)[1],
             "sha256": output.sha256,
             "base64": base64.b64encode(output.data).decode("ascii"),
         }
 
-    def note(self, ref: Reference) -> Note:
-        note = self.catalog.find(self.target.session, ref.source_id)
+    def note(self, ref: Reference) -> Note | embedded.SharedNote:
+        msg = self.view.exact(self.target.session, ref.source_id)
+        note = self.catalog.find(self.target.session, ref.source_id) if self.synthetic else None
         if not isinstance(note, Note):
+            if shared := embedded.SharedNote.parse(msg, ref):
+                return shared
             raise ConnectionProblem("note_unavailable")
-        note.check(self.view.exact(self.target.session, ref.source_id))
+        note.check(msg)
         if ref.revision is not None and note.revision != ref.revision:
             raise ConnectionProblem("stale_note")
         if ref.index is not None:
             note.item(ref)
         return note
 
-    def note_info(self, ref: Reference) -> dict:
-        note = self.note(ref)
+    def note_info(self, ref: Reference, note: Note | embedded.SharedNote | None = None) -> dict:
+        note = note or self.note(ref)
+        if isinstance(note, embedded.SharedNote):
+            return note.info(ref)
         entries = []
         for i, asset in enumerate(note.items):
             if ref.index is not None and ref.index != i:
@@ -228,6 +246,11 @@ class Library:
         fields = ("source_id", "kind", "variant", "source", "container", "source_sha256")
         return digest(self.view.revision, [output.info.get(key) for key in fields])
 
+    def _note_plan(self, ref: Reference, note: Note | embedded.SharedNote) -> Plan:
+        count = 1 if ref.index is not None else 1 + len(note.items)
+        binding = note.info(ref) if isinstance(note, embedded.SharedNote) else note.model_dump()
+        return Plan(self.view.scope, digest(self.view.revision, binding), count)
+
     def plan(self, request: Request) -> Plan:
         sid = request.reference.source_id if request.reference else None
         if request.method == "acquire":
@@ -240,10 +263,15 @@ class Library:
             if not rows:
                 raise ConnectionProblem("empty_selection")
             count, binding = len(rows), [row.model_dump() for row in rows]
+        elif request.method == "chat_stickers":
+            binding = request.stickers
+            count = (
+                embedded.inventory(self.view, self.target.session, 0, 0)["total"] if binding == "all" else len(binding)
+            )
+            if not count:
+                raise ConnectionProblem("empty_selection")
         elif request.method == "note":
-            note = self.note(request.reference)
-            count = 1 if request.reference.index is not None else 1 + len(note.items)
-            binding = note.model_dump()
+            return self._note_plan(request.reference, self.note(request.reference))
         else:
             output = self.media(sid, request.variant)
             if request.method == "wav" and output.info["kind"] != "audio":
@@ -276,9 +304,11 @@ class Library:
             if self._media_pin(output) != job.plan.pin:
                 raise ConnectionProblem("source_changed")
             return Batch(1, True, (output,))
-        if self.plan(req) != job.plan:
-            raise ConnectionProblem("source_changed")
+        if req.method == "chat_stickers":
+            return embedded.sticker_batch(self.view, job)
         if req.method == "stickers":
+            if self.plan(req) != job.plan:
+                raise ConnectionProblem("source_changed")
             rows = self.stickers(req.stickers)
             results = []
             for pos in range(job.done, min(job.done + 8, len(rows))):
@@ -288,17 +318,23 @@ class Library:
                     output = Output(f"sticker-{pos:05d}", {"sticker_id": rows[pos].id, "error": exc.code})
                 results.append(output)
             return Batch(len(results), job.done + len(results) == len(rows), tuple(results))
+        note = self.note(ref)
+        if self._note_plan(ref, note) != job.plan:
+            raise ConnectionProblem("source_changed")
         if ref.index is None and job.done == 0:
-            document = json.dumps(self.note_info(ref), ensure_ascii=False, indent=2).encode()
+            document = json.dumps(self.note_info(ref, note), ensure_ascii=False, indent=2).encode()
+            source = "local_snapshot" if isinstance(note, embedded.SharedNote) else "synthetic_library"
             output = Output(
                 "note.json",
-                {"source": "synthetic_library", "revision": ref.revision, "source_id": ref.source_id},
+                {"source": source, "revision": ref.revision, "source_id": ref.source_id},
                 document,
             )
         else:
             item = ref if ref.index is not None else ref.model_copy(update={"index": job.done - 1})
             try:
-                output = self.attachment(item)
+                output = (
+                    note.attachment(self.view, item) if isinstance(note, embedded.SharedNote) else self.attachment(item)
+                )
             except ConnectionProblem as exc:
                 output = Output(f"item-{item.index:04d}", {"index": item.index, "error": exc.code})
         return Batch(1, job.done + 1 == job.plan.total, (output,))

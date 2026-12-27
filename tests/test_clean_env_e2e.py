@@ -16,15 +16,20 @@
 """Blank-HOME end-to-end smoke suite spawning the installed `wechat-mcp` CLI & stdio MCP."""
 from __future__ import annotations
 
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 from chatvault_mcp.db import media_crypto
 
@@ -268,3 +273,50 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
                 proc.wait(timeout=5)
             reader_thread.join(timeout=5)
             assert not reader_thread.is_alive()
+
+
+def _readme_demo(filename: str) -> dict:
+    text = (Path(__file__).resolve().parents[1] / filename).read_text(encoding="utf-8")
+    blocks = re.findall(r"^```json\n(.*?)^```", text, re.MULTILINE | re.DOTALL)
+    (block,) = [b for b in blocks if '"chatvault-demo"' in b]
+    server = json.loads(block)["mcpServers"]["chatvault-demo"]
+    assert " ".join([server["command"], *server["args"]]) in text
+    return server
+
+
+async def test_readme_demo_answers_first_question(tmp_path: Path):
+    """Launch the documented server arguments against this build without downloading a package."""
+    demo = _readme_demo("README.md")
+    assert demo == _readme_demo("README_EN.md")
+    assert demo["command"] == "uvx"
+    source, package, command, *args = demo["args"]
+    assert source == "--from" and re.fullmatch(r"popcornnn-chatvault-mcp==\d+\.\d+\.\d+", package)
+    assert command == "chatvault-mcp"
+    assert args == ["mcp", "--demo", "--read-only", "--toolsets", "triage"]
+    exe = Path(sys.executable).with_name(command + (".exe" if os.name == "nt" else ""))
+    env = {key: str(tmp_path) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")}
+    env["PYTHONUTF8"] = "1"
+    params = StdioServerParameters(command=str(exe), args=args, env=env, cwd=tmp_path)
+    async with stdio_client(params) as streams, ClientSession(
+        *streams, read_timeout_seconds=timedelta(seconds=20)
+    ) as session:
+        await session.initialize()
+        tools = (await session.list_tools()).tools
+        assert len(tools) == 10
+        assert all(t.annotations and t.annotations.readOnlyHint for t in tools)
+
+        async def query(name, **kwargs):
+            response = await session.call_tool(f"wechat_core_{name}", kwargs)
+            assert not response.isError
+            return response.structuredContent or json.loads(response.content[0].text)
+
+        health = await query("health")
+        assert health["demo_mode"] and health["db_available"] and health["send_scope"] == "disabled"
+        assert len((await query("sessions", limit=10))["sessions"]) == 3
+        alice = await query("resolve_session", query="Alice")
+        assert alice["found"] and not alice["ambiguous"]
+        results = (await query("search_all", query="Coffee Lab"))["results"]
+        assert any(
+            row["session"] == alice["session"] and "明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单" in row["content"]
+            for row in results
+        )

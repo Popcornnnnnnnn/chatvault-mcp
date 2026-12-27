@@ -22,6 +22,7 @@ import heapq
 import itertools
 import json
 import logging
+import operator
 from pathlib import Path
 import re
 import sqlite3
@@ -208,17 +209,6 @@ class TimelineReader:
                     if uname and md5_table(uname) not in reverse_table_map:
                         reverse_table_map[md5_table(uname)] = uname
 
-        raw_chats: List[Dict[str, Any]] = []
-        offset = 0
-        for _ in range(_MAX_SESSION_SCAN_BATCHES):
-            batch = self.reader.list_chats(limit=1000, offset=offset)
-            if not batch:
-                break
-            raw_chats.extend(batch)
-            if len(batch) < 1000:
-                break
-            offset += len(batch)
-
         seen_usernames: set[str] = set()
         sessions: List[Dict[str, Any]] = []
 
@@ -250,15 +240,20 @@ class TimelineReader:
                 }
             )
 
-        for chat in raw_chats:
-            uname = str(chat.get("username") or "").strip()
-            if not uname:
-                continue
-            if uname.startswith("Msg_") and uname in reverse_table_map:
-                uname = reverse_table_map[uname]
-            elif not uname.startswith("Msg_"):
-                reverse_table_map.setdefault(md5_table(uname), uname)
-            _append_session(uname, chat)
+        # Without session.db the shard inventory below already supplies every chat.
+        # Listing fallback chats here would aggregate all tables before a single-chat seek.
+        if self.reader.session_db.exists():
+            with contextlib.closing(self.reader.iter_chats_snapshot(batch_size=1000)) as batches:
+                for batch in itertools.islice(batches, _MAX_SESSION_SCAN_BATCHES):
+                    for chat in batch:
+                        uname = str(chat.get("username") or "").strip()
+                        if not uname:
+                            continue
+                        if uname.startswith("Msg_") and uname in reverse_table_map:
+                            uname = reverse_table_map[uname]
+                        elif not uname.startswith("Msg_"):
+                            reverse_table_map.setdefault(md5_table(uname), uname)
+                        _append_session(uname, chat)
 
         # Include any Msg_<hash> tables present in shards (attached + overflow) that were absent from session.db
         shards = getattr(self.reader, "shards", None)
@@ -380,54 +375,21 @@ class TimelineReader:
 
         if cursor_key is not None:
             c_ts, c_sess, c_lid, c_shard = cursor_key
-            if order == "desc":
-                if session > c_sess:
-                    base_clauses.append("create_time < ?")
-                    base_params.append(c_ts)
-                elif session == c_sess:
-                    if c_shard:
-                        if fixed_shard is not None:
-                            op_id = "<=" if fixed_shard < c_shard else "<"
-                            base_clauses.append(
-                                f"(create_time < ? OR (create_time = ? AND local_id {op_id} ?))"
-                            )
-                            base_params.extend([c_ts, c_ts, c_lid])
-                        else:
-                            base_clauses.append(
-                                "(create_time < ? OR (create_time = ? AND local_id < ?) "
-                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') < ?))"
-                            )
-                            base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
-                    else:
-                        base_clauses.append("(create_time < ? OR (create_time = ? AND local_id < ?))")
-                        base_params.extend([c_ts, c_ts, c_lid])
-                else:
-                    base_clauses.append("create_time <= ?")
-                    base_params.append(c_ts)
+            op, follows = ("<", operator.lt) if order == "desc" else (">", operator.gt)
+            if session != c_sess:
+                if follows(session, c_sess):
+                    op += "="
+                base_clauses.append(f"create_time {op} ?")
+                base_params.append(c_ts)
+            elif c_shard and fixed_shard is None:
+                # Row comparisons let SQLite seek into a (create_time, local_id) index.
+                base_clauses.append(f"(create_time, local_id, COALESCE(_shard, 'main')) {op} (?, ?, ?)")
+                base_params.extend([c_ts, c_lid, c_shard])
             else:
-                if session < c_sess:
-                    base_clauses.append("create_time > ?")
-                    base_params.append(c_ts)
-                elif session == c_sess:
-                    if c_shard:
-                        if fixed_shard is not None:
-                            op_id = ">=" if fixed_shard > c_shard else ">"
-                            base_clauses.append(
-                                f"(create_time > ? OR (create_time = ? AND local_id {op_id} ?))"
-                            )
-                            base_params.extend([c_ts, c_ts, c_lid])
-                        else:
-                            base_clauses.append(
-                                "(create_time > ? OR (create_time = ? AND local_id > ?) "
-                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') > ?))"
-                            )
-                            base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
-                    else:
-                        base_clauses.append("(create_time > ? OR (create_time = ? AND local_id > ?))")
-                        base_params.extend([c_ts, c_ts, c_lid])
-                else:
-                    base_clauses.append("create_time >= ?")
-                    base_params.append(c_ts)
+                if c_shard and fixed_shard is not None and follows(fixed_shard, c_shard):
+                    op += "="
+                base_clauses.append(f"(create_time, local_id) {op} (?, ?)")
+                base_params.extend([c_ts, c_lid])
 
         dir_sql = "DESC" if order == "desc" else "ASC"
         from_table = f'"{tname}"' if fixed_shard is not None else f'"v_{tname}"'

@@ -1521,9 +1521,16 @@ def _build_visible_snippet(title: str, text: str, query: str) -> str:
     body = (text or title or "").strip()
     if not body:
         return ""
-    needle = (query or "").strip().lower()
-    pos = body.lower().find(needle) if needle else -1
-    return body[max(0, pos - 40) : min(len(body), pos + len(needle) + 80)] if pos >= 0 else body[:160]
+    needle = (query or "").strip()
+    if not needle:
+        return body[:160]
+    from chatvault_mcp.db.message_format import _find_case_insensitive_span
+
+    span = _find_case_insensitive_span(body, needle)
+    if span is None:
+        return body[:160]
+    start, end = span
+    return body[max(0, start - 40) : min(len(body), end + 80)]
 
 
 def _index_source_visible(

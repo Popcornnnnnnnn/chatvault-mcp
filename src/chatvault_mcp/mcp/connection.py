@@ -11,9 +11,10 @@ import math
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Annotated, Any, Iterator, Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from chatvault_mcp.companion.manager import ConnectionManager
 from chatvault_mcp.companion.profile import ConnectionProblem, Profile, checked_directory, read_json
@@ -40,6 +41,10 @@ from chatvault_mcp.privacy_scope import (
 )
 from chatvault_mcp.reply.receipts import account_scope
 from chatvault_mcp.reply.receipts import server_id as parse_server_id
+
+
+_PageSize = Annotated[int, Field(ge=1, le=1000)]
+_ContextSize = Annotated[int, Field(ge=0, le=100)]
 
 
 def _error(problem: ConnectionProblem) -> dict[str, Any]:
@@ -302,7 +307,7 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
         return {key: view[key] for key in ("schema", "state", "instances", "protocol")}
 
     @server.tool(annotations=tool_annotation_for("wechat_core_resolve_session"))
-    async def wechat_core_resolve_session(query: str, limit: int = 10) -> dict:
+    async def wechat_core_resolve_session(query: str, limit: Annotated[int, Field(ge=1, le=100)] = 10) -> dict:
         """Rank permitted contacts and chats. Use the stable identifier after resolving ambiguity."""
         return await asyncio.to_thread(snapshot.call, "resolve_session", None, query=query, limit=limit)
 
@@ -332,7 +337,9 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
     if message_tools:
 
         @server.tool(annotations=tool_annotation_for("wechat_core_sessions"))
-        async def wechat_core_sessions(limit: int = 50, offset: int = 0, unread_only: bool = False) -> dict:
+        async def wechat_core_sessions(
+            limit: _PageSize = 50, offset: Annotated[int, Field(ge=0)] = 0, unread_only: bool = False
+        ) -> dict:
             """List permitted snapshot conversations with unread counts and last previews."""
             return await asyncio.to_thread(
                 snapshot.call, "sessions", None, limit=limit, offset=offset, unread_only=unread_only
@@ -350,7 +357,7 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
     @server.tool(annotations=tool_annotation_for("wechat_core_messages"))
     async def wechat_core_messages(
         session: str,
-        limit: int = 50,
+        limit: _PageSize = 50,
         cursor: str | None = None,
         latest: bool = False,
         compact: bool = True,
@@ -377,7 +384,9 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
         )
 
     @server.tool(annotations=tool_annotation_for("wechat_core_context"))
-    async def wechat_core_context(session: str, server_id: str | int, before: int = 10, after: int = 10) -> dict:
+    async def wechat_core_context(
+        session: str, server_id: str | int, before: _ContextSize = 10, after: _ContextSize = 10
+    ) -> dict:
         """Read local context for an exact conversation and message identifier."""
         return await asyncio.to_thread(
             snapshot.call, "context", session, server_id=server_id, before=before, after=after
@@ -387,7 +396,7 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
     async def wechat_core_search(
         session: str,
         query: str,
-        limit: int = 20,
+        limit: _PageSize = 20,
         cursor: str | None = None,
         since: int = 0,
         until: int | None = None,
@@ -418,8 +427,8 @@ def create_connection_server(manager: ConnectionManager, snapshot: Snapshot, *, 
     async def wechat_core_events(
         group: str,
         cursor: str | None = None,
-        limit: int = 100,
-        wait_seconds: float = 0,
+        limit: Annotated[int, Field(description="Clamped to 1–100 events.")] = 100,
+        wait_seconds: Annotated[float, Field(ge=0, le=30)] = 0,
         handle: str | None = None,
     ) -> dict:
         """Read scoped change hints. Keep next_cursor after processing. A gap needs explicit recovery."""

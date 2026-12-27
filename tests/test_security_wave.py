@@ -26,7 +26,6 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-import urllib.request
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -671,12 +670,11 @@ async def test_pending_ledger_row_does_not_bypass_elicitation_or_toxic_flow(
         def __exit__(self, *a):
             return None
 
-        def read(self):
+        def read(self, size=None):
             return b'{"status":"ok","retcode":0}'
 
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeResp(),
     )
 
@@ -1741,6 +1739,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "export obsidian": ["export", "obsidian", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/obs"],
         "favorites": ["favorites", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
         "find": ["find", "urgent", "--db-dir", "{db}", "--config", "{cfg}"],
+        "graph": ["graph", "update", "--db-dir", "{db}", "--config", "{cfg}"],
         "open-loops": ["open-loops", "--db-dir", "{db}", "--config", "{cfg}"],
         "report daily": ["report", "daily", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/daily.html"],
         "report favorites": ["report", "favorites", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/favs.html"],
@@ -1749,6 +1748,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "resolve": ["resolve", "BobSecret", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
         "threads": ["threads", "wxid_alice", "--db-dir", "{db}", "--config", "{cfg}"],
         "timeline": ["timeline", "--db-dir", "{db}", "--config", "{cfg}"],
+        "workflow evaluate": [
+            "--config", "{cfg}", "workflow", "--rules", "{out}/rules.json",
+            "evaluate", "--db-dir", "{db}", "--since", "0", "--dry-run",
+        ],
     }
 
     # Explicit registry of non-privacy-read / server / admin / companion / outbound commands
@@ -1779,6 +1782,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "decrypt",
         "demo",
         "doctor",
+        "e2e-sync init",
+        "e2e-sync pull",
+        "e2e-sync push",
+        "e2e-sync status",
         "import-zip",
         "index",
         "info",
@@ -1812,8 +1819,16 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "serve",
         "setup",
         "sync",
+        "triage",  # Explicit JSONL only, no contact DB. Covered by test_local_triage.
         "triggers check",
         "upgrade",
+        "vision",  # Local screen capture only. Never reads account or archive databases.
+        "workflow approve",
+        "workflow dry-run",
+        "workflow execute",
+        "workflow list",
+        "workflow reject",
+        "workflow show",
     }
 
     registered = set(privacy_read_specs) | non_read_commands
@@ -1865,6 +1880,8 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
     )
     out_root = tmp_path / "outs"
     out_root.mkdir()
+    rules_file = Path(__file__).resolve().parents[1] / "docs/workflow/rules.json"
+    (out_root / "rules.json").write_bytes(rules_file.read_bytes())
     runner = CliRunner()
 
     # 1. With intact contact.db, favorites and resolve must hide excluded records
