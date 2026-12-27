@@ -896,7 +896,7 @@ class VirtualAudioSession:
                 or (self.playback_device.uid and feed.uid != self.playback_device.uid)
                 or not macos_audio.is_silent_pair(mic.device_id, feed.device_id)):
             raise AudioDeviceError(
-                f"Silent route needs {self.mic_device!r} and its separate output-only feed "
+                f"Silent route needs a unique {self.mic_device!r} and its separate output-only feed "
                 f"{self.playback_device.name!r}. Use --route speaker only if audible replies are OK."
             )
         return mic.device_id
@@ -1020,15 +1020,6 @@ class VirtualAudioSession:
         monitoring = self.route != "loopback" and macos_audio.wechat_audio() is not None
         if not monitoring and (live or self.route == "silent"):
             raise AudioDeviceError("Live and silent routes require CoreAudio process monitoring.")
-        names = [self.capture_device.name, self.playback_device.name]
-        if self.route == "silent":
-            names.append(self.mic_device)
-        inventory = [d.name.casefold() for d in macos_audio.list_devices()]
-        for name in names:
-            if inventory.count(name.casefold()) != 1:
-                raise AudioDeviceError(
-                    f"Missing or ambiguous CoreAudio device {name!r}. Check --list-devices and exact names."
-                )
         data, _, _ = self._route_plan()
         if macos_audio.stream_directions(data["capture_device_id"]) != (True, True):
             raise AudioDeviceError("Capture needs a two-way loopback such as BlackHole 2ch.")
@@ -1044,7 +1035,9 @@ class VirtualAudioSession:
                 or cap.name != self.capture_device.name or play.name != self.playback_device.name
                 or (self.capture_device.uid and cap.uid != self.capture_device.uid)
                 or (self.playback_device.uid and play.uid != self.playback_device.uid)):
-            raise AudioDeviceError("Need distinct capture and playback devices in CoreAudio")
+            raise AudioDeviceError(
+                "Need distinct capture and playback devices in CoreAudio with unique names. Check --list-devices."
+            )
         _, main_lstart = _process_identity(os.getpid())
         data: Dict[str, object] = {
             "schema": _AUDIO_STATE_SCHEMA,
