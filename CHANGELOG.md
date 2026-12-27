@@ -5,9 +5,10 @@ All notable changes to `ChatVault MCP` (`chatvault-mcp`, formerly `wechat-mcp`) 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **[Call agent draft](docs/CONFIG.md#call-agent)**. Check the audio route with `call-assistant --check-audio`. Use `--agent FILE` to enable public facts, typed directions and local follow-ups individually. Review tasks with `calls --tasks`.
-
 ## [Unreleased]
+
+### Added
+- **[Call agent](docs/CONFIG.md#call-agent)**. With GPT-Live, use `--agent FILE` to share public facts, type directions during a call or save local follow-ups. Each permission is off by default. Review tasks with `calls --tasks`.
 
 ## 0.10.0 (release candidate)
 

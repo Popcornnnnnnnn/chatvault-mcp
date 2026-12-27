@@ -263,7 +263,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
 
 > GPT-Live, silent routing with a separate feed and the transcript viewer require 0.10.0. Check [release notes](../CHANGELOG.md) and `chatvault-mcp call-assistant --help` for your installation.
 
-For the draft call agent, follow the [source install and device checks](CONFIG.md#call-agent).
+For the optional call agent, follow the [source install and device checks](CONFIG.md#call-agent).
 
 - `chatvault-mcp call-assistant --engine openai-live --agent FILE --view` enables the permissions chosen in the agent file.
 - `chatvault-mcp calls --tasks [--done ID] [--limit 100] [-c FILE] [--json]` — list pending private call follow-ups or mark one done.

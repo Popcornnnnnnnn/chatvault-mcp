@@ -123,7 +123,7 @@ Once you've connected your own chats, try asking:
 | **Reports** | Create offline HTML reports: daily digest, favorites, a person's portrait and messaging style |
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
-| **Call agent** (opt-in) | [Try this draft from source](docs/CONFIG.md#call-agent) and check device pairing with `call-assistant --check-audio` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
+| **Call agent** (opt-in) | [Try the call agent from source](docs/CONFIG.md#call-agent) and check device pairing with `call-assistant --check-audio` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
 | **Call assistant** (experimental, macOS) | Answer manually and let AI respond. In **0.10.0**, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
 

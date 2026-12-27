@@ -401,9 +401,9 @@ The policy's `disclosure` supplies the requested greeting. The model may paraphr
 
 ## Call agent
 
-**从源码试用（macOS）**　请使用通话 Agent 草稿分支。草稿与 0.10.0 候选版可能显示相同版本号，请确认下方帮助中有 `--agent` 选项。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。若未安装静音驱动且房间里可以外放，请在检查和通话时都加上 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
+**从源码试用（macOS）**　不同的 0.10.0 候选构建可能显示相同的版本号。请在源码目录运行下方命令，确认帮助中有 `--agent` 选项。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。若未安装静音驱动且房间里可以外放，请在检查和通话时都加上 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
 
-**Try from source on macOS.** Use the call agent draft branch. It can report the same version as the 0.10.0 candidate. Check that the help output below includes `--agent` before continuing. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
+**Try from source on macOS.** Candidate builds can share the same version number. Run the commands below from the source directory and check that the help output includes `--agent` before continuing. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
 
 ```sh
 uv sync --extra live
