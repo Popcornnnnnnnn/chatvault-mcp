@@ -122,10 +122,17 @@ class View:
             raise ConnectionProblem("source_unavailable")
         return message
 
-    def page(self, session: str, cursor: tuple | None, size: int = 128) -> tuple[list[dict], tuple | None]:
+    def page(
+        self,
+        session: str,
+        cursor: tuple | None,
+        size: int = 128,
+        *,
+        message_type: int | None = None,
+    ) -> tuple[list[dict], tuple | None]:
         if session not in self.rooms:
             raise ConnectionProblem("permission_denied")
-        rows, position = self.reader.export_page(session, cursor, size)
+        rows, position = self.reader.export_page(session, cursor, size, message_type=message_type)
         return [msg for row in rows if (msg := self.clean(session, row)) is not None], position
 
     def count(self, session: str) -> int:
