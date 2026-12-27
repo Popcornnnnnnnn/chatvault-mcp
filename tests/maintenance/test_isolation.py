@@ -87,6 +87,7 @@ def test_omitted_directories_collide_and_private_configs_do_not_create_stores(tm
     ("variable", "field"),
     [
         ("WECHAT_MEDIA_EXPORT_DIR", "media_export_dir"),
+        ("CHATVAULT_MCP_HTTP_TOKEN_FILE", "mcp_http_token"),
         ("WECHAT_RUNTIME_DIR", "runtime_dir"),
         ("WECHAT_SEND_LEDGER", "outbound_ledger"),
         ("WECHAT_RECALL_ARCHIVE_PATH", "recall_archive_path"),
@@ -166,3 +167,14 @@ def test_replaced_config_or_storage_during_check_is_refused(tmp_path, monkeypatc
     with pytest.raises(MaintenanceError, match="storage_check_unavailable") as info:
         compare_storage(a, b)
     assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_shared_token_file_identity_blocks_distinct_runtimes(tmp_path):
+    a, b = [config(tmp_path, name) for name in ("alpha", "bravo")]
+    for base in (a, b):
+        (base.parent / "runtime_dir").mkdir()
+    first = a.parent / "runtime_dir/api-token"
+    first.touch()
+    os.link(first, b.parent / "runtime_dir/mcp-http-token")
+    report = compare_storage(a, b)
+    assert {"left": "api_token", "right": "mcp_http_token"} in report["conflicts"]

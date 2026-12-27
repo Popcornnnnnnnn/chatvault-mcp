@@ -43,6 +43,18 @@ Use one [connection profile](COMPANION.md) per account for read-only access. For
 
 Media tools return the actual output path. Configured exports use private subdirectories based on local source paths, the configured account when available, media type and content. Do not construct the path from the original filename or assume an old file was updated in place. Embedders passing both a history reader and a configuration must use the same snapshot directory for both.
 
+Give each worker its own MCP client entry and pass its configuration as a separate argument. For example, run these commands in separate processes after the isolation check passes.
+
+```sh
+chatvault-mcp maintenance isolation "$config_a" "$config_b" --strict
+chatvault-mcp mcp --config "$config_a" --transport stdio
+chatvault-mcp mcp --config "$config_b" --transport stdio
+```
+
+Use distinct loopback ports for simultaneous HTTP workers. The client entry name and the scheduler label only identify the process. The configuration selects its data. Check inherited `CHATVAULT_*` and legacy `WECHAT_*` path overrides, especially `CHATVAULT_MCP_HTTP_TOKEN_FILE`. Use separate token files and keep their contents private.
+
+Single-account `mcp`, `api` and `serve` stop on an unreadable, missing or malformed explicitly selected file, including duplicate JSON keys. With only a configured `decrypted_dir` and no source or account selector, these services use the snapshot without discovering a live account. Supply `db_dir` for live sync. The REST and MCP workers in `serve --mode all` share one resolved configuration. When source and snapshot are the same directory, service reads can refresh the snapshot view but cannot run source sync.
+
 ## Configuration Precedence
 
 **Explicit CLI Flags > Environment Variables > JSON Config File > Auto-Discovery Defaults**
@@ -201,6 +213,13 @@ The first launch of `chatvault-mcp api` or `chatvault-mcp serve --mode all` crea
 clients should read that file and send its contents as a bearer token. For remote
 clients, terminate HTTPS at a reverse proxy forwarding to the loopback listener.
 Stdio MCP clients use their existing configuration.
+
+The built-in REST and MCP HTTP servers disable Uvicorn access logs. Request paths
+and query strings can contain chat identifiers and search terms. Check logging
+separately if you run a reverse proxy or a custom ASGI server. REST validation
+errors report the field, error type and message without returning the submitted
+value. Unexpected REST failures return a generic 500 and log the exception type.
+
 When Desktop Chat 4.x source discovery fails, stdio can serve existing history from an
 explicitly configured `decrypted_dir` or `CHATVAULT_DECRYPTED_DIR`.
 
@@ -257,7 +276,7 @@ args = ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"]
 
 ### Read-only connections and Streamable HTTP
 
-An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. The development build rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
+An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. Version 0.10.0 rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
 
 Streamable HTTP (`/mcp`) works in both single-account mode and isolated connection-profile mode. It binds strictly to loopback (`127.0.0.1` or `::1`), enforces exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, and requires `Authorization: Bearer <token>` (`401`) on every request.
 
@@ -360,13 +379,13 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | `CHATVAULT_WHISPER_MODEL` | `whisper_model_path` | `null` | Optional path to local `ggml-*.bin` Whisper model for `whisper-cli` voice transcription |
 | `CHATVAULT_TRANSCRIBE_CMD` | `transcribe_cmd` | `null` | Optional local speech-to-text command template receiving `{wav}` (e.g. `mlx_whisper {wav}`) |
 
-- **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available.
+- **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available. On Linux and Windows, put Tesseract on `PATH` with `chi_sim` or `eng` language data. `doctor --json` reports the detected executable backend under `media_decoders`. It does not test language packs or OCR quality.
 - **Whisper model auto-discovery:** When `CHATVAULT_WHISPER_MODEL` / `whisper_model_path` is unset, `chatvault-mcp index --voice` scans `~/.local/share/chatvault-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `CHATVAULT_TRANSCRIBE_CMD` / `transcribe_cmd`.
 - **Chat history FTS5 indexing (`--chats`):** Opt in via `chatvault-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
 
 ## Silent call routing
 
-> The following call options describe the development branch. The 0.9.2 package does not include GPT-Live, silent routing with a separate feed, or the live transcript viewer. Check the [changelog](../CHANGELOG.md) before configuring calls.
+> GPT-Live, silent routing with a separate feed and live transcripts require 0.10.0. Check your version with `chatvault-mcp --version` and [verify audio devices](SILENT_AUDIO.md#macos-silent-audio-check) before setting up a call.
 
 Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
 
@@ -382,13 +401,14 @@ The policy's `disclosure` supplies the requested greeting. The model may paraphr
 
 ## Call agent
 
-**从源码试用（macOS）**　v0.9.2 安装包不含通话 Agent。请在包含此功能的源码目录执行下面的命令。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。若未安装静音驱动且房间里可以外放，请在检查和通话时都加上 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
+**从源码试用（macOS）**　请使用通话 Agent 草稿分支。草稿与 0.10.0 候选版可能显示相同版本号，请确认下方帮助中有 `--agent` 选项。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。若未安装静音驱动且房间里可以外放，请在检查和通话时都加上 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
 
-**Try from source on macOS.** The v0.9.2 release lacks this feature. Run these commands from the checkout containing the call agent. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
+**Try from source on macOS.** Use the call agent draft branch. It can report the same version as the 0.10.0 candidate. Check that the help output below includes `--agent` before continuing. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
 
 ```sh
 uv sync --extra live
 source .venv/bin/activate
+chatvault-mcp call-assistant --help
 chatvault-mcp call-assistant --list-devices
 chatvault-mcp call-assistant --check-audio --engine openai-live
 ```
@@ -429,7 +449,7 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
-- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue`, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` and WAL burst debouncing (`--debounce-ms`) on macOS. Linux and Windows use polling. All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
   chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]
@@ -438,11 +458,60 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
   ```
 - **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `chatvault-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `chatvault-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If the desktop chat client later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `chatvault-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `chatvault-mcp doctor`.
 
+### Linux and Windows background sync
+
+Use absolute paths inside each configuration. Keep one stable label per account and avoid names that differ only by case. On macOS, preview the generated arguments with `--print-only` before installing.
+
+```sh
+chatvault-mcp daemon install --label local.chatvault.alpha --config "$config_a" --print-only
+chatvault-mcp daemon install --label local.chatvault.alpha --config "$config_a"
+chatvault-mcp daemon install --label local.chatvault.bravo --config "$config_b"
+chatvault-mcp daemon status --label local.chatvault.alpha --config "$config_a" --json
+chatvault-mcp daemon uninstall --label local.chatvault.alpha --config "$config_a"
+```
+
+- Install records absolute config and status paths, including a config selected through `CHATVAULT_CONFIG_FILE`. The default job keeps `~/.local/share/chatvault-mcp/scheduled-sync.status`. Custom jobs default to `scheduled-sync.<label>.status` in the same directory. If you supply `--status-file`, use a different file for each job.
+- Reinstall older custom jobs with the same label and configuration to move future writes off the shared default. Status cannot attribute that legacy file to a custom label. Existing status files and account data remain after uninstall.
+- Status and uninstall accept an optional `--config` path check against the installed job. A different label inside the plist, an unrecognized command or an attempt to change the installed config path stops the operation. To reassign a label, uninstall the old job first. Without a matching plist, uninstall skips launchctl.
+- On Windows, use `chatvault-mcp daemon task install --label alpha --config "$config_a"` with absolute `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir`. Repeat with a separate label and file for the other account. Use the exact label for `status`, `stop` and `uninstall`. Supplying `--config` also checks the registered arguments, even after the file is removed. Task Scheduler coverage is synthetic.
+
+Use a persistent installation and a separate JSON config for each account. Set **absolute paths** for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir`. Run `chatvault-mcp sync --core-only --config FILE` first and check the counts. The background watcher reads these four paths from the file at each start. A missing or incomplete file prevents startup and automatic account discovery. Keep the file private and use a regular file without symlink components.
+
+#### Linux
+
+Run as your signed-in user without sudo in a session with `systemctl --user`. Preview and then install the polling watcher with these commands.
+
+```bash
+chatvault-mcp daemon install --config "$HOME/.config/chatvault-mcp/config.json" --core-only --print-only
+chatvault-mcp daemon install --config "$HOME/.config/chatvault-mcp/config.json" --core-only
+chatvault-mcp daemon status --json
+```
+
+Installation enables and starts `chatvault-mcp-sync.service` under `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`). It runs `sync --watch` when the user manager starts and retries failures after ten seconds. It does not enable login lingering. Without a user manager, run `chatvault-mcp sync --watch --config FILE` in the foreground.
+
+- Check `active_state`, `enabled`, `pid` and `last_sync` separately. A loaded unit can be inactive. `last_sync` is a saved aggregate snapshot, not a heartbeat. If the manager is unreachable, `manager_error` explains the failure and live state is unknown. The unit discards console output. For diagnostics, stop it and run the foreground command.
+- Use the same `--label NAME` on every command for a separate account. This creates `chatvault-mcp-sync-NAME.service` and a separate aggregate status file. If you override `--status-file` at install time, pass it to `status` too.
+- `chatvault-mcp daemon uninstall --keep-unit` stops and disables the service. Repeat the same install command to resume. Use `chatvault-mcp daemon uninstall` before changing the executable, options or config path. It preserves your config, snapshots and status file.
+- `--print-only` renders without writing. `install --no-load` stages a file without checking the config or contacting systemd. Use `--unit-dir DIR` for offline staging. `uninstall --no-unload` removes only the file and does **not** stop or disable an active service. If activation fails, inspect `status` and retry the same install after restoring the user session.
+
+#### Windows
+
+Use a standard account and a Python installation with `pythonw.exe`. Task Scheduler starts the watcher immediately and at sign-in, then checks every minute for a missing process. Repeat install to resume after `stop`. Use the same `--label NAME` on each command for separate accounts.
+
+```powershell
+chatvault-mcp daemon task install --config "C:\ChatVault\config.json"
+chatvault-mcp daemon task status --json
+chatvault-mcp daemon task stop
+chatvault-mcp daemon task uninstall
+```
+
+The Windows status command reports task state only. Successful foreground sync does not verify Task Scheduler or systemd login startup.
+
 ## Troubleshooting & FAQ
 
 - **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS Desktop Chat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `chatvault-mcp doctor`, `chatvault-mcp demo`, `chatvault-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading client container directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In Desktop Chat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
-- **Windows and Linux are in testing.** Compatibility depends on the OS, desktop client build and ChatVault version. See the [release notes](../CHANGELOG.md) for differences between 0.9.2 and the development branch. Start with the [read-only demo](#first-connection) or use `chatvault-mcp import-zip` for an authorized export.
+- **Windows and Linux are in testing.** Compatibility depends on the OS, desktop client build and ChatVault version. Check the [verified versions](KEY_COMPATIBILITY.md) and [release notes](../CHANGELOG.md) for differences between 0.9.2 and 0.10.0. [Background sync](#linux-and-windows-background-sync) requires a working local configuration and does not acquire keys. For an account-free trial, start with the [read-only demo](#first-connection), run `chatvault-mcp demo`, or use `chatvault-mcp import-zip` for an authorized export.
 - **`window_sharing` warning on macOS Desktop Chat 4.2.2 (`kCGWindowSharingState=0` / `NSWindowSharingNone`):** The main window blocks screenshots, which only affects screenshot/GUI tooling (such as `wxsend`); local database decryption, sync, search, MCP, and REST reads are unaffected.
 - **`database is locked` during decryption:** `chatvault-mcp` reads live WAL frames into memory snapshots; if contention persists, run `chatvault-mcp sync --force`.

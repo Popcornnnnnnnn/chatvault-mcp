@@ -291,6 +291,7 @@ def test_daemon_install_status_uninstall_and_security_guards(
     status_file = home / ".local" / "share" / "chatvault-mcp" / "scheduled-sync.status"
     runner = CliRunner()
 
+    monkeypatch.setattr("chatvault_mcp.daemon.sys.platform", "darwin")
     # 1. --print-only produces valid XML without touching filesystem
     res_print = runner.invoke(
         main,
@@ -335,7 +336,7 @@ def test_daemon_install_status_uninstall_and_security_guards(
     assert inst["loaded"] is False
     plist_path = Path(inst["plist_path"])
     assert plist_path.is_file()
-    if sys.platform != "win32":
+    if os.name != "nt":
         assert (plist_path.stat().st_mode & 0o777) == 0o600
 
     # 3. status parses launchctl output + aggregate status snapshot
@@ -354,7 +355,6 @@ def test_daemon_install_status_uninstall_and_security_guards(
         stdout='{\n\t"Label" = "io.github.popcornnnnnnnn.wechat-mcp.sync";\n\t"PID" = 4242;\n\t"LastExitStatus" = 0;\n};\n',
         stderr="",
     )
-    monkeypatch.setattr("chatvault_mcp.daemon.sys.platform", "darwin")
     with patch("chatvault_mcp.daemon._run_launchctl", return_value=fake_launchctl):
         res_status = runner.invoke(
             main,

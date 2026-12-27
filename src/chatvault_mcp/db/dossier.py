@@ -747,8 +747,8 @@ class DossierBuilder:
         favorites_list: List[Dict[str, Any]] = []
         if self.favorites_reader is not None and self.favorites_reader.available():
             try:
-                fav_resp = self.favorites_reader.list_favorites(limit=200, since=since_ts)
-                all_favs = fav_resp.get("favorites", []) if isinstance(fav_resp, dict) else []
+                # Apply the per-contact cap only after attribution and privacy filtering.
+                _, all_favs = self.favorites_reader.query_all(since=since_ts)
                 for f in all_favs:
                     if not isinstance(f, dict):
                         continue

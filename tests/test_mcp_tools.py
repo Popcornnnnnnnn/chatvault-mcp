@@ -80,6 +80,7 @@ def test_mcp_startup_without_config_does_not_create_recall_archive(
     def missing_config():
         raise ValueError("No WeChat configuration")
 
+    monkeypatch.setattr("chatvault_mcp.mcp.server.load_service_config", lambda: None)
     monkeypatch.setattr("chatvault_mcp.mcp.server.load_config", missing_config)
     server = create_mcp_server()
 

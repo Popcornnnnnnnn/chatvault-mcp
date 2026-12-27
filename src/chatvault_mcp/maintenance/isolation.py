@@ -68,7 +68,10 @@ def _locations(path: Path, raw: bytes) -> dict[str, Location]:
     # The explicit source keeps account discovery off even if the file changes.
     db = get_env("CHATVAULT_DB_DIR") or config["db_dir"]
     cfg = resolve_config(path, {k: config[k] for k in keys if k in config}, db_dir=db)
+    http_token = get_env("CHATVAULT_MCP_HTTP_TOKEN_FILE")
     paths = {
+        "mcp_http_token": Path(http_token).expanduser() if http_token else cfg.runtime_dir / "mcp-http-token",
+        "api_token": cfg.runtime_dir / "api-token",
         "config_file": path,
         "wechat_base_dir": cfg.wechat_base_dir,
         **{name: getattr(cfg, name) for name in _FIELDS},

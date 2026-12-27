@@ -12,6 +12,10 @@
 
 [Connect your own chats](#install) · [Features](#features) · [Platform and version support](#platform-and-version-support)
 
+- **Your data stays on your machine:** Decryption, indexing and search run locally, with no telemetry. The AI you connect sees what it looks up, so whether that leaves your machine depends on your model.
+- **Read-only by default:** ChatVault never changes the chat client or its original data. Sending messages is something you turn on.
+- **Built for macOS** (client 4.0 / 4.1 / 4.2). Windows and Linux are still in testing: live key extraction and core sync have been verified on a real client, while other features remain mostly synthetic-tested.
+
 ## Try the demo data first
 
 Paste this into an agent that can configure MCP. The demo runs without a chat account, database key or access to your own messages.
@@ -53,7 +57,7 @@ This example uses [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/
 
 ## Features
 
-This list covers MCP tools, CLI commands and optional components. Features marked “opt-in” are off by default. Features marked **`main` only** are not in [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/0.9.2/). See the [changelog](CHANGELOG.md) for release details.
+This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** require the candidate build. The demo above uses the published 0.9.2 package. Run `chatvault-mcp --version` to check your installation and see the [changelog](CHANGELOG.md) for details.
 
 Once you've connected your own chats, try asking:
 
@@ -81,6 +85,7 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Images** | Decode encrypted local images so that a vision-capable AI can look at them |
 | **Text in images** | Extract text from screenshots and photos, and index it for search |
+| [Visible chat OCR](docs/VISION_FALLBACK.md) (0.10.0, macOS 14+) | With screen recording permission, read the text visible in one chat window on your Mac |
 | **Voice to text** | Use transcripts the client already made, or transcribe with a local Whisper |
 | **File contents** | Extract text from PDF, Office and text files |
 | **Media export** | Export images, voice, video and files already cached on your machine |
@@ -104,6 +109,7 @@ Once you've connected your own chats, try asking:
 | **Contacts** | Find people by nickname, remark or ID, with candidates to choose from when names match |
 | **Meeting brief** | Summarise direct chats, shared groups, Moments and favorites for one person |
 | **Relationship signals** | See how often you talk, who has gone quiet and which groups you share, or compare two contacts |
+| [Local memory graph](docs/MEMORY_GRAPH.md) (0.10.0) | Index people, groups and topics from a local snapshot. MCP access is opt-in |
 | **Open loops** | Find unanswered direct messages, group mentions and promises not yet kept |
 
 ### Automation and export
@@ -112,12 +118,14 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Continuous sync** | Update incrementally in the background, optionally from sign-in |
 | **Watch rules** (opt-in) | Show a notification, save a copy or call a local webhook when a new message matches a rule |
+| [Offline triage](docs/LOCAL_TRIAGE.md) (0.10.0) | Filter JSONL messages and deduplicate metadata-only alerts |
+| [Order review](docs/WORKFLOW.md) (0.10.0) | Review proposed order changes from messages before approving and exporting them to JSONL or CSV |
 | **Reports** | Create offline HTML reports: daily digest, favorites, a person's portrait and messaging style |
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
 | **Call agent** (opt-in) | [Try this draft from source](docs/CONFIG.md#call-agent) and check device pairing with `call-assistant --check-audio` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
-| **Call assistant** (experimental, macOS) | Answer manually and let AI respond. **On `main` only**, you can keep the Mac silent with a separate driver, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default engine runs locally. The optional GPT-Live engine on `main` sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup, costs and retention](docs/TOOLS.md#call-assistant-on-macos) |
+| **Call assistant** (experimental, macOS) | Answer manually and let AI respond. In **0.10.0**, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### Privacy and integration
 
@@ -220,17 +228,22 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 **macOS is the primary platform.** Windows and Linux are in testing. On Windows and Linux, the PyPI 0.9.2 release needs a matching, authorised key for local database access. You can also use the demo or import a chat ZIP.
 
+**Windows and Linux are still in testing, but live key extraction and core sync have been verified on a real desktop client.**
+
 The [compatibility record](docs/KEY_COMPATIBILITY.md) covers these **`main` checks**:
 
 - **macOS 27.3.1, client 4.2.2 (270861)**. A fresh setup synced the core databases. See [client update checks](CONTRIBUTING.md#client-update-checks).
-- **Windows 11 ARM64, client 4.2.2.13**. Core database sync was verified.
-- **Ubuntu 24.04 ARM64, client 4.1.13.29**. Incremental sync and reads after restart were verified.
+- **Windows 11 ARM64 / desktop client 4.2.2.13**: `keys --method vm` (ctypes process-memory scan) verified 19/19 database keys by HMAC; isolated `sync --core-only` synchronized 3/3 core databases.
+- **Ubuntu 24.04 arm64 / desktop client 4.1.13.29**: `keys --method vm` (`/proc/<pid>/mem` scan) verified 19/19 database keys by HMAC; `check-linux.py --live` passed import, increment, restart and media-byte checks. With `kernel.yama.ptrace_scope=1`, run with `sudo` or a `CAP_SYS_PTRACE` helper.
+- Other features (search, export, background sync, outbound send, OCR) remain mostly synthetic-tested on these platforms. You can also supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `--passphrase-file` / `--discover-external`), or use `demo` / `import-zip`. See [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md) for the version/method matrix.
 
 Other operating systems, architectures and client versions still need separate verification.
 
-| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing) | Linux (in testing) |
+| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing; key extraction/core sync verified) | Linux (in testing; key extraction/core sync verified) |
 | --- | --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported | Supported | Supported |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verification covers only database access with an existing setup) | Supported | Supported |
+| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | `lldb` verified (22/25) | `vm` verified; own key import also works | `vm` verified; own key import also works |
+| Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | Your own key or manual override | Your own key or manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present | Read `sns.db` if present |
 | Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup | Polling, no automatic startup yet |
 | Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel | Tesseract OCR, optional `pilk` |
@@ -238,7 +251,7 @@ Other operating systems, architectures and client versions still need separate v
 
 ### Background sync on Windows
 
-The Windows scheduled task has only been tested with synthetic data. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
+Core-only sync has been verified on Windows 11 / desktop client 4.2.2.13; the background daemon and Task Scheduler startup remain synthetic-tested only, and long-running use with a live client is unverified. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
 
 Use a persistent Python installation with `pythonw.exe`. From a standard account, run
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"`.

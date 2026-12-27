@@ -40,7 +40,9 @@ from chatvault_mcp.config import (
     discover_accounts,
     load_config,
     load_send_config_fallback,
+    load_service_config,
     resolve_imported_archive_path,
+    selected_config_file,
 )
 from chatvault_mcp.crypto.decrypt import decrypt_database
 from chatvault_mcp.crypto.sync import (
@@ -202,7 +204,7 @@ def _load_cli_config_strict(
         raise click.ClickException(str(exc)) from exc
 
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, strict=True)
         return cfg, None
     except WeChatConfigError as exc:
         err_msg = str(exc)
@@ -230,7 +232,7 @@ def info(ctx: click.Context, config: str | None, db_dir: str | None, wxid: str |
     click.echo("=" * 60)
 
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir, wxid=wxid)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, wxid=wxid, strict=True)
         click.echo(f"Active WXID:       {cfg.wxid}")
         click.echo(f"DB Storage Dir:    {cfg.db_dir}")
         click.echo(f"Decrypted Dir:     {cfg.decrypted_dir}")
@@ -406,8 +408,10 @@ def keys(
     config_file = _resolve_config_path(ctx, config)
     cfg = None
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, strict=True)
     except Exception as e:
+        if selected_config_file(config_file) is not None:
+            raise click.ClickException("Cannot resolve the selected account configuration.") from e
         logger.debug("Config load note: %s", e)
 
     raw_db_path = Path(db_dir).expanduser().resolve() if db_dir else (cfg.db_dir if cfg else None)
@@ -926,13 +930,13 @@ def sync(
     config_file = _resolve_config_path(ctx, config)
     try:
         if scheduled:
-            from chatvault_mcp.windows_task import task_config
+            from chatvault_mcp.config import load_scheduled_config
 
             if not config_file:
                 raise ValueError("Scheduled sync requires --config.")
-            cfg = task_config(Path(config_file))
+            cfg = load_scheduled_config(Path(config_file))
         else:
-            cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
+            cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output, strict=True)
     except Exception as e:
         click.echo(f"Error loading configuration: {e}", err=True)
         sys.exit(1)
@@ -1350,11 +1354,11 @@ def mcp(
         )
     else:
         config_file = _resolve_config_path(ctx, config)
-        cfg, snapshot_dir = _load_cli_config_strict(
-            config_file,
-            db_dir=db_dir,
-            allow_snapshot_fallback=True,
-        )
+        cfg = _selected_service_config(config_file, db_dir)
+        if cfg is None:
+            cfg, snapshot_dir = _load_cli_config_strict(config_file, db_dir=db_dir, allow_snapshot_fallback=True)
+        else:
+            snapshot_dir = cfg.decrypted_dir if cfg.db_dir == cfg.decrypted_dir else None
         runtime_cfg = cfg
 
         if snapshot_dir is not None and snapshot_dir.is_dir():
@@ -2283,6 +2287,23 @@ def send_queue_review(
                 click.secho(f"  -> block failed: {redact_sensitive(str(exc))}", fg="red")
 
 
+def _selected_service_config(config_file: str | None, db_dir: str | None) -> Config | None:
+    try:
+        return load_service_config(config_file, db_dir)
+    except WeChatConfigError as exc:
+        raise click.ClickException(_redact_key_cli_error(exc)) from exc
+
+
+def _rest_config(config_file: str | None, db_dir: str | None) -> Config | None:
+    selected = _selected_service_config(config_file, db_dir)
+    if selected is not None:
+        return selected
+    try:
+        return load_config()
+    except (WeChatConfigError, RuntimeError):
+        return None
+
+
 def _loopback_api_host(host: str) -> str:
     if host.lower() == "localhost":
         return "127.0.0.1"
@@ -2308,11 +2329,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as e:
-        logger.debug("Config load note: %s", e)
+    cfg = _rest_config(config_file, db_dir)
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
@@ -2320,7 +2337,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     allowed_hosts = loopback_allowed_hosts(bind_host, bind_port)
     app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
-    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
+    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, access_log=False, ws="none")
 
 
 @main.command()
@@ -2335,23 +2352,28 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     """Run anti-recall watcher with dual-signal detection and message archiving."""
     import time
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.privacy_scope import SessionMetaIndex, filter_recall, scoped_recall_stats
+    from chatvault_mcp.privacy_scope import SessionMetaIndex, scoped_recall_stats
     from chatvault_mcp.watcher.recall import RecallArchive
+    from chatvault_mcp.watcher.recall_merge import collect_known_usernames, filter_recall_dict
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as e:
-        if config_file:
-            raise click.ClickException("Cannot verify recall privacy settings.") from e
-        logger.debug("Config load note: %s", e)
-
-    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else Path("decrypted"))
-    if not db_dir and cfg is None and not target_db_dir.is_dir():
+        cfg = load_send_config_fallback(config_file=config_file)
+    except WeChatConfigError as exc:
+        raise click.ClickException("Cannot verify recall privacy settings.") from exc
+    if db_dir:
+        target_db_dir = Path(db_dir).expanduser()
+    else:
+        try:
+            target_db_dir = load_config(config_file=config_file).decrypted_dir
+        except WeChatConfigError:
+            target_db_dir = configured_decrypted_dir(config_file) or Path("decrypted")
+        except ValueError:
+            target_db_dir = Path("decrypted")
+    if not target_db_dir.is_dir():
         raise click.ClickException("No WeChat database directory found. Pass --db-dir or check your configuration.")
     archive_path = (Path(archive_dir) / "recall-archive.sqlite") if archive_dir else (
-        cfg.recall_archive_path if cfg and cfg.recall_archive_path else None
+        _resolve_cli_recall_archive_path(cfg, target_db_dir, db_dir=str(target_db_dir))
     )
 
     try:
@@ -2369,7 +2391,13 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
         if not rows or policy.is_empty:
             return rows
         meta = SessionMetaIndex.build(archive.reader, policy=policy)
-        return [clean for row in rows if (clean := filter_recall(policy, row, meta)) is not None]
+        known = collect_known_usernames(archive.reader, meta.meta_map)
+        return [
+            clean for row in rows
+            if (clean := filter_recall_dict(
+                row, reader=archive.reader, policy=policy, meta_index=meta, known_usernames=known
+            )) is not None
+        ]
 
     if once:
         click.echo("Running single scan...")
@@ -2529,11 +2557,7 @@ def serve(
                 raise click.UsageError("--insecure-no-auth cannot be combined with --http-token-file.")
 
         config_file = _resolve_config_path(ctx, config)
-        cfg = None
-        try:
-            cfg = load_config(config_file=config_file, db_dir=db_dir)
-        except Exception as e:
-            logger.debug("Config load note: %s", e)
+        cfg = _rest_config(config_file, db_dir)
 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
@@ -2593,6 +2617,7 @@ def serve(
                 port=api_p,
                 log_level="warning",
                 proxy_headers=False,
+                access_log=False,
                 ws="none",
             ),
             daemon=True,
@@ -2882,15 +2907,11 @@ def dossier_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
-        recall_path = (
-            cfg.recall_archive_path
-            if cfg is not None and cfg.recall_archive_path is not None
-            else (data_dir / "recall-archive.sqlite")
-        )
+        recall_path = _resolve_cli_recall_archive_path(cfg, data_dir, db_dir=db_dir)
         recall_archive = None
         if recall_path.is_file():
             try:
-                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
+                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader, create_if_missing=False)
             except Exception:
                 recall_archive = None
         fav_reader = FavoritesReader(data_dir, reader=reader)
@@ -4166,6 +4187,7 @@ def index_cmd(
 @click.option("--embed-url", default=None, help="Loopback embedding endpoint URL for semantic/hybrid search")
 @click.option("--embed-model", default=None, help="Local embedding model name")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -4185,6 +4207,7 @@ def find_cmd(
     embed_url: Optional[str],
     embed_model: Optional[str],
     limit: int,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -4212,6 +4235,8 @@ def find_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
+        effective_policy = PrivacyPolicy() if include_hidden else policy
         meta_index = SessionMetaIndex.empty()
         target_session = session
         if not policy.is_empty:
@@ -4224,24 +4249,25 @@ def find_cmd(
             if session:
                 sess_arg = str(session).strip()
                 matched_entries = resolve_meta_matches_by_name(sess_arg, meta_index)
-                for entry in matched_entries:
-                    if is_session_excluded(
-                        policy, str(entry.get("username") or ""), meta_index
+                if not include_hidden:
+                    for entry in matched_entries:
+                        if is_session_excluded(
+                            policy, str(entry.get("username") or ""), meta_index
+                        ):
+                            raise click.ClickException(
+                                "Session is excluded by privacy policy (pass --include-hidden to override)."
+                            )
+                    if not matched_entries and (
+                        is_session_excluded(
+                            policy, sess_arg, meta_index, extra_display=sess_arg, is_group=False
+                        )
+                        or is_session_excluded(
+                            policy, sess_arg, meta_index, extra_display=sess_arg, is_group=True
+                        )
                     ):
                         raise click.ClickException(
                             "Session is excluded by privacy policy (pass --include-hidden to override)."
                         )
-                if not matched_entries and (
-                    is_session_excluded(
-                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=False
-                    )
-                    or is_session_excluded(
-                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=True
-                    )
-                ):
-                    raise click.ClickException(
-                        "Session is excluded by privacy policy (pass --include-hidden to override)."
-                    )
                 if matched_entries:
                     target_session = str(matched_entries[0].get("username") or sess_arg)
                 else:
@@ -4250,8 +4276,8 @@ def find_cmd(
         idx = MultimodalIndex(data_dir)
         fav_reader = FavoritesReader(data_dir, reader=reader)
 
-        if not policy.is_empty and sender and is_target_excluded(
-            policy, sender, meta_index, is_group=False
+        if not effective_policy.is_empty and sender and is_target_excluded(
+            effective_policy, sender, meta_index, is_group=False
         ):
             chat_hits = []
         elif index_only:
@@ -4266,16 +4292,16 @@ def find_cmd(
                 search_kw["sender"] = sender
             if compact:
                 search_kw["compact"] = True
-            if not policy.is_empty and target_session is None:
-                excluded_sessions = excluded_search_sessions(policy, meta_index)
+            if not effective_policy.is_empty and target_session is None:
+                excluded_sessions = excluded_search_sessions(effective_policy, meta_index)
                 if excluded_sessions:
                     search_kw["excluded_sessions"] = excluded_sessions
-            if policy.is_empty:
+            if effective_policy.is_empty:
                 chat_hits = reader.search_messages(query, limit=limit, **search_kw)[:max(0, limit)]
             else:
                 chat_hits = filter_transform_paged_items(
                     lambda lim, off: reader.search_messages(query, limit=lim, offset=off, **search_kw),
-                    lambda msg: policy.filter_message(
+                    lambda msg: effective_policy.filter_message(
                         msg, meta_index.meta_map, _name_index=meta_index.name_index, query=query
                     ),
                     limit=limit, offset=0,
@@ -4294,10 +4320,10 @@ def find_cmd(
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
-        if not policy.is_empty:
+        if not effective_policy.is_empty:
             _, vis_favs = (
                 query_visible_favorites(
-                    policy, fav_reader, meta_index, query=query, include_placeholders=False
+                    effective_policy, fav_reader, meta_index, query=query, include_placeholders=False
                 )
                 if (not kind or kind == "favorite") and fav_reader.available()
                 else (False, [])
@@ -4307,7 +4333,7 @@ def find_cmd(
                     f for f in vis_favs if target_session in (f.get("chat"), f.get("from_user"))
                 ]
             idx_res = search_scoped_index(
-                policy,
+                effective_policy,
                 idx,
                 fav_reader,
                 meta_index,
@@ -4367,10 +4393,18 @@ def find_cmd(
     }
     if idx_mode_info.get("fallback_reason"):
         payload["index_fallback_reason"] = idx_mode_info["fallback_reason"]
+    if privacy_bypassed:
+        payload["privacy_bypassed"] = True
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     click.echo(
         f"Matches for '{query}': {len(chat_hits)} chats, "
         f"{len(payload['index'])} indexed items, {len(payload['favorites'])} favorites"
@@ -4432,6 +4466,7 @@ def resolve_cmd(
 @click.option("--after", type=int, default=10, show_default=True, help="Messages after the anchor")
 @click.option("--raw", is_flag=True, default=False, help="Disable compact XML summarization")
 @click.option("--include-recalls/--no-include-recalls", default=True, show_default=True, help="Restore archived recalled messages in-place")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -4445,6 +4480,7 @@ def context_cmd(
     after: int,
     raw: bool,
     include_recalls: bool,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -4462,12 +4498,13 @@ def context_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
         meta_map: dict[str, dict[str, Any]] = {}
         target_session = session
         if not policy.is_empty:
             tl = TimelineReader(reader, privacy_policy=policy)
             resolved_sess, _, _, meta_map = _resolve_cli_session_target(
-                reader, tl, session, policy, include_hidden=False
+                reader, tl, session, policy, include_hidden=include_hidden
             )
             target_session = resolved_sess or session
         res = dict(
@@ -4510,14 +4547,14 @@ def context_cmd(
                         window_bounds=ctx_bounds,
                         filter_message_fn=(
                             None
-                            if policy.is_empty
+                            if (include_hidden or policy.is_empty)
                             else lambda m: policy.filter_message(m, session=target_session, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
-        if not policy.is_empty and msgs:
+        if not include_hidden and not policy.is_empty and msgs:
             msgs = policy.filter_messages(msgs, session=target_session, session_meta_map=meta_map)
         anchor_index: Optional[int] = None
         for idx, msg in enumerate(msgs):
@@ -4536,11 +4573,13 @@ def context_cmd(
         if anchor_index is not None:
             res["before_count"] = anchor_index
             res["after_count"] = len(msgs) - anchor_index - 1
-        elif not policy.is_empty:
+        elif not include_hidden and not policy.is_empty:
             res["before_count"] = 0
             res["after_count"] = 0
             res["anchor_server_id"] = server_id
             res["found"] = server_id is None and bool(msgs)
+        if privacy_bypassed:
+            res["privacy_bypassed"] = True
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -4548,6 +4587,12 @@ def context_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     if not res.get("found"):
         click.echo(f"No anchor found in session '{res.get('session')}'.")
         return
@@ -5481,19 +5526,12 @@ def _safe_cli_error(exc: Exception) -> str:
     return redact_sensitive(str(exc) or type(exc).__name__)
 
 
-def _redact_favorite_value(value: Any, redact_fn: Any) -> Any:
-    """Recursively redact PII strings across nested favorite dicts/lists."""
-    if isinstance(value, str):
-        return redact_fn(value)[0]
-    if isinstance(value, list):
-        return [_redact_favorite_value(item, redact_fn) for item in value]
-    if isinstance(value, dict):
-        skip_keys = {"data_format", "full_md5", "type", "fav_id", "local_id"}
-        return {
-            k: (v if k in skip_keys else _redact_favorite_value(v, redact_fn))
-            for k, v in value.items()
-        }
-    return value
+def _redact_report_fields(value: Any) -> Any:
+    """Redact nested report text after filtering and evidence validation."""
+    from chatvault_mcp.privacy import map_card_text
+    from chatvault_mcp.reports.exporters import _redact_export_text
+
+    return map_card_text(value, _redact_export_text)
 
 
 def _write_private_text(output_path: Path, text: str) -> Path:
@@ -5822,6 +5860,8 @@ def report_daily_cmd(
     if val_res is not None and claims_file:
         digest_data["evidence_validation"] = val_res
 
+    if redact:
+        digest_data = _redact_report_fields(digest_data)
     html_doc = render_daily_digest_html(digest_data)
     _emit_report_output(
         as_json=as_json,
@@ -5867,7 +5907,6 @@ def report_favorites_cmd(
 
     from chatvault_mcp.db.favorites import FavoritesReader
     from chatvault_mcp.db.timeline import TimelineReader
-    from chatvault_mcp.privacy import redact_message, redact_text
     from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
     from chatvault_mcp.reports.html_reports import render_favorites_html
 
@@ -5947,25 +5986,7 @@ def report_favorites_cmd(
 
                 clean_fav = strip_internal_favorite_fields(dict(fav))
                 if redact:
-                    clean_fav, _ = redact_message(clean_fav)
-                    for fld in (
-                        "from_name",
-                        "chat_name",
-                        "source",
-                        "source_name",
-                        "title",
-                        "description",
-                        "snippet",
-                        "url",
-                        "items",
-                        "location",
-                        "inline_tags",
-                        "tags",
-                    ):
-                        if clean_fav.get(fld) is not None:
-                            clean_fav[fld] = _redact_favorite_value(
-                                clean_fav[fld], redact_text
-                            )
+                    clean_fav = _redact_report_fields(clean_fav)
                 kept.append(clean_fav)
                 if len(kept) >= eff_limit:
                     break
@@ -5996,7 +6017,7 @@ def report_favorites_cmd(
         "available": available,
         "favorites": kept,
         "total": len(kept),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     html_doc = render_favorites_html(kept, title="WeChat Favorites")
     _emit_report_output(
@@ -6083,10 +6104,12 @@ def report_portrait_cmd(
     if val_res is not None and claims_file:
         payload["evidence_validation"] = val_res
 
+    if redact:
+        payload = _redact_report_fields(payload)
     needs_html = (not as_json) or (
         bool(output) and Path(output).expanduser().suffix.lower() != ".json"
     )
-    html_doc = _render_portrait_html_from_metrics(metrics) if needs_html else ""
+    html_doc = _render_portrait_html_from_metrics({key: payload[key] for key in metrics}) if needs_html else ""
     _emit_report_output(
         as_json=as_json,
         output=output,
@@ -6161,9 +6184,11 @@ def report_style_cmd(
         **profile,
         "meta": meta,
     }
+    if redact:
+        payload = _redact_report_fields(payload)
     text_summary = json.dumps(payload, ensure_ascii=False, indent=2)
     if not as_json:
-        sp = profile["style_prompt"]
+        sp = payload["style_prompt"]
         lines = [
             f"Style Profile ({profile['message_count']} message(s))",
             f"Summary: {sp['summary']}",
@@ -6328,7 +6353,7 @@ def export_obsidian_cmd(
                 exported_files.append(res)
             else:
                 used_stems: set[str] = set()
-                for sid, sess_msgs in grouped.items():
+                for sid, sess_msgs in sorted(grouped.items()):
                     sname = str(sess_msgs[0].get("session_display_name") or sid)
                     base_stem = _safe_filename_stem(sname, fallback="wechat-session")
                     stem = base_stem
@@ -6363,7 +6388,7 @@ def export_obsidian_cmd(
         "path": exported_files[0]["path"] if len(exported_files) == 1 else str(out_dir),
         "files": exported_files,
         "message_count": len(messages),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -6412,6 +6437,7 @@ def _run_obsidian_incremental_cmd(
     from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_session
     from chatvault_mcp.reports.obsidian_sync import (
         DEFAULT_WATERMARK_FILENAME,
+        is_new_sync_message,
         load_obsidian_watermark,
         pending_image_ids,
         sync_obsidian_vault,
@@ -6511,8 +6537,12 @@ def _run_obsidian_incremental_cmd(
             cursor: Optional[str] = None
             has_more = False
 
-            while len(collected) < eff_limit:
-                batch_limit = min(1000, eff_limit - len(collected))
+            seen_ids = set((stored_wm or {}).get("last_second_ids", ()))
+            # The timeline starts at the watermark second inclusively. Keep already
+            # exported rows for pending media and legacy ID migration, outside the limit.
+            new_count = 0
+            while new_count < eff_limit:
+                batch_limit = min(1000, eff_limit - new_count + len(seen_ids))
                 res = tl.query_timeline(
                     since=sess_since,
                     until=until_val,
@@ -6525,8 +6555,14 @@ def _run_obsidian_incremental_cmd(
                     max_content_bytes=MAX_MESSAGE_XML_BYTES,
                 )
                 batch = list(res.get("messages") or [])
-                collected.extend(batch)
                 has_more = bool(res.get("has_more"))
+                for msg in batch:
+                    if is_new_sync_message(msg, stored_wm, seen_ids):
+                        if new_count == eff_limit:
+                            has_more = True
+                            break
+                        new_count += 1
+                    collected.append(msg)
                 cursor = res.get("next_cursor")
                 if not has_more or not cursor or not batch:
                     break
@@ -6554,9 +6590,14 @@ def _run_obsidian_incremental_cmd(
                         ),
                         reader=reader,
                     )
-                    if len(collected) > eff_limit:
-                        collected = collected[:eff_limit]
-                        has_more = True
+                    new_count = 0
+                    for index, msg in enumerate(collected):
+                        if is_new_sync_message(msg, stored_wm, seen_ids):
+                            new_count += 1
+                            if new_count > eff_limit:
+                                del collected[index:]
+                                has_more = True
+                                break
 
             if has_more:
                 truncated = True
@@ -6659,7 +6700,7 @@ def _run_obsidian_incremental_cmd(
         "incremental": True,
         **sync_res,
         "message_count": int(sync_res["new_message_count"]),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -6739,10 +6780,9 @@ def _run_file_export_cmd(
                 privacy_policy=active_policy,
                 session_meta_map=meta_map,
             )
-        elif fmt == "csv":
-            export_safe_csv(messages, out_path)
-        elif fmt == "jsonl":
-            export_jsonl(messages, out_path)
+        elif fmt in ("csv", "jsonl"):
+            writer = export_safe_csv if fmt == "csv" else export_jsonl
+            writer(_redact_report_fields(messages) if redact else messages, out_path)
         else:
             raise ValueError(f"Unsupported export format: {fmt}")
     except (OSError, ValueError) as exc:
@@ -6757,7 +6797,7 @@ def _run_file_export_cmd(
         "format": fmt,
         "output_path": str(out_path),
         "message_count": len(messages),
-        "meta": meta,
+        "meta": _redact_report_fields(meta) if redact else meta,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -6871,7 +6911,7 @@ def export_jsonl_cmd(
 
 @main.group("daemon")
 def daemon_group() -> None:
-    """Manage continuous sync with macOS LaunchAgents or Windows Task Scheduler."""
+    """Manage continuous sync with macOS launchd, Linux systemd or Windows Task Scheduler."""
 
 
 @daemon_group.command("task")
@@ -6890,16 +6930,16 @@ def daemon_task(ctx, operation, label, config, as_json):
 
 
 @daemon_group.command("install")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory for LaunchAgent plist (default: ~/Library/LaunchAgents)")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
 @click.option("--core-only", is_flag=True, default=False, help="Sync only core query databases (session, contact, message shards)")
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts")
 @click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds)")
 @click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds)")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--print-only", is_flag=True, default=False, help="Print generated LaunchAgent plist XML without writing or loading")
-@click.option("--no-load", is_flag=True, default=False, help="Write plist file without calling launchctl bootstrap")
+@click.option("--print-only", is_flag=True, default=False, help="Print the service definition without writing or starting it")
+@click.option("--no-load", is_flag=True, default=False, help="Write the service file without contacting the service manager")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def daemon_install(
@@ -6916,10 +6956,10 @@ def daemon_install(
     no_load: bool,
     as_json: bool,
 ) -> None:
-    """Install (and start) a macOS LaunchAgent running `chatvault-mcp sync --watch`."""
+    """Install and start a macOS or Linux user service running `chatvault-mcp sync --watch`."""
     from chatvault_mcp.daemon import install_launchagent
 
-    resolved_cfg = _resolve_config_path(ctx, config_file)
+    resolved_cfg = selected_config_file(_resolve_config_path(ctx, config_file))
     try:
         res = install_launchagent(
             label=label,
@@ -6929,7 +6969,7 @@ def daemon_install(
             fallback_interval=fallback_interval,
             full_sync_interval=full_sync_interval,
             status_file=Path(status_file) if status_file else None,
-            config_file=Path(resolved_cfg) if resolved_cfg else None,
+            config_file=resolved_cfg,
             print_only=print_only,
             load=not no_load,
         )
@@ -6940,30 +6980,37 @@ def daemon_install(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     if print_only:
-        click.echo(res["plist_xml"], nl=False)
+        click.echo(res.get("unit_text") or res["plist_xml"], nl=False)
         return
-    click.secho(f"Installed LaunchAgent {res['label']} -> {res['plist_path']}", fg="green")
+    kind = "systemd user service" if "unit_path" in res else "LaunchAgent"
+    click.secho(f"Installed {kind} {res['label']} -> {res.get('unit_path') or res['plist_path']}", fg="green")
     click.echo(f"  loaded={res['loaded']}  status_file={res['status_file']}")
 
 
 @daemon_group.command("uninstall")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
-@click.option("--no-unload", is_flag=True, default=False, help="Remove plist file without calling launchctl bootout")
-@click.option("--keep-plist", is_flag=True, default=False, help="Unload launchd job but keep plist file on disk")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
+@click.option("--no-unload", is_flag=True, default=False, help="Remove the file without contacting the service manager")
+@click.option("--keep-plist", "--keep-unit", is_flag=True, default=False, help="Disable the service but keep its file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Require the installed config path to match")
+@click.pass_context
 def daemon_uninstall(
+    ctx: click.Context,
+    config: str | None,
     label: str,
     plist_dir: str | None,
     no_unload: bool,
     keep_plist: bool,
     as_json: bool,
 ) -> None:
-    """Stop and remove the macOS sync LaunchAgent."""
+    """Stop and remove the macOS or Linux sync service."""
     from chatvault_mcp.daemon import uninstall_launchagent
 
+    expected = _resolve_config_path(ctx, config)
     try:
         res = uninstall_launchagent(
+            config_file=Path(expected) if expected is not None else None,
             label=label,
             plist_dir=Path(plist_dir) if plist_dir else None,
             unload=not no_unload,
@@ -6976,26 +7023,32 @@ def daemon_uninstall(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     click.echo(
-        f"Daemon {res['label']}: unloaded={res['unloaded']} removed={res['removed']} ({res['plist_path']})"
+        f"Daemon {res['label']}: unloaded={res['unloaded']} removed={res['removed']} ({res.get('unit_path') or res['plist_path']})"
     )
 
 
 @daemon_group.command("status")
-@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="launchd job label")
-@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
+@click.option("--label", default="io.github.popcornnnnnnnn.chatvault-mcp.sync", show_default=True, help="Per-user service label")
+@click.option("--plist-dir", "--unit-dir", type=click.Path(file_okay=False), default=None, help="LaunchAgent or systemd user unit directory")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Require the installed config path to match")
+@click.pass_context
 def daemon_status(
+    ctx: click.Context,
+    config: str | None,
     label: str,
     plist_dir: str | None,
     status_file: str | None,
     as_json: bool,
 ) -> None:
-    """Inspect LaunchAgent status and last aggregate sync counts."""
+    """Inspect sync service status and last aggregate sync counts."""
     from chatvault_mcp.daemon import get_launchagent_status
 
+    expected = _resolve_config_path(ctx, config)
     try:
         res = get_launchagent_status(
+            config_file=Path(expected) if expected is not None else None,
             label=label,
             plist_dir=Path(plist_dir) if plist_dir else None,
             status_file=Path(status_file) if status_file else None,
@@ -7006,8 +7059,16 @@ def daemon_status(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
-    state_label = "running" if res["pid"] is not None else ("loaded" if res["loaded"] else "stopped")
-    click.echo(f"LaunchAgent {res['label']}: {state_label} (pid={res['pid']}, plist_exists={res['plist_exists']})")
+    if "unit_path" in res:
+        click.echo(
+            f"{res['unit_name']}: {res['active_state']} "
+            f"(pid={res['pid']}, enabled={res['enabled']}, unit_exists={res['unit_exists']})"
+        )
+        if res.get("manager_error"):
+            click.echo(res["manager_error"], err=True)
+    else:
+        state_label = "running" if res["pid"] is not None else ("loaded" if res["loaded"] else "stopped")
+        click.echo(f"LaunchAgent {res['label']}: {state_label} (pid={res['pid']}, plist_exists={res['plist_exists']})")
     last_sync = res.get("last_sync")
     if isinstance(last_sync, dict):
         click.echo(
@@ -7028,6 +7089,7 @@ def daemon_status(
 @click.option("--no-acks", is_flag=True, default=False, help="When --exclude-noise is set, keep trivial acknowledgement texts")
 @click.option("--min-messages", type=int, default=1, show_default=True, help="Minimum messages per returned thread")
 @click.option("--sort", "sort_by", type=click.Choice(["recency", "activity"]), default="recency", show_default=True, help="Thread sort order")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -7044,6 +7106,7 @@ def threads_cmd(
     no_acks: bool,
     min_messages: int,
     sort_by: str,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -7067,15 +7130,17 @@ def threads_cmd(
     cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
+        effective_policy = PrivacyPolicy() if include_hidden else policy
         tl = TimelineReader(reader, privacy_policy=policy)
         resolved_sess, _, _, _ = _resolve_cli_session_target(
-            reader, tl, session, policy, include_hidden=False
+            reader, tl, session, policy, include_hidden=include_hidden
         )
         target_session = resolved_sess or session
         meta_index = SessionMetaIndex.empty()
-        if not policy.is_empty:
+        if not effective_policy.is_empty:
             try:
-                meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
             except PrivacyMetadataError as exc:
                 raise _privacy_metadata_click_exception(exc) from exc
 
@@ -7100,8 +7165,8 @@ def threads_cmd(
             if not raw_batch:
                 break
             for m in raw_batch:
-                if not policy.is_empty:
-                    fm = policy.filter_message(
+                if not effective_policy.is_empty:
+                    fm = effective_policy.filter_message(
                         m,
                         session=target_session, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
@@ -7133,6 +7198,8 @@ def threads_cmd(
             sort_by=sort_by,
         )
         res["window_truncated"] = window_truncated
+        if privacy_bypassed:
+            res["privacy_bypassed"] = True
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -7140,6 +7207,12 @@ def threads_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     click.echo(format_threads_text(res))
 
 

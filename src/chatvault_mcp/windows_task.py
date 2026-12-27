@@ -26,6 +26,7 @@ import sys
 
 import click
 
+from chatvault_mcp.config import load_scheduled_config as task_config
 from chatvault_mcp.private_files import _reject_path_symlinks
 
 
@@ -51,19 +52,17 @@ if ($job) {
     if ($user -ne $sid) {
         $user = ([Security.Principal.NTAccount]::new($user)).Translate([Security.Principal.SecurityIdentifier]).Value
     }
-    if ($existing.RegistrationInfo.Description -ne $owner -or $user -ne $sid -or
+    if ($job.Name -cne $name -or $existing.RegistrationInfo.Description -ne $owner -or $user -ne $sid -or
         $principal.LogonType -ne 3 -or $principal.RunLevel -ne 0 -or
         $existing.Actions.Count -ne 1 -or $existing.Actions.Item(1).Type -ne 0) {
         exit 41
     }
+    $a = $existing.Actions.Item(1)
+    if ($env:CV_ARGUMENTS -and $a.Arguments -cne $env:CV_ARGUMENTS) { exit 42 }
+    if ($op -eq "install" -and $a.Path -ne $env:CV_PROGRAM) { exit 42 }
 }
 if ($op -eq "install") {
-    if ($job) {
-        $a = $job.Definition.Actions.Item(1)
-        if ($a.Path -ne $env:CV_PROGRAM -or $a.Arguments -cne $env:CV_ARGUMENTS) {
-            exit 42
-        }
-    } else {
+    if (-not $job) {
         $d = $s.NewTask(0)
         $d.RegistrationInfo.Description = $owner
         $d.Principal.UserId = $sid
@@ -102,26 +101,12 @@ if ($job) { $job = $root.GetTask($name) }
 """
 
 
-def task_config(path: Path):
-    from chatvault_mcp.config import _read_config_file_strict, resolve_config
-
-    target, data = _read_config_file_strict(_reject_path_symlinks(path), require_explicit=True)
-    for key in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir"):
-        if not isinstance(data.get(key), str) or not Path(data[key]).is_absolute():
-            raise click.ClickException(f"Scheduled sync requires an absolute {key} in config.json.")
-    return resolve_config(
-        target, data, db_dir=data["db_dir"], keys_file=data["keys_file"],
-        decrypted_dir=data["decrypted_dir"], runtime_dir=data["runtime_dir"],
-        wxid=data.get("wxid") or "",
-    )
-
-
 def manage(operation: str, label: str, config: Path | None) -> dict:
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}", label) or label.endswith(".") or ".." in label:
         raise click.ClickException("Invalid task label. Use 1-64 letters, digits, dots, underscores or hyphens.")
     if sys.platform != "win32":
         raise click.ClickException("Task Scheduler requires Windows.")
-    env = dict(os.environ, CV_OPERATION=operation, CV_LABEL=label)
+    env = dict(os.environ, CV_OPERATION=operation, CV_LABEL=label, CV_ARGUMENTS="")
     if operation == "install":
         if config is None:
             raise click.ClickException("Install requires --config pointing to an existing config.json.")
@@ -138,6 +123,9 @@ def manage(operation: str, label: str, config: Path | None) -> dict:
         if not program.is_file():
             raise click.ClickException("Install Python with pythonw.exe support.")
         env["CV_PROGRAM"] = str(program)
+    if config is not None:
+        # Stop and uninstall must still work after the selected file is removed.
+        config = config.expanduser().resolve()
         env["CV_ARGUMENTS"] = subprocess.list2cmdline([
             "-m", "chatvault_mcp.cli", "sync", "--watch", "--scheduled", "--config", str(config),
         ])

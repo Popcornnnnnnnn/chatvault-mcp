@@ -391,3 +391,28 @@ def test_whisper_homebrew_discovery(tmp_path, monkeypatch, platform):
     monkeypatch.setattr(mm.shutil, "which", lambda _: "on-path")
     assert WhisperCliTranscriber(model).binary == "on-path"
     assert WhisperCliTranscriber(model, binary="explicit").binary == "explicit"
+
+
+def test_tesseract_uses_utf8_independent_of_windows_locale(monkeypatch, tmp_path):
+    import subprocess
+    from chatvault_mcp.db.multimodal_index import select_ocr_backend
+
+    executable = tmp_path / "tesseract.exe"
+    executable.touch()
+    executable.chmod(0o755)
+    image = tmp_path / "receipt.png"
+    image.touch()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("shutil.which", lambda name: str(executable) if name == "tesseract" else None)
+
+    def run(args, **options):
+        assert options["encoding"] == "utf-8"
+        if args[1] == "--list-langs":
+            return subprocess.CompletedProcess(args, 0, "chi_sim\neng\n")
+        assert args[-2:] == ["-l", "chi_sim+eng"]
+        return subprocess.CompletedProcess(args, 0, "合计 26")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    backend = select_ocr_backend()
+    assert backend.name == "tesseract"
+    assert backend.extract_batch([image]) == {str(image): "合计 26"}

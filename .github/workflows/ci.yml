@@ -4,9 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -24,6 +25,8 @@ jobs:
       pull-requests: read
     outputs:
       tree: ${{ steps.diff.outputs.tree }}
+      skip-mac: ${{ steps.diff.outputs.skip-mac }}
+      skip-windows-tests: ${{ steps.diff.outputs.skip-windows-tests }}
       skip-suites: ${{ steps.diff.outputs.docs-only == 'true' || (steps.reuse.outcome == 'success' && steps.reuse.outputs.result == 'true') }}
     steps:
       - uses: actions/checkout@v6
@@ -32,17 +35,38 @@ jobs:
           persist-credentials: false
       - id: diff
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          # Compare the merge tree to the base. Manual runs and missing bases run everything.
+          if [[ -z "$BASE" ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "No comparison base. Running all suites."
+            exit 0
+          fi
+          diff=(git diff --quiet --no-renames "$BASE" HEAD)
           # READMEs, skills and contract docs are test inputs.
-          if [[ -n "$BASE" ]] && files="$(git diff --name-only --no-renames "$BASE" HEAD)" &&
-             [[ -n "$files" ]] && ! grep -Fxvq \
-               -e CHANGELOG.md -e CONTRIBUTING.md -e SECURITY.md \
-               -e docs/ARCHITECTURE.md -e docs/DECISIONS.md -e docs/FEASIBILITY.md \
-               -e docs/PROGRESS.md -e docs/ROADMAP.md <<<"$files"
-          then
+          if "${diff[@]}" -- ':!CHANGELOG.md' ':!CONTRIBUTING.md' ':!SECURITY.md' \
+               ':!docs/ARCHITECTURE.md' ':!docs/DECISIONS.md' ':!docs/FEASIBILITY.md' \
+               ':!docs/PROGRESS.md' ':!docs/ROADMAP.md'; then
             echo "docs-only=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Native modules, shared OS helpers and release inputs need the full matrix.
+          if ! "${diff[@]}" -- .github companion desktop tools '*.swift' pyproject.toml uv.lock \
+               server.json src/chatvault_mcp/{__init__,private_files,doctor}.py \
+               src/chatvault_mcp/{platform,crypto,vision,voice,companion,desk,db,maintenance} \
+               '*macos*' '*darwin*' '*companion*' '*vision*' '*desktop*' \
+               tests/desk tests/maintenance tests/conftest.py; then exit 0; fi
+          # Include the surrounding function, so editing a branch body still
+          # selects its OS without matching unrelated commands in the same file.
+          patch="$RUNNER_TEMP/platform.diff"
+          git diff --no-renames --no-color -W "$BASE" HEAD -- src tests > "$patch"
+          if grep -qiE 'darwin|macOS|AppKit|import Foundation|osascript|/Applications/|sysctl|ctypes' "$patch"; then
+            exit 0
+          fi
+          echo "skip-mac=true" >> "$GITHUB_OUTPUT"
+          if "${diff[@]}" -- '*windows*' '*.ps1' '*.bat' &&
+             ! grep -qiE 'win32|Windows|msvcrt|os[.]name|platform[.]|sys[.]platform' "$patch"; then
+            echo "skip-windows-tests=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check for an identical, fully tested PR
@@ -67,7 +91,7 @@ jobs:
 
   macos-suite:
     needs: changes
-    if: needs.changes.outputs.skip-suites != 'true'
+    if: needs.changes.outputs.skip-suites != 'true' && needs.changes.outputs.skip-mac != 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -102,7 +126,7 @@ jobs:
   # Preserve both required contexts. A missing, cancelled or failed suite must
   # never turn into a skipped (and therefore mergeable) required check.
   test-macos:
-    needs: [changes, macos-suite]
+    needs: [changes, macos-suite, test-linux]
     if: always()
     runs-on: ubuntu-latest
     strategy:
@@ -110,8 +134,20 @@ jobs:
       matrix:
         python-version: ["3.10", "3.13"]
     steps:
+      - name: Require Linux when macOS is out of scope
+        if: needs.changes.outputs.skip-mac == 'true'
+        env:
+          LINUX: ${{ needs.test-linux.result }}
+          MAC: ${{ needs.macos-suite.result }}
+          SKIP: ${{ needs.changes.outputs.skip-suites }}
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          test "$CHANGES" = success
+          test "$MAC" = skipped
+          if [[ "$SKIP" != true ]]; then test "$LINUX" = success; fi
       # The main push reads this exact step name from the Actions jobs API.
       - name: "Verify macOS for ${{ github.ref }} tree ${{ needs.changes.outputs.tree }}"
+        if: needs.changes.outputs.skip-mac != 'true'
         env:
           CHANGES: ${{ needs.changes.result }}
           SKIP_SUITES: ${{ needs.changes.outputs.skip-suites }}
@@ -235,12 +271,12 @@ jobs:
           cache-suffix: "windows-3.12"
 
       - name: Install dependencies (with dev extra)
-        if: needs.changes.outputs.skip-suites != 'true'
+        if: needs.changes.outputs.skip-suites != 'true' && needs.changes.outputs.skip-windows-tests != 'true'
         shell: pwsh
         run: uv sync --locked --python 3.12 --extra dev
 
       - name: Run pytest suite on Windows
-        if: needs.changes.outputs.skip-suites != 'true'
+        if: needs.changes.outputs.skip-suites != 'true' && needs.changes.outputs.skip-windows-tests != 'true'
         shell: pwsh
         env:
           PYTHONUTF8: "1"
