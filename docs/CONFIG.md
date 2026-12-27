@@ -416,7 +416,7 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
   ```
 - **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `chatvault-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `chatvault-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If the desktop chat client later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `chatvault-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `chatvault-mcp doctor`.
 
-### Per-account background sync
+### Linux and Windows background sync
 
 Use absolute paths inside each configuration. Keep one stable label per account and avoid names that differ only by case. On macOS, preview the generated arguments with `--print-only` before installing.
 
