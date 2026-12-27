@@ -140,6 +140,11 @@ def detect_installed_clients(
     return out
 
 
+def _toml_value(value: str | List[str]) -> str:
+    # TOML rejects JSON surrogate pairs for non-BMP text and unescaped DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def build_client_snippet(
     client: str,
     *,
@@ -176,6 +181,11 @@ def build_client_snippet(
                 "Claude Desktop `claude_desktop_config.json` only supports `stdio` transport; "
                 "use `--transport stdio` or configure remote HTTP servers in Claude Desktop's Connectors UI."
             )
+        if core_only or read_only or normalized_toolsets is not None or demo_dir:
+            raise ValueError(
+                "A streamable-http client connects to an existing server. Set --read-only, --toolsets, "
+                "--core-only or --demo-dir on the server itself, or use --transport stdio."
+            )
         resolved_url = _validate_http_url(
             http_url or DEFAULT_STREAMABLE_HTTP_URL,
             label="http_url",
@@ -195,7 +205,7 @@ def build_client_snippet(
             fmt = "json"
         elif client == "codex":
             entry = {"url": resolved_url}
-            snippet = f"[mcp_servers.{server_name}]\nurl = {json.dumps(resolved_url)}\n"
+            snippet = f"[mcp_servers.{server_name}]\nurl = {_toml_value(resolved_url)}\n"
             fmt = "toml"
         else:
             entry = {"transport": "streamable-http", "url": resolved_url}
@@ -230,8 +240,7 @@ def build_client_snippet(
             snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
             fmt = "json"
         elif client == "codex":
-            toml_args = json.dumps(args)
-            snippet = f"[mcp_servers.{server_name}]\ncommand = {json.dumps(exe)}\nargs = {toml_args}\n"
+            snippet = f"[mcp_servers.{server_name}]\ncommand = {_toml_value(exe)}\nargs = {_toml_value(args)}\n"
             fmt = "toml"
         else:
             cmd_parts = [exe, *args]

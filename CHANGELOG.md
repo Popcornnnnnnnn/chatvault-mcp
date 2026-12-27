@@ -13,10 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `call-assistant --engine openai-live` streams full-duplex audio to OpenAI with the `live` extra. The default stays local. Live sessions use `store:false`, default to 240 seconds and report usage and estimated cost. Brief microphone dropouts pause new speech in either engine.
 
 ### Changed
-- **Chinese README first:** `README.md` is now in Chinese and starts with the full feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
+- **Chinese README first:** `README.md` is now in Chinese and includes a read-only demo and a feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
 - On macOS, `call-assistant` defaults to silent routing. Audible playback at 40% through the physical mic requires `--route speaker`. WeChat rejects the old two-loopback route, still available for other apps via `--route loopback`. Answer manually and pause other audio. Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
 - On supported Macs, `--wait` detects the WeChat mic, confirms output routing and stops on hang-up. The local assistant boosts quiet speech, discards audio during playback, filters likely prompt echoes and restores output and volumes after interruptions. Unclear messages get a neutral reply while retaining the urgent flag for the owner. Plain console output omits transcripts.
-- **Windows and Linux are listed as in testing:** The platform table now has a Linux column. Both have only been tested with synthetic data.
+- **Windows and Linux are listed as in testing:** The platform table separates limited checks on individual desktop versions from full end-to-end validation.
+
+### Fixed
+- The `open_loops_triage` prompt now suggests only tools available on the connected server. Startup guidance also explains what to do when a name matches several people.
+- Codex setup preserves emoji in file paths. Streamable HTTP setup rejects server-only scope options that would otherwise have no effect on the client.
 
 ## [0.9.2] - 2026-12-26
 

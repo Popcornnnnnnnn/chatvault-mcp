@@ -4460,7 +4460,11 @@ class _SetupCommand(click.Command):
     default=None,
     help="Streamable HTTP endpoint URL when --transport streamable-http is used",
 )
-@click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
+@click.option(
+    "--demo", is_flag=True, default=False,
+    help="Launch synthetic data over stdio. With streamable-http, only name the entry wechat-demo. "
+         "Verify that the HTTP server is running in demo mode separately.",
+)
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
 @click.option("--core-only/--no-core-only", default=None, help="Omit legacy tool aliases; keep existing setting if omitted")
 @click.option(
@@ -4617,6 +4621,12 @@ def setup_cmd(
         if result.get("backup_path"):
             click.echo(f"Backup saved: {result['backup_path']}")
 
+    if demo and transport == "streamable-http" and not (as_json or print_only):
+        click.echo(
+            "HTTP setup only names the entry wechat-demo. Local checks cannot verify the HTTP server. "
+            "Confirm that it runs with --demo before connecting."
+        )
+
     if interactive or do_verify or not (client or configure_outbound):
         if demo:
             demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
@@ -4641,7 +4651,8 @@ def setup_cmd(
         click.secho("chatvault-mcp interactive setup wizard", fg="cyan", bold=True)
         click.echo("=" * 60)
         if demo:
-            click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
+            if transport != "streamable-http":
+                click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
         else:
             click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
             click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
@@ -4687,7 +4698,7 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            if core_only is None:
+            if core_only is None and transport != "streamable-http":
                 client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
                 snip = build_client_snippet(chosen_client, **client_options)
@@ -4791,6 +4802,9 @@ def setup_cmd(
     outbound_res: Optional[dict[str, Any]] = None
     if configure_outbound:
         try:
+            if client and transport == "streamable-http":
+                # Validate the URL and requested scope before changing outbound settings.
+                build_client_snippet(client, **client_options)
             outbound_res = write_outbound_config(
                 api_url=outbound_url,
                 mode=outbound_mode,

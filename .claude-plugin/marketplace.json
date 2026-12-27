@@ -5,14 +5,14 @@
     "url": "https://github.com/Popcornnnnnnnn"
   },
   "metadata": {
-    "description": "On-device Desktop Chat 4.x chat archive, SQLCipher 4 decryption, and retrieval MCP server and agent skills for macOS and Windows.",
+    "description": "Search local Desktop Chat 4.x history and triage unread messages with MCP. Includes setup and everyday workflow skills.",
     "version": "0.9.2"
   },
   "plugins": [
     {
       "name": "chatvault-mcp",
       "source": "./plugins/chatvault-mcp",
-      "description": "On-device Desktop Chat 4.x chat archive & retrieval MCP server (via uvx) and bundled setup/workflow skills.",
+      "description": "Search local Desktop Chat 4.x history and triage unread messages with MCP. Includes setup and everyday workflow skills.",
       "version": "0.9.2",
       "license": "GPL-3.0-or-later",
       "homepage": "https://github.com/Popcornnnnnnnn/chatvault-mcp",

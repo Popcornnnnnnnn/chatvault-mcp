@@ -4925,13 +4925,18 @@ def create_mcp_server(
     def prompt_open_loops_triage(days: int = 14) -> str:
         eff_days = max(1, min(int(days), 90))
         digest = _build_open_loops_digest(eff_days)
+        checks = " and ".join(
+            f"`{name}`" for name in ("wechat_core_unread", "wechat_core_dossier")
+            if name in sync_handlers
+        )
+        cross_check = f"Cross-check urgent items with {checks} if needed. " if checks else ""
         return (
-            f"Review the {eff_days}-day open loops below. Cross-check urgent items with "
-            "`wechat_core_unread` and `wechat_core_dossier` if additional context is needed, "
-            "prioritize what needs a response first, and draft suggested replies ONLY for the user "
+            f"Review the {eff_days}-day open loops below. {cross_check}"
+            "Prioritize what needs a response first, and draft suggested replies ONLY for the user "
             "to approve (do NOT send anything automatically).\n\n"
             f"{digest}"
         )
+
     @server.prompt(
         name="pre_meeting_brief",
         description="Assemble a concise pre-meeting briefing from a contact's offline WeChat dossier",
