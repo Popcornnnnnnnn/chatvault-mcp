@@ -966,7 +966,7 @@ def test_windows_wechat_bundle_paths_missing_exe_and_version_failure(
     monkeypatch.setattr(
         key_compat,
         "_read_windows_file_version",
-        lambda path: (_ for _ in ()).throw(RuntimeError(f"secret /Users/x {KEY_HEX}")),
+        lambda path: (_ for _ in ()).throw(RuntimeError(f"secret /Users/test_user {KEY_HEX}")),
     )
     failed_bundle = key_compat.read_wechat_bundle(flat_exe, platform_name="windows")
     assert failed_bundle["found"] is True
