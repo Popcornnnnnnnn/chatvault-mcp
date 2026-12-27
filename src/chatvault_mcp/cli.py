@@ -1079,6 +1079,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_TOOLSETS_HELP = (
+    "Comma-separated toolsets (read, search, favorites, moments, recalls, media, outbound, admin, legacy) "
+    "or presets (minimal, triage, default, social, ops, core, all). "
+    "Explicit 'default' means triage. 'core' and 'all' include extra opt-in reads."
+)
+
 _MCP_READ_ONLY_HELP = (
     "MCP tools may update only the local decrypted snapshot, sync state and recall archive "
     "(the read-only demo writes nothing). Sends, exports, media derivation, ledger and config changes are disabled."
@@ -1121,7 +1127,7 @@ _MCP_READ_ONLY_HELP = (
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets (e.g. minimal, triage, read,search, media, moments, favorites, recalls, outbound, admin, legacy, core, all)",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
@@ -1176,7 +1182,7 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 50 tools, 40 core tools, composable --toolsets, or a read-only connection profile."""
+    """Run FastMCP with 50 tools by default, 40 with --core-only, or a separate connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
@@ -2429,7 +2435,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets to expose on the MCP server",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
