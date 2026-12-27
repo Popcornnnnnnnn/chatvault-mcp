@@ -158,7 +158,7 @@ chatvault-mcp setup --interactive
 
 ### Agent Skill 和插件
 
-Skill 给 Agent 提供操作说明。插件还会注册名为 `wechat` 的服务，默认开放 40 个核心工具，其中包含写操作。只想查询时，沿用上面的只读配置即可。
+Skill 给 Agent 提供操作说明。插件还会注册 MCP 服务，默认开放 40 个核心工具，其中包含写操作。只需要查询时，使用上面的只读配置即可。
 
 - Skill：`npx skills add Popcornnnnnnnn/chatvault-mcp`
 - Claude Code 插件：`claude plugin install chatvault-mcp --marketplace Popcornnnnnnnn/chatvault-mcp`

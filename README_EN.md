@@ -159,7 +159,7 @@ chatvault-mcp setup --interactive
 
 ### Agent Skills and plugins
 
-Skills provide instructions. The plugin also registers a `wechat` server with 40 core tools, including actions that can change state. For read-only queries, keep the separate read-only configuration above.
+Skills provide instructions. The plugin also registers an MCP server with 40 core tools, including actions that can change state. For read-only queries, use the read-only configuration above.
 
 - Skills: `npx skills add Popcornnnnnnnn/chatvault-mcp`
 - Claude Code plugin: `claude plugin install chatvault-mcp --marketplace Popcornnnnnnnn/chatvault-mcp`
