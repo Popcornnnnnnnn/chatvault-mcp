@@ -62,6 +62,19 @@ def test_should_check_updates_suppresses_mcp_serve_and_non_tty() -> None:
     assert update.should_check_updates("info", env={"WECHAT_MCP_NO_UPDATE_CHECK": "1"}, stderr=tty_err) is False
 
 
+def test_invalid_call_audio_options_never_refresh_updates(tmp_path: Path, monkeypatch) -> None:
+    from functools import partial
+
+    refreshed = []
+    notify = partial(update.maybe_notify_update, env={}, stderr=_FakeTTYStream(),
+                     cache_path=tmp_path / "missing.json", spawn_refresh=refreshed.append)
+    monkeypatch.setattr("chatvault_mcp.cli.maybe_notify_update", notify)
+    for flag in ("--check-audio", "--list-devices"):
+        result = CliRunner().invoke(main, ["call-assistant", flag, "--route", "typo"])
+        assert result.exit_code == 2 and "--route" in result.output
+    assert not refreshed
+
+
 def test_fresh_and_stale_cache_behavior(tmp_path: Path) -> None:
     cache_file = tmp_path / "update-check.json"
     now = 1_700_000_000.0

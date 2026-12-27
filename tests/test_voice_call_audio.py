@@ -483,9 +483,13 @@ def route(monkeypatch, tmp_path):
     monkeypatch.setattr(macos_audio, "is_silent_pair", lambda mic, feed: (mic, feed) == (42, 100))
     monkeypatch.setattr(macos_audio, "get_default_device", state.defaults.get)
     monkeypatch.setattr(macos_audio, "set_default_device", set_default)
-    monkeypatch.setattr(macos_audio, "find_device", lambda name: macos_audio.CoreAudioDevice(
-        78 if name == cap.name else 42 if name == "ChatVault Mic" else 100, name,
-    ))
+    monkeypatch.setattr(macos_audio, "list_devices", lambda: [
+        macos_audio.CoreAudioDevice(78, cap.name),
+        macos_audio.CoreAudioDevice(42, "ChatVault Mic"),
+        macos_audio.CoreAudioDevice(100, feed.name),
+        macos_audio.CoreAudioDevice(100, play.name),
+        macos_audio.CoreAudioDevice(100, "BlackHole 16ch"),
+    ])
     monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev: state.volumes[dev].copy())
     monkeypatch.setattr(macos_audio, "set_output_volume", set_volume)
     monkeypatch.setattr(macos_audio, "restore_output_volume_state", restore_volume)
@@ -1982,7 +1986,6 @@ def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, 
     from click.testing import CliRunner
     from chatvault_mcp.cli import main
 
-    monkeypatch.setattr("chatvault_mcp.cli.maybe_notify_update", lambda *a, **kw: pytest.fail("Unexpected update check"))
     monkeypatch.setattr(audio, "recover_audio_route", lambda *a: pytest.fail("Unexpected recovery"))
     monkeypatch.setattr(live, "_client", lambda: pytest.fail("Unexpected Live connection"))
     devices = [macos_audio.CoreAudioDevice(78, "BlackHole 2ch"),
@@ -2011,15 +2014,25 @@ def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, 
     assert runner.invoke(main, args).exit_code == 1
     assert route.journal.read_text() == "existing"
     route.journal.unlink()
-    devices.append(macos_audio.CoreAudioDevice(300, "ChatVault Mic"))
-    result = runner.invoke(main, args)
-    assert result.exit_code == 1 and "ChatVault Mic" in result.output
-    devices.pop()
     monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (True, False))
     assert runner.invoke(main, args).exit_code == 1
     monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (True, True))
     monkeypatch.setattr(macos_audio, "is_silent_pair", lambda *a: False)
     assert runner.invoke(main, args).exit_code == 1
+    assert not route.events
+    _assert_restored(route)
+
+
+def test_duplicate_silent_mic_blocks_preflight_and_start_before_switching(route, monkeypatch):
+    devices = macos_audio.list_devices()
+    devices.append(macos_audio.CoreAudioDevice(300, "ChatVault Mic"))
+    monkeypatch.setattr(macos_audio, "list_devices", lambda: devices)
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    session = route.session(route="silent")
+    with pytest.raises(AudioDeviceError, match="ChatVault Mic"):
+        session.check_audio(live=False)
+    with pytest.raises(AudioDeviceError, match="ChatVault Mic"):
+        session.start()
     assert not route.events
     _assert_restored(route)
 

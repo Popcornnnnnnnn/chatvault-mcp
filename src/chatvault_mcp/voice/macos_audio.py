@@ -258,11 +258,7 @@ def find_device(name: str) -> Optional[CoreAudioDevice]:
     needle = (name or "").strip().casefold()
     if not needle:
         return None
-    devices = list_devices()
-    for dev in devices:
-        if dev.name.strip().casefold() == needle:
-            return dev
-    matches = [d for d in devices if needle in d.name.strip().casefold()]
+    matches = [d for d in list_devices() if d.name.strip().casefold() == needle]
     return matches[0] if len(matches) == 1 else None
 
 

@@ -123,12 +123,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
     if verbose:
         logging.getLogger().setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
-
-    def notify_on_close() -> None:
-        if not ctx.meta.get("skip_update_check"):
-            _notify_update_safe(ctx.invoked_subcommand)
-
-    ctx.call_on_close(notify_on_close)
+    ctx.call_on_close(lambda: _notify_update_safe(ctx.invoked_subcommand))
 
 
 main.add_command(companion)
@@ -3618,8 +3613,6 @@ def call_assistant_cmd(
         decide_incoming_call,
     )
 
-    if check_audio or list_devices:
-        ctx.meta["skip_update_check"] = True
     if check_audio and list_devices:
         raise click.UsageError("Use --check-audio and --list-devices separately")
     if list_devices:
