@@ -4855,6 +4855,35 @@ def create_mcp_server(
             ensure_ascii=False,
         )
 
+    if get_env("CHATVAULT_MCP_GRAPH") == "1" and "wechat_core_relationships" in allowed_tools:
+        from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
+
+        def _graph_resource(view: str, target: str = "") -> str:
+            def _impl() -> dict:
+                try:
+                    result = LocalGraph(reader, policy_provider).query(view, target)
+                except MemoryGraphError:
+                    raise
+                except Exception:
+                    raise MemoryGraphError("Local graph unavailable. Check the snapshot and privacy settings.") from None
+                return {"schema": "wechat.graph.v1", "view": view, **result}
+
+            return json.dumps(safe_untrusted(_impl, source_session="__graph__"), ensure_ascii=False)
+
+        @server.resource(
+            "wechat-core://graph/{view}", name="wechat_graph", mime_type="application/json",
+            description="Read a local graph view (stats, people, groups, interactions, topics, facts).",
+        )
+        def resource_graph(view: str) -> str:
+            return _graph_resource(view)
+
+        @server.resource(
+            "wechat-core://graph/{view}/{target}", name="wechat_graph_target", mime_type="application/json",
+            description="Read members, neighbors, interactions, topics or facts by exact ID or unique display name.",
+        )
+        def resource_graph_target(view: str, target: str) -> str:
+            return _graph_resource(view, unquote(target))
+
     @server.resource(
         "wechat-core://index/stats",
         name="wechat_multimodal_index_stats",
