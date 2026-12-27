@@ -72,6 +72,7 @@ jobs:
         run: |
           rm -rf dist build
           python -m build
+          python -m tools.offline_kit check-dist dist
 
       - name: Smoke-test built wheel in isolated venv with blank HOME
         run: |
@@ -85,6 +86,8 @@ jobs:
           WHL_PATH="$(ls dist/*.whl | head -n 1)"
           "$SMOKE_DIR/venv/bin/pip" install "$WHL_PATH"
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-chatvault-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" --help > /dev/null
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" doctor --json > "$SMOKE_DIR/doctor.json"

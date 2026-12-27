@@ -316,7 +316,7 @@ def probe(folder: Path, helper: Path, desk: Path, version: str) -> dict:
         and chatvault_mcp.__version__ == version,
         "The wheel must load from the private environment",
     )
-    for tool in ("chatvault-mcp", "wechat-mcp", "popcornnn-wechat-mcp"):
+    for tool in ("chatvault-mcp", "popcornnn-chatvault-mcp", "wechat-mcp", "popcornnn-wechat-mcp"):
         result = subprocess.run([Path(sys.executable).parent / tool, "--version"], capture_output=True, timeout=30)
         check(
             result.returncode == 0

@@ -117,18 +117,8 @@ class Note(BoundMessage):
     def item(self, ref: Reference) -> Blob:
         if ref.source_id != self.source_id or ref.revision != self.revision:
             raise ConnectionProblem("stale_note")
-        if ref.index is None or ref.index >= len(self.items):
-            raise ConnectionProblem("invalid_item")
-        blob = self.items[ref.index]
-        if ref.name is not None or ref.size is not None:
-            hits = [
-                i
-                for i, value in enumerate(self.items)
-                if (ref.name is None or value.name == ref.name) and (ref.size is None or value.size == ref.size)
-            ]
-            if hits != [ref.index]:
-                raise ConnectionProblem("ambiguous_item" if len(hits) > 1 else "item_mismatch")
-        return blob
+        ref.check_item([(item.name, item.size) for item in self.items])
+        return self.items[ref.index]
 
 
 class Offer(BoundMessage):

@@ -58,7 +58,14 @@ def checkout(work: Path, commit: str) -> tuple[Path, set[str]]:
     tracked = {name for name in git("ls-tree", "-rz", "--name-only", commit).decode().split("\0") if name}
     members = {name for name in tracked if name in ROOT_FILES or name.startswith(ROOT_DIRS)}
     check(members >= ROOT_FILES, "Missing project inputs")
-    outside = tracked - members - {"CONTRIBUTING.md", "SECURITY.md", "reply-rules.example.json"}
+    outside = tracked - members - {
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        # Only the legacy project's metadata is a test input. Its module is a symlink.
+        "legacy/popcornnn-wechat-mcp/README.md",
+        "legacy/popcornnn-wechat-mcp/src/wechat_mcp.py",
+    }
     check(all(name.startswith((".agents/", ".github/")) for name in outside), "Unclassified source files")
     data = work / "commit.tar"
     git("archive", "--format=tar", "-o", str(data), commit, "--", *sorted(members))
@@ -115,10 +122,18 @@ def run(label: str, command: list, root: Path, env: dict, timeout: int = 240) ->
     return result.stdout
 
 
+def verify_distributions(outputs: Path, unpacked: Path, source: Path, members: set[str], version: str) -> None:
+    source_name, wheel_name, *_ = artifacts(version)
+    names = {p.name for p in outputs.iterdir() if p.name != ".gitignore"}
+    check(names == {source_name, wheel_name}, "Unexpected Python artifacts")
+    extract(outputs / source_name, unpacked, members | {"PKG-INFO"}, prefix=f"{STEM}-{version}/", reference=source)
+    verify_wheel(outputs / wheel_name, unpacked, members, version)
+
+
 def package(work: Path, uv: str, env: dict, source: Path, members: set[str], version: str) -> Path:
     outputs = work / "kit"
     outputs.mkdir(mode=0o700)
-    source_name, wheel_name, *_ = artifacts(version)
+    _, wheel_name, *_ = artifacts(version)
     run("Check the dependency lock", [uv, "--offline", "lock", "--check", "--python", sys.executable], source, env)
     bundle = [uv, "--offline", "build", "--out-dir", outputs, "--python"]
     try:
@@ -149,10 +164,8 @@ def package(work: Path, uv: str, env: dict, source: Path, members: set[str], ver
     if ignored.exists():
         check(ignored.read_text().strip() == "*", "Unexpected build metadata")
         ignored.unlink()
-    check({p.name for p in outputs.iterdir()} == {source_name, wheel_name}, "Unexpected Python artifacts")
     unpacked = work / "sdist"
-    extract(outputs / source_name, unpacked, members | {"PKG-INFO"}, prefix=f"{STEM}-{version}/", reference=source)
-    verify_wheel(outputs / wheel_name, unpacked, members, version)
+    verify_distributions(outputs, unpacked, source, members, version)
     python = work / "venv/bin/python"
     run(
         "Create a temporary environment from the packaged lock",
@@ -301,6 +314,8 @@ def main() -> None:
         action="store_true",
         help="Use only in an existing outer macOS sandbox that prevents nested Swift sandboxing.",
     )
+    dist = commands.add_parser("check-dist", help="Compare a built sdist and wheel with the current Git commit.")
+    dist.add_argument("folder", type=Path)
     verify = commands.add_parser("check", help="Read back files against an independently retained report digest.")
     verify.add_argument("folder", type=Path)
     verify.add_argument("--sha256", required=True)
@@ -308,6 +323,13 @@ def main() -> None:
     try:
         if args.operation == "build":
             result = build(args.output, args.already_isolated)
+        elif args.operation == "check-dist":
+            with tempfile.TemporaryDirectory() as temp:
+                work = Path(temp)
+                commit = git("rev-parse", "HEAD").decode().strip()
+                source, members = checkout(work, commit)
+                verify_distributions(args.folder, work / "sdist", source, members, version_of(source))
+                result = {"state": "distributions_checked", "commit": commit}
         else:
             report = check_output(args.folder, args.sha256)
             result = {"state": "integrity_checked", "commit": report["commit"], "gates": report["gates"]}

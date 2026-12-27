@@ -200,8 +200,8 @@ The left column uses public vocabulary and static names from the [2.18 release](
 | `messages.revoke`, `messages.favorite`, `groups.pin_message` | MSG10–12 | `recalls` and `recall_stats` are local records. Rehearse recall, favorites and exact group pins on fixtures only |
 | `messages.read_media`, `messages.read_file` | MED01–05 | Local `media_status`, `media_inbox`, `media_retention`, `image_derive`, `media_export` plus private media jobs. Acquisition and rules have synthetic evidence only. Native `download_original` unavailable |
 | `messages.download_voice_wav`, `messages.get_voice_transcript` | MED06–07 | `audio_derive` and verified local WAV jobs. Synthetic transcript origins are separate from local transcription |
-| `stickers.list`, `stickers.export`, `stickers.exportAll` | MED08–09 | Synthetic paged catalog, frame-checked previews and per-item exports. No client inventory |
-| `messages.read_note_document`, `notes.read_media` | MED10–11 | Synthetic note revisions and indexed attachments with independent media rules. No client note access |
+| `stickers.list`, `stickers.export`, `stickers.exportAll` | MED08–09 | [Visible sticker messages](MEDIA_JOBS.md#sticker-messages-and-shared-notes), GIF previews and per-item exports. The saved catalog remains synthetic |
+| `messages.read_note_document`, `notes.read_media` | MED10–11 | [Local shared notes](MEDIA_JOBS.md#sticker-messages-and-shared-notes) with revision-bound slots and verified cached bytes. Acquisition rules remain synthetic |
 | `contacts.read`, `contacts.get`, `tags.list`, `tags.members` | PPL01–03 | `contacts`, `dossier` plus typed directory, picker, optional profile fields and scoped label counts |
 | `tags.create`, `tags.rename`, `tags.delete`, `tags.add_members`, `tags.remove_members` | PPL04–05 | Synthetic label CRUD and batches of up to 100 visible identities with individual outcomes |
 | `contacts.set_remark`, `contacts.get_permissions`, `contacts.set_permissions` | PPL06–07 | Scoped fields where supplied. Rehearse one change per revision on a demo |
