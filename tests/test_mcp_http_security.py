@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from unittest.mock import MagicMock, patch
 
@@ -69,10 +70,28 @@ def _isolated_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, 
     return env
 
 
+_PORT_LOCK = threading.Lock()
+_PORT_CURSOR = 0
+
+
 def _free_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
+    global _PORT_CURSOR
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    worker_index = int(worker[2:]) if worker.startswith("gw") and worker[2:].isdigit() else 0
+    # Stay below the kernel's ephemeral range so concurrent bind(0) servers in
+    # other xdist workers cannot steal the port between selection and bind.
+    base = 20000 + (worker_index % 64) * 100
+    with _PORT_LOCK:
+        for _ in range(100):
+            port = base + _PORT_CURSOR
+            _PORT_CURSOR = (_PORT_CURSOR + 1) % 100
+            with socket.socket() as listener:
+                try:
+                    listener.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                return port
+    raise RuntimeError("No free test port available")
 
 
 @contextmanager

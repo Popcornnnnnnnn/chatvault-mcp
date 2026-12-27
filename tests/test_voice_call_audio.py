@@ -1105,22 +1105,61 @@ def test_mic_close_never_transcribes_tail_or_speaks_after_end(route, monkeypatch
 @pytest.mark.skipif(os.name != "posix", reason="macOS subprocess group cancellation")
 def test_playback_drains_during_command_and_cancels_on_disconnect(route, monkeypatch):
     from chatvault_mcp.voice.screening import CallerEnded
+    import threading
 
     session = route.session()
     session.start()
-    command = [sys.executable, "-c", "import time; time.sleep(0.35)"]
+    release = route.journal.parent / "playback-release"
+    marker = route.journal.parent / "playback-finished"
+    command = [
+        sys.executable, "-c",
+        "import pathlib, sys, time\n"
+        "release = pathlib.Path(sys.argv[1])\n"
+        "marker = pathlib.Path(sys.argv[2])\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not release.exists():\n"
+        "    if time.monotonic() >= deadline: sys.exit(2)\n"
+        "    time.sleep(0.01)\n"
+        "marker.write_text('finished')\n",
+        str(release), str(marker),
+    ]
     monkeypatch.setattr(session, "_speaker", lambda text: session.run_command(command, timeout=2))
-    session.speak("test")
+
+    drained = threading.Event()
+    capture = session._capture
+    original_drain = capture.drain
+
+    def track_drain():
+        original_drain()
+        if route.drains >= 3:
+            drained.set()
+
+    capture.drain = track_drain
+    releaser = threading.Thread(
+        target=lambda: drained.wait(5) and release.write_text("release"), daemon=True
+    )
+    releaser.start()
+    try:
+        session.speak("test")
+    finally:
+        release.write_text("release")
+        releaser.join(timeout=5)
+    assert drained.is_set()
     assert route.drains >= 3
+    assert marker.is_file()
     route.drains = 0
 
     def probe():
         return route.process if not route.drains else macos_audio.WeChatAudio()
 
     monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    release.unlink()
+    marker.unlink()
     with pytest.raises(CallerEnded):
         session.speak("test")
     assert route.drains >= 1
+    assert not marker.exists()
+    release.write_text("release")
     session.close()
     _assert_restored(route)
 
@@ -1329,7 +1368,15 @@ def live_call(route, monkeypatch):
     state = SimpleNamespace(
         scenario="normal", attempts=0, messages=[], played=[], notifications=[], players=0,
         killed=False, secret=secret, failures=[], closed=False, connections=0,
+        finish_started=threading.Event(),
     )
+    original_finish = live.LiveBackend._finish
+
+    async def finish_with_signal(self):
+        state.finish_started.set()
+        return await original_finish(self)
+
+    monkeypatch.setattr(live.LiveBackend, "_finish", finish_with_signal)
     monkeypatch.setattr(notifier, "send_notification", lambda **kw: state.notifications.append(kw))
     monkeypatch.setattr(audio.time, "monotonic", lambda: time.monotonic() * 20)
 
@@ -1411,7 +1458,7 @@ def live_call(route, monkeypatch):
                 return
             if state.scenario == "startup_hangup":
                 route.process = macos_audio.WeChatAudio()
-                time.sleep(0.65)
+                assert state.finish_started.wait(5.0), "client did not detect startup hangup"
             send("session.started")
             if state.scenario == "normal":
                 assert "start" not in route.events
@@ -1451,6 +1498,7 @@ def live_call(route, monkeypatch):
     def invoke(*args):
         if "--route" not in args:
             args = ("--route", "speaker", *args)
+        state.finish_started.clear()
         with serve(handler, "127.0.0.1", 0, close_timeout=1) as server:
             port = server.socket.getsockname()[1]
             monkeypatch.setattr(live, "_ENDPOINT", f"ws://127.0.0.1:{port}")
@@ -1541,8 +1589,10 @@ def test_live_error_event_does_not_end_the_call(live_call):
 
 
 @pytest.mark.parametrize("scenario", ["connect_hangup", "startup_hangup", "hangup"])
-def test_live_caller_ends_during_connect_startup_and_playback(live_call, scenario):
+def test_live_caller_ends_during_connect_startup_and_playback(live_call, scenario, monkeypatch):
     live_call.scenario = scenario
+    if scenario == "startup_hangup":
+        monkeypatch.setattr(live, "_CLOSE_TIMEOUT", 2.0)
     result, payload = live_call.invoke()
     assert result.exit_code == 0 and payload["outcome"]["reason"] == "ended_by_caller"
     if scenario == "connect_hangup":
