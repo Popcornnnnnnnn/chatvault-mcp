@@ -1,10 +1,8 @@
 // Copyright (C) 2026 chatvault-mcp contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Minimal ScreenCaptureKit + Vision probe for the zero-key-access fallback spike.
-// It captures a single chat window, never activates or brings it forward, and
-// emits metadata only unless --show-text is passed explicitly. Window titles,
-// session lists, avatars and the composer are never read or printed.
+// Capture only an on-screen WeChat window. Never raise it or read window titles.
+// Redacted OCR uses per-process tokens so equal-length changes remain detectable.
 //
 // Build:
 //   swiftc -parse-as-library -O tools/sck_ocr_probe.swift -o /tmp/sck-ocr-probe
@@ -23,14 +21,12 @@ let blackLumaLimit = 24
 
 enum HelperError: String, Error {
     case invalidArgs = "invalid_args"
-    case permissionDenied = "permission_denied"
     case windowNotFound = "window_not_found"
     case unavailable = "unavailable"
 }
 
 struct Options {
     var help = false
-    var json = false
     var checkPermission = false
     var requestPermission = false
     var listWindows = false
@@ -39,14 +35,12 @@ struct Options {
     var watch = false
     var showText = false
     var windowID: UInt32?
-    var bundleID: String?
     var viewport: (left: Double, top: Double, right: Double, bottom: Double) = defaultViewport
     var intervalMs = 2000
     var maxPolls = 1
 }
 
 struct FrameInfo {
-    let image: CGImage
     let widthPx: Int
     let heightPx: Int
     let widthPt: Double
@@ -60,7 +54,11 @@ func emit(_ object: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return }
     var line = data
     line.append(0x0A)
-    try? FileHandle.standardOutput.write(contentsOf: line)
+    do {
+        try FileHandle.standardOutput.write(contentsOf: line)
+    } catch {
+        exit(1)
+    }
 }
 
 func printUsage() {
@@ -73,11 +71,10 @@ func printUsage() {
       --ocr                       Capture window, crop viewport, print Vision OCR boxes
       --watch                     Poll in-process with a cached SCContentFilter
       --window-id <id>            Target a specific CGWindowID
-      --bundle-id <id>            Target the largest window of an app bundle
       --viewport l,t,r,b          Normalized crop, default \(defaultViewport.left),\(defaultViewport.top),\(defaultViewport.right),\(defaultViewport.bottom)
       --show-text                 Emit OCR text (default redacts it)
       --interval-ms <ms>          Watch poll interval, default 2000
-      --max-polls <n>             Watch poll count, default 1
+      --max-polls <n>             Watch poll count, default 1 (0 runs until interrupted)
       --json                      JSON output (always on for machine modes)
     """
     FileHandle.standardError.write(Data((usage + "\n").utf8))
@@ -93,7 +90,7 @@ func parseOptions() throws -> Options {
         case "--help", "-h":
             options.help = true
         case "--json":
-            options.json = true
+            continue
         case "--check-permission":
             options.checkPermission = true
         case "--request-permission":
@@ -114,8 +111,7 @@ func parseOptions() throws -> Options {
             options.windowID = value
         case "--bundle-id":
             index += 1
-            guard index < args.count, !args[index].isEmpty else { throw HelperError.invalidArgs }
-            options.bundleID = args[index]
+            guard index < args.count, args[index] == defaultBundleID else { throw HelperError.invalidArgs }
         case "--viewport":
             index += 1
             guard index < args.count else { throw HelperError.invalidArgs }
@@ -128,11 +124,11 @@ func parseOptions() throws -> Options {
             options.viewport = (parts[0], parts[1], parts[2], parts[3])
         case "--interval-ms":
             index += 1
-            guard index < args.count, let value = Int(args[index]), value >= 0 else { throw HelperError.invalidArgs }
+            guard index < args.count, let value = Int(args[index]), (100...3600000).contains(value) else { throw HelperError.invalidArgs }
             options.intervalMs = value
         case "--max-polls":
             index += 1
-            guard index < args.count, let value = Int(args[index]), value >= 1 else { throw HelperError.invalidArgs }
+            guard index < args.count, let value = Int(args[index]), value >= 0 else { throw HelperError.invalidArgs }
             options.maxPolls = value
         default:
             throw HelperError.invalidArgs
@@ -209,14 +205,14 @@ func cropViewport(
     let w = max(1, min(width - x, ((right - left) * width).rounded()))
     let h = max(1, min(height - y, ((bottom - top) * height).rounded()))
     let rect = CGRect(x: x, y: y, width: w, height: h)
-    return image.cropping(to: rect) ?? image
+    return image.cropping(to: rect)
 }
 
 func sampleBackground(rgba: [UInt8], width: Int, height: Int, box: CGRect) -> (Int, Int, Int) {
-    let minX = max(0, Int((box.minX * Double(width)).rounded()))
-    let maxX = min(width - 1, Int((box.maxX * Double(width)).rounded()))
-    let minY = max(0, Int((box.minY * Double(height)).rounded()))
-    let maxY = min(height - 1, Int((box.maxY * Double(height)).rounded()))
+    let minX = min(width - 1, max(0, Int((box.minX * Double(width)).rounded())))
+    let maxX = max(minX, min(width - 1, Int((box.maxX * Double(width)).rounded())))
+    let minY = min(height - 1, max(0, Int((box.minY * Double(height)).rounded())))
+    let maxY = max(minY, min(height - 1, Int((box.maxY * Double(height)).rounded())))
     var reds: [Int] = []
     var greens: [Int] = []
     var blues: [Int] = []
@@ -257,8 +253,10 @@ func classifySide(_ rgb: (Int, Int, Int)) -> String {
     return "left"
 }
 
+private let redactionKey = SymmetricKey(size: .bits256)
+
 func runOCR(image: CGImage, showText: Bool) throws -> [[String: Any]] {
-    guard let rgba = rgbaBuffer(from: image) else { return [] }
+    guard let rgba = rgbaBuffer(from: image) else { throw HelperError.unavailable }
     let width = image.width
     let height = image.height
     let request = VNRecognizeTextRequest()
@@ -280,7 +278,14 @@ func runOCR(image: CGImage, showText: Bool) throws -> [[String: Any]] {
         let topLeft = CGRect(x: x, y: y, width: w, height: h)
         let background = sampleBackground(rgba: rgba, width: width, height: height, box: topLeft)
         let side = classifySide(background)
-        let textOut = showText ? trimmed : "[redacted:\(trimmed.count)]"
+        let textOut: String
+        if showText {
+            textOut = trimmed
+        } else {
+            let normalized = trimmed.precomposedStringWithCompatibilityMapping.lowercased()
+            let token = HMAC<SHA256>.authenticationCode(for: Data(normalized.utf8), using: redactionKey)
+            textOut = Data(token).base64EncodedString()
+        }
         boxes.append([
             "text": textOut,
             "confidence": Double(candidate.confidence),
@@ -305,7 +310,6 @@ func analyze(_ image: CGImage, windowFrame: CGRect) -> FrameInfo? {
     let heightPt = Double(windowFrame.height)
     let scale = widthPt > 0 ? Double(width) / widthPt : 2.0
     return FrameInfo(
-        image: image,
         widthPx: width,
         heightPx: height,
         widthPt: widthPt,
@@ -340,114 +344,67 @@ func makeConfiguration(for window: SCWindow) -> SCStreamConfiguration {
     return config
 }
 
-func findWindow(options: Options) async throws -> SCWindow {
-    let content: SCShareableContent
-    do {
-        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-    } catch {
-        throw HelperError.permissionDenied
+func matchingWindows() async throws -> [SCWindow] {
+    let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    return content.windows.filter {
+        $0.owningApplication?.bundleIdentifier == defaultBundleID &&
+        $0.isOnScreen && $0.windowLayer == 0 &&
+        $0.frame.width > 0 && $0.frame.height > 0
+    }.sorted {
+        let a = $0.frame.width * $0.frame.height
+        let b = $1.frame.width * $1.frame.height
+        return a == b ? $0.windowID < $1.windowID : a > b
     }
-    if let windowID = options.windowID {
-        guard let match = content.windows.first(where: { $0.windowID == windowID }) else {
+}
+
+@MainActor
+func runWatch(options: Options) async throws {
+    var pinned = options.windowID
+    var lastHash: String?
+    var filter: SCContentFilter?
+    var config: SCStreamConfiguration?
+    var size: CGSize?
+    var poll = 0
+    while options.maxPolls == 0 || poll < options.maxPolls {
+        if poll > 0 {
+            try await Task.sleep(nanoseconds: UInt64(options.intervalMs) * 1_000_000)
+        }
+        poll += 1
+        // Refresh visibility and geometry, never follow another window after close/minimize.
+        let windows = try await matchingWindows()
+        guard let window = windows.first(where: { pinned == nil || $0.windowID == pinned }) else {
             throw HelperError.windowNotFound
         }
-        return match
-    }
-    let bundle = options.bundleID ?? defaultBundleID
-    let candidates = content.windows.filter { window in
-        guard let application = window.owningApplication else { return false }
-        return application.bundleIdentifier == bundle && window.frame.width > 0 && window.frame.height > 0
-    }
-    guard let best = candidates.max(by: {
-        ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height)
-    }) else {
-        throw HelperError.windowNotFound
-    }
-    return best
-}
-
-func listWindows(options: Options) async throws {
-    let content: SCShareableContent
-    do {
-        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-    } catch {
-        throw HelperError.permissionDenied
-    }
-    let bundle = options.bundleID ?? defaultBundleID
-    var matches: [[String: Any]] = []
-    for window in content.windows {
-        guard let application = window.owningApplication,
-              application.bundleIdentifier == bundle,
-              window.frame.width > 0,
-              window.frame.height > 0 else { continue }
-        matches.append([
-            "window_id": Int(window.windowID),
-            "width_pt": Double(window.frame.width),
-            "height_pt": Double(window.frame.height),
-            "onscreen": window.isOnScreen,
-        ])
-    }
-    emit(["status": "ok", "windows": matches])
-}
-
-func ocrPayload(image: CGImage, info: FrameInfo, options: Options) throws -> [String: Any] {
-    guard let cropped = cropViewport(image, viewport: options.viewport) else {
-        throw HelperError.unavailable
-    }
-    let boxes = try runOCR(image: cropped, showText: options.showText)
-    return [
-        "status": "ok",
-        "frame_hash": info.pixelHash,
-        "backend": "vision",
-        "boxes": boxes,
-    ]
-}
-
-func captureFull(
-    window: SCWindow,
-    configuration: SCStreamConfiguration
-) async throws -> (image: CGImage, info: FrameInfo) {
-    let filter = SCContentFilter(desktopIndependentWindow: window)
-    let image: CGImage
-    do {
-        image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-    } catch {
-        throw HelperError.unavailable
-    }
-    guard let info = analyze(image, windowFrame: window.frame) else {
-        throw HelperError.unavailable
-    }
-    return (image, info)
-}
-
-func runWatch(window: SCWindow, options: Options) async throws {
-    // Cache the content filter and stream configuration for the whole watch loop.
-    let filter = SCContentFilter(desktopIndependentWindow: window)
-    let config = await makeConfiguration(for: window)
-    var lastHash: String?
-    let polls = max(1, options.maxPolls)
-    for poll in 0..<polls {
-        let image: CGImage
-        do {
-            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        } catch {
+        pinned = window.windowID
+        // Metadata-only probes report geometry to FrameGate without recognizing text.
+        if options.ocr && (window.frame.width < 200 || window.frame.height < 240) {
+            emit(["status": "minimized_or_too_small"])
+            continue
+        }
+        if size != window.frame.size {
+            // Resolve NSScreen on the main actor before creating the filter (CGS initialization).
+            config = makeConfiguration(for: window)
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            size = window.frame.size
+        }
+        guard let filter, let config else { throw HelperError.unavailable }
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        // Gate and recognize the same crop. Changes in the sidebar never trigger OCR.
+        guard let pane = options.ocr ? cropViewport(image, viewport: options.viewport) : image,
+              let info = analyze(pane, windowFrame: window.frame) else {
             throw HelperError.unavailable
         }
-        guard let info = analyze(image, windowFrame: window.frame) else {
-            throw HelperError.unavailable
-        }
-        if info.pixelHash == lastHash {
-            emit(["status": "unchanged", "frame_hash": info.pixelHash])
+        if options.ocr && info.blackRatio >= 0.98 {
+            emit(["status": "black_screen"])
+        } else if info.pixelHash == lastHash {
+            emit(["status": "unchanged"])
+        } else if options.ocr {
+            let boxes = try runOCR(image: pane, showText: options.showText)
+            emit(["status": "ok", "backend": "vision", "boxes": boxes])
+            lastHash = boxes.isEmpty ? nil : info.pixelHash
         } else {
+            emit(["status": "ok", "frame": frameDictionary(info)])
             lastHash = info.pixelHash
-            if options.ocr {
-                emit(try ocrPayload(image: image, info: info, options: options))
-            } else {
-                emit(["status": "ok", "frame": frameDictionary(info)])
-            }
-        }
-        if poll < polls - 1 && options.intervalMs > 0 {
-            try await Task.sleep(nanoseconds: UInt64(options.intervalMs) * 1_000_000)
         }
     }
 }
@@ -473,29 +430,24 @@ struct SCKOcrProbe {
                 exit(2)
             }
             if options.listWindows {
-                try await listWindows(options: options)
+                let windows: [[String: Any]] = try await matchingWindows().map {
+                    ["window_id": Int($0.windowID), "width_pt": Double($0.frame.width),
+                     "height_pt": Double($0.frame.height)]
+                }
+                emit(["status": "ok", "windows": windows])
                 return
             }
-            let window = try await findWindow(options: options)
-            if options.watch {
-                try await runWatch(window: window, options: options)
-                return
+            guard options.watch || options.ocr || options.captureFrame else {
+                throw HelperError.invalidArgs
             }
-            let config = makeConfiguration(for: window)
-            let (image, info) = try await captureFull(window: window, configuration: config)
-            if options.ocr {
-                emit(try ocrPayload(image: image, info: info, options: options))
-            } else if options.captureFrame {
-                emit(["status": "ok", "frame": frameDictionary(info)])
-            } else {
-                emit(["status": "unavailable", "error": "invalid_args"])
-                exit(64)
-            }
+            var capture = options
+            if !capture.watch { capture.maxPolls = 1 }
+            try await runWatch(options: capture)
         } catch let error as HelperError {
             emit(["status": error.rawValue])
             exit(2)
         } catch {
-            emit(["status": "unavailable", "error": "helper_failed"])
+            emit(["status": CGPreflightScreenCaptureAccess() ? "unavailable" : "permission_denied"])
             exit(1)
         }
     }

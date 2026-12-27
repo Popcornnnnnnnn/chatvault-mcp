@@ -245,6 +245,7 @@ def reconcile(
     *,
     window_seconds: float = WINDOW_SECONDS,
     low_confidence_threshold: float = LOW_CONFIDENCE_THRESHOLD,
+    match_seen: bool = True,
 ) -> ReconcileResult:
     """Merge OCR events into DB rows; emit only unseen fallback messages as new changes."""
     current_state = state if state is not None else ReconcileState()
@@ -291,7 +292,7 @@ def reconcile(
         group_key = (sender, content_hash)
         low = bubble.confidence < low_confidence_threshold
         db_candidates = [slot for slot in db_groups.get(group_key, []) if not slot.matched_event]
-        seen_candidates = [slot for slot in seen_slots.get(group_key, []) if not slot.matched_event]
+        seen_candidates = [slot for slot in seen_slots.get(group_key, []) if not slot.matched_event] if match_seen else []
         chosen = _closest_slot(db_candidates + seen_candidates, event.observed_at, window_seconds)
         shared = {
             "sender": sender,

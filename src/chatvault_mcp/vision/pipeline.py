@@ -35,6 +35,7 @@ from chatvault_mcp.vision.ocr import (
     Bubble,
     LOW_CONFIDENCE_THRESHOLD,
     OCREngine,
+    OCRResult,
     VisionBackendError,
     aggregate_bubbles,
     bubble_keys,
@@ -121,35 +122,57 @@ class VisionFallbackPipeline:
             except VisionBackendError as exc:
                 self.change_detector.restore(previous_fingerprint)
                 return PipelineResult(status="unavailable", reason=str(exc))
-            bubbles = aggregate_bubbles(
-                ocr_result.boxes, low_confidence_threshold=self.low_confidence_threshold
-            )
-            diff = diff_bubbles(self.state.last_bubble_keys, bubbles)
-            events = tuple(BubbleEvent(bubble=bubble, observed_at=now) for bubble in diff.new)
-            reconciled = reconcile(
-                events,
-                db_messages,
-                self.state,
+            result = reconcile_frame(
+                ocr_result, self.state, now, db_messages,
                 window_seconds=self.window_seconds,
                 low_confidence_threshold=self.low_confidence_threshold,
             )
-            next_state = replace(
-                reconciled.state,
-                last_bubble_keys=bubble_keys(bubbles),
-                last_frame_hash=FrameChangeDetector.fingerprint(frame),
-            )
-            if self.state_path is not None:
-                next_state.save(self.state_path)
-            self.state = next_state
-            return PipelineResult(
-                status="updated",
-                bubbles=bubbles,
-                new_bubbles=diff.new,
-                resynced=diff.resynced,
-                reconcile=reconciled,
-                ocr_invoked=True,
-                cropped=True,
-            )
+            if result.reconcile is not None:
+                next_state = replace(result.reconcile.state, last_frame_hash=FrameChangeDetector.fingerprint(frame))
+                if self.state_path is not None:
+                    next_state.save(self.state_path)
+                self.state = next_state
+            else:
+                self.change_detector.restore(previous_fingerprint)
+            return result
         finally:
             if lock is not None:
                 lock.release()
+
+
+def reconcile_frame(
+    ocr: OCRResult,
+    state: ReconcileState,
+    now: float,
+    db_messages: Sequence[DBMessage] = (),
+    *,
+    window_seconds: float = WINDOW_SECONDS,
+    low_confidence_threshold: float = LOW_CONFIDENCE_THRESHOLD,
+) -> PipelineResult:
+    """Shared by the single-capture Swift stream and injected Python adapters."""
+    bubbles = aggregate_bubbles(ocr.boxes, low_confidence_threshold=low_confidence_threshold)
+    if not bubbles:
+        # A blank pane or transient OCR miss must not erase the scroll baseline.
+        return PipelineResult(status="empty", ocr_invoked=True, cropped=True)
+    diff = diff_bubbles(state.last_bubble_keys, bubbles)
+    events = tuple(BubbleEvent(bubble=bubble, observed_at=now) for bubble in diff.new)
+    recent = tuple(record for record in state.seen if record.timestamp >= now - window_seconds)
+    reconciled = reconcile(
+        events,
+        db_messages,
+        replace(state, seen=recent),
+        window_seconds=window_seconds,
+        low_confidence_threshold=low_confidence_threshold,
+        # An aligned append is a new occurrence even if its text repeats.
+        match_seen=diff.resynced,
+    )
+    next_state = replace(reconciled.state, last_bubble_keys=bubble_keys(bubbles))
+    return PipelineResult(
+        status="updated",
+        bubbles=bubbles,
+        new_bubbles=diff.new,
+        resynced=diff.resynced,
+        reconcile=replace(reconciled, state=next_state),
+        ocr_invoked=True,
+        cropped=True,
+    )

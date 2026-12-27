@@ -1814,6 +1814,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "sync",
         "triggers check",
         "upgrade",
+        "vision",  # Local screen capture only. Never reads account or archive databases.
     }
 
     registered = set(privacy_read_specs) | non_read_commands

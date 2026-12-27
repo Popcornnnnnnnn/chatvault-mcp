@@ -24,21 +24,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
-import threading
 from typing import Protocol
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
+from chatvault_mcp.private_files import cross_process_file_lock
 
 DEFAULT_SCALE = 2.0
 MIN_WINDOW_WIDTH_PT = 200.0
@@ -217,70 +207,27 @@ class CaptureBusyError(RuntimeError):
     pass
 
 
-_THREAD_GUARD = threading.Lock()
-_HELD_LOCKS: set[Path] = set()
-
-
 class CaptureLock:
-    """Single-instance, non-blocking guard around ScreenCaptureKit capture."""
+    """Use the same private advisory lock for the CLI and injected pipelines."""
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
-        self._fd: int | None = None
-        self._key: Path | None = None
+        self._guard = None
 
     def acquire(self) -> bool:
-        if self._fd is not None:
-            return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        key = self.path.resolve()
-        with _THREAD_GUARD:
-            if key in _HELD_LOCKS:
+        if self._guard is None:
+            guard = cross_process_file_lock(self.path, timeout_seconds=0)
+            try:
+                guard.__enter__()
+            except TimeoutError:
                 return False
-            _HELD_LOCKS.add(key)
-        fd: int | None = None
-        try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt is not None:  # pragma: no cover
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            os.ftruncate(fd, 0)
-            os.write(fd, f"{os.getpid()}\n".encode())
-        except OSError:
-            if fd is not None:
-                os.close(fd)
-            with _THREAD_GUARD:
-                _HELD_LOCKS.discard(key)
-            return False
-        self._fd = fd
-        self._key = key
+            self._guard = guard
         return True
 
     def release(self) -> None:
-        if self._fd is None:
-            return
-        fd, key = self._fd, self._key
-        self._fd = None
-        self._key = None
-        try:
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            elif msvcrt is not None:  # pragma: no cover
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        finally:
-            os.close(fd)
-            if key is not None:
-                with _THREAD_GUARD:
-                    _HELD_LOCKS.discard(key)
+        if self._guard is not None:
+            self._guard.__exit__(None, None, None)
+            self._guard = None
 
     def __enter__(self) -> "CaptureLock":
         if not self.acquire():
@@ -353,13 +300,13 @@ def run_helper(command: list[str], timeout: float) -> dict:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "unavailable", "error": type(exc).__name__}
-    if proc.returncode != 0:
-        return {"status": "unavailable", "error": f"exit_{proc.returncode}"}
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
         return {"status": "unavailable", "error": "invalid_json"}
-    return payload if isinstance(payload, dict) else {"status": "unavailable", "error": "invalid_payload"}
+    if not isinstance(payload, dict) or (proc.returncode and payload.get("status", "ok") == "ok"):
+        return {"status": "unavailable", "error": "invalid_payload"}
+    return payload
 
 
 class SubprocessCaptureAdapter:

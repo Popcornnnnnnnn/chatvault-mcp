@@ -213,7 +213,7 @@ def _build_bubbles(
     for row in rows:
         if grouped:
             current = grouped[-1]
-            previous_box = union_boxes([item.box for item in current])
+            previous_box = current[-1].box
             gap = row.box.y - previous_box.bottom
             if gap <= gap_ratio * max(row.box.height, previous_box.height):
                 current.append(row)
@@ -304,7 +304,9 @@ def parse_ocr_json(payload: dict) -> OCRResult:
                     float(entry["height"]),
                 )
                 confidence = float(entry.get("confidence", 0.0))
-                text = str(entry.get("text", ""))
+                text = entry["text"]
+                if not isinstance(text, str) or not text.strip() or not math.isfinite(confidence):
+                    continue
             except (KeyError, TypeError, ValueError):
                 continue
             background: tuple[int, int, int] | None = None

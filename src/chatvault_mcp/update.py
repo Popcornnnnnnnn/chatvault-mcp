@@ -37,7 +37,7 @@ LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 CHECK_INTERVAL_SECONDS = 86400
 ENV_DISABLE = "CHATVAULT_MCP_NO_UPDATE_CHECK"
 LEGACY_ENV_DISABLE = "WECHAT_MCP_NO_UPDATE_CHECK"
-SKIP_SUBCOMMANDS = {None, "mcp", "serve", "upgrade", "doctor", "setup", "demo", "companion", "maintenance"}
+SKIP_SUBCOMMANDS = {None, "mcp", "serve", "upgrade", "doctor", "setup", "demo", "companion", "maintenance", "vision"}
 
 _VERSION_RE = re.compile(
     r"^v?(?P<core>\d+(?:\.\d+)*)(?:[.\-_]?(?P<pre>(?:dev|a|alpha|b|beta|rc)\d*.*))?$",

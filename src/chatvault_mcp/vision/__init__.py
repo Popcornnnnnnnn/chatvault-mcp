@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Experimental ScreenCaptureKit + Vision OCR fallback for the zero-key-access case."""
+"""Optional ScreenCaptureKit + Vision OCR fallback for the zero-key-access case."""
 
 from chatvault_mcp.vision.capture import (
     CHAT_VIEWPORT,
