@@ -627,7 +627,8 @@ def test_close_retries_failed_restore_and_clears_journal_on_success(route, monke
     _assert_restored(route)
 
 
-def test_unremovable_journal_warns_after_restoring_audio(route, monkeypatch):
+@pytest.mark.parametrize("retry", ["close", "restart", "replaced", "read_only"])
+def test_restored_journal_retry_leaves_user_audio_and_other_sessions_alone(route, monkeypatch, retry):
     session = route.session()
     session.start()
     original = Path.unlink
@@ -637,15 +638,35 @@ def test_unremovable_journal_warns_after_restoring_audio(route, monkeypatch):
             raise PermissionError("private journal path")
         return original(path, *args, **kwargs)
 
+    def deny_write(*args, **kwargs):
+        raise PermissionError("private journal path")
+
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", unlink)
+        if retry == "read_only":
+            patch.setattr(audio, "_write_private_json", deny_write)
         session.close()
-        assert route.journal.exists()
+        assert route.muted and route.journal.exists()
         assert any("Audio cleanup" in warning for warning in session.warnings)
         assert "private journal path" not in str(session.warnings)
-        assert not restore_pending_audio_state(route.journal)
-    assert restore_pending_audio_state(route.journal)
-    _assert_restored(route)
+        route.muted = False  # A user edit after hang-up.
+        route.events.clear()
+        if retry == "restart":
+            assert not restore_pending_audio_state(route.journal)
+
+    if retry == "replaced":
+        replacement = route.journal.with_suffix(".new")
+        replacement.write_text("another owner")
+        replacement.replace(route.journal)
+    if retry == "restart":
+        assert restore_pending_audio_state(route.journal)
+    else:
+        session.close()
+    assert not route.muted and not route.events
+    if retry == "replaced":
+        assert route.journal.read_text() == "another owner"
+    else:
+        assert not route.journal.exists()
 
 
 def test_pending_state_restores_volume_and_defaults_without_ffmpeg(monkeypatch, tmp_path):
