@@ -129,3 +129,13 @@ def test_decode_sns_cache_image_rejects_header_only_jpeg_and_returns_mp4_for_dat
     dec_mp4, ext_mp4 = sns_crypto.decode_sns_cache_image(mp4_v2, aes_key=aes_key, xor_key=xor_key)
     assert ext_mp4 == "mp4"
     assert dec_mp4 == mp4_bytes
+
+
+def test_decode_sns_cache_image_v2_zero_aes_size_needs_no_aes_key():
+    png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32 + b"IEND\xaeB`\x82"
+    xor_key = 0x33
+    enc_tail = bytes(b ^ xor_key for b in png)
+    header = sns_crypto.media_crypto.V2_MAGIC + struct.pack("<II", 0, len(png)) + b"\x01"
+    decoded, ext = sns_crypto.decode_sns_cache_image(header + enc_tail, aes_key=None)
+    assert ext == "png"
+    assert decoded == png

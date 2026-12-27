@@ -34,6 +34,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 import wave
 
+from chatvault_mcp.private_files import private_output
 from chatvault_mcp.voice import macos_audio
 from chatvault_mcp.voice.screening import CallerEnded
 
@@ -274,11 +275,18 @@ def call_temp_root() -> Path:
 def cleanup_stale_call_temp_dirs(root: Optional[Path] = None) -> int:
     """Remove per-pid call temp dirs whose owning process is gone."""
     base = Path(root) if root is not None else CALL_TEMP_ROOT
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
+        return 0
+    try:
+        children = sorted(base.iterdir())
+    except OSError:
         return 0
     removed = 0
-    for child in base.iterdir():
-        if not child.is_dir():
+    for child in children:
+        try:
+            if child.is_symlink() or not child.is_dir():
+                continue
+        except OSError:
             continue
         match = re.match(r"^(\d+)-", child.name)
         if not match:
@@ -293,11 +301,12 @@ def cleanup_stale_call_temp_dirs(root: Optional[Path] = None) -> int:
             alive = False
         except PermissionError:
             alive = True
-        except OSError:
+        except (OSError, OverflowError):
             alive = False
         if not alive:
             shutil.rmtree(child, ignore_errors=True)
-            removed += 1
+            if not child.exists():
+                removed += 1
     return removed
 
 
@@ -604,31 +613,9 @@ def speak_with_say(
 
 
 def _write_private_json(path: Path, payload: Dict[str, object], *, create: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        if create:
-            # Two instances can finish waiting for the same call simultaneously.
-            os.link(tmp, path)
-            tmp.unlink()
-        else:
-            os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    with private_output(path, "wt", replace=not create) as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
 
 
 def _process_identity(pid: int) -> Tuple[str, str]:

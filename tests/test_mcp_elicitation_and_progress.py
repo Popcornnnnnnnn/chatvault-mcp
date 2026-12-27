@@ -25,7 +25,6 @@ import sqlite3
 import threading
 from types import SimpleNamespace
 from typing import Any
-import urllib.request
 import zipfile
 
 import anyio
@@ -62,7 +61,7 @@ class _FakeHttpResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
+    def read(self, size=None) -> bytes:
         return self._raw
 
 
@@ -484,7 +483,7 @@ async def test_send_text_elicitation_accept_edit_decline_cancel_over_client_sess
         http_calls.append(json.loads(request.data.decode("utf-8")))
         return _FakeHttpResponse({"status": "ok", "state": "sent", "draft_only": False})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
 
     cfg, reader, _ = _build_fixture(tmp_path)
     try:
@@ -602,8 +601,7 @@ async def test_send_text_elicitation_accept_edit_decline_cancel_over_client_sess
 
             # 7. draft_only=True does NOT trigger elicitation
             monkeypatch.setattr(
-                urllib.request,
-                "urlopen",
+                "chatvault_mcp.reply.transport._open_send",
                 lambda req, timeout: (
                     http_calls.append(json.loads(req.data.decode("utf-8")))
                     or _FakeHttpResponse({"status": "ok", "state": "staged", "draft_only": True})
@@ -757,7 +755,7 @@ async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
             return _FakeHttpResponse({"status": "ok", "state": "staged", "draft_only": True})
         return _FakeHttpResponse({"status": "ok", "state": "sent", "draft_only": False})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
 
     # Part A: approval_mode='all' with elicitation-capable client completes send on accept
     cfg_all, reader_all, _ = _build_fixture(
@@ -796,8 +794,7 @@ async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
 
         # External bridge HTTP 202 approval_required must NEVER be bypassed
         monkeypatch.setattr(
-            urllib.request,
-            "urlopen",
+            "chatvault_mcp.reply.transport._open_send",
             lambda req, timeout: _FakeHttpResponse(
                 {"status": "approval_required", "code": "approval_required", "approval_id": "apr_99"},
                 status=202,
@@ -827,7 +824,7 @@ async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
         reader_all.close()
 
     # Part B: Client WITHOUT elicitation capability falls back cleanly
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
     http_calls.clear()
     cfg_fb, reader_fb, _ = _build_fixture(tmp_path / "fallback")
     ledger_fb = OutboundLedger(tmp_path / "fallback" / "outbound.sqlite")
@@ -957,7 +954,7 @@ async def test_send_text_elicitation_full_body_account_oversize_and_security_reg
             return _FakeHttpResponse({"status": "ok", "state": "staged", "draft_only": True})
         return _FakeHttpResponse({"status": "ok", "state": "sent", "draft_only": False})
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_urlopen)
 
     # 1. Body > 240 chars (300 chars) under approval_mode="all" shows exact unredacted body + account
     cfg_all, reader_all, _ = _build_fixture(

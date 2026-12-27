@@ -772,6 +772,33 @@ def test_stale_capture_kill_requires_matching_ffmpeg_identity(monkeypatch, tmp_p
     assert killed == []
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX temppermissions and symlinks")
+def test_call_temp_cleanup_skips_symlinks_and_write_json_ignores_predictable_symlink(monkeypatch, tmp_path):
+    import chatvault_mcp.voice.audio as audio_mod
+
+    monkeypatch.setattr(audio_mod, "CALL_TEMP_ROOT", tmp_path / "call-tmp")
+    root = audio_mod.call_temp_root()
+    real = root / "999998-stt-stale"
+    real.mkdir(mode=0o700)
+    live = root / f"{os.getpid()}-stt-live"
+    live.mkdir(mode=0o700)
+    linked = root / "999997-stt-link"
+    linked.symlink_to(live, target_is_directory=True)
+    assert audio_mod.cleanup_stale_call_temp_dirs() == 1
+    assert not real.exists() and live.exists() and linked.is_symlink()
+
+    target = tmp_path / "state.json"
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("keep", encoding="utf-8")
+    stale_tmp = tmp_path / f".{target.name}.{os.getpid()}.tmp"
+    stale_tmp.symlink_to(sentinel)
+    audio_mod._write_private_json(target, {"schema": "test", "value": 1})
+    assert sentinel.read_text(encoding="utf-8") == "keep"
+    assert json.loads(target.read_text(encoding="utf-8"))["value"] == 1
+    assert stale_tmp.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX 0600/0700 private permissions")
 def test_call_temp_workspace_is_private_and_stale_dirs_cleaned(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod

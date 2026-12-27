@@ -46,7 +46,7 @@ class ReplyRule:
         try:
             return re.search(self.pattern, text) is not None
         except re.error:
-            logger.warning("Invalid regex in rule %s: %r", self.name, self.pattern)
+            logger.warning("Invalid regex in reply rule")
             return False
 
 

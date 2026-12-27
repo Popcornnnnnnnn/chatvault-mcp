@@ -243,6 +243,8 @@ def validate_zip_archive(
                 raise ZipSafetyError(
                     f"Archive path collision between file and directory: {norm_name}"
                 )
+            if norm_name in file_paths:
+                raise ZipSafetyError(f"Duplicate archive entry name: {norm_name}")
             file_paths.add(norm_name)
 
         total_uncompressed += info.file_size
@@ -342,6 +344,31 @@ def _open_regular_nofollow(path: Path, max_bytes: int = MAX_DOC_BYTES) -> Tuple[
 
 
 def _decode_text_bytes(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            return raw.decode("utf-32")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        # BOM-less ASCII-heavy UTF-16LE/BE from Windows editors.
+        even_nuls = raw[0::2].count(0)
+        odd_nuls = raw[1::2].count(0)
+        half = len(raw) // 2
+        if odd_nuls >= max(2, half // 4) and even_nuls <= half // 8:
+            try:
+                return raw.decode("utf-16-le")
+            except UnicodeDecodeError:
+                pass
+        elif even_nuls >= max(2, half // 4) and odd_nuls <= half // 8:
+            try:
+                return raw.decode("utf-16-be")
+            except UnicodeDecodeError:
+                pass
     for enc in ("utf-8-sig", "utf-8", "gb18030"):
         try:
             return raw.decode(enc)
@@ -602,10 +629,17 @@ def _extract_pdf_via_swift(path: Path) -> Optional[Tuple[str, List[str]]]:
 
 
 def _extract_pdf_pages(path: Path) -> Optional[Tuple[str, List[str]]]:
+    last_error: Optional[DocumentParseError] = None
     for extractor in (_extract_pdf_via_pypdf, _extract_pdf_via_pdftotext, _extract_pdf_via_swift):
-        res = extractor(path)
+        try:
+            res = extractor(path)
+        except DocumentParseError as exc:
+            last_error = exc
+            continue
         if res is not None:
             return res
+    if last_error is not None:
+        raise last_error
     return None
 
 

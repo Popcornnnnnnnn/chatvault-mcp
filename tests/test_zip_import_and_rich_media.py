@@ -565,6 +565,54 @@ def test_doc_parser_security_guards(tmp_path: Path, monkeypatch):
     assert doc_parser.extract_document_text(unknown)["status"] == "unsupported"
 
 
+def test_doc_parser_utf16_bom_text_duplicate_zip_and_truncated_pdf_fallback(tmp_path: Path, monkeypatch):
+    for encoding, bom in (("utf-16", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+        path = tmp_path / f"notes-{encoding}.txt"
+        raw = "Quarterly 预算 review".encode(encoding)
+        if not raw.startswith(bom):
+            raw = bom + raw
+        path.write_bytes(raw)
+        res = doc_parser.extract_document_text(path)
+        assert res["status"] == "ok"
+        assert "Quarterly 预算 review" in res["text"]
+
+    bomless = tmp_path / "notes-utf16le-no-bom.txt"
+    bomless.write_bytes("ascii only note".encode("utf-16-le"))
+    res_plain = doc_parser.extract_document_text(bomless)
+    assert res_plain["status"] == "ok"
+    assert res_plain["text"] == "ascii only note"
+
+    # Duplicate normalized member names must be rejected before extraction.
+    duplicate = _write_zip(
+        tmp_path / "duplicate.docx",
+        [
+            ("word/document.xml", b"<document><p>First</p></document>", None, zipfile.ZIP_DEFLATED),
+            ("word\\document.xml", b"<document><p>Second</p></document>", None, zipfile.ZIP_DEFLATED),
+        ],
+    )
+    dup_res = doc_parser.extract_document_text(duplicate)
+    assert dup_res["status"] == "error"
+    assert "Duplicate" in dup_res["error"]
+
+    # A corrupt/encrypted pypdf failure falls through to the next available PDF extractor.
+    pdf = tmp_path / "fallback.pdf"
+    pdf.write_bytes(b"%PDF-1.4 dummy")
+    monkeypatch.setattr(
+        doc_parser,
+        "_extract_pdf_via_pypdf",
+        lambda _p: (_ for _ in ()).throw(doc_parser.DocumentParseError("pypdf could not parse")),
+    )
+    monkeypatch.setattr(
+        doc_parser,
+        "_extract_pdf_via_pdftotext",
+        lambda _p: ("pdftotext", ["Recovered page"]),
+    )
+    res = doc_parser.extract_document_text(pdf)
+    assert res["status"] == "ok"
+    assert res["backend"] == "pdftotext"
+    assert res["text"] == "Recovered page"
+
+
 def test_doc_parser_pdf_pagination_and_unavailable(tmp_path: Path, monkeypatch):
     pdf = tmp_path / "report.pdf"
     pdf.write_bytes(b"%PDF-1.4 dummy")

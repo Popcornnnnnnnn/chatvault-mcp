@@ -79,7 +79,7 @@ class ReplyEngine:
                 if name:
                     return name
             except Exception as e:
-                logger.debug("display name resolve failed for %s: %s", session, e)
+                logger.debug("Display name resolution failed (%s)", type(e).__name__)
         return session
 
     def ingest(self, messages: Iterable[IncomingMessage]) -> Dict[str, int]:

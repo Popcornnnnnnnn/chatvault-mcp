@@ -31,7 +31,7 @@ from chatvault_mcp.db.media_crypto import AudioDecoderUnavailableError, ImageKey
 from chatvault_mcp.db.multimodal_index import INDEX_FILENAME, MultimodalIndex
 from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.shards import md5_table
-from chatvault_mcp.mcp.media_enrichment import enrich_messages
+from chatvault_mcp.mcp.media_enrichment import enrich_messages, summarize_enrichment
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.privacy import redact_message
 
@@ -899,3 +899,17 @@ def test_privacy_policy_prevents_enrichment_of_excluded_sessions_and_senders(
         assert "image_ocr:room1@chatroom:402" not in looked_up_keys
     finally:
         reader.close()
+
+
+def test_summarize_enrichment_counts_each_ok_message_once():
+    messages = [
+        {"media_enrichment": {"status": "ok", "kind": "image_ocr", "source": "cache"}},
+        {"media_enrichment": {"status": "ok", "kind": "voice_transcript", "source": "on_demand"}},
+        {"media_enrichment": {"status": "empty", "kind": "file", "source": "on_demand"}},
+    ]
+    summary = summarize_enrichment("auto", messages, max_enrich=3)
+    assert summary["media_messages"] == 3
+    assert summary["enriched"] == 2
+    assert summary["cached_hits"] == 1
+    assert summary["on_demand"] == 1
+    assert summary["empty"] == 1

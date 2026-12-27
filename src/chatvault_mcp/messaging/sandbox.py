@@ -255,6 +255,8 @@ class ActionSandbox:
                     # policy change, logout or revoked instance grant during the write.
                     if self._scope(intent, write=True, media=intent.action in MEDIA) != (plan.stream, plan.grant_hash):
                         raise ConnectionProblem("scope_changed")
+                    if not 0 <= time.time() - row["started"] < LEASE:
+                        raise ConnectionProblem("expired_attempt")
                 except (ConnectionProblem, sqlite3.Error, OSError, TypeError, ValueError, LookupError) as exc:
                     if not db.in_transaction:
                         raise
