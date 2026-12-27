@@ -201,8 +201,8 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 **Windows and Linux are still in testing, but live key extraction and core sync have been verified on a real desktop client.**
 
-- **Windows 11 ARM64 / Weixin 4.2.2.13**: `keys --method vm` (ctypes process-memory scan) verified 19/19 database keys by HMAC; isolated `sync --core-only` synchronized 3/3 core databases.
-- **Ubuntu 24.04 arm64 / WeChat 4.1.13.29**: `keys --method vm` (`/proc/<pid>/mem` scan) verified 19/19 database keys by HMAC; `check-linux.py --live` passed import, increment, restart and media-byte checks. With `kernel.yama.ptrace_scope=1`, run with `sudo` or a `CAP_SYS_PTRACE` helper.
+- **Windows 11 ARM64 / desktop client 4.2.2.13**: `keys --method vm` (ctypes process-memory scan) verified 19/19 database keys by HMAC; isolated `sync --core-only` synchronized 3/3 core databases.
+- **Ubuntu 24.04 arm64 / desktop client 4.1.13.29**: `keys --method vm` (`/proc/<pid>/mem` scan) verified 19/19 database keys by HMAC; `check-linux.py --live` passed import, increment, restart and media-byte checks. With `kernel.yama.ptrace_scope=1`, run with `sudo` or a `CAP_SYS_PTRACE` helper.
 - Other features (search, export, background sync, outbound send, OCR) remain mostly synthetic-tested on these platforms. You can also supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `--passphrase-file` / `--discover-external`), or use `demo` / `import-zip`. See [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md) for the version/method matrix.
 
 | Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing; key extraction/core sync verified) | Linux (in testing; key extraction/core sync verified) |
@@ -217,7 +217,7 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 ### Background sync on Windows
 
-Core-only sync has been verified on Windows 11 / Weixin 4.2.2.13; the background daemon and Task Scheduler startup remain synthetic-tested only, and long-running use with a live client is unverified. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
+Core-only sync has been verified on Windows 11 / desktop client 4.2.2.13; the background daemon and Task Scheduler startup remain synthetic-tested only, and long-running use with a live client is unverified. Set absolute paths for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir` in the configuration.
 
 Use a persistent Python installation with `pythonw.exe`. From a standard account, run
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"`.

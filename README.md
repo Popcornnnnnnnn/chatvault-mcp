@@ -202,8 +202,8 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 **Windows 与 Linux 仍处于测试阶段，但活体取钥与核心库同步已在真实桌面客户端上验证。**
 
-- **Windows 11 ARM64 / 微信 4.2.2.13**：`keys --method vm`（ctypes 进程内存扫描）实测 19/19 库 HMAC 通过；隔离配置 `sync --core-only` 核心库 3/3 成功。
-- **Ubuntu 24.04 arm64 / 微信 4.1.13.29**：`keys --method vm`（读取 `/proc/<pid>/mem`）实测 19/19 库 HMAC 通过；`check-linux.py --live` 导入、增量、重启与媒体读取全部通过。`kernel.yama.ptrace_scope=1` 下需要 `sudo` 或 `CAP_SYS_PTRACE` 助手。
+- **Windows 11 ARM64 / 桌面客户端 4.2.2.13**：`keys --method vm`（ctypes 进程内存扫描）实测 19/19 库 HMAC 通过；隔离配置 `sync --core-only` 核心库 3/3 成功。
+- **Ubuntu 24.04 arm64 / 桌面客户端 4.1.13.29**：`keys --method vm`（读取 `/proc/<pid>/mem`）实测 19/19 库 HMAC 通过；`check-linux.py --live` 导入、增量、重启与媒体读取全部通过。`kernel.yama.ptrace_scope=1` 下需要 `sudo` 或 `CAP_SYS_PTRACE` 助手。
 - 其余功能（搜索、导出、后台同步、外发、OCR 等）在这两个平台仍主要使用模拟数据测试；也可自备授权且匹配的密钥文件或 32 字节原始口令（`keys --import` / `--passphrase-file` / `--discover-external`）或使用 `demo` / `import-zip`。取钥版本与方法矩阵见 [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md)。
 
 | 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，取钥/核心同步已实测） | Linux（测试中，取钥/核心同步已实测） |
@@ -218,7 +218,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ### Windows 后台同步
 
-核心库同步已在 Windows 11 / 微信 4.2.2.13 真机验证；后台 daemon 与计划任务自启仍仅通过合成数据测试，真实客户端长期运行尚未验证。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
+核心库同步已在 Windows 11 / 桌面客户端 4.2.2.13 真机验证；后台 daemon 与计划任务自启仍仅通过合成数据测试，真实客户端长期运行尚未验证。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
 
 使用包含 `pythonw.exe` 的固定 Python 环境。普通用户运行
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"` 即可立即启动，并在登录时自动启动。
