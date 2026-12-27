@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -467,6 +468,31 @@ def test_filtered_instructions_match_advertised_tools(test_reader: HistoryReader
     outbound = create_mcp_server(reader=test_reader, toolsets="outbound", read_only=True)
     assert "Read-only" in outbound.instructions
     assert "wechat_core_reconcile" not in outbound.instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolsets", ["minimal", "triage", "search"])
+async def test_guidance_uses_only_advertised_tools(test_reader: HistoryReader, toolsets: str):
+    server = create_mcp_server(reader=test_reader, toolsets=toolsets, read_only=True, demo_mode=True)
+    names = {t.name for t in await server.list_tools()}
+    assert set(re.findall(r"\bwechat_\w+", server.instructions)) <= names
+    assert ("Alice" in server.instructions) == ({"wechat_core_resolve_session", "wechat_core_messages"} <= names)
+    prompts = {
+        "pre_meeting_brief": {"contact": "wxid_test1"},
+        "search_multimodal_recall": {"query": "Test message"},
+        "group_digest": {"group": "group1@chatroom"},
+        "open_loops_triage": {},
+    }
+    assert {p.name for p in await server.list_prompts()} == set(prompts)
+    for name, arguments in prompts.items():
+        result = await server.get_prompt(name, arguments)
+        guidance, _, evidence = result.messages[0].content.text.partition("\n\n")
+        assert evidence, name
+        references = set(re.findall(r"\bwechat_\w+", guidance))
+        assert references <= names, name
+        if name == "open_loops_triage":
+            assert references == names & {"wechat_core_unread", "wechat_core_dossier"}
+            assert "do NOT send anything automatically" in guidance
 
 
 def test_all_50_tools_registered(test_reader: HistoryReader):

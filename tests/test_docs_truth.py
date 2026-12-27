@@ -352,6 +352,11 @@ def test_docs_cli_invocations_match_click_commands() -> None:
                 for opt in re.split(r"[/|](?=-)", tok.rstrip(".,;)]}").split("=", 1)[0]):
                     if opt not in valid_opts and opt not in {"--...", "-..."}:
                         issues.append(f"{rel}:{lineno}: unknown opt `{opt}` on `{' '.join(path_parts)}`")
+            else:
+                cand = " ".join([*path_parts, tok])
+                if cand in cmd_opts:
+                    path_parts.append(tok)
+                    valid_opts = cmd_opts[cand]
             j += 1
 
     inline_re = re.compile(r"`((?:uvx\s+[^`]*?)?(?:chatvault-mcp|wechat-mcp)\s+[^`]+)`")

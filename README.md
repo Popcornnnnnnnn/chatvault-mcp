@@ -9,23 +9,56 @@
 [![MCP 工具 50/40](https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-50%20%2F%2040-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
-**让 AI 帮你查、整理和总结自己的聊天记录。** ChatVault 在你自己的电脑上读取桌面聊天客户端 4.x 的本地数据，再交给 Claude、Codex、Cursor 等 AI 工具使用。
+**让 Claude、Codex 或 Cursor 从你的聊天记录里找原话、整理群聊、列出待办。** ChatVault 在你的电脑上为桌面聊天客户端 4.x 的记录建立索引。搜索在本机完成，没有遥测。你接入的 AI 能看到查询结果，使用云端模型时这些内容可能离开本机。
 
-- **数据留在本机**：解密、索引和搜索都在本地完成，没有遥测。你接入的 AI 会看到它查到的内容，是否联网取决于你用的模型。
-- **默认只读**：不修改聊天客户端，不改原始数据。发送消息要你自己开启。
-- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 和 Linux 在测试阶段：目前只用模拟数据测过，需要自备数据库密钥。
+[安装并接入自己的记录](#安装) · [支持哪些功能](#支持哪些功能) · [平台与版本支持](#平台与版本支持)
 
-装好后，可以直接这样问：
+## 先用演示数据试试
 
-> - 今天有哪些消息我还没回？按重要程度排一下。
-> - 上个月谁跟我提过报销？把原话和前后文找出来。
-> - 明天要见 Alice，帮我整理最近三个月聊过什么、还有哪些事没办完。
-> - 这个群今天聊了 300 条，总结一下结论和要我做的事。
-> - 他刚才撤回了什么？（需提前开启防撤回监听）
+把下面这段话发给能配置 MCP 的 Agent。无需登录聊天客户端、提供密钥或开放真实记录。
+
+```text
+请在当前 AI 客户端添加名为 chatvault-demo 的 stdio MCP 服务，保留其他配置。
+启动命令为 uvx --from popcornnn-chatvault-mcp==0.9.2 chatvault-mcp mcp --demo --read-only --toolsets triage
+安装 uv 或写入配置前，请先征得我同意。只连 chatvault-demo，确认 demo_mode=true 后再查询。
+列出会话，查 Alice 约我明天几点、在哪里见面，要讨论什么。请附上聊天原话。
+```
+
+**连接成功后**，应该能列出 **3 个演示会话**，并找到 Alice 的消息：
+
+> 明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单，我发你最新设计稿。
+
+<details>
+<summary>手动配置演示服务（适用于使用 mcpServers 的客户端）</summary>
+
+需要安装 [uv](https://docs.astral.sh/uv/)。把 `chatvault-demo` 这一项合并到已有配置中，重新连接 MCP 服务。stdio 由客户端启动，单独在终端运行命令会等待客户端输入。
+
+```json
+{
+  "mcpServers": {
+    "chatvault-demo": {
+      "command": "uvx",
+      "args": ["--from", "popcornnn-chatvault-mcp==0.9.2", "chatvault-mcp", "mcp", "--demo", "--read-only", "--toolsets", "triage"]
+    }
+  }
+}
+```
+
+示例使用 [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/0.9.2/)。`--demo` 使用模拟数据，`--read-only --toolsets triage` 提供 10 个日常查询工具，包括未读整理、搜索、时间线和见面前简报。
+
+[连接排查](docs/CONFIG.md#first-connection) · [核对首次查询结果](docs/TOOLS.md#first-query)
+
+</details>
 
 ## 支持哪些功能
 
-标着「需开启」的功能默认关闭，其余功能装好并完成同步后即可使用。
+下面列出整个项目的功能，涵盖 MCP、命令行和可选组件。标有「需开启」的功能默认关闭。**仅 `main`** 的功能尚未包含在 [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/0.9.2/) 中。版本差异见[更新记录](CHANGELOG.md)。
+
+接入自己的记录后，可以这样问：
+
+> - 今天哪些消息还没回？按重要程度排一下。
+> - 上个月谁提过报销？把原话和前后文找出来。
+> - 这个群今天聊了 300 条，总结一下结论和要我做的事。
 
 ### 查聊天记录
 
@@ -82,7 +115,7 @@
 | **导出** | 导出为 Obsidian、HTML、CSV 或 JSONL |
 | **发送消息**（需开启） | 先存草稿再由你确认，或通过官方 iLink Bot 发给白名单里的一对一会话 |
 | **自动回复**（需开启） | 按你写的规则回复，带白名单、频率限制和人工审核队列 |
-| **通话助手**（实验） | macOS 手动接听，默认本地处理、静音接听，需要另装尚未随包发布的驱动。可显式选择 `--route speaker` 外放。用 `--view` 实时查看双方对话，逐字稿默认不保存，启用 `--save-transcript` 后文本只保存在本机。可选 GPT-Live 会把通话音频发给 OpenAI，约 0.05 美元/分钟。即使 `store:false`，滥用监测数据仍可能保留最多 30 天。请按当地规定告知来电人并取得必要同意。[设置](docs/TOOLS.md#call-assistant-on-macos) |
+| **通话助手**（macOS，实验） | 手动接听后由 AI 应答。**仅 `main`** 可让 Mac 保持静音（需另装驱动）、实时查看双方对话（`--view`），或将逐字稿保存在本机（`--save-transcript`，默认关闭）。默认使用本地引擎。选用 `main` 的 GPT-Live 会将音频发给 OpenAI 并产生费用。使用前请告知来电人并取得必要同意。[设置、费用和数据保留](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### 隐私和接入
 
@@ -93,7 +126,7 @@
 | **只读模式** | 用 `--read-only` 只开放读取类工具 |
 | **防提示词注入** | 把聊天内容标记为不可信数据，拦下可疑的跨会话外发 |
 | **多账号** | 每个账号使用独立的配置、密钥、同步和 MCP 服务 |
-| **MCP** | 默认 50 个工具，精简模式 40 个，另有 8 个资源和 4 个提示词。支持 stdio、HTTP 和 SSE |
+| **MCP** | 默认 50 个工具，`--core-only` 为 40 个。可按需选择工具集，另有 5 个固定资源、3 个资源模板和 4 个提示词。支持 stdio、HTTP 和 SSE |
 | **REST API** | 供脚本和其他程序调用，带令牌认证 |
 | **桌面工作台**（可选） | 独立的中英文 macOS 应用，用来试算回复规则和查看提醒 |
 
@@ -103,19 +136,16 @@
 
 ### 让 AI 帮你装（推荐）
 
-把这句话发给 Claude Code、Codex、Cursor 或 Antigravity。它会先只读检查环境，修改前再问你：
+在 **macOS** 上，把下面这句话发给 Claude Code、Codex、Cursor 或 Antigravity。Windows 和 Linux 仍在测试中，请先查看[平台与版本支持](#平台与版本支持)。
 
 ```text
-请按 https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/skills/chatvault-mcp-setup/SKILL.md 的流程，先只读检查我的 Mac 环境，再用通俗清晰的选项一步步引导我完成 ChatVault MCP 安装与配置，任何修改前先向我确认。
+请按 https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/skills/chatvault-mcp-setup/SKILL.md
+先只读检查我的 Mac 和已安装版本，修改前征得我同意。保留已有 MCP 配置，
+用 chatvault 作为独立服务名，先只启用 --read-only --toolsets triage，不开启发送。
+验证连接后，只报告会话数量和同步状态，不要展示私聊内容。
 ```
 
-### 先用演示数据试试
-
-不需要聊天数据，也不需要密钥：
-
-```bash
-uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --demo
-```
+如果也装了演示服务，查询自己的记录时请指定 `chatvault`。ChatVault 不修改原始聊天记录，发送消息需要单独配置。
 
 ### 自己安装
 
@@ -128,6 +158,8 @@ chatvault-mcp setup --interactive
 
 ### Agent Skill 和插件
 
+Skill 给 Agent 提供操作说明。插件还会注册 MCP 服务，默认开放 40 个核心工具，其中包含写操作。只需要查询时，使用上面的只读配置即可。
+
 - Skill：`npx skills add Popcornnnnnnnn/chatvault-mcp`
 - Claude Code 插件：`claude plugin install chatvault-mcp --marketplace Popcornnnnnnnn/chatvault-mcp`
 - Antigravity 插件（本地克隆目录）：`agy plugin install ./plugins/chatvault-mcp`
@@ -137,32 +169,16 @@ chatvault-mcp setup --interactive
 
 ### 前置权限与安装
 
-1. 在 **系统设置 → 隐私与安全性 → 完全磁盘访问权限** 中授权你的终端或 IDE 读取本地桌面聊天客户端 4.x 容器目录（完整路径见 [docs/CONFIG.md](docs/CONFIG.md)）。
-2. 如需活体取钥，启用 LLDB 调试授权：
-   ```bash
-   sudo DevToolsSecurity -enable
-   sudo dscl . append /Groups/_developer GroupMembership "$(whoami)"
-   ```
-3. 通过 Homebrew（macOS 推荐）、`uv` 或 `pip` 安装：
-   ```bash
-   brew install Popcornnnnnnnn/tap/chatvault-mcp
-   # 或使用轻量 wheel 快速安装：
-   uv tool install popcornnn-chatvault-mcp
-   pip install popcornnn-chatvault-mcp
-   # 或免数据 30 秒体验内置沙盒：
-   uvx --from popcornnn-chatvault-mcp chatvault-mcp mcp --demo
-   ```
-   如果 Homebrew 6.0+ 提示该 formula 未受信任，运行 `brew trust --formula popcornnnnnnnn/tap/chatvault-mcp` 后重试。
-   升级运行 `chatvault-mcp upgrade`；设置 `CHATVAULT_MCP_NO_UPDATE_CHECK=1` 可关闭每日交互式更新提示。
+- macOS 读取本地聊天记录可能需要在 **系统设置 → 隐私与安全性 → 完全磁盘访问权限** 中授权终端或 IDE。先运行 `chatvault-mcp doctor` 检查实际需求，详见[配置文档](docs/CONFIG.md)。
+- 除 Homebrew 和 uv 之外，也可在 Python 3.10+ 的虚拟环境里运行 `pip install popcornnn-chatvault-mcp`。
+- 升级运行 `chatvault-mcp upgrade`。设置 `CHATVAULT_MCP_NO_UPDATE_CHECK=1` 可关闭每日交互式更新提示。
 
 ### 常用 CLI 命令
 
 ```bash
-chatvault-mcp doctor                                            # 一键检查权限、SIP/LLDB、Page 1 HMAC 与桥接健康
+chatvault-mcp doctor                                            # 检查权限、数据可用性与桥接状态
 chatvault-mcp setup --interactive                               # 交互式向导 + --verify + 可选 iLink 桥接
-chatvault-mcp setup --client claude-desktop --write             # 写入 JSON 客户端配置（Claude Desktop / Cursor / Antigravity / Windsurf / OpenClaw；Codex / Claude Code 仅支持 --print）
-chatvault-mcp keys -m lldb -o ~/.config/chatvault-mcp/keys.json # 4.2+ 免 sudo LLDB 活体取钥（4.1 可用 -m vm，或 --shadow-bootstrap / --import）
-chatvault-mcp keys --image-keys-only                            # 离线推导 V2 .dat 图片密钥
+chatvault-mcp setup --client claude-desktop --read-only --toolsets triage --print  # 预览 10 个只读工具的配置，核对后可把 --print 换成 --write 写入 JSON 客户端
 chatvault-mcp sync --watch --core-only                          # kqueue 持续增量同步核心库
 chatvault-mcp recall --interval 2.0                             # 双信号防撤回实时监听与本地归档
 chatvault-mcp daemon install                                    # 安装 KeepAlive macOS LaunchAgent
@@ -171,7 +187,7 @@ chatvault-mcp find "报销" --semantic                            # 纯离线 RR
 chatvault-mcp dossier "Alice"                                   # 生成离线会前人物简报
 chatvault-mcp open-loops --days 14                              # 查看未回复私聊、群内 @我 与未闭环承诺
 chatvault-mcp timeline --limit 50 --redact                      # 跨会话时间线检索与敏感信息脱敏
-chatvault-mcp import-zip ./chat-export.zip --json               # 免关 SIP 导入合并转发 ZIP
+chatvault-mcp import-zip ./chat-export.zip --json               # 导入合并转发 ZIP
 chatvault-mcp report daily --days 7 --redact -o digest.html     # 生成零依赖交互式 HTML 日报
 chatvault-mcp export obsidian --session wxid_alice -o vault     # 私有导出 Obsidian Markdown (0600/0700)
 chatvault-mcp send filehelper "草稿预览" --stage                # 4.2+ 默认外发：只暂存草稿，不代按发送
@@ -184,10 +200,12 @@ chatvault-mcp serve --mode all --port 8300 --mcp-port 8301      # 同时启动 R
 
 ### 最简 MCP 客户端配置
 
+以下示例用于已安装 `chatvault-mcp`、已配置并完成同步的真实账号。客户端需要能找到可执行文件。
+
 ```json
 {
   "mcpServers": {
-    "chatvault": { "command": "chatvault-mcp", "args": ["mcp", "--transport", "stdio", "--core-only"] }
+    "chatvault": { "command": "chatvault-mcp", "args": ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"] }
   }
 }
 ```
@@ -198,15 +216,19 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ## 平台与版本支持
 
-**macOS 客户端 4.2.2（270861）**：已有配置可以继续读库。全新配置能否首次访问本地库仍[待验证](CONTRIBUTING.md#client-update-checks)。该版本主窗口禁止截图，不影响已有配置读库。
+**主要支持 macOS**，Windows 和 Linux 在测试阶段。下表是功能范围。使用 PyPI 0.9.2 时，Windows 和 Linux 接入本地数据库需自备获授权的匹配密钥，也可先使用演示数据或导入聊天 ZIP。
 
-**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** 两个平台都在测试阶段，自动测试只使用模拟数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。
+**`main` 的实测范围**（[兼容性记录](docs/KEY_COMPATIBILITY.md)）：
 
-| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，仅模拟数据） | Linux（测试中，仅模拟数据） |
+- **macOS 27.3.1，客户端 4.2.2（270861）**：全新配置完成核心库同步。[更新后检查](CONTRIBUTING.md#client-update-checks)
+- **Windows 11 ARM64，客户端 4.2.2.13**：已验证核心库同步。
+- **Ubuntu 24.04 ARM64，客户端 4.1.13.29**：已验证增量同步与重启后的读取。
+
+这些结果仅适用于列出的组合，其他系统、架构和客户端版本仍需验证。
+
+| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中） | Linux（测试中） |
 | --- | --- | --- | --- | --- | --- |
-| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 仅验证已有配置读库） | 支持 | 支持 |
-| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | 4.2.2 待验证 | 自备密钥导入 | 自备密钥导入 |
-| V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | 自备或手动指定 | 自备或手动指定 |
+| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持 | 支持 | 支持 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 | 有 `sns.db` 可读 |
 | 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 | 轮询，暂无自启 |
 | Apple Vision OCR / `pilk` 语音扩展 | 支持 | 支持 | 支持 | 无 Vision OCR；默认无 `pilk` wheel | 可用 Tesseract；`pilk` 可选 |
@@ -214,7 +236,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ### Windows 后台同步
 
-仅通过合成数据测试，尚未验证 Windows 真实桌面聊天客户端。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
+Windows 后台计划任务只用模拟数据做过测试。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
 
 使用包含 `pythonw.exe` 的固定 Python 环境。普通用户运行
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"` 即可立即启动，并在登录时自动启动。
@@ -238,7 +260,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 - **全链路账号隔离**：每个运行中的桌面聊天客户端 4.x 账号使用独立配置、`keys.json`、解密快照目录、LaunchAgent 同步守护、命名 MCP 服务实例（如 `chatvault` 与 `chatvault-b`）以及可选的独立 iLink 桥接。
 - **故障关闭防串号**：`chatvault-mcp maintenance isolation` 校验两套存储路径无重叠；`chatvault-mcp companion session-counts` 强绑定源文件设备号与 inode，跨号读取直接返回 `snapshot_mismatch`。
-- **全程不抢桌面焦点**：实时同步走 `kqueue`，4.2+ 取钥走免 sudo LLDB 活体内存扫描，双号收发走官方 iLink 后台通道，零模拟点击。
+- macOS 使用 `kqueue` 在后台同步。多账号可各自配置 iLink Bot 桥接。
 
 ## 系统架构
 
@@ -250,6 +272,8 @@ ChatVault 先把客户端的加密数据库同步成本机的解密副本，再�
 </picture>
 
 ## 文档
+
+[按任务查找文档](docs/README.md)
 
 | 需要什么 | 对应文档 |
 | --- | --- |

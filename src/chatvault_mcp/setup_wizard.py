@@ -140,15 +140,20 @@ def detect_installed_clients(
     return out
 
 
+def _toml_value(value: str | List[str]) -> str:
+    # TOML rejects JSON surrogate pairs for non-BMP text and unescaped DEL.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def build_client_snippet(
     client: str,
     *,
     command: Optional[str] = None,
     config_file: Optional[str] = None,
     demo: bool = False,
-    core_only: bool = False,
+    core_only: Optional[bool] = None,
     toolsets: Optional[str | Sequence[str]] = None,
-    read_only: bool = False,
+    read_only: Optional[bool] = None,
     demo_dir: Optional[str] = None,
     transport: str = "stdio",
     http_url: Optional[str] = None,
@@ -176,6 +181,11 @@ def build_client_snippet(
                 "Claude Desktop `claude_desktop_config.json` only supports `stdio` transport; "
                 "use `--transport stdio` or configure remote HTTP servers in Claude Desktop's Connectors UI."
             )
+        if core_only is not None or read_only is not None or normalized_toolsets is not None or demo_dir:
+            raise ValueError(
+                "A streamable-http client connects to an existing server. Configure read-only mode, "
+                "toolsets, core-only mode and the demo directory on the server, or use --transport stdio."
+            )
         resolved_url = _validate_http_url(
             http_url or DEFAULT_STREAMABLE_HTTP_URL,
             label="http_url",
@@ -195,7 +205,7 @@ def build_client_snippet(
             fmt = "json"
         elif client == "codex":
             entry = {"url": resolved_url}
-            snippet = f"[mcp_servers.{server_name}]\nurl = {json.dumps(resolved_url)}\n"
+            snippet = f"[mcp_servers.{server_name}]\nurl = {_toml_value(resolved_url)}\n"
             fmt = "toml"
         else:
             entry = {"transport": "streamable-http", "url": resolved_url}
@@ -230,8 +240,7 @@ def build_client_snippet(
             snippet = json.dumps({"mcpServers": {server_name: entry}}, indent=2)
             fmt = "json"
         elif client == "codex":
-            toml_args = json.dumps(args)
-            snippet = f"[mcp_servers.{server_name}]\ncommand = {json.dumps(exe)}\nargs = {toml_args}\n"
+            snippet = f"[mcp_servers.{server_name}]\ncommand = {_toml_value(exe)}\nargs = {_toml_value(args)}\n"
             fmt = "toml"
         else:
             cmd_parts = [exe, *args]
@@ -425,9 +434,9 @@ def write_client_config(
         command=command,
         config_file=config_file,
         demo=demo,
-        core_only=bool(core_only),
+        core_only=core_only,
         toolsets=toolsets,
-        read_only=bool(read_only),
+        read_only=read_only,
         demo_dir=demo_dir,
         transport=transport or "stdio",
         http_url=http_url,
@@ -883,8 +892,15 @@ def write_outbound_config(
     if target.is_symlink():
         raise ValueError(f"Refusing to follow symlink config path: {target}")
 
+    with cross_process_file_lock(target):
+        return _merge_outbound_config(target, clean_url, norm_mode, norm_approval, allowed_targets)
+
+
+def _merge_outbound_config(
+    target: Path, clean_url: str, norm_mode: str, norm_approval: str, allowed_targets: Optional[Sequence[str]],
+) -> Dict[str, Any]:
     data: Dict[str, Any] = {}
-    raw_text: Optional[str] = None
+    original: Optional[bytes] = None
     backup_path: Optional[Path] = None
     if os.path.lexists(target):
         if target.is_symlink():
@@ -892,9 +908,9 @@ def write_outbound_config(
         if target.is_dir():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
         try:
-            with open_private_input(target, mode="r") as src:
-                raw_text = src.read()
-            loaded = json.loads(raw_text)
+            with open_private_input(target, mode="rb") as src:
+                original = src.read()
+            loaded = json.loads(original.decode("utf-8"))
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             raise ValueError(
                 f"Refusing to overwrite unreadable or corrupt JSON config: {target}"
@@ -913,21 +929,24 @@ def write_outbound_config(
         else:
             resolved_targets = ["filehelper"]
 
+    updated = {
+        **data,
+        "send_api_url": clean_url,
+        "send_outbound_mode": norm_mode,
+        "send_require_allowlist": True,
+        "send_approval_mode": norm_approval,
+        "send_allowed_targets": resolved_targets,
+    }
     try:
-        if raw_text is not None:
-            backup_path = target.with_name(target.name + ".bak")
-            with private_output(backup_path, "w") as bak:
-                bak.write(raw_text)
+        if updated != data or data.get("send_require_allowlist") is not True:
+            if original is not None:
+                backup_path = target.with_name(target.name + ".bak")
+                with private_output(backup_path) as bak:
+                    bak.write(original)
 
-        data["send_api_url"] = clean_url
-        data["send_outbound_mode"] = norm_mode
-        data["send_require_allowlist"] = True
-        data["send_approval_mode"] = norm_approval
-        data["send_allowed_targets"] = resolved_targets
-
-        with private_output(target, "w") as out:
-            json.dump(data, out, indent=2, ensure_ascii=False)
-            out.write("\n")
+            with private_output(target, "w", replace=original is not None) as out:
+                json.dump(updated, out, indent=2, ensure_ascii=False)
+                out.write("\n")
     except OSError as exc:
         raise ValueError(f"Failed writing private outbound config {target}: {exc}") from exc
 

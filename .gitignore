@@ -89,6 +89,7 @@ id_ed25519*
 export/
 exports/
 *.export.json
+.chatvault-workflow/
 
 
 # Swift companion development products

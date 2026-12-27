@@ -1,148 +1,70 @@
 ---
 name: chatvault-mcp-setup
-description: Interactive AI-agent onboarding wizard for macOS ChatVault MCP (chatvault-mcp) and optional controlled outbound messaging (iLink Bot / send bridge). Probes environment read-only first, then guides the user with plain-language multiple-choice options and explicit confirmation before editing configs.
+description: Install, connect, verify or troubleshoot ChatVault MCP for an AI client. Reuse existing connections, try a synthetic read-only demo, or connect an authorized local archive. For everyday chat queries use chatvault-mcp.
 ---
 
-# chatvault-mcp-setup — Interactive Agent Onboarding Skill
+# Connect ChatVault MCP
 
-Use this skill when a user asks you to install, set up, configure, verify, or connect `ChatVault MCP` (`chatvault-mcp`, and optionally the companion send bridge) on their Mac.
+Use the user's language. Start with their requested client, account and data source. Ask only for missing choices. Explain what will change and get permission before installing software, writing configuration or accessing personal data. Reuse any approval already given for that exact action.
 
-## Core Interaction Principles
+## 1. Choose the shortest path
 
-1. **Match the user's language** (Chinese or English).
-2. **Probe read-only first** before asking any question — never ask about things you can detect automatically.
-3. **Present clear multiple-choice options** with `(Recommended)` and 1-line plain-language explanations (use your host agent's structured question UI if available; otherwise clean numbered choices `1 / 2 / 3`).
-4. **Never expose bare jargon** without explaining what each option does (for example, always explain what `ilink`, `stage`, `send`, `non_allowlist`, and `--shadow-bootstrap` mean in practice).
-5. **Confirm before writing** configs or touching data, and **pause cleanly** whenever macOS UI interaction is needed (Full Disk Access, shadow client sign-in, or QR login).
+- **Already connected** — Inspect the client's MCP server list and `tools/list`. Look for `wechat_core_health` on the selected server. If it works and the source matches, skip installation and use the [daily skill](../chatvault-mcp/SKILL.md). A client may have a working server even when no CLI is on the shell's PATH.
+- **Trying ChatVault** — Use the demo below. It creates a local synthetic workspace. It needs no desktop account, special permissions or outbound messaging.
+- **Existing local history or an exported ZIP** — Use the authorized data path below. Keep demo and real registrations separate.
+- **CLI only** — Check the OS, `chatvault-mcp --version` and `chatvault-mcp setup --help`. Reuse a working installation. If needed, use `uv tool install popcornnn-chatvault-mcp` or, on macOS, `brew install Popcornnnnnnnn/tap/chatvault-mcp`. Python 3.10+ is required. Use the installed CLI's help and the connected server's schemas to decide what is available. A feature on the repository's main branch may still be unreleased.
 
----
+macOS is the primary platform. Windows and Linux are in testing. Use native paths and only the features the installed build supports. Do not apply macOS permission or desktop automation steps on other platforms.
 
-## Phase 1: Read-Only Environment Probe (Zero Writes)
+## 2. Try the synthetic demo
 
-Run only non-mutating checks first:
+When the host supports a temporary stdio connection, have **the client** launch this command. A stdio server waits for a client and does not open a chat UI.
 
 ```bash
-command -v chatvault-mcp && chatvault-mcp --version || true
+uvx --from popcornnn-chatvault-mcp==0.9.2 chatvault-mcp mcp --demo --read-only --toolsets triage
 ```
 
-- **If `chatvault-mcp` is installed**, inspect read-only diagnostics and setup recommendations:
-  ```bash
-  chatvault-mcp doctor --json
-  chatvault-mcp setup --json
-  ```
-- **If missing or outdated**, also check package managers and installed Desktop Chat client version read-only:
-  ```bash
-  command -v brew uv python3 || true
-  defaults read /Applications/WeChat.app/Contents/Info.plist CFBundleShortVersionString 2>/dev/null || true
-  ```
+With an installed CLI, use `chatvault-mcp mcp --demo --read-only --toolsets triage`. For a persistent connection see section 3. To verify data without an MCP client, run `chatvault-mcp demo --json` and then `chatvault-mcp setup --demo --verify --json`. Check `verify.ok` and `verify.sessions_found`. This verifies local data only.
 
-Summarize findings concisely in 3–5 bullets (Desktop Chat version/series, Full Disk Access status, SIP/LLDB state, keys/snapshots/archive/BYOK availability, and detected MCP clients) without printing raw secrets or personal paths.
+### Confirm the client can answer a question
 
----
+Use only the selected demo connection. Check each response before the next call.
 
-## Phase 2: Guided Multiple-Choice Questions
+| Step | Call | Expected from the standard demo |
+| --- | --- | --- |
+| Discover | `tools/list` | 10 tools for read-only `triage`, including the three below |
+| Confirm source | `wechat_core_health` with `{}` | `demo_mode: true`. Stop if missing or false to avoid querying real chats. |
+| List | `wechat_core_sessions` with `{"limit":3}` | Three conversations |
+| Search | `wechat_core_search_all` with `{"query":"Coffee Lab","limit":3}` | A message from Alice about meeting tomorrow at 3 pm (明天下午三点) at Coffee Lab |
 
-Ask **only** the questions still undecided after Phase 1:
+Try “Alice 约我明天几点、在哪里见面？” Answer from the returned message. If the demo is missing, start the demo server first. If a result differs, check the selected server, its launch arguments and the demo directory. Do not reset a workspace or switch to a personal account to make the check pass.
 
-### 1. Install or Upgrade Method *(only if missing or outdated)*
-- **Homebrew (`brew install Popcornnnnnnnn/tap/chatvault-mcp`) (Recommended)** — Bundles `pilk` voice decoding cleanly and supports `chatvault-mcp upgrade`.
-- **`uv tool` (`uv tool install popcornnn-chatvault-mcp` from PyPI, or from a release wheel)** — Fast Python-isolated install (`~250 KB`). Release wheel example: `uv tool install https://github.com/Popcornnnnnnnn/chatvault-mcp/releases/download/v0.9.2/popcornnn_chatvault_mcp-0.9.2-py3-none-any.whl`.
-- **Source checkout / `.venv`** — Use only if contributing to a local clone.
+## 3. Register one client
 
-### 2. Target Mode
-- **Read-Only Desktop Chat History & Search (Recommended)** — Analyze chats, contacts, Moments, Favorites, dossiers, and anti-recall locally (`send` stays disabled).
-- **30-Second Demo Sandbox** — Try every MCP tool on synthetic data (`chatvault-mcp demo` / `--demo`) with zero permissions or real Desktop Chat data.
-- **Read + Controlled Outbound Messaging** — Also wire the companion send bridge for guarded sending or `iLink` Bot replies.
+If the existing connection works, leave it alone. Otherwise preview the configuration for the user's client. These examples assume a persistent CLI installation.
 
-### 3. Data & Key Acquisition Path *(only if live history is chosen and not yet ready)*
-Pick options based on Phase 1 diagnostics (never recommend disabling SIP as the first step):
-- **Keys already present, snapshots missing** -> Run `chatvault-mcp sync` (or `chatvault-mcp daemon install` for continuous background incremental sync).
-- **Database salt rotated / Page 1 HMAC mismatch in `chatvault-mcp doctor`** -> Re-extract keys (`chatvault-mcp keys --method vm` on SIP-relaxed Desktop Chat 4.1 without restarting, `chatvault-mcp keys`, or `chatvault-mcp keys --shadow-bootstrap`), optionally adding `--save-passphrase` if the user opts in to automatic future salt-rotation self-heal (`keys --clear-passphrase` removes it anytime).
-- **External BYOK keys detected (`external_byok_sources`)** -> Run `chatvault-mcp keys --discover-external` / `chatvault-mcp keys --import <file>` (no SIP change needed).
-- **SIP enabled (standard macOS)** -> Offer:
-  1. **Zero-SIP Shadow Bootstrap (Recommended for live DBs)** — `chatvault-mcp keys --shadow-bootstrap` (creates a temporary local APFS shadow client instance to derive keys cleanly without disabling SIP; add `--save-passphrase` optionally for auto-heal).
-  2. **Zero-SIP Forward-ZIP Archive (No Full Disk Access / No Decrypt Needed)** — `chatvault-mcp import-zip <export.zip>` imports exported Desktop Chat 4.1.13+ merged ZIP transcripts immediately into local FTS5 SQLite.
-  3. **Advanced: Relax SIP Debug Restrictions + LLDB** — Direct live attach (`DevToolsSecurity` + Recovery Mode SIP debug relax), then `chatvault-mcp keys`.
-- **SIP debugging relaxed + LLDB/VM ready** -> On a logged-in Desktop Chat 4.1 session, run `chatvault-mcp keys --method vm` (recovers live SQLCipher keys including XOR-masked WCDB 2.x `codec_ctx` without restarting the client) or `chatvault-mcp keys --save-passphrase`, then `chatvault-mcp sync` (and optionally `chatvault-mcp daemon install`).
+```bash
+chatvault-mcp setup --client codex --demo --read-only --toolsets triage --print
+chatvault-mcp setup --client claude-code --demo --read-only --toolsets triage --print
+chatvault-mcp setup --client cursor --demo --read-only --toolsets triage --print
+```
 
-### 4. MCP Client & Tool Profile
-- Show detected clients from `setup --json` (`claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`, `claude-code`, `codex`) and highlight the user's active host client. Note that `--write` supports JSON clients (`claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`), while `codex` and `claude-code` use `--print`.
-- Ask tool profile:
-  1. **Core 40 Tools (`--core-only`) (Recommended)** — Clean, low-token `wechat_core_*` tool schemas without legacy aliases (tool names remain unchanged for API compatibility; optionally narrow further with `--read-only` or `--toolsets`).
-  2. **Full 50 Tools** — Includes 10 legacy compatibility aliases.
+- `codex` prints TOML and `claude-code` prints a POSIX shell command. On Windows, replace `--print` with `--json` for Claude Code. Pass `server_name`, `--`, `entry.command` and each item in `entry.args` as separate arguments to `claude mcp add` for stdio. Do not paste POSIX quoting into cmd.exe. Apply the preview only after approval.
+- `cursor`, `claude-desktop`, `antigravity`, `windsurf` and `openclaw` support JSON writes. After approval, replace `--print` with `--write` in the matching preview command. Stop on a conflict. Preserve existing restrictions and other servers.
+- Verify the executable path is available to the client, especially when launched outside a terminal. Avoid registering an ephemeral package cache path. For a real source, omit `--demo` only after section 4. Generated entries use `wechat-demo` and `wechat` respectively. The README uses the custom IDs `chatvault-demo` and `chatvault`. Reuse a matching registration, including one supplied by a plugin.
+- For Streamable HTTP, the client points to an existing endpoint. Confirm the data source and permissions on the server. The client-side name alone cannot select demo data.
+- Reload the client if needed. Repeat discovery and the relevant checks. Report what actually worked, any remaining permission step and one example question. A generated snippet alone does not prove connectivity.
 
-### 5. Privacy Hide-List *(Optional)*
-- Ask whether the user wants to exclude specific sensitive contacts, group chats, or tags in `~/.config/chatvault-mcp/config.json` (`excluded_contacts`, `excluded_groups`, `excluded_tags`) before exposing tools to the MCP client.
+## 4. Connect authorized data
 
-### 6. Controlled Outbound Mode *(ONLY if user chose Read + Outbound)*
+1. Confirm which account or export is in scope. Explain that the connected model can see query results. Offer `excluded_contacts`, `excluded_groups` and `excluded_tags` before connecting. A local read-only server can still refresh snapshots and sync state.
+2. For an existing setup, inspect `chatvault-mcp doctor --json` and `chatvault-mcp setup --json` locally. Share only the readiness state, missing prerequisite or sanitized error code. On macOS, explain any required Full Disk Access for the actual host and leave granting it to the owner.
+3. For an explicitly supplied export, use `chatvault-mcp import-zip --help` to confirm support. Importing writes a private local archive. Search that archive with `wechat_core_imported_search` when advertised. It is outside `triage`. An export does not enable live sync.
+4. Run `chatvault-mcp setup --verify --json` separately from configuration writes. Check the reported source and `verify.ok`. If the archive or snapshot is unavailable, stop at that boundary. Do not run credential operations such as `--shadow-bootstrap` or `--discover-external`, weaken system protections or request secrets.
+5. For an authorized snapshot, register the read-only profile, then verify health and a small query in the target client. Keep real identifiers, message bodies, local paths, `bot_token` and other credentials out of diagnostic output.
 
-Check Desktop Chat version from Phase 1 (`recommendation.wechat_version` / `recommendation.wechat_series` in `setup --json`, or `wechat_app.details.version` in `doctor --json`):
+## Optional outbound messaging
 
-- **If Desktop Chat is `4.2+` (or unknown):**
-  Explain clearly that macOS Desktop Chat `4.2+` (including `4.2.2`) enables `NSWindowSharingNone` on the main window (blocking screenshot OCR and hiding Accessibility nodes) and enforces strict GUI automation checks that risk **forced re-login / logout** — this blocks GUI `wxsend` only and **does not affect** local database reading, syncing, MCP, or REST. Never recommend `wxsend` GUI driving or `WS_VERIFY_TARGET=off` on `4.2+`. Offer:
-  1. **Official `ilink` Bot (Recommended for 4.2+)** — Connects the official 1:1 iLink/ClawBot gateway via QR scan (in your companion send bridge repo checkout, run `python3 src/ilink.py qr-login --open`) and `BRIDGE_TRANSPORT=ilink`; never touches the desktop client UI.
-  2. **Keep Read-Only** — Skip outbound bridge and configure read-only MCP now.
+Keep this separate from onboarding. Only discuss it if requested. `ilink` uses a separate 1:1 bot. Desktop `stage` puts a draft into an input box and `send` can deliver it. Avoid desktop GUI sending on macOS client 4.2+ or unknown versions. Window capture can be restricted by `NSWindowSharingNone`. Keep target checks enabled.
 
-- **If Desktop Chat is `4.0` / `4.1`:**
-  Explain every `outbound-mode` choice plainly:
-  1. **`stage` — Desktop Draft Only (Recommended for 4.0/4.1)** — Uses `wxsend` to verify the active chat header and paste your reply into the input box **without pressing Send**, leaving the final click to you.
-  2. **`ilink` — Official 1:1 iLink Bot** — Official Bot API via QR login (`BRIDGE_TRANSPORT=ilink`); never touches your desktop window, ideal for mobile owner queries (`/unread`, `/open-loops`, `/summary`, `/find`, `/stats`, `/search`, `/dossier`, `/recalls`).
-  3. **`send` — Direct Guarded Desktop Send** — Uses `wxsend` to send messages under allowlist, rate/quota, quiet-hours, dedupe, and approval guardrails.
-
-- **Approval Guardrail (`approval-mode`):**
-  1. **`non_allowlist` (Recommended)** — Targets on your allowlist (`filehelper` + `send_allowed_targets`) send/stage normally; any other target pauses in `send-queue` for human approval.
-  2. **`all`** — Hold every outbound message for explicit manual review before delivery.
-  3. **`off`** — Only allowlisted targets are permitted (all others are rejected outright without queueing).
-
----
-
-## Phase 3: Confirm & Execute Safely
-
-1. Summarize exact actions and files to modify (e.g. client JSON config, `~/.config/chatvault-mcp/config.json` at `0600` with `.bak`), and wait for explicit user confirmation.
-2. When human action is needed in macOS UI, pause cleanly and give exact steps:
-   - **Full Disk Access**: System Settings -> Privacy & Security -> Full Disk Access -> enable terminal/IDE, then sign into Desktop Chat 4.x once.
-   - **iLink QR Login** (in the companion send bridge):
-     ```bash
-     ILINK_TOKEN_FILE=~/.config/chatvault-mcp/ilink-token.json python3 src/ilink.py qr-login --open
-     BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE=~/.config/chatvault-mcp/ilink-token.json python3 src/bridge.py
-     ```
-3. Prefer idempotent built-in CLI commands over hand-editing JSON:
-   ```bash
-   # Connect MCP client (use --demo if Demo Sandbox selected)
-   chatvault-mcp setup --client <client> --core-only --write   # or --print for codex / claude-code
-
-   # Only if outbound bridge was chosen:
-   chatvault-mcp setup --outbound --outbound-url http://127.0.0.1:36060/send --outbound-mode <ilink|stage|send> --approval-mode <non_allowlist|all|off>
-   ```
-
-   *(Terminal fallback for users who prefer direct CLI prompts instead of agent flags: `chatvault-mcp setup --interactive`, which is incompatible with `--json` / `--print`.)*
-
----
-
-## Phase 4: Verify & Hand Off
-
-1. Run read-only query verification (never printing message bodies or raw `wxid`s):
-   ```bash
-   chatvault-mcp setup --verify --json
-   ```
-   *(Pass `--demo` if demo sandbox was configured.)*
-2. If outbound bridge is configured, verify loopback connectivity and inspect queue/approval state strictly **read-only** (never auto-approve or auto-dispatch queued messages during setup verification):
-   ```bash
-   chatvault-mcp send-queue bridge-status --json
-   chatvault-mcp send-queue list --json
-   chatvault-mcp send-queue bridge-approvals --json
-   chatvault-mcp send-queue ilink-senders --json
-   ```
-   **Operator-only interactive review (user runs in their own terminal, never auto-run by the agent):**
-   ```bash
-   chatvault-mcp send-queue review   # human interactively reviews approvals & quarantined iLink senders
-   ```
-3. Remind the user to restart their MCP client (if needed) and provide 2 example queries they can run right away.
-
----
-
-## Non-Negotiable Safety Rules
-
-- **Never** print or log `keys.json` contents, SQLCipher hex keys, `bot_token`, `send_api_token`, `api-token`, raw `wxid`s, or private message content.
-- **Never** bypass `SendSafetyPolicy`, allowlists, or `WS_VERIFY_TARGET` checks (`off`).
-- Keep `~/.config/chatvault-mcp/` secrets and configs `0600` inside `0700` dirs (`private_output`), never inside shared folders or Git repositories.
+The `non_allowlist` policy queues non-allowlisted destinations for approval. `all` queues every message. Leave `chatvault-mcp send-queue review` to the owner. Never approve, send or replay a queued item as a connection test.

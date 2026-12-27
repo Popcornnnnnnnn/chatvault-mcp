@@ -57,7 +57,10 @@ def main_server_instructions(tools: frozenset[str], *, read_only: bool, demo: bo
         if not demo:
             lines.append("Local sync and recall scans may update only the decrypted snapshot, sync state and recall archive.")
     if "wechat_core_resolve_session" in tools:
-        lines.append("Resolve ambiguous names with `wechat_core_resolve_session` first, then use the returned `session`.")
+        lines.append(
+            "Resolve names with `wechat_core_resolve_session` first. If `ambiguous=True`, ask the user to choose "
+            "among the candidates. Use the resolved `session` for subsequent reads."
+        )
     if "wechat_core_unread" in tools:
         lines.append("Triage new activity with `wechat_core_unread`.")
     if "wechat_core_search_all" in tools and not demo:
@@ -67,12 +70,15 @@ def main_server_instructions(tools: frozenset[str], *, read_only: bool, demo: bo
         )
     if "wechat_core_messages" in tools:
         lines.append(
-            "Use `latest=True` for a recent window. Pass `next_cursor` as `cursor` with the same filters and direction. "
+            "Use `wechat_core_messages` with `latest=True` for a recent window. "
+            "Pass `next_cursor` as `cursor` with the same filters and direction. "
             "Prefer `compact=True` and `max_chars` for concise reads."
         )
     lines.append("Respect hide-lists (`excluded=True`); use `redact=True` where available before sharing externally.")
     if demo:
         lines.append("Demo data is synthetic. Outbound messaging is disabled.")
+        if {"wechat_core_resolve_session", "wechat_core_messages"} <= tools:
+            lines.append("To try the demo, resolve Alice and read her recent messages to find the meeting time and place.")
     elif "wechat_core_send_text" in tools:
         lines.append(
             "Prefer `draft_only=True` unless the user explicitly authorized sending. Reuse the original "

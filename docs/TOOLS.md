@@ -6,6 +6,22 @@ The default FastMCP server exposes 50 tools, 40 with `--core-only`, 34 with `--r
 
 [Project maintenance](MAINTENANCE.md) is available through the owner CLI and native window only. No tool can use those controls to clear caches, perform version checks or grant itself permissions.
 
+## First query
+
+Connect one [read-only demo server](CONFIG.md#first-connection). Ask the client for `tools/list` on that server. Use the names it returns, even when the client adds a server prefix.
+
+| Goal | Call | Expected demo result |
+| --- | --- | --- |
+| Confirm the data source | `wechat_core_health` with `{}` | `demo_mode=true`, `db_available=true`, `send_scope="disabled"` |
+| Check the sample | `wechat_core_sessions` with `{"limit":10}` | Three conversations |
+| Find a person | `wechat_core_resolve_session` with `{"query":"Alice"}` | One unambiguous session. If there are several candidates, ask which one to use. |
+| Find the meeting | `wechat_core_search_all` with `{"query":"Coffee Lab"}` | A message from Alice proposing tomorrow at 3 pm. Check its session against the resolved ID. |
+
+Use `--read-only --toolsets triage` for ten everyday tools, including search within one chat, a timeline and a meeting brief. `--read-only --toolsets minimal` provides seven tools and supports all four checks above over stdio. The optional [connection profile](#connection-profile) has its own scoped tools. If a tool is missing, check the selected server, transport and enabled tools before changing permissions.
+
+- [Core tools](#core-fastmcp-tools-40-tools) · [Legacy aliases](#legacy-alias-tools-10-tools) · [Resources and prompts](#mcp-resources--prompts-offline-capabilities)
+- [CLI](#cli-commands) · [REST](#rest-api-endpoints-8300) · [Troubleshooting](CONFIG.md#troubleshooting--faq)
+
 ## Native window status
 
 The [explicit desktop check](COMPANION.md#native-window-check) has a separate stdio entry point. `chatvault-mcp companion window-status --app "$desk" --stdio` lists only `wechat_window_status`. It accepts `{}`, returns `wechat.window-survey.v1` and reports process and window counts only when the observations are consistent. Account count remains unknown. No standard, profile, REST or HTTP catalog gains this tool.
@@ -184,7 +200,7 @@ Missing or invalid credentials return HTTP 401. Replace path placeholders and `<
 
 ## MCP Resources & Prompts (Offline Capabilities)
 
-To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimodal index views and prompts remain exposed as native MCP Resources and Prompts:
+The standard stdio server advertises resources and prompts separately from tools. Even the seven-tool `minimal` selection retains all four prompts. Check `resources/list`, `resources/templates/list` and `prompts/list` on the selected connection.
 
 - **Resources / Templates** (5 static + 3 templates in the default demo). Event resources vary with the journal and privacy settings.
   - `wechat-core://health`
@@ -202,8 +218,12 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `pre_meeting_brief(contact, days=90)`
   - `search_multimodal_recall(query)`
   - `group_digest(group, limit=50)`
-  - `open_loops_triage(days=14)`
-- **CLI Commands** (global flags: `--version`, `-c`/`--config FILE`, `-v`/`--verbose`):
+  - `open_loops_triage(days=14)` prioritizes unfinished conversations and drafts replies for review. On the development branch, it suggests only cross-checks available through the selected tools.
+
+## CLI commands
+
+Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
+
   - `chatvault-mcp setup [--client claude-desktop|cursor|claude-code|codex|antigravity|windsurf|openclaw] [--transport stdio|streamable-http] [--http-url URL] [--demo] [--demo-dir DIR] [--core-only/--no-core-only] [--toolsets LIST] [--read-only/--no-read-only] [--print] [--write] [--replace] [--config-path FILE] [--verify] [-i/--interactive] [--outbound] [--outbound-url URL] [--outbound-mode ilink|stage|send] [--approval-mode non_allowlist|all|off] [-c FILE] [--json]` — guided onboarding checklist, verification, optional outbound bridge setup, and safe JSON config merge (`--write` supports JSON clients `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw` with `.bak` backup; `codex` and `claude-code` use `--print`).
   - `chatvault-mcp graph ACTION [TARGET] [--db-dir DIR] [-c FILE] [--limit N] [--offset N] [--history] [--json]` builds or queries the [local memory graph](MEMORY_GRAPH.md).
   - `chatvault-mcp demo [--dir DIR] [--reset] [--clean] [--json]` and `chatvault-mcp mcp --demo [--demo-dir DIR]` — create and serve an isolated synthetic sandbox with zero SIP changes or real data access.
@@ -240,6 +260,8 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
 
 ### Call assistant on macOS
+
+> GPT-Live, silent routing with a separate feed and the transcript viewer are development features beyond 0.9.2. Check [release notes](../CHANGELOG.md) and `chatvault-mcp call-assistant --help` for your installation.
 
 Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
 
