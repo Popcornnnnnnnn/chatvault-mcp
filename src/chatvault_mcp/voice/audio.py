@@ -228,7 +228,9 @@ def choose_playback_device(capture: AudioDevice, devices: List[AudioDevice]) -> 
     )
 
 
-def select_call_devices(route: str, capture_device: str, playback_device: Optional[str]) -> tuple[AudioDevice, AudioDevice]:
+def select_call_devices(
+    route: str, capture_device: str, playback_device: Optional[str],
+) -> tuple[AudioDevice, AudioDevice]:
     captures = list_capture_devices()
     playbacks = list_playback_devices()
     capture_dev = resolve_device(capture_device, captures, kind="capture")
@@ -236,7 +238,9 @@ def select_call_devices(route: str, capture_device: str, playback_device: Option
         try:
             playback_dev = resolve_device(playback_device or "ChatVault Mic Feed", playbacks, kind="feed")
         except AudioDeviceError as exc:
-            raise AudioDeviceError(f"{exc}. Install the silent driver or use --route speaker.") from exc
+            raise AudioDeviceError(
+                f"{exc}. Silent mode needs a separate driver. Use --route speaker only if audible replies are OK."
+            ) from exc
     elif playback_device:
         playback_dev = resolve_device(playback_device, playbacks, kind="playback")
     elif route == "speaker":
@@ -893,7 +897,7 @@ class VirtualAudioSession:
                 or not macos_audio.is_silent_pair(mic.device_id, feed.device_id)):
             raise AudioDeviceError(
                 f"Silent route needs {self.mic_device!r} and its separate output-only feed "
-                f"{self.playback_device.name!r}. Install the driver or use --route speaker."
+                f"{self.playback_device.name!r}. Use --route speaker only if audible replies are OK."
             )
         return mic.device_id
 
@@ -1020,8 +1024,11 @@ class VirtualAudioSession:
         if self.route == "silent":
             names.append(self.mic_device)
         inventory = [d.name.casefold() for d in macos_audio.list_devices()]
-        if any(inventory.count(name.casefold()) != 1 for name in names):
-            raise AudioDeviceError("Missing or ambiguous CoreAudio device. Check --list-devices and exact names.")
+        for name in names:
+            if inventory.count(name.casefold()) != 1:
+                raise AudioDeviceError(
+                    f"Missing or ambiguous CoreAudio device {name!r}. Check --list-devices and exact names."
+                )
         data, _, _ = self._route_plan()
         if macos_audio.stream_directions(data["capture_device_id"]) != (True, True):
             raise AudioDeviceError("Capture needs a two-way loopback such as BlackHole 2ch.")

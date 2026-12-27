@@ -125,7 +125,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
         logger.setLevel(logging.DEBUG)
 
     def notify_on_close():
-        if not ctx.obj.get("skip_update_check"):
+        if not ctx.meta.get("skip_update_check"):
             _notify_update_safe(ctx.invoked_subcommand)
 
     ctx.call_on_close(notify_on_close)
@@ -3643,10 +3643,10 @@ def call_assistant_cmd(
         AudioDeviceError,
         EnergyVad,
         VirtualAudioSession,
-        select_call_devices,
-        recover_audio_route,
         list_capture_devices,
         list_playback_devices,
+        recover_audio_route,
+        select_call_devices,
     )
     from chatvault_mcp.voice.screening import (
         DEFAULT_DISCLOSURE,
@@ -3656,8 +3656,8 @@ def call_assistant_cmd(
         decide_incoming_call,
     )
 
-    if check_audio:
-        ctx.obj["skip_update_check"] = True
+    if check_audio or list_devices:
+        ctx.meta["skip_update_check"] = True
     if check_audio and list_devices:
         raise click.UsageError("Use --check-audio and --list-devices separately")
     if list_devices:
@@ -3699,7 +3699,7 @@ def call_assistant_cmd(
             monitoring = session.check_audio(live=engine == "openai-live")
         except AudioDeviceError as exc:
             raise click.ClickException(str(exc)) from exc
-        except (OSError, RuntimeError, subprocess.SubprocessError, UnicodeError):
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
             raise click.ClickException("Could not inspect CoreAudio or ffmpeg devices. Retry --list-devices.") from None
         report = {
             "schema": "wechat.core.call_audio_check.v1", "route": route, "capture": cap.name,

@@ -1526,7 +1526,7 @@ def live_call(route, monkeypatch):
             if state.scenario != "no_ack":
                 state.failures.append(exc)
 
-    def invoke(*args):
+    def invoke(*args, max_seconds=1):
         if "--route" not in args:
             args = ("--route", "speaker", *args)
         state.finish_started.clear()
@@ -1536,7 +1536,7 @@ def live_call(route, monkeypatch):
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                result = _live_cli("--max-seconds", "1", *args)
+                result = _live_cli("--max-seconds", str(max_seconds), *args)
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
@@ -1581,12 +1581,14 @@ def test_live_duplex_retry_route_gate_policy_disclosure_summary_and_cost(live_ca
 ])
 def test_live_failure_redacts_restores_and_closes(live_call, scenario):
     live_call.scenario = scenario
-    result, payload = live_call.invoke()
-    assert result.exit_code == 1 and payload["outcome"]["error"]
+    # Give the loopback server and audio worker time to reach the injected failure on busy runners.
+    result, payload = live_call.invoke(max_seconds=5)
+    assert result.exit_code == 1 and payload["outcome"]["error"], payload["outcome"]["reason"]
     assert "快递到了" not in result.stderr
     if scenario == "offline":
         assert live_call.attempts == 5 and "Cannot reach OpenAI" in result.stderr
     elif scenario in ("capture_error", "play_error"):
+        assert payload["outcome"]["reason"] == "stream_failure"
         assert live_call.closed and payload["usage_finalized"]
     else:
         assert not payload["usage_finalized"]
@@ -1998,6 +2000,7 @@ def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, 
     result = runner.invoke(main, args)
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
+    assert report["schema"] == "wechat.core.call_audio_check.v1"
     assert report["route"] == "silent" and report["monitoring"] is True
     assert report["mic"] == "ChatVault Mic" and report["playback"] == "ChatVault Mic Feed"
     assert report["capture"] == "BlackHole 2ch"
@@ -2013,7 +2016,8 @@ def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, 
     assert route.journal.read_text() == "existing"
     route.journal.unlink()
     devices.append(macos_audio.CoreAudioDevice(300, "ChatVault Mic"))
-    assert runner.invoke(main, args).exit_code == 1
+    result = runner.invoke(main, args)
+    assert result.exit_code == 1 and "ChatVault Mic" in result.output
     devices.pop()
     monkeypatch.setattr(macos_audio, "stream_directions", lambda dev: (True, False))
     assert runner.invoke(main, args).exit_code == 1
@@ -2022,3 +2026,41 @@ def test_check_audio_verifies_silent_pair_without_touching_route_or_call(route, 
     assert runner.invoke(main, args).exit_code == 1
     assert not route.events
     _assert_restored(route)
+
+
+def test_check_audio_missing_feed_never_falls_back_to_speakers(route, monkeypatch):
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main
+
+    monkeypatch.setattr(audio, "list_playback_devices", lambda: [AudioDevice(3, "MacBook Pro Speakers")])
+    args = ["call-assistant", "--check-audio", "--json"]
+    runner = CliRunner()
+    result = runner.invoke(main, args)
+    assert result.exit_code == 1 and not result.stdout
+    assert "ChatVault Mic Feed" in result.stderr and "audible" in result.stderr
+    assert runner.invoke(main, [*args, "--list-devices"]).exit_code == 2
+    assert runner.invoke(main, [*args, "--route", "loopback", "--engine", "openai-live"]).exit_code == 2
+    assert not route.events and not route.spoken
+    _assert_restored(route)
+
+
+def test_silent_pair_requires_same_owner_and_one_way_streams(monkeypatch):
+    devices = {
+        (42, "stdv", macos_audio._SCOPE_GLOBAL): (9,),
+        (100, "stdv", macos_audio._SCOPE_GLOBAL): (9,),
+        (42, "tran", macos_audio._SCOPE_GLOBAL): (0,),
+        (42, "stm#", macos_audio._SCOPE_INPUT): (1,),
+        (100, "stm#", macos_audio._SCOPE_OUTPUT): (2,),
+    }
+
+    def read_property(ca, device, selector, scope=macos_audio._SCOPE_GLOBAL):
+        return devices.get((device, selector, scope), ())
+
+    monkeypatch.setattr(macos_audio, "_load", lambda: (None, None))
+    monkeypatch.setattr(macos_audio, "_uints", read_property)
+    assert macos_audio.is_silent_pair(42, 100)
+    devices[100, "stdv", macos_audio._SCOPE_GLOBAL] = (10,)
+    assert not macos_audio.is_silent_pair(42, 100)
+    devices[100, "stdv", macos_audio._SCOPE_GLOBAL] = (9,)
+    devices[100, "stm#", macos_audio._SCOPE_INPUT] = (3,)
+    assert not macos_audio.is_silent_pair(42, 100)
