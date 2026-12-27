@@ -406,16 +406,17 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert not received_webhooks
 
         # 3. Insert new incoming message from Alice + excluded Hidden user
+        live_ts = int(time.time()) + 10
         with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             ta = md5_table("wxid_alice")
             th_tbl = md5_table("wxid_hidden")
             mdb.execute(
                 f'INSERT INTO "{ta}" VALUES(4, 104, 1, 4, 2, ?, 3, "", "Urgent: please approve server deployment", NULL, 0, 0);',
-                (now + 10,),
+                (live_ts,),
             )
             mdb.execute(
                 f'INSERT INTO "{th_tbl}" VALUES(2, 402, 1, 2, 4, ?, 3, "", "Urgent blocker from hidden", NULL, 0, 0);',
-                (now + 12,),
+                (live_ts + 2,),
             )
             mdb.commit()
         reader.refresh()
@@ -434,11 +435,12 @@ def test_trigger_engine_cold_start_cooldown_webhook_archive_and_dry_run(
         assert received_webhooks[0]["event_id"] == r_live["events"][0]["event_id"]
 
         # 4. Cooldown suppresses second alert within 300s even on another message
+        followup_ts = max(live_ts + 10, int(time.time()) + 10)
         with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             ta = md5_table("wxid_alice")
             mdb.execute(
                 f'INSERT INTO "{ta}" VALUES(5, 105, 1, 5, 2, ?, 3, "", "Urgent follow-up!", NULL, 0, 0);',
-                (now + 20,),
+                (followup_ts,),
             )
             mdb.commit()
         reader.refresh()
@@ -605,11 +607,12 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
         assert r_new["fired"] == 0
 
         # New message in wxid_late AFTER it was seeded DOES fire
+        late_ts = int(time.time()) + 10
         with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb, mdb:
             tl = md5_table("wxid_late")
             mdb.execute(
                 f'INSERT INTO "{tl}" VALUES(2, 502, 1, 2, 5, ?, 3, "", "Urgent live follow-up", NULL, 0, 0);',
-                (now + 60,),
+                (late_ts,),
             )
             mdb.commit()
         reader.refresh()
