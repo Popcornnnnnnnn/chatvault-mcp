@@ -1,0 +1,3 @@
+{"message_id":"m1","session":"sample-sales","sender":"buyer_a","text":"还是昨天的数量，蓝色换黑色，重新报价"}
+{"message_id":"m2","session":"sample-sales","sender":"buyer_a","text":"修正：数量改成600"}
+{"message_id":"m3","session":"sample-warehouse","sender":"planner_b","text":"PK-02 数量改成80件"}

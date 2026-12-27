@@ -3,8 +3,8 @@
   "name": "chatvault-mcp",
   "display_name": "ChatVault MCP",
   "version": "0.9.2",
-  "description": "On-device Desktop Chat 4.x archive, SQLCipher 4 decryption, hybrid search, and guarded retrieval MCP server.",
-  "long_description": "ChatVault MCP indexes and searches encrypted Desktop Chat 4.x databases on-device across macOS and Windows with SQLCipher 4 decryption, FTS5 and semantic retrieval, privacy exclusions, media decoding, and guarded outbound delivery.",
+  "description": "Search local Desktop Chat 4.x history, check unread conversations and prepare meeting briefs.",
+  "long_description": "Connect an MCP client to local chat history. Search messages, read the surrounding conversation and review unread chats. Try the synthetic demo before connecting an account. macOS is the primary platform. Windows and Linux are in testing.",
   "author": {
     "name": "ChatVault MCP Contributors",
     "url": "https://github.com/Popcornnnnnnnn/chatvault-mcp"

@@ -61,6 +61,7 @@ from chatvault_mcp.private_files import (
 )
 from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
+from chatvault_mcp.workflow.cli import workflow
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("chatvault_mcp.cli")
@@ -128,6 +129,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 main.add_command(companion)
 main.add_command(e2e_sync)
 main.add_command(maintenance)
+main.add_command(workflow)
 
 
 @main.command("vision")
@@ -1079,6 +1081,12 @@ def _emit_insecure_no_auth_warning() -> None:
     )
 
 
+_MCP_TOOLSETS_HELP = (
+    "Comma-separated toolsets (read, search, favorites, moments, recalls, media, outbound, admin, legacy) "
+    "or presets (minimal, triage, default, social, ops, core, all). "
+    "Explicit 'default' means triage. 'core' and 'all' include extra opt-in reads."
+)
+
 _MCP_READ_ONLY_HELP = (
     "MCP tools may update only the local decrypted snapshot, sync state and recall archive "
     "(the read-only demo writes nothing). Sends, exports, media derivation, ledger and config changes are disabled."
@@ -1121,7 +1129,7 @@ _MCP_READ_ONLY_HELP = (
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets (e.g. minimal, triage, read,search, media, moments, favorites, recalls, outbound, admin, legacy, core, all)",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
@@ -1176,7 +1184,7 @@ def mcp(
     social_sandbox: bool,
     desktop_tools: bool,
 ) -> None:
-    """Run FastMCP with 50 tools, 40 core tools, composable --toolsets, or a read-only connection profile."""
+    """Run FastMCP with 50 tools by default, 40 with --core-only, or a separate connection profile."""
     from chatvault_mcp.companion.profile import ConnectionProblem, Profile
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.mcp import create_mcp_server
@@ -2429,7 +2437,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     "--toolsets",
     default=None,
     envvar=click_envvars("CHATVAULT_MCP_TOOLSETS"),
-    help="Comma-separated toolsets or presets to expose on the MCP server",
+    help=_MCP_TOOLSETS_HELP,
 )
 @click.option(
     "--read-only",
@@ -4568,7 +4576,11 @@ class _SetupCommand(click.Command):
     default=None,
     help="Streamable HTTP endpoint URL when --transport streamable-http is used",
 )
-@click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
+@click.option(
+    "--demo", is_flag=True, default=False,
+    help="Launch synthetic data over stdio. With streamable-http, only name the entry wechat-demo. "
+         "Verify that the HTTP server is running in demo mode separately.",
+)
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
 @click.option("--core-only/--no-core-only", default=None, help="Omit legacy tool aliases; keep existing setting if omitted")
 @click.option(
@@ -4581,7 +4593,7 @@ class _SetupCommand(click.Command):
     default=None,
     help=_MCP_READ_ONLY_HELP + " Keep the current setting if omitted.",
 )
-@click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
+@click.option("--print", "print_only", is_flag=True, default=False, help="Print the raw snippet. Claude Code uses POSIX shell syntax. On Windows use --json for the entry.")
 @click.option(
     "--write", "do_write", is_flag=True, default=False,
     help="Add or update ChatVault in a JSON config with a backup. For Codex and Claude Code use --print.",
@@ -4725,6 +4737,12 @@ def setup_cmd(
         if result.get("backup_path"):
             click.echo(f"Backup saved: {result['backup_path']}")
 
+    if demo and transport == "streamable-http" and not (as_json or print_only):
+        click.echo(
+            "HTTP setup only names the entry wechat-demo. Local checks cannot verify the HTTP server. "
+            "Confirm that it runs with --demo before connecting."
+        )
+
     if interactive or do_verify or not (client or configure_outbound):
         if demo:
             demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
@@ -4749,7 +4767,8 @@ def setup_cmd(
         click.secho("chatvault-mcp interactive setup wizard", fg="cyan", bold=True)
         click.echo("=" * 60)
         if demo:
-            click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
+            if transport != "streamable-http":
+                click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
         else:
             click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
             click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
@@ -4795,7 +4814,7 @@ def setup_cmd(
             default=default_client,
         )
         if chosen_client != "skip":
-            if core_only is None:
+            if core_only is None and transport != "streamable-http":
                 client_options["core_only"] = click.confirm("Enable `--core-only` (omit legacy aliases)?", default=True)
             try:
                 snip = build_client_snippet(chosen_client, **client_options)
@@ -4899,6 +4918,9 @@ def setup_cmd(
     outbound_res: Optional[dict[str, Any]] = None
     if configure_outbound:
         try:
+            if client and transport == "streamable-http":
+                # Validate the URL and requested scope before changing outbound settings.
+                build_client_snippet(client, **client_options)
             outbound_res = write_outbound_config(
                 api_url=outbound_url,
                 mode=outbound_mode,
@@ -7045,6 +7067,68 @@ def open_loops_cmd(
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
     click.echo(format_open_loops_markdown(res))
+
+
+@main.command("triage")
+@click.argument("input_file", default="-")
+@click.option("--rules", type=click.Path(path_type=Path), help="JSON triage settings.")
+@click.option("--state-file", type=click.Path(path_type=Path), help="Dedicated private SQLite history (default in memory).")
+@click.option("--stats", is_flag=True, help="Write disposition counts to stderr at EOF.")
+@click.pass_context
+def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None, stats: bool) -> None:
+    """Filter message or trigger archive JSONL into local, metadata-only alerts on stdout.
+
+    Read INPUT_FILE or stdin (-). No notifications, network, model or account discovery.
+    Use the root --config option for privacy exclusions.
+    """
+    from collections import Counter
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    from chatvault_mcp.config import _extract_privacy_and_live_settings, _read_config_file_strict
+    from chatvault_mcp.maintenance.common import MaintenanceError, document
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.superagent.local import LocalTriage, Settings, alert_history
+
+    try:
+        _, config = _read_config_file_strict(ctx.obj["config_file"])
+        privacy = PrivacyPolicy.from_env_and_config(_extract_privacy_and_live_settings(config))
+        if privacy.excluded_tags:
+            raise click.ClickException("Cannot resolve excluded tags from JSONL. Triage stopped.")
+        settings = Settings()
+        if rules:
+            with rules.expanduser().open("rb") as source:
+                settings = Settings.model_validate(document(source.read(65537)))
+    except ValidationError as exc:
+        location = exc.errors(include_input=False)[0]["loc"]
+        label = location[0] if location and location[0] in Settings.model_fields else "unknown field"
+        raise click.ClickException(f"Invalid triage rules ({label}).") from None
+    except (WeChatConfigError, OSError, ValueError, MaintenanceError, RecursionError):
+        raise click.ClickException("Invalid or unreadable triage rules or privacy configuration.") from None
+
+    def emit(alert: dict) -> None:
+        click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
+
+    counts: Counter[str] = Counter()
+    limit = 1024 * 1024
+    try:
+        path = state_file.expanduser() if state_file else None
+        if path and path.exists() and input_file != "-" and path.samefile(input_file):
+            raise click.ClickException("Use separate input and state files.")
+        with click.open_file(input_file, "rb") as stream, alert_history(path) as history:
+            pipeline = LocalTriage(settings, privacy, history)
+            for number, line in enumerate(iter(lambda: stream.readline(limit + 1), b""), 1):
+                if len(line) <= limit and not line.strip():
+                    continue
+                try:
+                    counts[pipeline.process(document(line, limit), emit)] += 1
+                except (ValueError, MaintenanceError, RecursionError, OverflowError):
+                    raise click.ClickException(f"Invalid triage input on line {number}.") from None
+    except (OSError, sqlite3.Error, ValueError):
+        raise click.ClickException("Cannot read input, write alerts or access triage state.") from None
+    if stats:
+        click.echo(json.dumps(counts, sort_keys=True), err=True)
 
 
 @main.group("triggers")

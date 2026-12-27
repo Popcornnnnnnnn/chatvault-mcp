@@ -275,6 +275,17 @@ def test_sibling_mcp_registries_have_annotations_and_instructions() -> None:
         assert tool.annotations == READ_ONLY_LOCAL
         assert "ctx" not in tool.inputSchema.get("properties", {})
 
+    params = {t.name: t.inputSchema["properties"] for t in conn_tools}
+    for name in ("messages", "sessions", "search", "resolve_session"):
+        limit = params["wechat_core_" + name]["limit"]
+        assert limit["minimum"] == 1
+        assert limit["maximum"] == (100 if name == "resolve_session" else 1000)
+    assert params["wechat_core_sessions"]["offset"]["minimum"] == 0
+    assert params["wechat_core_events"]["wait_seconds"]["maximum"] == 30
+    for key in ("before", "after"):
+        field = params["wechat_core_context"][key]
+        assert (field["minimum"], field["maximum"]) == (0, 100)
+
     # Media jobs (10 tools)
     media_server = FastMCP("test-media")
     dummy_jobs = SimpleNamespace(

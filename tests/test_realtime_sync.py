@@ -24,6 +24,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 from typing import List, Tuple
 from unittest.mock import patch
 
@@ -884,3 +885,61 @@ def test_snapshot_clone_and_failure_cleanup(tmp_path):
         with patch.object(fs.os, "chmod", side_effect=PermissionError):
             assert not fs.clone_snapshot_fd(stream.fileno(), dst)
             assert not dst.exists()
+
+
+def test_run_sync_watch_starts_watcher_before_initial_and_syncs_non_core_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    events: List[str] = []
+    summaries = []
+
+    class _FakeWatcher:
+        def __init__(self, *_args, **_kwargs) -> None:
+            self.is_event_driven = True
+            events.append("watch")
+
+        def wait(self, timeout: float = 0.0) -> bool:
+            return True
+
+        def rescan(self) -> None:
+            pass
+
+        def close(self) -> None:
+            events.append("close")
+
+    class _FakeManager:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(db_dir=tmp_path)
+
+        def sync_all(self, *, force: bool = False, categories=None, failure_cooldown_seconds: float = 0.0):
+            events.append("sync_all")
+            summaries.append((force, categories))
+            return SyncSummary(total=2, synced=1)
+
+        def sync_core_if_stale(self, **_kwargs):
+            raise AssertionError("non-core watcher must not fall back to core-only sync")
+
+    monkeypatch.setattr("chatvault_mcp.watcher.kqueue.VnodeWatch", _FakeWatcher)
+    stop_event = threading.Event()
+    reasons: List[str] = []
+
+    def on_cycle(_summary: SyncSummary, reason: str) -> None:
+        reasons.append(reason)
+        if reason == "incremental":
+            stop_event.set()
+
+    result = run_sync_watch(
+        _FakeManager(),  # type: ignore[arg-type]
+        core_only=False,
+        debounce_ms=0,
+        fallback_interval=60.0,
+        full_sync_interval=3600.0,
+        stop_event=stop_event,
+        on_cycle=on_cycle,
+    )
+
+    assert result.synced == 1
+    assert reasons == ["initial", "incremental"]
+    assert events[:3] == ["watch", "sync_all", "sync_all"]
+    assert events[-1] == "close"
+    assert summaries == [(False, None), (False, None)]

@@ -516,6 +516,9 @@ _MESSAGE_TEXT_FIELDS = (
     "recall_notice",
     "voice_transcript",
     "app_name",
+    "reply_to",
+    "merged_title",
+    "merged_messages",
 )
 
 
@@ -1376,6 +1379,7 @@ def redact_text(text: Any, *, redact_urls: bool = False) -> Tuple[str, Dict[str,
         _record_hit(counts, "token")
         return "[REDACTED_TOKEN]"
 
+    out = _QUERY_TOKEN_PATTERN.sub(lambda match: match[1] + _sub_token(match), out)
     out = _API_TOKEN_RE.sub(_sub_token, out)
 
     def _sub_email(match: re.Match[str]) -> str:
@@ -1425,24 +1429,34 @@ def redact_text(text: Any, *, redact_urls: bool = False) -> Tuple[str, Dict[str,
     return out, counts
 
 
-_PATH_PATTERN = re.compile(r"/Users/[^/\s'\"]+")
-_HOME_PATH_PATTERN = re.compile(r"/home/[^/\s'\"]+")
-_WIN_PATH_PATTERN = re.compile(r"[A-Za-z]:\\Users\\[^\\\s'\"]+")
-_WXID_PATTERN = re.compile(r"wxid_[a-zA-Z0-9_-]{6,}")
+_USER_PATH_PATTERN = re.compile(
+    r"""(?i)(/home/|(?:[a-z]:)?[/\\]{1,2}users[/\\]{1,2})[^/\\\r\n'"]+"""
+)
+_WXID_PATTERN = re.compile(r"(?i)wxid_[a-z0-9_-]+")
+_ROOM_PATTERN = re.compile(r"(?i)(?<![a-z0-9_-])[a-z0-9_-]+@(?:im\.)?chatroom\b")
 _ERR_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+\S+")
-_QUERY_TOKEN_PATTERN = re.compile(r"(?i)([?&](?:token|key|access_token|auth)=)[^&\s'\"]+")
+_SECRET_FIELD = re.compile(
+    r"(?i)(?:^|[_-])(?:authorization|(?:api|access|refresh|id|auth|bearer|bot|session)[_-]?token|token|"
+    r"(?:api|private|secret|encryption)[_-]?key|password|passphrase|client[_-]?secret|secret|cookie)$"
+)
+_QUERY_TOKEN_PATTERN = re.compile(
+    r"(?i)([?&](?:token|key|api[_-]?key|access_token|refresh_token|auth|signature|password)=)"
+    r"""(?!\[REDACTED(?:_TOKEN)?\](?:[&\s'"<>]|\]\]>|$))[^&\s'"<>]+?(?=\]\]>|[&\s'"<>]|$)"""
+)
 
 
 def redact_sensitive(text: str) -> str:
     """Redact personal WeChat IDs, private paths, and authentication tokens."""
     if not text:
         return ""
-    text = _WXID_PATTERN.sub("[REDACTED_WXID]", text)
-    text = _PATH_PATTERN.sub("/Users/[USER]", text)
-    text = _HOME_PATH_PATTERN.sub("/home/[USER]", text)
-    text = _WIN_PATH_PATTERN.sub(r"C:\\Users\\[USER]", text)
-    text = _ERR_BEARER_PATTERN.sub("Bearer [REDACTED_TOKEN]", text)
+    text = _redact_pem_blocks(text, {})
+    text = _SQLCIPHER_KEY_RE.sub("[REDACTED_KEY]", text)
     text = _QUERY_TOKEN_PATTERN.sub(r"\1[REDACTED]", text)
+    text = _API_TOKEN_RE.sub("[REDACTED_TOKEN]", text)
+    text = _ROOM_PATTERN.sub("[REDACTED_GROUP]", text)
+    text = _WXID_PATTERN.sub("[REDACTED_WXID]", text)
+    text = _USER_PATH_PATTERN.sub(r"\1[USER]", text)
+    text = _ERR_BEARER_PATTERN.sub("Bearer [REDACTED_TOKEN]", text)
     return text
 
 
@@ -1452,7 +1466,9 @@ def redact_data(data: Any) -> Any:
         return redact_sensitive(data)
     if isinstance(data, dict):
         return {
-            (redact_sensitive(k) if isinstance(k, str) else k): redact_data(v)
+            (redact_sensitive(k) if isinstance(k, str) else k): (
+                "[REDACTED]" if isinstance(k, str) and _SECRET_FIELD.search(k) else redact_data(v)
+            )
             for k, v in data.items()
         }
     if isinstance(data, list):

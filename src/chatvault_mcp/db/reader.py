@@ -557,6 +557,10 @@ class HistoryReader:
     def resolve_table_info(self, table_name: str) -> Dict[str, Any]:
         """Resolve an internal Msg_<md5> table name to session metadata if known."""
         self._ensure_table_map()
+        return self._lookup_table_info(table_name)
+
+    def _lookup_table_info(self, table_name: str) -> Dict[str, Any]:
+        """Use the map already checked at the start of a batch read."""
         with self._lock:
             entry = self._table_to_session.get(table_name)
             if entry is not None:
@@ -764,7 +768,7 @@ class HistoryReader:
                             matched_seen = 0
                             with self.sender._lock:
                                 contact_cache = dict(self.sender._contact_cache)
-                            for r in cur.fetchall():
+                            for r in cur:
                                 uname = r["username"] or ""
                                 display = self.sender.resolve_display_name(uname)
                                 info = contact_cache.get(uname, {})
@@ -817,11 +821,14 @@ class HistoryReader:
         if not chat_tables or unread_only:
             return []
         results: List[Dict[str, Any]] = []
+        self._ensure_table_map()
+        # Reuse verified bounds, but don't scan every timestamp to validate a cold chat list.
+        stats = self.shards.table_stats(cached_only=True)
         conn = self.shards.get_connection()
         attached_tables = set(self.shards.list_chat_tables())
         overflow_tables = self.shards.get_overflow_tables()
         for tname in chat_tables:
-            tinfo = self.resolve_table_info(tname)
+            tinfo = self._lookup_table_info(tname)
             resolved_uname = tinfo["session"] or tname
             if allowed_sessions is not None and resolved_uname not in allowed_sessions:
                 continue
@@ -831,18 +838,22 @@ class HistoryReader:
                 continue
             if query and query not in resolved_uname.lower() and query not in resolved_disp.lower():
                 continue
-            count, last_ts = 0, 0
-            table_sources = [(oconn, f'"{tname}"') for _, oconn in overflow_tables.get(tname, ())]
-            if tname in attached_tables and self.shards.ensure_table_view(tname):
-                table_sources.insert(0, (conn, f'"v_{tname}"'))
-            for sconn, expr in table_sources:
-                try:
-                    r = sconn.execute(f"SELECT COUNT(*) as n, MAX(create_time) as last_time FROM {expr};").fetchone()
-                    if r:
-                        count += r["n"] or 0
-                        last_ts = max(last_ts, r["last_time"] or 0)
-                except Exception:
-                    pass
+            item = stats.get(tname)
+            if item and item.bounded:
+                count, last_ts = item.count, item.last or 0
+            else:
+                count, last_ts = 0, 0
+                table_sources = [(oconn, f'"{tname}"') for _, oconn in overflow_tables.get(tname, ())]
+                if tname in attached_tables and self.shards.ensure_table_view(tname):
+                    table_sources.insert(0, (conn, f'"v_{tname}"'))
+                for sconn, expr in table_sources:
+                    try:
+                        r = sconn.execute(f"SELECT COUNT(*) as n, MAX(create_time) as last_time FROM {expr};").fetchone()
+                        if r:
+                            count += r["n"] or 0
+                            last_ts = max(last_ts, r["last_time"] or 0)
+                    except Exception:
+                        pass
             if since_time is not None and last_ts < int(since_time):
                 continue
             results.append({
@@ -1884,7 +1895,7 @@ class HistoryReader:
                     sql_where += (" AND " if sql_where else "WHERE ") + "create_time >= ?"
                     params = [*params, cutoff]
                 coverage = Coverage() if verify and cutoff is None else None
-                table_info = self.resolve_table_info(tname)
+                table_info = self._lookup_table_info(tname)
                 resolved_session = table_info["session"] or session
                 resolved_chat_name = table_info["chat_name"]
                 if not table_info["session"] and session:

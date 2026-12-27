@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""SuperAgent event-bus and attention-firewall design spike."""
+"""Local event generation, triage and attention routing."""
 from chatvault_mcp.superagent.events import (
     EVENT_FILE_RECEIVED,
     EVENT_MENTION_OR_IMPLICIT_ASK,

@@ -1083,9 +1083,9 @@ def test_official_agent_skill_frontmatter_and_coverage():
         "npx skills add Popcornnnnnnnn/chatvault-mcp",
         "chatvault-mcp doctor",
         "chatvault-mcp demo",
-        "--shadow-bootstrap",
-        "--import",
-        "--image-keys-only",
+        "tools/list",
+        "wechat_core_resolve_session",
+        "next_cursor",
         "timeline",
         "dossier",
         "favorites",
@@ -1094,8 +1094,8 @@ def test_official_agent_skill_frontmatter_and_coverage():
         "report",
         "--redact",
         "CHATVAULT_EXCLUDED_CONTACTS",
-        "decrypted/message/message_0.db",
-        "v0.4.0",
+        "demo_mode",
+        "excluded=true",
         "references/workflows.md",
     ):
         assert required_term in combined, f"Skill missing required workflow coverage: {required_term}"

@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Popcornnnnnnnn/chatvault-mcp",
   "title": "ChatVault MCP",
-  "description": "On-device Desktop Chat 4.x MCP server with SQLCipher 4 decryption, FTS5 search, and guardrails.",
+  "description": "Search local Desktop Chat 4.x history, check unread conversations and prepare meeting briefs.",
   "websiteUrl": "https://github.com/Popcornnnnnnnn/chatvault-mcp",
   "repository": {
     "url": "https://github.com/Popcornnnnnnnn/chatvault-mcp",

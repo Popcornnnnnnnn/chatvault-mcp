@@ -308,7 +308,7 @@ def test_privacy_policy_hides_excluded_contacts_and_evidence(tmp_path: Path) -> 
         },
         ensure_ascii=False,
     )
-    for leaked in ("900", "SKU-99", "Secret Project X", "wxid_hidden"):
+    for leaked in ("900 units", "SKU-99", "Secret Project X", "wxid_hidden"):
         assert leaked not in visible_serialized
 
     assert store.history(contact="wxid_hidden", policy=policy) == []

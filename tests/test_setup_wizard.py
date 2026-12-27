@@ -57,6 +57,77 @@ def test_build_client_snippet_for_all_supported_clients():
             assert "claude mcp add wechat --" in live["snippet"]
 
 
+def test_codex_toml_preserves_non_bmp_paths(tmp_path: Path):
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
+    info = build_client_snippet(
+        "codex", command=str(tmp_path / "工具 🌟" / "chatvault-mcp"),
+        demo=True, demo_dir=str(tmp_path / "测试 🚀"), toolsets="triage", read_only=True,
+    )
+    assert tomllib.loads(info["snippet"])["mcp_servers"]["wechat-demo"] == info["entry"]
+
+
+@pytest.mark.parametrize("flags", [
+    ["--read-only"], ["--no-read-only"], ["--core-only"], ["--no-core-only"],
+    ["--toolsets", "triage"], ["--demo", "--demo-dir", "sample"],
+])
+def test_setup_http_cannot_apply_server_launch_flags(tmp_path, flags):
+    target = tmp_path / "cursor.json"
+    runner = CliRunner()
+    args = ["setup", "--transport", "streamable-http", *flags]
+    preview = runner.invoke(main, [*args, "--client", "codex", "--print"])
+    assert preview.exit_code != 0 and "use --transport stdio" in preview.output
+    result = runner.invoke(main, [
+        *args, "--client", "cursor", "--write", "--config-path", str(target), "--json",
+    ])
+    assert result.exit_code != 0
+    error = json.loads(result.stdout)["error"]
+    assert "stdio" in error and "streamable-http" in error
+    assert not target.exists()
+
+
+def test_claude_code_json_exposes_unquoted_windows_arguments(monkeypatch):
+    exe = r"C:\Program Files\ChatVault\chatvault-mcp.exe"
+    monkeypatch.setattr("chatvault_mcp.setup_wizard.resolve_cli_command", lambda **kwargs: exe)
+    result = CliRunner().invoke(main, [
+        "setup", "--client", "claude-code", "--demo", "--read-only", "--toolsets", "triage", "--json",
+    ])
+    assert result.exit_code == 0
+    config = json.loads(result.stdout)
+    assert config["server_name"] == "wechat-demo"
+    assert config["entry"] == {
+        "command": exe,
+        "args": ["mcp", "--transport", "stdio", "--toolsets", "triage", "--read-only", "--demo"],
+    }
+
+
+def test_setup_http_demo_explains_alias_without_polluting_snippets(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = ["setup", "--client", "cursor", "--transport", "streamable-http", "--demo"]
+    runner = CliRunner()
+    preview = runner.invoke(main, args)
+    assert preview.exit_code == 0 and "only names the entry wechat-demo" in preview.output
+    printed = runner.invoke(main, [*args, "--print"])
+    assert json.loads(printed.output)["mcpServers"]["wechat-demo"] == {"url": "http://127.0.0.1:8302/mcp"}
+    target = tmp_path / "cursor.json"
+    result = runner.invoke(main, [*args, "-i", "--config-path", str(target)], input="cursor\ny\n")
+    assert result.exit_code == 0 and "--core-only" not in result.output
+    assert json.loads(target.read_text(encoding="utf-8")) == json.loads(printed.output)
+
+
+def test_setup_http_invalid_scope_fails_before_outbound_write(tmp_path):
+    target = tmp_path / "outbound.json"
+    result = CliRunner().invoke(main, [
+        "setup", "--client", "cursor", "--transport", "streamable-http",
+        "--read-only", "--outbound", "--config", str(target),
+    ])
+    assert result.exit_code != 0 and "stdio" in result.output
+    assert not target.exists()
+
+
 def test_write_client_config_preserves_existing_servers_and_creates_backup(tmp_path: Path):
     """--write safely merges mcpServers with .bak backup and refuses corrupt JSON."""
     cfg_file = tmp_path / "claude_desktop_config.json"

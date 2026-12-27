@@ -18,18 +18,24 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
-      docs-only: ${{ steps.diff.outputs.docs-only }}
+      tree: ${{ steps.diff.outputs.tree }}
+      skip-suites: ${{ steps.diff.outputs.docs-only == 'true' || (steps.reuse.outcome == 'success' && steps.reuse.outputs.result == 'true') }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 2
+          persist-credentials: false
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Compare the tested merge tree with its base. Pushes and unknown bases run
-          # everything. READMEs, skills and contract docs are test inputs.
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+          # READMEs, skills and contract docs are test inputs.
           if [[ -n "$BASE" ]] && files="$(git diff --name-only --no-renames "$BASE" HEAD)" &&
              [[ -n "$files" ]] && ! grep -Fxvq \
                -e CHANGELOG.md -e CONTRIBUTING.md -e SECURITY.md \
@@ -39,9 +45,29 @@ jobs:
             echo "docs-only=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check for an identical, fully tested PR
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/github-script@v9
+        env:
+          TREE: ${{ steps.diff.outputs.tree }}
+        with:
+          script: |
+            const previousRun = require('./.github/scripts/reuse-ci.cjs')
+            const run = await previousRun(github, context, process.env.TREE)
+            if (!run) {
+              core.info('No matching full PR pass. Running all suites.')
+              return false
+            }
+            const url = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${run}`
+            await core.summary.addRaw(`Reusing [PR tests](${url}) for Git tree \`${process.env.TREE}\`. Packaging still runs.`).write()
+            return true
+
   macos-suite:
     needs: changes
-    if: needs.changes.outputs.docs-only != 'true'
+    if: needs.changes.outputs.skip-suites != 'true'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -84,14 +110,15 @@ jobs:
       matrix:
         python-version: ["3.10", "3.13"]
     steps:
-      - name: Verify combined macOS result
+      # The main push reads this exact step name from the Actions jobs API.
+      - name: "Verify macOS for ${{ github.ref }} tree ${{ needs.changes.outputs.tree }}"
         env:
           CHANGES: ${{ needs.changes.result }}
-          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
+          SKIP_SUITES: ${{ needs.changes.outputs.skip-suites }}
           SUITE: ${{ needs.macos-suite.result }}
         run: |
           test "$CHANGES" = success
-          if [[ "$DOCS_ONLY" == true ]]; then
+          if [[ "$SKIP_SUITES" == true ]]; then
             test "$SUITE" = skipped
           else
             test "$SUITE" = success
@@ -99,7 +126,7 @@ jobs:
 
   test-linux:
     needs: changes
-    if: needs.changes.outputs.docs-only != 'true'
+    if: needs.changes.outputs.skip-suites != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -134,6 +161,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
           cache-suffix: "lint-3.12"
+
+      - name: Check CI reuse policy
+        run: node --test .github/scripts/reuse-ci.test.cjs
 
       - name: Run Ruff lint gate
         run: uvx ruff check src tests
@@ -205,12 +235,12 @@ jobs:
           cache-suffix: "windows-3.12"
 
       - name: Install dependencies (with dev extra)
-        if: needs.changes.outputs.docs-only != 'true'
+        if: needs.changes.outputs.skip-suites != 'true'
         shell: pwsh
         run: uv sync --locked --python 3.12 --extra dev
 
       - name: Run pytest suite on Windows
-        if: needs.changes.outputs.docs-only != 'true'
+        if: needs.changes.outputs.skip-suites != 'true'
         shell: pwsh
         env:
           PYTHONUTF8: "1"

@@ -6,15 +6,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-import ntpath
 import os
-from pathlib import Path, PureWindowsPath
-import shutil
+from pathlib import Path
 import stat
 import unicodedata
 
-from chatvault_mcp.private_files import reject_path_symlinks
+from chatvault_mcp.private_files import reject_path_symlinks, windows_reserved_name
 from chatvault_mcp.sync_e2e.crypto import SyncError
 
 MAX_DATA = 128 * 1024 * 1024
@@ -22,12 +22,7 @@ MAX_ENTRIES = 20_000
 
 
 def checked_path(path: Path) -> Path:
-    path = reject_path_symlinks(path.expanduser())
-    if os.name == "nt":
-        for part in (*path.parents, path):
-            if part.exists() and part.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise SyncError("Reparse points are not supported.")
-    return path.resolve()
+    return reject_path_symlinks(path.expanduser()).resolve()
 
 
 def disjoint(left: Path, right: Path) -> None:
@@ -35,12 +30,6 @@ def disjoint(left: Path, right: Path) -> None:
     a, b = (_portable(str(path)) for path in (left, right))
     if Path(a).is_relative_to(b) or Path(b).is_relative_to(a):
         raise SyncError("Keep client state, relay, source and output directories separate.")
-
-
-def _reserved(leaf: str) -> bool:
-    if hasattr(ntpath, "isreserved"):
-        return ntpath.isreserved(leaf)
-    return PureWindowsPath(leaf).is_reserved()
 
 
 def _portable(name: str) -> str:
@@ -87,7 +76,7 @@ class FileTree:
                 or _portable(name) in names
                 or not leaf
                 or leaf.endswith((" ", "."))
-                or _reserved(leaf)
+                or windows_reserved_name(leaf)
                 or any(c in '<>:"\\|?*' or ord(c) < 32 for c in leaf)
                 or name.count("/") >= 64
                 or len(name.encode("utf-8")) > 4096
@@ -105,6 +94,7 @@ class FileTree:
 
     @classmethod
     def capture(cls, root: Path) -> FileTree:
+        root = checked_path(root)
         entries = []
         data = bytearray()
 
@@ -132,25 +122,51 @@ class FileTree:
         return tree
 
     def restore(self, output: Path) -> None:
-        # Validate the entire authenticated input before claiming a fresh directory.
+        with self.restoring(output):
+            pass
+
+    @contextmanager
+    def restoring(self, output: Path) -> Iterator[None]:
+        """Keep rollback active through the caller's checkpoint write."""
         self.validate()
+        output = checked_path(output)
         try:
             output.mkdir(mode=0o700)
         except FileExistsError:
             raise SyncError("Output already exists. Choose a new directory.") from None
+        created = [(output, output.lstat())]
         try:
             offset = 0
             for name, size in self.entries:
-                target = output / name
+                target = reject_path_symlinks(output / name, check_leaf=False)
                 if size is None:
                     target.mkdir(mode=0o700)
+                    created.append((target, target.lstat()))
                     continue
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
                 with os.fdopen(os.open(target, flags, 0o600), "wb") as stream:
+                    created.append((target, os.fstat(stream.fileno())))
                     stream.write(memoryview(self.data)[offset : offset + size])
                     stream.flush()
                     os.fsync(stream.fileno())
                 offset += size
+            yield
         except BaseException:
-            shutil.rmtree(output)
+            # Never recursively delete items another writer added during a failed pull.
+            incomplete = False
+            for path, original in reversed(created):
+                try:
+                    reject_path_symlinks(path)
+                    if not os.path.samestat(original, path.lstat()):
+                        incomplete = True
+                    elif stat.S_ISDIR(original.st_mode):
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    incomplete = True
+            if incomplete:
+                raise SyncError("Restore failed. Inspect remaining plaintext before retrying to a new directory.") from None
             raise
