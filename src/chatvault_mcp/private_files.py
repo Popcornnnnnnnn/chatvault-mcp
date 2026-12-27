@@ -18,9 +18,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+import ntpath
 import os
-from pathlib import Path
-import shutil
+from pathlib import Path, PureWindowsPath
 import stat
 import sys
 import tempfile
@@ -152,8 +152,23 @@ def _shared_system_dirs() -> set[Path]:
     return dirs
 
 
+def windows_reserved_name(name: str) -> bool:
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(name)
+    return PureWindowsPath(name).is_reserved()
+
+
+def _is_link(info: os.stat_result) -> bool:
+    # Junctions and other Windows reparse points need not report S_IFLNK.
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _reject_path_symlinks(path: Path, *, check_leaf: bool = True) -> Path:
     """Reject symlinks along path segments without following them; return normalized abs path."""
+    if os.name == "nt" and path.drive and not path.is_absolute():
+        raise OSError(errno.EINVAL, "Drive-relative private paths are not supported")
     raw = path if path.is_absolute() else (Path.cwd() / path)
     parts = raw.parts
     curr = Path(parts[0])
@@ -164,6 +179,8 @@ def _reject_path_symlinks(path: Path, *, check_leaf: bool = True) -> Path:
         if part == "..":
             curr = curr.parent
             continue
+        if os.name == "nt" and (":" in part or windows_reserved_name(part)):
+            raise OSError(errno.EINVAL, "Reserved Windows path component")
         curr = curr / part
         if is_last and not check_leaf:
             continue
@@ -171,7 +188,7 @@ def _reject_path_symlinks(path: Path, *, check_leaf: bool = True) -> Path:
             st = os.lstat(curr)
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(st.st_mode) and not _is_system_root_symlink(curr, st):
+        if _is_link(st) and not _is_system_root_symlink(curr, st):
             raise OSError(errno.ELOOP, "Symlink not permitted in private path")
     return curr
 
@@ -198,7 +215,7 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
                 os.mkdir(curr, 0o700)
             except FileExistsError:
                 st = os.lstat(curr)
-                if stat.S_ISLNK(st.st_mode) and not _is_system_root_symlink(curr, st):
+                if _is_link(st) and not _is_system_root_symlink(curr, st):
                     raise OSError(errno.ELOOP, "Symlink not permitted in private path")
                 if not stat.S_ISDIR(st.st_mode):
                     raise OSError(errno.ENOTDIR, "Expected a directory in private path")
@@ -217,7 +234,7 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
                     finally:
                         os.close(fd)
         else:
-            if stat.S_ISLNK(st.st_mode):
+            if _is_link(st):
                 if not (_is_system_root_symlink(curr, st) and curr.is_dir()):
                     raise OSError(errno.ELOOP, "Symlink not permitted in private path")
             elif not stat.S_ISDIR(st.st_mode):
@@ -233,7 +250,7 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
 
     if sys.platform == "win32" or euid is None or fchmod is None or not o_directory:
         info = os.lstat(abs_dir)
-        if stat.S_ISLNK(info.st_mode):
+        if _is_link(info):
             raise OSError(errno.ELOOP, "Symlink not permitted in private path")
         if not stat.S_ISDIR(info.st_mode):
             raise OSError(errno.ENOTDIR, "Expected a private directory")
@@ -277,8 +294,7 @@ def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterat
     _make_private_directory(path.parent, invoking_user_owner())
     # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
     lock_path = path.parent / f".{path.name}.lock"
-    if lock_path.is_symlink():
-        raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+    lock_path = _reject_path_symlinks(lock_path)
     if fcntl is None:
         thread_lock = _get_thread_file_lock(lock_path)
         budget = max(0.1, float(timeout_seconds))
@@ -288,16 +304,15 @@ def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterat
         fd: int | None = None
         locked = False
         try:
-            if lock_path.is_symlink():
-                raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+            _reject_path_symlinks(lock_path)
             fd = os.open(
                 lock_path,
                 os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
                 0o600,
             )
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError("Refusing linked or non-regular lock file")
             if msvcrt is not None:
                 while True:
                     try:
@@ -326,8 +341,8 @@ def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterat
     acquired = False
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError("Refusing linked or non-regular lock file")
         owner = invoking_user_owner()
         geteuid = getattr(os, "geteuid", None)
         fchown = getattr(os, "fchown", None)
@@ -378,7 +393,7 @@ def private_output(
     """Write privately, then publish the completed file atomically."""
     if mode not in ("w", "wb", "wt"):
         raise ValueError(f"Unsupported private output mode: {mode!r}")
-    _reject_path_symlinks(path, check_leaf=True)
+    path = _reject_path_symlinks(path, check_leaf=True)
     _make_private_directory(path.parent, owner)
     options = {"encoding": "utf-8"} if "b" not in mode else {}
     with tempfile.NamedTemporaryFile(mode, dir=path.parent, delete=False, **options) as output:
@@ -398,30 +413,20 @@ def private_output(
                 from chatvault_mcp.platform.fs import safe_replace
 
                 safe_replace(temp_path, path)
+            elif sys.platform == "win32":
+                # Windows rename never replaces a destination, even if it appears
+                # after the check. Publish the flushed file without a partial copy.
+                if os.path.lexists(path):
+                    raise FileExistsError(errno.EEXIST, "File exists", str(path))
+                os.rename(temp_path, path)
             else:
-                try:
-                    os.link(temp_path, path)
-                except FileExistsError:
-                    raise
-                except (AttributeError, NotImplementedError, OSError) as exc:
-                    if getattr(exc, "errno", None) == errno.EEXIST:
-                        raise FileExistsError(errno.EEXIST, "File exists", str(path)) from exc
-                    if sys.platform != "win32":
-                        raise
-                    excl_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-                    fd = os.open(path, excl_flags, 0o600)
-                    try:
-                        with os.fdopen(fd, "wb") as dst, temp_path.open("rb") as src:
-                            shutil.copyfileobj(src, dst)
-                            dst.flush()
-                            os.fsync(dst.fileno())
-                    except BaseException:
-                        path.unlink(missing_ok=True)
-                        raise
+                os.link(temp_path, path)
             _fsync_dir_best_effort(path.parent)
         finally:
-            output.close()
-            temp_path.unlink(missing_ok=True)
+            try:
+                output.close()
+            finally:
+                temp_path.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -429,7 +434,7 @@ def open_private_input(path: Path, *, require_owner: bool = False, mode: str = "
     """Open a regular file and tighten existing owner-managed permissions."""
     if mode not in ("r", "rt", "rb"):
         raise ValueError(f"Unsupported private input mode: {mode!r}")
-    _reject_path_symlinks(path, check_leaf=True)
+    path = _reject_path_symlinks(path, check_leaf=True)
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)

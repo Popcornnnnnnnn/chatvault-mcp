@@ -23,17 +23,16 @@ import logging
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from chatvault_mcp.db.media_crypto import AudioDecoderUnavailableError, MediaDecodeError, UnsupportedWXGFError
 from chatvault_mcp.db.message_format import (
-    _safe_http_url,
     _safe_parse_xml,
     strip_group_sender_prefix,
 )
 from chatvault_mcp.db.reader import binding_message
-from chatvault_mcp.privacy import PrivacyPolicy, redact_text
+from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite
 from chatvault_mcp.private_files import (
     _make_private_directory,
@@ -42,10 +41,13 @@ from chatvault_mcp.private_files import (
     private_output,
 )
 from chatvault_mcp.reports.exporters import (
-    _MAX_MEDIA_COPY_BYTES,
     _parse_rich_content,
+    _read_export_media,
+    _redact_export_text,
     _safe_filename_stem,
     _safe_wikilink_label,
+    _vault_file,
+    sanitize_clipping_url,
 )
 from chatvault_mcp.reports.html_reports import (
     _extract_msg_text,
@@ -53,7 +55,6 @@ from chatvault_mcp.reports.html_reports import (
     _parse_ts,
     _safe_dt_utc,
     _safe_int,
-    _safe_url,
 )
 
 logger = logging.getLogger("chatvault_mcp.reports.obsidian_sync")
@@ -119,32 +120,6 @@ def _neutralize_managed_markers(text: str) -> str:
 def _safe_obsidian_wikilink_label(raw: Any) -> str:
     """Sanitize a wikilink label and neutralize any spoofed managed-block markers."""
     return _neutralize_managed_markers(_safe_wikilink_label(str(raw or "")))
-
-
-def sanitize_clipping_url(raw_url: Any, *, redact: bool = False) -> str:
-    """Validate HTTP(S) URL, strip sensitive query params, and optionally redact embedded PII."""
-    safe = _safe_url(raw_url)
-    if not safe:
-        return ""
-    cleaned = _safe_http_url(safe)
-    if not cleaned:
-        return ""
-    if redact:
-        parts = urlsplit(cleaned)
-        decoded_path = unquote(parts.path)
-        redacted_path, _ = redact_text(decoded_path, redact_urls=False)
-        final_path = parts.path if redacted_path == decoded_path else redacted_path
-        if parts.query:
-            redacted_pairs = [
-                (k, redact_text(v, redact_urls=False)[0])
-                for k, v in parse_qsl(parts.query, keep_blank_values=True)
-            ]
-            final_query = urlencode(redacted_pairs, safe="[]_")
-        else:
-            final_query = ""
-        cleaned = urlunsplit((parts.scheme, parts.netloc, final_path, final_query, ""))
-        cleaned, _ = redact_text(cleaned, redact_urls=False)
-    return cleaned
 
 
 def _empty_watermark_state() -> Dict[str, Any]:
@@ -417,11 +392,11 @@ def extract_article_clipping(
         title = description[:80].strip() if description else (source or "Shared Article")
 
     if redact:
-        title = redact_text(title)[0]
-        description = redact_text(description)[0]
-        source = redact_text(source)[0]
-        shared_by = redact_text(shared_by)[0]
-        shared_in = redact_text(shared_in)[0]
+        title = _redact_export_text(title)
+        description = _redact_export_text(description)
+        source = _redact_export_text(source)
+        shared_by = _redact_export_text(shared_by)
+        shared_in = _redact_export_text(shared_in)
 
     dedup_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
     return {
@@ -501,19 +476,18 @@ def _write_clipping_if_new(
     extra_frontmatter: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, Optional[Path], bool]:
     """Write a deduplicated clipping note under Clippings/; return (stem_rel, path, created)."""
+    if clippings_dir.parent != out_dir_resolved:
+        raise ValueError("Unsafe clipping output path outside vault")
     dedup_key = str(clipping["dedup_key"])
     existing_rel = dedup_keys.get(dedup_key)
-    if existing_rel:
-        existing_path = (out_dir_resolved / existing_rel).resolve()
-        if existing_path.is_relative_to(out_dir_resolved) and existing_path.is_file():
+    if existing_rel and Path(existing_rel).parent == Path("Clippings"):
+        existing_path = _vault_file(clippings_dir, Path(existing_rel).name)
+        if existing_path.is_file():
             return existing_rel[:-3] if existing_rel.endswith(".md") else existing_rel, existing_path, False
 
     title_stem = _safe_filename_stem(str(clipping.get("title") or "article"), fallback="article")[:72]
     clip_filename = f"{title_stem}-{dedup_key[:8]}.md"
-    clip_path = (clippings_dir / clip_filename).resolve()
-    clippings_resolved = clippings_dir.resolve()
-    if not clip_path.is_relative_to(clippings_resolved) or not clip_path.is_relative_to(out_dir_resolved):
-        raise ValueError("Unsafe clipping output path outside vault")
+    clip_path = _vault_file(clippings_dir, clip_filename)
 
     rel_path = f"Clippings/{clip_filename}"
     if clip_path.exists():
@@ -523,7 +497,7 @@ def _write_clipping_if_new(
         return f"Clippings/{clip_path.stem}", clip_path, False
 
     md_content = _render_clipping_note(clipping, tags=tags, extra_frontmatter=extra_frontmatter)
-    with private_output(clip_path, "w") as out:
+    with private_output(clip_path, "w", replace=False) as out:
         out.write(md_content)
     dedup_keys[dedup_key] = rel_path
     return f"Clippings/{clip_path.stem}", clip_path, True
@@ -534,18 +508,8 @@ def _store_media_by_hash(
     attachments_dir: Path,
 ) -> Optional[Tuple[str, bool]]:
     """Copy a local regular media file into attachments/<sha256[:16]><ext> without duplicates."""
-    if not src_path.exists() or src_path.is_symlink() or not src_path.is_file():
-        return None
-    try:
-        size = src_path.stat().st_size
-    except OSError:
-        return None
-    if size > _MAX_MEDIA_COPY_BYTES:
-        return None
-
-    try:
-        data = src_path.read_bytes()
-    except OSError:
+    data = _read_export_media(src_path)
+    if data is None:
         return None
 
     digest = hashlib.sha256(data).hexdigest()[:16]
@@ -554,18 +518,11 @@ def _store_media_by_hash(
         ext = ""
 
     _make_private_directory(attachments_dir, None)
-    attach_resolved = attachments_dir.resolve()
-    dest = (attach_resolved / f"{digest}{ext}").resolve()
-    if not dest.is_relative_to(attach_resolved):
-        return None
-    if dest.is_symlink():
-        return None
+    dest = _vault_file(attachments_dir, f"{digest}{ext}")
     if dest.exists():
-        if not dest.is_file():
-            return None
-        return dest.name, False
+        return (dest.name, False) if _read_export_media(dest) == data else None
 
-    with private_output(dest, "wb") as out:
+    with private_output(dest, "wb", replace=False) as out:
         out.write(data)
     return dest.name, True
 
@@ -637,7 +594,7 @@ def _resolve_message_media_and_transcript(
             ValueError,
             RuntimeError,
         ) as exc:
-            logger.debug("Skipping unavailable media for %s/%s: %s", session_id, source_id, exc)
+            logger.debug("Skipping unavailable media (%s)", type(exc).__name__)
             media_skipped = True
 
     # 3. Inline voice transcript (explicit field or MultimodalIndex lookup)
@@ -652,7 +609,7 @@ def _resolve_message_media_and_transcript(
             transcript = found.strip()
 
     if transcript and redact:
-        transcript, _ = redact_text(transcript)
+        transcript = _redact_export_text(transcript)
 
     return stored_name, created_new, media_skipped, transcript
 
@@ -823,7 +780,8 @@ def _render_incremental_messages(
                 msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown"
             )
             if redact:
-                speaker_raw = redact_text(speaker_raw)[0]
+                speaker_raw = _redact_export_text(speaker_raw)
+                hm = _redact_export_text(hm)
             speaker_link = f"[[{_safe_obsidian_wikilink_label(speaker_raw)}]]"
             recalled_tag = " *(recalled)*" if msg.get("recalled") else ""
 
@@ -842,8 +800,6 @@ def _render_incremental_messages(
             )
             parse_input.clear()
             body_text = parsed["text"].replace("\r\n", "\n").replace("\r", "\n")
-            if redact:
-                body_text = redact_text(body_text)[0]
             body_text = _neutralize_managed_markers(body_text)
 
             if "\n" in body_text:
@@ -854,9 +810,8 @@ def _render_incremental_messages(
             else:
                 lines.append(f"- **{hm}** {speaker_link}{recalled_tag}: {body_text}")
 
-            sanitized_url = _neutralize_managed_markers(
-                sanitize_clipping_url(parsed.get("url") or "", redact=redact)
-            )
+            url = parsed["url"] if redact else sanitize_clipping_url(parsed["url"])
+            sanitized_url = _neutralize_managed_markers(url)
             if sanitized_url:
                 lines.append(f"  - Link: {sanitized_url}")
 
@@ -878,28 +833,21 @@ def _render_incremental_messages(
 
             if parsed["reply_to"]:
                 rt = parsed["reply_to"]
-                ref_speaker = redact_text(rt["speaker"])[0] if redact else rt["speaker"]
-                ref_quote = redact_text(rt["quote"])[0] if redact else (rt["quote"] or "")
-                ref_quote = _neutralize_managed_markers(ref_quote)
-                ref_link = f"[[{_safe_obsidian_wikilink_label(ref_speaker)}]]"
+                ref_quote = _neutralize_managed_markers(rt["quote"] or "")
+                ref_link = f"[[{_safe_obsidian_wikilink_label(rt['speaker'])}]]"
                 lines.append(f"> [!quote] Reply to {ref_link}")
                 for qline in ref_quote.replace("\r\n", "\n").splitlines() or [""]:
                     lines.append(f"> {qline}")
 
             if parsed["merged_items"]:
                 mtitle = parsed["merged_title"] or "Merged Forward"
-                if redact:
-                    mtitle = redact_text(mtitle)[0]
                 mtitle = _neutralize_managed_markers(mtitle)
                 lines.append(f"> [!quote] Merged Forward: {mtitle}")
                 for item in parsed["merged_items"]:
-                    sp_raw = redact_text(item["speaker"])[0] if redact else item["speaker"]
-                    sp_link = f"[[{_safe_obsidian_wikilink_label(sp_raw)}]]"
+                    sp_link = f"[[{_safe_obsidian_wikilink_label(item['speaker'])}]]"
                     raw_time = _neutralize_managed_markers(str(item["time"])) if item["time"] else ""
                     t_label = f"[{raw_time}] " if raw_time else ""
                     content_line = item["content"].replace("\r\n", " ").replace("\n", " ")
-                    if redact:
-                        content_line = redact_text(content_line)[0]
                     content_line = _neutralize_managed_markers(content_line)
                     lines.append(f"> - {t_label}{sp_link}: {content_line}")
 
@@ -1121,13 +1069,13 @@ def _sync_favorites_into_vault(
         safe_url = sanitize_clipping_url(fav.get("url") or "", redact=redact)
 
         if redact:
-            raw_title = redact_text(raw_title)[0]
-            raw_desc = redact_text(raw_desc)[0]
-            raw_text = redact_text(raw_text)[0]
-            raw_source = redact_text(raw_source)[0]
-            raw_from = redact_text(raw_from)[0]
-            raw_chat = redact_text(raw_chat)[0]
-            raw_tags = [redact_text(str(t))[0] for t in raw_tags if str(t).strip()]
+            raw_title = _redact_export_text(raw_title)
+            raw_desc = _redact_export_text(raw_desc)
+            raw_text = _redact_export_text(raw_text)
+            raw_source = _redact_export_text(raw_source)
+            raw_from = _redact_export_text(raw_from)
+            raw_chat = _redact_export_text(raw_chat)
+            raw_tags = [_redact_export_text(str(t)) for t in raw_tags if str(t).strip()]
 
         dt = _safe_dt_utc(ut)
         shared_at = dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt is not None else ""
@@ -1165,9 +1113,7 @@ def _sync_favorites_into_vault(
         else:
             stem = _safe_filename_stem(title, fallback=f"favorite-{fav_key}")[:72]
             fav_filename = f"{stem}-fav{fav_key}.md"
-            fav_path = (favorites_dir / fav_filename).resolve()
-            if not fav_path.is_relative_to(out_dir_resolved):
-                raise ValueError("Unsafe favorite output path outside vault")
+            fav_path = _vault_file(favorites_dir, fav_filename)
             if fav_path.exists():
                 if fav_path.is_symlink() or not fav_path.is_file():
                     raise ValueError(f"Refusing non-regular favorite target: {fav_filename}")
@@ -1206,7 +1152,7 @@ def _sync_favorites_into_vault(
                 if body_content:
                     lines.extend(["", body_content])
                 lines.append("")
-                with private_output(fav_path, "w") as out:
+                with private_output(fav_path, "w", replace=False) as out:
                     out.write("\n".join(lines))
                 synced_files.append(str(fav_path))
 
@@ -1245,10 +1191,8 @@ def _resolve_session_note_path(
             and Path(stored_name).name == stored_name
             and ".." not in stored_name
         ):
-            candidate = (out_dir_resolved / stored_name).resolve()
-            if candidate.is_relative_to(out_dir_resolved):
-                used_filenames.add(stored_name.casefold())
-                return candidate
+            used_filenames.add(stored_name.casefold())
+            return _vault_file(out_dir_resolved, stored_name)
 
     base_stem = _safe_filename_stem(session_name, fallback="wechat-session")
     stem = base_stem
@@ -1262,10 +1206,7 @@ def _resolve_session_note_path(
             fname = f"{base_stem}-{suffix}-{counter}.md"
             counter += 1
     used_filenames.add(fname.casefold())
-    candidate = (out_dir_resolved / fname).resolve()
-    if not candidate.is_relative_to(out_dir_resolved):
-        raise ValueError("Unsafe output path outside output_dir")
-    return candidate
+    return _vault_file(out_dir_resolved, fname)
 
 
 def sync_obsidian_vault(
@@ -1326,6 +1267,8 @@ def sync_obsidian_vault(
         return cached_meta_index
 
     tags_list = _normalize_tags(tags, default=["wechat"])
+    if redact:
+        tags_list = [_redact_export_text(tag) for tag in tags_list]
 
     attachments_dir = out_dir_resolved / "attachments"
     clippings_dir = out_dir_resolved / "Clippings"
@@ -1400,6 +1343,8 @@ def sync_obsidian_vault(
             visible_msgs.append(m_copy)
 
         sorted_msgs = _sort_messages_for_sync(visible_msgs)
+        display_title = _redact_export_text(resolved_name) if redact else resolved_name
+        display_sid = _redact_export_text(sid) if redact else sid
         stored_entry = sessions_state.get(sid)
         raw_stored_ids = stored_entry.get("last_second_ids") if stored_entry else None
         stored_ids: Optional[List[str]] = (
@@ -1423,7 +1368,7 @@ def sync_obsidian_vault(
         repaired = None
         pending = set(pending_image_ids(stored_entry))
         if with_media and media_manager and pending:
-            note = _resolve_session_note_path(out_dir_resolved, sid, resolved_name, stored_entry, used_filenames)
+            note = _resolve_session_note_path(out_dir_resolved, sid, display_title, stored_entry, used_filenames)
             if note.is_file():
                 with open_private_input(note, mode="r") as fh:
                     original = fh.read()
@@ -1461,8 +1406,8 @@ def sync_obsidian_vault(
                     {
                         "path": str(out_dir_resolved / existing_name) if existing_name else "",
                         "filename": existing_name,
-                        "title": str(stored_entry.get("session_name") or resolved_name),
-                        "session": sid,
+                        "title": display_title if redact else str(stored_entry.get("session_name") or resolved_name),
+                        "session": display_sid,
                         "new_messages": 0,
                         "total_synced": _safe_int(stored_entry.get("synced_count"), 0),
                         "updated": False,
@@ -1478,8 +1423,6 @@ def sync_obsidian_vault(
                     }
                 )
             continue
-
-        display_title = redact_text(resolved_name)[0] if redact else resolved_name
 
         md_path = _resolve_session_note_path(
             out_dir_resolved,
@@ -1532,7 +1475,7 @@ def sync_obsidian_vault(
         elif existing_text is None:
             final_text = _build_new_session_note(
                 display_title,
-                sid,
+                display_sid,
                 exported_at,
                 total_synced,
                 tags_list,
@@ -1632,7 +1575,7 @@ def sync_obsidian_vault(
                 "path": str(md_path),
                 "filename": md_path.name,
                 "title": display_title,
-                "session": sid,
+                "session": display_sid,
                 "new_messages": len(new_msgs),
                 "total_synced": total_synced,
                 "updated": True,

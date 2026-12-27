@@ -30,7 +30,16 @@ from chatvault_mcp.crypto.decrypt import PAGE_SZ, derive_mac_key, encrypt_page
 from chatvault_mcp.crypto.passphrase_keys import derive_db_key_from_passphrase
 from chatvault_mcp.db import media_crypto
 from chatvault_mcp.db.multimodal_index import INDEX_FILENAME
-from chatvault_mcp.doctor import _derive_image_keys, format_doctor_report, run_doctor
+from chatvault_mcp.doctor import _check_wechat_app, _derive_image_keys, format_doctor_report, run_doctor
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_wechat_app_skips_macos_bundle_check_elsewhere(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    check = _check_wechat_app(tmp_path / "WeChat.app", pid=None)
+    assert check["status"] == "info"
+    assert "hint" not in check
+    assert "installed" not in check.get("details", {})
 
 
 def test_derive_image_keys_separates_logged_out_from_missing_samples(tmp_path: Path):

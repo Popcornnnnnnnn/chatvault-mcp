@@ -26,7 +26,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-import urllib.request
+from unittest.mock import Mock
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -61,6 +61,7 @@ from chatvault_mcp.privacy_scope import (
     SessionMetaIndex,
     filter_index_hit,
 )
+from chatvault_mcp.private_files import private_output
 from chatvault_mcp.reply.ledger import OutboundLedger
 from chatvault_mcp.reply.models import OutboundRequest
 from chatvault_mcp.reports.exporters import _parse_rich_content
@@ -559,7 +560,7 @@ def test_connection_server_sessions_and_resolve_apply_spotlighting(tmp_path: Pat
 
 
 def test_rest_api_blocks_docs_bad_host_origin_and_redacts_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _, reader = _build_synthetic_db(tmp_path)
     try:
@@ -636,18 +637,55 @@ def test_rest_api_blocks_docs_bad_host_origin_and_redacts_errors(
             reader,
             "list_chats",
             lambda **kw: (_ for _ in ()).throw(
-                RuntimeError("boom /Users/victim/secret wxid_secret123456")
+                RuntimeError("synthetic-private-diagnostic /Users/victim/secret wxid_secret123456")
             ),
         )
-        no_raise_client = TestClient(app, raise_server_exceptions=False)
-        r_500 = no_raise_client.get(
+        # The ASGI server must not receive a raw exception to log after the 500.
+        r_500 = client.get(
             "/api/chats",
             headers={"Authorization": f"Bearer {_TEST_TOKEN}", "Host": "127.0.0.1:8300"},
         )
         assert r_500.status_code == 500
         assert r_500.json() == {"detail": "Internal server error"}
+        assert r_500.headers["cache-control"] == "no-store"
+        assert "RuntimeError" in caplog.text
+        assert "synthetic-private-diagnostic" not in caplog.text
     finally:
         reader.close()
+
+
+def test_rest_sync_checks_origin_before_work_and_omits_private_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sync = Mock(side_effect=OSError("synthetic-private-diagnostic"))
+    monkeypatch.setattr("chatvault_mcp.api.server.SyncManager.sync_all", sync)
+    config, reader = _build_synthetic_db(tmp_path)
+    authority = "127.0.0.1:8300"
+    app = create_api_app(config, reader, api_token=_TEST_TOKEN, allowed_hosts=[authority])
+    with reader, TestClient(app, base_url=f"http://{authority}") as client:
+        client.headers["Authorization"] = f"Bearer {_TEST_TOKEN}"
+        assert client.post("/api/sync", headers={"Origin": "http://127.0.0.1:8301"}).status_code == 403
+        sync.assert_not_called()
+        response = client.post("/api/sync", headers={"Origin": f"http://{authority}"})
+        sync.assert_called_once()
+        assert response.status_code == 200
+        assert response.json()["log"] == ["Sync error: OSError"]
+        assert "synthetic-private-diagnostic" not in caplog.text
+
+
+def test_private_output_aborted_replacement_preserves_existing_file(tmp_path: Path) -> None:
+    target = tmp_path / "runtime" / "private.txt"
+    with private_output(target, "w") as output:
+        output.write("original")
+    with pytest.raises(RuntimeError, match="cancelled"):
+        with private_output(target, "w") as output:
+            output.write("partial")
+            if os.name == "posix":
+                assert stat.S_IMODE(os.fstat(output.fileno()).st_mode) == 0o600
+                assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+            raise RuntimeError("cancelled")
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_text(encoding="utf-8") == "original"
 
 
 # ---------------------------------------------------------------------------
@@ -671,12 +709,11 @@ async def test_pending_ledger_row_does_not_bypass_elicitation_or_toxic_flow(
         def __exit__(self, *a):
             return None
 
-        def read(self):
+        def read(self, size=None):
             return b'{"status":"ok","retcode":0}'
 
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeResp(),
     )
 
@@ -1741,6 +1778,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "export obsidian": ["export", "obsidian", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/obs"],
         "favorites": ["favorites", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
         "find": ["find", "urgent", "--db-dir", "{db}", "--config", "{cfg}"],
+        "graph": ["graph", "update", "--db-dir", "{db}", "--config", "{cfg}"],
         "open-loops": ["open-loops", "--db-dir", "{db}", "--config", "{cfg}"],
         "report daily": ["report", "daily", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/daily.html"],
         "report favorites": ["report", "favorites", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/favs.html"],
@@ -1749,6 +1787,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "resolve": ["resolve", "BobSecret", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
         "threads": ["threads", "wxid_alice", "--db-dir", "{db}", "--config", "{cfg}"],
         "timeline": ["timeline", "--db-dir", "{db}", "--config", "{cfg}"],
+        "workflow evaluate": [
+            "--config", "{cfg}", "workflow", "--rules", "{out}/rules.json",
+            "evaluate", "--db-dir", "{db}", "--since", "0", "--dry-run",
+        ],
     }
 
     # Explicit registry of non-privacy-read / server / admin / companion / outbound commands
@@ -1779,6 +1821,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "decrypt",
         "demo",
         "doctor",
+        "e2e-sync init",
+        "e2e-sync pull",
+        "e2e-sync push",
+        "e2e-sync status",
         "import-zip",
         "index",
         "info",
@@ -1812,8 +1858,16 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "serve",
         "setup",
         "sync",
+        "triage",  # Explicit JSONL only, no contact DB. Covered by test_local_triage.
         "triggers check",
         "upgrade",
+        "vision",  # Local screen capture only. Never reads account or archive databases.
+        "workflow approve",
+        "workflow dry-run",
+        "workflow execute",
+        "workflow list",
+        "workflow reject",
+        "workflow show",
     }
 
     registered = set(privacy_read_specs) | non_read_commands
@@ -1865,6 +1919,8 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
     )
     out_root = tmp_path / "outs"
     out_root.mkdir()
+    rules_file = Path(__file__).resolve().parents[1] / "docs/workflow/rules.json"
+    (out_root / "rules.json").write_bytes(rules_file.read_bytes())
     runner = CliRunner()
 
     # 1. With intact contact.db, favorites and resolve must hide excluded records

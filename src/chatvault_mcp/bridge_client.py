@@ -19,6 +19,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -29,13 +30,30 @@ from chatvault_mcp.privacy import redact_data, redact_sensitive
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_RESPONSE_BYTES = 1_048_576
-_MAX_ERROR_BYTES = 65_536
 _APPROVAL_FILTERS = frozenset({"pending", "approved", "rejected", "all"})
 _ILINK_SENDER_FILTERS = frozenset({"all", "pending", "approved", "blocked"})
 
 
 class BridgeClientError(RuntimeError):
     """Raised when a loopback bridge control/status request fails."""
+
+
+def validate_send_timeout(timeout: float) -> float:
+    value = float(timeout)
+    if isinstance(timeout, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError("Send timeout must be finite and positive")
+    return value
+
+
+def read_adapter_response(response: http.client.HTTPResponse) -> bytes:
+    raw = response.read(_MAX_RESPONSE_BYTES + 1)
+    if len(raw) > _MAX_RESPONSE_BYTES:
+        raise BridgeClientError(f"Bridge response exceeded {_MAX_RESPONSE_BYTES} bytes limit")
+    # HTTPResponse.read(size) can return a valid JSON prefix on premature EOF.
+    remaining = getattr(response, "length", None)
+    if isinstance(remaining, int) and remaining > 0:
+        raise BridgeClientError("Incomplete bridge response")
+    return raw
 
 
 def response_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -59,7 +77,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(
             req.full_url,
             code,
-            f"redirect blocked for SSRF protection -> {newurl}",
+            "redirect blocked",
             headers,
             fp,
         )
@@ -184,12 +202,8 @@ def _request_loopback_json(
     req = urllib.request.Request(target_url, data=body_bytes, headers=headers, method=method)
     opener = _build_safe_opener()
     try:
-        with opener.open(req, timeout=float(timeout)) as resp:
-            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                raise BridgeClientError(
-                    f"Bridge response exceeded {_MAX_RESPONSE_BYTES} bytes limit"
-                )
+        with opener.open(req, timeout=validate_send_timeout(timeout)) as resp:
+            raw = read_adapter_response(resp)
             text = raw.decode("utf-8").strip()
             data = json.loads(text, object_pairs_hook=response_object) if text else {}
             if include_http_status and isinstance(data, dict):
@@ -197,41 +211,14 @@ def _request_loopback_json(
                 data["http_status"] = resp.status
             return data
     except urllib.error.HTTPError as err:
-        detail = ""
-        try:
-            if err.fp is not None:
-                raw_err = err.fp.read(_MAX_ERROR_BYTES)
-                err_text = raw_err.decode("utf-8", errors="replace").strip()
-                try:
-                    parsed_err = json.loads(err_text)
-                    if isinstance(parsed_err, dict):
-                        detail = str(
-                            parsed_err.get("reason")
-                            or parsed_err.get("detail")
-                            or parsed_err.get("status")
-                            or err_text
-                        )
-                    else:
-                        detail = err_text
-                except json.JSONDecodeError:
-                    detail = err_text
-        except Exception:
-            detail = ""
-        msg = f"HTTP {err.code}: {detail or err.reason or 'bridge error'}"
-        raise BridgeClientError(_scrub_secret_text(msg, extra_secret=token)) from err
+        # Error bodies and reason phrases may echo private messages or labels.
+        with err:
+            reason = "redirect blocked" if 300 <= err.code < 400 else "bridge request failed"
+            raise BridgeClientError(f"HTTP {err.code}: {reason}") from None
     except BridgeClientError:
         raise
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        http.client.HTTPException,
-        json.JSONDecodeError,
-        ValueError,
-    ) as exc:
-        raise BridgeClientError(
-            _scrub_secret_text(str(exc) or type(exc).__name__, extra_secret=token)
-        ) from exc
+    except (OSError, http.client.HTTPException, ValueError, RecursionError, OverflowError) as exc:
+        raise BridgeClientError(f"Bridge request failed ({type(exc).__name__})") from None
 
 
 def fetch_bridge_status(
@@ -380,21 +367,36 @@ def resolve_ilink_sender(
     timeout: float = 5.0,
 ) -> Dict[str, Any]:
     """Approve or block a quarantined iLink sender on localhost bridge."""
-    clean_sender = str(sender_id or "").strip()
-    if not clean_sender:
-        raise ValueError("sender_id is required")
+    clean_sender = sender_id.strip() if isinstance(sender_id, str) else ""
+    if not clean_sender or not clean_sender.isprintable() or " " in clean_sender:
+        raise ValueError("A single sender_id is required")
     path = "/ilink/approve" if approve else "/ilink/reject"
     payload: Dict[str, Any] = {"sender_id": clean_sender}
     if approve and display_name:
         payload["display_name"] = str(display_name)
-    data = _request_loopback_json(
-        send_api_url,
-        path,
-        method="POST",
-        payload=payload,
-        token=token,
-        timeout=timeout,
-    )
-    if not isinstance(data, dict):
-        raise BridgeClientError(f"Expected JSON object from bridge {path}")
+    try:
+        data = _request_loopback_json(
+            send_api_url,
+            path,
+            method="POST",
+            payload=payload,
+            token=token,
+            timeout=timeout,
+            include_http_status=True,
+        )
+    except BridgeClientError as exc:
+        raise BridgeClientError(f"{exc}. Check the sender list before repeating this decision.") from None
+    sender = data.get("sender") if isinstance(data, dict) else None
+    if (
+        not isinstance(sender, dict)
+        or data.get("http_status") != 200
+        or data.get("status") != "ok"
+        or data.get("success", True) is not True
+        or data.get("error")
+        or data.get("sender_id", clean_sender) != clean_sender
+        or sender.get("sender_id") != clean_sender
+        or sender.get("status") != ("approved" if approve else "blocked")
+    ):
+        raise BridgeClientError("iLink decision unconfirmed. Check the sender list before repeating this decision.")
+    data.pop("http_status")
     return data

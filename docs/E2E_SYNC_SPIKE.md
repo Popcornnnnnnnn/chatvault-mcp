@@ -1,5 +1,7 @@
 # Issue #64 E2E encrypted multi-device sync spike
 
+For the local CLI and encrypted export format, see [Encrypted export snapshots](E2E_SYNC.md). This historical document describes the separate delta prototype.
+
 Status: design spike and minimal runnable vertical slice. Local branch only; no network, cloud, iOS, VPS, UI or production audit. Implementation commit: `83e561b` (this document is committed separately).
 
 ## Vertical slice

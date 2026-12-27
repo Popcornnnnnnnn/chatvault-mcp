@@ -90,6 +90,8 @@ def _make_check(
 
 
 def _check_wechat_app(wechat_app: Path, *, pid: Any = _UNSET) -> Dict[str, Any]:
+    if sys.platform != "darwin":
+        return _make_check("wechat_app", "WeChat Client", "info", "macOS app bundle check skipped")
     resolved_pid: Optional[int] = find_wechat_pid() if pid is _UNSET else pid
     if not wechat_app.is_dir():
         return _make_check(
@@ -1408,7 +1410,7 @@ def run_doctor(
             if accounts:
                 wechat_base_dir = accounts[0].account_dir
 
-    wechat_pid = find_wechat_pid()
+    wechat_pid = find_wechat_pid() if sys.platform == "darwin" else None
     wechat_app_chk = _check_wechat_app(wechat_app_path, pid=wechat_pid)
     wechat_version = (wechat_app_chk.get("details") or {}).get("version")
     raw_mode = json_cfg.get("send_outbound_mode")

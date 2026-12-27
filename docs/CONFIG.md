@@ -2,25 +2,36 @@
 
 > **Rename & compatibility (v0.8.0):** Primary CLI is `chatvault-mcp`, Python module is `chatvault_mcp`, and environment variables use the `CHATVAULT_*` prefix. Legacy API identifiers (`wechat_core_*` / `wechat_*` tools, `wechat-core://` URIs, `wechat.*` schemas, server IDs), CLI aliases (`wechat-mcp`, `popcornnn-wechat-mcp`), the `wechat_mcp` Python import shim, `WECHAT_*` environment variable fallbacks, and upstream Desktop Chat 4.x client paths remain unchanged for backward compatibility.
 
-## Silent call routing
+## First connection
 
-Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
+For your first query, use a separate **read-only demo**. It contains three synthetic conversations and needs no desktop account. If an agent is already connected, check its server name and `demo_mode` before running an example. Do not switch an existing account to demo mode.
 
-## Optional GPT-Live call assistant
+**With an MCP client and uv**, use the [demo entry in the README](../README_EN.md). The client starts the stdio process. An idle terminal after starting the server directly means it may be waiting for MCP requests.
 
-`call-assistant` uses `local` by default. For full-duplex audio on macOS install `pip install 'popcornnn-chatvault-mcp[live]'`, or use `uv sync --extra live` from source. The Live engine needs CoreAudio process monitoring, ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
+**With the installed CLI**, choose your client and preview its entry. These examples do not write client configuration.
 
-Set `OPENAI_API_KEY` through your environment's secret manager. If it is empty or unset, the assistant looks for a macOS Keychain generic password with service `chatvault-call-assistant` and account `openai`. Keep the key out of CLI arguments and policy files. Missing credentials, a missing extra or a failed connection stop the run. Only explicit `--engine openai-live` enables this service.
+```bash
+chatvault-mcp setup --client codex --demo --read-only --toolsets triage --print
+chatvault-mcp setup --client claude-code --demo --read-only --toolsets triage --print
+chatvault-mcp setup --client cursor --demo --read-only --toolsets triage --print
+```
 
-Follow local rules on notice and consent **before** streaming. Caller audio and any other sound routed to BlackHole go to OpenAI. The assistant sets `store:false` and saves no live audio locally. Abuse-monitoring data may still be retained for up to 30 days. Voice sessions cost approximately US$0.05 per minute (2026-12-27). The default 240-second budget is about US$0.20. Speaker replies are audible in the room.
+Use one entry. The setup command calls it `wechat-demo`. The hand-written README example uses `chatvault-demo`. Apply it in the chosen client with permission and reconnect. If the client cannot find the executable, give it the absolute path returned by `command -v chatvault-mcp` or `where.exe chatvault-mcp` on Windows.
 
-The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
+Ask **“Where and when did Alice suggest meeting?”** Expect **Coffee Lab, tomorrow at 3 pm**. [Check the tool responses](TOOLS.md#first-query) to distinguish a working connection from a configuration preview.
 
-## Local call transcripts
+For a CLI check without an MCP client, create the demo first. Verification reads the existing workspace.
 
-Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
+```bash
+chatvault-mcp demo --json
+chatvault-mcp setup --demo --read-only --toolsets triage --verify --json
+```
 
-`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
+After the owner chooses to connect an authorized local archive, use a separate entry without `--demo`. Keep `--read-only --toolsets triage` for daily queries. Check `demo_mode=false` and `db_available=true` on that server before interpreting real results. Real query results may be sent to the selected model. Read-only access still allows local snapshot refresh. See [client examples](#mcp-client-configurations) for other configurations.
+
+## Visible chat without database access
+
+On macOS 14+, run `chatvault-mcp vision --check` to check Screen Recording permission, then `chatvault-mcp vision --once` for a redacted observation. See [visible chat OCR](VISION_FALLBACK.md) for window selection, privacy limits and incremental watching.
 
 ## Outbound ledger upgrade
 
@@ -177,9 +188,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EXCLUDED_CONTACTS` | Empty | Comma-separated contact wxids, remarks, nicknames, or aliases hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_GROUPS` | Empty | Comma-separated `@chatroom` IDs or group display names hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
-| `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 40 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
-| `CHATVAULT_MCP_TOOLSETS` | Unset (all/core) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`) |
-| `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Same as `--read-only` (`34` full / `27` core). MCP tools may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`). Read-only demo tools write nothing. |
+| `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Remove legacy aliases from the selected tools. With no explicit toolset, this leaves 40 core tools. |
+| `CHATVAULT_MCP_TOOLSETS` | Unset (50 tools) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`). Explicit `default` means `triage` (10 tools). Explicit `core` and `all` include [three opt-in reads](TOOLS.md#core-fastmcp-tools-40-tools). |
+| `CHATVAULT_MCP_GRAPH` | `0` | Set to `1` to enable two read-only [memory graph](MEMORY_GRAPH.md) resource templates when the selected tools include `wechat_core_relationships`. Build the graph separately with `chatvault-mcp graph update`. |
+| `CHATVAULT_MCP_READ_ONLY` | `0` (`false`) | Same as `--read-only` (`34` standard / `27` core when toolsets are unset). MCP tools may update only the local decrypted snapshot, sync state and recall archive (`recall-archive.sqlite`). Read-only demo tools write nothing. |
 | `CHATVAULT_MCP_DEMO` | `0` (`false`) | Start `chatvault-mcp mcp` against an isolated synthetic demo sandbox |
 | `CHATVAULT_MCP_SPOTLIGHTING` | `1` (`true`) | Frame untrusted chat content with Spotlighting metadata (`--spotlighting` / `--no-spotlighting`) |
 | `CHATVAULT_MCP_SPOTLIGHTING_MODE` | `envelope` | Spotlighting mode: `envelope` or `delimited` |
@@ -201,6 +213,13 @@ The first launch of `chatvault-mcp api` or `chatvault-mcp serve --mode all` crea
 clients should read that file and send its contents as a bearer token. For remote
 clients, terminate HTTPS at a reverse proxy forwarding to the loopback listener.
 Stdio MCP clients use their existing configuration.
+
+The built-in REST and MCP HTTP servers disable Uvicorn access logs. Request paths
+and query strings can contain chat identifiers and search terms. Check logging
+separately if you run a reverse proxy or a custom ASGI server. REST validation
+errors report the field, error type and message without returning the submitted
+value. Unexpected REST failures return a generic 500 and log the exception type.
+
 When Desktop Chat 4.x source discovery fails, stdio can serve existing history from an
 explicitly configured `decrypted_dir` or `CHATVAULT_DECRYPTED_DIR`.
 
@@ -211,50 +230,53 @@ check their ownership and permissions before reusing them.
 
 ## MCP Client Configurations
 
+These examples assume an installed CLI and one authorized local snapshot. For synthetic data, use the [demo configuration](#first-connection) instead. Merge a single entry into the client and preserve any existing servers. For a non-default configuration, preview the entry with `chatvault-mcp setup --client <client> --config <file> --read-only --toolsets triage --print`.
+
 ### Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`)
+
 ```json
 {
   "mcpServers": {
     "wechat": {
       "command": "chatvault-mcp",
-      "args": ["mcp", "--transport", "stdio"],
-      "env": {
-        "CHATVAULT_DB_DIR": "/Users/USERNAME/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_xxxx/db_storage",
-        "CHATVAULT_KEYS_FILE": "/Users/USERNAME/.config/chatvault-mcp/keys.json",
-        "CHATVAULT_DECRYPTED_DIR": "/Users/USERNAME/.local/share/chatvault-mcp/decrypted"
-      }
+      "args": ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"]
     }
   }
 }
 ```
-
-> **Quick onboarding (`chatvault-mcp setup`):** Run `chatvault-mcp setup --interactive` for a guided walkthrough, `chatvault-mcp setup --verify` for a read-only query smoke check, `chatvault-mcp setup --outbound --outbound-mode ilink` to configure a localhost send bridge safely (`0600` + allowlist enabled), or `chatvault-mcp setup --client <client> --write` (JSON clients only: `claude-desktop`, `cursor`, `antigravity`, `windsurf`, `openclaw`, with `.bak` backup) / `--print` (required for `codex` and `claude-code`). Add `--demo` to connect an isolated synthetic sandbox first.
 
 ### Cursor (`~/.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
-```json
-{
-  "mcpServers": {
-    "wechat": {
-      "command": "chatvault-mcp",
-      "args": ["mcp", "--transport", "stdio"]
-    }
-  }
-}
-```
+
+Use the same JSON entry as Claude Desktop. To generate a client-specific entry, use `setup --client <client> --read-only --toolsets triage --print`. After reviewing the preview, you can replace `--print` with `--write` for Claude Desktop, Cursor, Antigravity, Windsurf or OpenClaw. Setup backs up an existing file before changing it. Codex and Claude Code support preview only.
 
 ### Claude Code
+
+The generated `--print` command uses POSIX shell quoting. For Windows paths with spaces, use the structured entry in PowerShell. Preview the first two lines and run the final two only after reviewing the executable and arguments.
+
+```powershell
+$registration = chatvault-mcp setup --client claude-code --read-only --toolsets triage --json | ConvertFrom-Json
+$registration.entry
+$serverArgs = @($registration.server_name, '--', $registration.entry.command) + $registration.entry.args
+claude mcp add @serverArgs
+```
+
+For a POSIX shell with ChatVault on the client’s PATH, use
+
 ```bash
-claude mcp add wechat -- chatvault-mcp mcp --transport stdio
+claude mcp add wechat -- chatvault-mcp mcp --transport stdio --read-only --toolsets triage
 ```
 
 ### Codex (`~/.codex/config.toml`)
+
 ```toml
 [mcp_servers.wechat]
 command = "chatvault-mcp"
-args = ["mcp", "--transport", "stdio"]
+args = ["mcp", "--transport", "stdio", "--read-only", "--toolsets", "triage"]
 ```
 
 ### Read-only connections and Streamable HTTP
+
+An HTTP client connects to an existing server. Set `--read-only`, `--toolsets`, `--core-only` and `--demo-dir` on that server. With `setup --transport streamable-http`, version 0.9.2 silently ignores these options when generating a client entry. The development build rejects them, including explicit `--no-read-only` and `--no-core-only`. In both versions, `setup --demo` only names the HTTP entry `wechat-demo`. Check `wechat_core_health` on the connected endpoint for `demo_mode=true` before trying a demo query. A local `setup --verify` cannot verify the endpoint.
 
 Streamable HTTP (`/mcp`) works in both single-account mode and isolated connection-profile mode. It binds strictly to loopback (`127.0.0.1` or `::1`), enforces exact `Host` (`421`) and `Origin` (`403`) DNS-rebinding checks, and requires `Authorization: Bearer <token>` (`401`) on every request.
 
@@ -361,6 +383,28 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 - **Whisper model auto-discovery:** When `CHATVAULT_WHISPER_MODEL` / `whisper_model_path` is unset, `chatvault-mcp index --voice` scans `~/.local/share/chatvault-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `CHATVAULT_TRANSCRIBE_CMD` / `transcribe_cmd`.
 - **Chat history FTS5 indexing (`--chats`):** Opt in via `chatvault-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
 
+## Silent call routing
+
+> The following call options describe the development branch. The 0.9.2 package does not include GPT-Live, silent routing with a separate feed, or the live transcript viewer. Check the [changelog](../CHANGELOG.md) before configuring calls.
+
+Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
+
+## Optional GPT-Live call assistant
+
+`call-assistant` uses `local` by default. For full-duplex audio on macOS in a checkout that includes the Live engine, use `uv sync --extra live`. The Live engine needs CoreAudio process monitoring, ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
+
+Set `OPENAI_API_KEY` through your environment's secret manager. If it is empty or unset, the assistant looks for a macOS Keychain generic password with service `chatvault-call-assistant` and account `openai`. Keep the key out of CLI arguments and policy files. Missing credentials, a missing extra or a failed connection stop the run. Only explicit `--engine openai-live` enables this service.
+
+Follow local rules on notice and consent **before** streaming. Caller audio and any other sound routed to BlackHole go to OpenAI. The assistant sets `store:false` and saves no live audio locally. Abuse-monitoring data may still be retained for up to 30 days. Voice sessions cost approximately US$0.05 per minute (2026-12-27). The default 240-second budget is about US$0.20. Speaker replies are audible in the room.
+
+The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
+
+## Local call transcripts
+
+Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
+
+`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
+
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
 - **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue`, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
@@ -395,6 +439,6 @@ chatvault-mcp daemon uninstall --label local.chatvault.alpha --config "$config_a
 - **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS Desktop Chat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `chatvault-mcp doctor`, `chatvault-mcp demo`, `chatvault-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading client container directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In Desktop Chat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
-- **Linux and Windows key acquisition (Windows live scan unverified on a real Windows machine):** Linux has no built-in live key extraction (`--method lldb` and `--shadow-bootstrap` target macOS; `--method vm` targets macOS/Windows). Windows now includes built-in `ctypes` live key extraction (`chatvault-mcp keys --method auto` or `--method vm` scans `Weixin.exe` memory and verifies keys against `db_storage` Page 1 HMACs), implemented but not yet verified on a real Windows machine. Signing into the desktop client does not create `keys.json`. Supply your own authorized, matching key file or 32-byte raw passphrase via `chatvault-mcp keys --import <file>` (`wxkey`, `wechat-cli`, `wcdb-key-tool`, `greenbubbles`, or standard `keys.json`), `chatvault-mcp keys --passphrase-file <file>`, or `chatvault-mcp keys --discover-external` as a fallback; without keys, use `chatvault-mcp demo` or `chatvault-mcp import-zip`.
+- **Windows and Linux are in testing.** Compatibility depends on the OS, desktop client build and ChatVault version. See the [release notes](../CHANGELOG.md) for differences between 0.9.2 and the development branch. Start with the [read-only demo](#first-connection) or use `chatvault-mcp import-zip` for an authorized export.
 - **`window_sharing` warning on macOS Desktop Chat 4.2.2 (`kCGWindowSharingState=0` / `NSWindowSharingNone`):** The main window blocks screenshots, which only affects screenshot/GUI tooling (such as `wxsend`); local database decryption, sync, search, MCP, and REST reads are unaffected.
 - **`database is locked` during decryption:** `chatvault-mcp` reads live WAL frames into memory snapshots; if contention persists, run `chatvault-mcp sync --force`.

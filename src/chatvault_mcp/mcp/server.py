@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastMCP server registering exactly 49 tools (39 Core + 10 legacy aliases) with safe error envelopes."""
+"""FastMCP server with a configurable tool catalog and safe error envelopes."""
 from __future__ import annotations
 
 import asyncio
@@ -30,11 +30,12 @@ import sqlite3
 import stat
 import sys
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote
 
 import mcp.types as mcp_types
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import Field
 
 from chatvault_mcp.config import (
     Config,
@@ -814,6 +815,30 @@ def create_mcp_server(
                 base_kw["session"] = session
             return list(reader.search_messages(q_str, **base_kw)), False
 
+    def _read_page(
+        fetch: Callable[[int, int], list], limit: int, offset: int
+    ) -> tuple[list, bool]:
+        """The reader caps each fetch at 1000, even for a one-row lookahead."""
+        rows = fetch(min(1000, limit + 1), offset)
+        if len(rows) == limit == 1000:
+            return rows, bool(fetch(1, offset + limit))
+        return rows[:limit], len(rows) > limit
+
+    def _search_page(query: str, limit: int, offset: int, **filters: Any) -> tuple[list, bool]:
+        def fetch(size: int, start: int) -> list:
+            rows, supported = _search_reader(query, limit=size, offset=start, **filters)
+            if supported or not start:
+                return rows
+            # Older readers only return a prefix. Never issue a cursor past that prefix.
+            if start >= 1000:
+                return []
+            needed = min(1000, start + size)
+            if needed > size:
+                rows, _ = _search_reader(query, limit=needed, offset=0, **filters)
+            return rows[start:]
+
+        return _read_page(fetch, limit, offset)
+
     def _run_privacy_filtered_search(
         q_str: str,
         *,
@@ -905,11 +930,8 @@ def create_mcp_server(
                     )
                     if fm is not None
                 ]
-                has_more_uncapped = len(raw_res) == 1000
-            else:
-                has_more_uncapped = len(raw_res) == probe_limit and probe_limit == 1000
             page = filtered_all[parsed_offset : parsed_offset + eff_limit]
-            return page, (len(filtered_all) > need_count or has_more_uncapped)
+            return page, len(filtered_all) > need_count
 
         if parsed_offset == 0:
             kept_first = [
@@ -953,7 +975,7 @@ def create_mcp_server(
         return paged.items, paged.has_more
 
     # -----------------------------------------------------------------------
-    # 39 Core Tools
+    # Core tools
     # -----------------------------------------------------------------------
 
     def _queue_info() -> dict:
@@ -1078,12 +1100,10 @@ def create_mcp_server(
             eff_offset = max(0, int(offset))
             policy = _get_privacy_policy()
             if policy.is_empty:
-                fetch_lim = min(1000, eff_limit + 1)
-                raw_sessions = reader.list_chats(limit=fetch_lim, offset=eff_offset, **filter_kw)
-                has_more = len(raw_sessions) > eff_limit or (
-                    eff_limit == 1000 and len(raw_sessions) == 1000
+                sessions, has_more = _read_page(
+                    lambda lim, off: reader.list_chats(limit=lim, offset=off, **filter_kw),
+                    eff_limit, eff_offset,
                 )
-                sessions = raw_sessions[:eff_limit]
             else:
                 meta_index = _build_session_meta_index(policy)
                 unqueried_filter_kw = {k: v for k, v in filter_kw.items() if k != "query"}
@@ -1195,17 +1215,22 @@ def create_mcp_server(
     def wechat_core_contacts(
         query: str = "", limit: int = 50, refresh: bool = False, offset: int = 0
     ) -> dict:
-        """Search the existing local contact directory literally."""
+        """Search local contacts literally. Page by offset with limit clamped to 1–1000."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
             policy = _get_privacy_policy()
+            eff_limit = max(1, min(int(limit), 1000))
+            eff_offset = max(0, int(offset))
+
+            def fetch(lim: int, off: int) -> list:
+                return reader.list_contacts(query=query, limit=lim, offset=off)
+
             if policy.is_empty:
-                contacts = reader.list_contacts(query=query, limit=limit, offset=offset)
-                has_more = len(contacts) == limit
+                contacts, has_more = _read_page(fetch, eff_limit, eff_offset)
             else:
                 meta_index = _build_session_meta_index(policy, include_chats=False)
                 paged = filter_paged_items(
-                    lambda lim, off: reader.list_contacts(query=query, limit=lim, offset=off),
+                    fetch,
                     lambda c: not is_session_excluded(
                         policy,
                         str(c.get("username") or ""),
@@ -1215,16 +1240,16 @@ def create_mcp_server(
                         extra_alias=str(c.get("alias") or ""),
                         extra_tags=c.get("tags"),
                     ),
-                    limit=limit,
-                    offset=offset,
+                    limit=eff_limit,
+                    offset=eff_offset,
                 )
                 contacts, has_more = paged.items, paged.has_more
             return {
                 "schema": "wechat.core.v1",
                 "contacts": contacts,
                 "total": len(contacts),
-                "offset": offset,
-                "limit": limit,
+                "offset": eff_offset,
+                "limit": eff_limit,
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
@@ -1348,7 +1373,7 @@ def create_mcp_server(
         cursor: Optional[str] = None,
         refresh: bool = False,
         offset: int = 0,
-        order: str = "asc",
+        order: Literal["asc", "desc"] = "asc",
         latest: bool = False,
         compact: bool = False,
         sender: Optional[str] = None,
@@ -1577,7 +1602,7 @@ def create_mcp_server(
         max_messages_per_thread: int = 20,
         max_snippet_chars: int = 240,
         min_messages: int = 1,
-        sort_by: str = "recency",
+        sort_by: Literal["recency", "activity"] = "recency",
         refresh: bool = False,
         include_recalls: bool = True,
     ) -> dict:
@@ -2044,7 +2069,7 @@ def create_mcp_server(
         contact: str,
         days: int = 90,
         max_messages: int = 100,
-        format: str = "markdown",
+        format: Literal["markdown", "json"] = "markdown",
         refresh: bool = False,
         ctx: Optional[Context] = None,
     ) -> dict:
@@ -2523,10 +2548,9 @@ def create_mcp_server(
                     compact=compact,
                 )
             else:
-                fetch_lim = min(1000, eff_limit + 1)
-                raw, supported = _search_reader(
+                res, has_more = _search_page(
                     query,
-                    limit=fetch_lim,
+                    limit=eff_limit,
                     offset=parsed_offset,
                     session=session,
                     since_time=since_val,
@@ -2535,27 +2559,6 @@ def create_mcp_server(
                     sender=sender,
                     compact=compact,
                 )
-                if not supported and parsed_offset > 0:
-                    need_lim = min(1000, parsed_offset + eff_limit + 1)
-                    if need_lim > fetch_lim:
-                        raw, _ = _search_reader(
-                            query,
-                            limit=need_lim,
-                            offset=0,
-                            session=session,
-                            since_time=since_val,
-                            until_time=until,
-                            type_=type_,
-                            sender=sender,
-                            compact=compact,
-                        )
-                    res = raw[parsed_offset : parsed_offset + eff_limit]
-                    has_more = len(raw) > parsed_offset + eff_limit or (
-                        need_lim == 1000 and len(raw) == 1000
-                    )
-                else:
-                    has_more = len(raw) > eff_limit or (eff_limit == 1000 and len(raw) == 1000)
-                    res = raw[:eff_limit]
 
             out_payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
@@ -2624,10 +2627,9 @@ def create_mcp_server(
                 res, has_more = [], False
                 scanned = 0
             elif policy.is_empty:
-                fetch_lim = min(1000, eff_limit + 1)
-                raw, supported = _search_reader(
+                res, has_more = _search_page(
                     query,
-                    limit=fetch_lim,
+                    limit=eff_limit,
                     offset=parsed_offset,
                     since_time=since_val,
                     until_time=until,
@@ -2636,26 +2638,6 @@ def create_mcp_server(
                     compact=compact,
                 )
                 check_cancelled()
-                if not supported and parsed_offset > 0:
-                    need_lim = min(1000, parsed_offset + eff_limit + 1)
-                    if need_lim > fetch_lim:
-                        raw, _ = _search_reader(
-                            query,
-                            limit=need_lim,
-                            offset=0,
-                            since_time=since_val,
-                            until_time=until,
-                            type_=type_,
-                            sender=sender,
-                            compact=compact,
-                        )
-                    res = raw[parsed_offset : parsed_offset + eff_limit]
-                    has_more = len(raw) > parsed_offset + eff_limit or (
-                        need_lim == 1000 and len(raw) == 1000
-                    )
-                else:
-                    has_more = len(raw) > eff_limit or (eff_limit == 1000 and len(raw) == 1000)
-                    res = raw[:eff_limit]
                 scanned = len(res)
                 completed_steps = 1
                 if completed_steps < total_steps:
@@ -2698,9 +2680,12 @@ def create_mcp_server(
 
                 if policy.is_empty:
                     idx_res = (
-                        multimodal_index.search_hybrid(query, client=embed_client, mode="hybrid", limit=eff_limit, offset=0)
+                        multimodal_index.search_hybrid(
+                            query, client=embed_client, mode="hybrid",
+                            limit=eff_limit, offset=parsed_offset,
+                        )
                         if semantic
-                        else multimodal_index.search(query, limit=eff_limit, offset=0)
+                        else multimodal_index.search(query, limit=eff_limit, offset=parsed_offset)
                     )
                     idx_hits = idx_res.get("results", [])
                     completed_steps += 1
@@ -2708,7 +2693,13 @@ def create_mcp_server(
                     report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
                     fav_hits = [
                         strip_internal_favorite_fields(dict(f)) if isinstance(f, Mapping) else f
-                        for f in (favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", []) if favorites_reader.available() else [])
+                        for f in (
+                            favorites_reader.search_favorites(
+                                query, limit=eff_limit, offset=parsed_offset
+                            ).get("favorites", [])
+                            if favorites_reader.available()
+                            else []
+                        )
                     ]
                 else:
                     _, vis_favs = query_visible_favorites(
@@ -2716,14 +2707,15 @@ def create_mcp_server(
                     )
                     idx_res = search_scoped_index(
                         policy, multimodal_index, favorites_reader, meta_index, query,
-                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit, offset=0,
+                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit,
+                        offset=parsed_offset,
                         embed_client=embed_client, visible_favorites=vis_favs, check_cancelled=check_cancelled,
                     )
                     idx_hits = list(idx_res.get("results") or [])
                     completed_steps += 1
                     check_cancelled()
                     report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
-                    fav_hits = vis_favs[:eff_limit]
+                    fav_hits = vis_favs[parsed_offset : parsed_offset + eff_limit]
                 payload["index_results"] = idx_hits
                 payload["index_matches"] = len(idx_hits)
                 if semantic:
@@ -2753,7 +2745,7 @@ def create_mcp_server(
         semantic: bool = False,
         ctx: Optional[Context] = None,
     ) -> dict:
-        """Search decoded text/XML across authorized history; optionally include Favorites & lexical/hybrid index."""
+        """Search across chats. The cursor pages chat results only. Optional Favorites and lexical/hybrid index hits are top matches."""
         return await run_sync_with_progress(
             ctx,
             lambda: _sync_wechat_core_search_all(
@@ -4857,6 +4849,35 @@ def create_mcp_server(
             ensure_ascii=False,
         )
 
+    if get_env("CHATVAULT_MCP_GRAPH") == "1" and "wechat_core_relationships" in allowed_tools:
+        from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
+
+        def _graph_resource(view: str, target: str = "") -> str:
+            def _impl() -> dict:
+                try:
+                    result = LocalGraph(reader, policy_provider).query(view, target)
+                except MemoryGraphError:
+                    raise
+                except Exception:
+                    raise MemoryGraphError("Local graph unavailable. Check the snapshot and privacy settings.") from None
+                return {"schema": "wechat.graph.v1", "view": view, **result}
+
+            return json.dumps(safe_untrusted(_impl, source_session="__graph__"), ensure_ascii=False)
+
+        @server.resource(
+            "wechat-core://graph/{view}", name="wechat_graph", mime_type="application/json",
+            description="Read a local graph view (stats, people, groups, interactions, topics, facts).",
+        )
+        def resource_graph(view: str) -> str:
+            return _graph_resource(view)
+
+        @server.resource(
+            "wechat-core://graph/{view}/{target}", name="wechat_graph_target", mime_type="application/json",
+            description="Read members, neighbors, interactions, topics or facts by exact ID or unique display name.",
+        )
+        def resource_graph_target(view: str, target: str) -> str:
+            return _graph_resource(view, unquote(target))
+
     @server.resource(
         "wechat-core://index/stats",
         name="wechat_multimodal_index_stats",
@@ -4924,21 +4945,28 @@ def create_mcp_server(
         name="open_loops_triage",
         description="Prioritize unanswered DMs, group @mentions, and open commitments without auto-sending",
     )
-    def prompt_open_loops_triage(days: int = 14) -> str:
+    def prompt_open_loops_triage(
+        days: Annotated[int, Field(description="Lookback in days, clamped to 1–90. Defaults to 14.")] = 14,
+    ) -> str:
         eff_days = max(1, min(int(days), 90))
         digest = _build_open_loops_digest(eff_days)
+        tools = [f"`{name}`" for name in ("wechat_core_unread", "wechat_core_dossier") if name in server.allowed_tools]
+        cross_check = f"Cross-check urgent items with {' and '.join(tools)} if needed. " if tools else ""
         return (
-            f"Review the {eff_days}-day open loops below. Cross-check urgent items with "
-            "`wechat_core_unread` and `wechat_core_dossier` if additional context is needed, "
-            "prioritize what needs a response first, and draft suggested replies ONLY for the user "
+            f"Review the {eff_days}-day open loops below. {cross_check}"
+            "Prioritize what needs a response first, and draft suggested replies ONLY for the user "
             "to approve (do NOT send anything automatically).\n\n"
             f"{digest}"
         )
+
     @server.prompt(
         name="pre_meeting_brief",
         description="Assemble a concise pre-meeting briefing from a contact's offline WeChat dossier",
     )
-    def prompt_pre_meeting_brief(contact: str, days: int = 90) -> str:
+    def prompt_pre_meeting_brief(
+        contact: Annotated[str, Field(description="Contact name or identifier.")],
+        days: Annotated[int, Field(description="Lookback in days. Defaults to 90.")] = 90,
+    ) -> str:
         policy = _get_privacy_policy()
         meta_index = _build_session_meta_index(policy) if not policy.is_empty else SessionMetaIndex.empty()
         if not policy.is_empty and is_target_excluded(
@@ -4965,7 +4993,9 @@ def create_mcp_server(
         name="search_multimodal_recall",
         description="Answer a question using chat messages, Favorites, image OCR, and voice transcripts",
     )
-    def prompt_search_multimodal_recall(query: str) -> str:
+    def prompt_search_multimodal_recall(
+        query: Annotated[str, Field(description="Text to find across chats and indexed content.")],
+    ) -> str:
         bundle = _sync_wechat_core_search_all(query=query, limit=15, include_index=True)
         return (
             f"Answer the user's recall query '{query}' strictly from the local WeChat matches below "
@@ -4975,9 +5005,12 @@ def create_mcp_server(
 
     @server.prompt(
         name="group_digest",
-        description="Summarize recent messages, key topics, and recalls from a WeChat group chat",
+        description="Summarize recent messages and key topics from a WeChat group chat",
     )
-    def prompt_group_digest(group: str, limit: int = 50) -> str:
+    def prompt_group_digest(
+        group: Annotated[str, Field(description="Group name or exact session ID.")],
+        limit: Annotated[int, Field(description="Recent messages, clamped to 1–200. Defaults to 50.")] = 50,
+    ) -> str:
         def _build() -> str:
             target = group
             group_name = group
@@ -5065,8 +5098,9 @@ def create_mcp_server(
 
             probe = reader.get_messages(target, limit=1, offset=0)
             total = int(probe.get("total") or 0)
-            offset = max(0, total - max(1, min(int(limit), 200)))
-            msgs = reader.get_messages(target, limit=limit, offset=offset).get("messages", [])
+            eff_limit = max(1, min(int(limit), 200))
+            offset = max(0, total - eff_limit)
+            msgs = reader.get_messages(target, limit=eff_limit, offset=offset).get("messages", [])
             if not policy.is_empty and meta_index is not None:
                 msgs = policy.filter_messages(
                     msgs,

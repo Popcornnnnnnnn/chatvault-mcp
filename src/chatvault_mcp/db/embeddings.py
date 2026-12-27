@@ -150,13 +150,13 @@ def rrf_fuse(
     """Fuse ranked lexical and semantic doc keys using Reciprocal Rank Fusion."""
     eff_k = max(1, int(k))
     lex_rank: Dict[str, int] = {}
-    for idx, doc_id in enumerate(lexical_ids, start=1):
+    for doc_id in lexical_ids:
         if doc_id and doc_id not in lex_rank:
-            lex_rank[doc_id] = idx
+            lex_rank[doc_id] = len(lex_rank) + 1
     sem_rank: Dict[str, int] = {}
-    for idx, doc_id in enumerate(semantic_ids, start=1):
+    for doc_id in semantic_ids:
         if doc_id and doc_id not in sem_rank:
-            sem_rank[doc_id] = idx
+            sem_rank[doc_id] = len(sem_rank) + 1
 
     all_ids = set(lex_rank) | set(sem_rank)
     scored: List[Tuple[str, float, int, int]] = []
@@ -296,6 +296,8 @@ class LocalEmbeddingClient:
             raise ValueError(
                 f"Embedding count mismatch: expected {len(texts)}, got {len(ordered)}"
             )
+        if [row_idx for row_idx, _ in ordered] != list(range(len(texts))):
+            raise ValueError("Embedding response indices must cover 0..N-1 exactly once")
         return [vec for _, vec in ordered]
 
     def embed_texts(self, texts: Sequence[str]) -> List[List[float]]:

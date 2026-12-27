@@ -69,6 +69,7 @@ from chatvault_mcp.platform.secrets import load_saved_passphrase
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.private_files import (
     cross_process_file_lock,
+    fsync_dir_best_effort,
     invoking_user_owner,
     open_private_input,
     private_output,
@@ -387,6 +388,8 @@ def _wal_checksum_bytes(
 def parse_committed_wal_frames(
     wal_path: Path,
     page_size: Optional[int] = None,
+    *,
+    previous_commit: Optional[dict] = None,
 ) -> Tuple[Dict[int, bytes], int]:
     """Validate SQLite WAL header & frames and return (committed_pages, committed_db_size)."""
     if wal_path.is_symlink():
@@ -438,6 +441,7 @@ def parse_committed_wal_frames(
         committed_pages: Dict[int, bytes] = {}
         committed_db_size = 0
 
+        frame_number = 0
         while True:
             frame = f_wal.read(frame_len)
             if len(frame) < frame_len:
@@ -456,12 +460,22 @@ def parse_committed_wal_frames(
             if (s0, s1) != (f_cksum1, f_cksum2):
                 break
 
+            # A reused WAL can have the same salts and length but different
+            # history. Require the published commit in the validated prefix.
+            frame_number += 1
+            if previous_commit is not None and frame_number == previous_commit["frames"]:
+                if not db_size or previous_commit != _wal_tip(frame_number, frame[:24], memoryview(frame)[24:]):
+                    raise ValueError("Previous WAL commit was replaced")
+                previous_commit = None
+
             pending[pgno] = frame[24:frame_len]
             if db_size > 0:
                 committed_pages.update(pending)
                 pending.clear()
                 committed_db_size = db_size
 
+    if previous_commit is not None:
+        raise ValueError("Previous WAL commit was not reached")
     if committed_db_size <= 0:
         return {}, 0
 
@@ -584,6 +598,7 @@ def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4
                     f_db.write(page_data)
                 f_db.truncate(committed_db_size * page_size)
                 f_db.flush()
+                os.fsync(f_db.fileno())
 
         # Truncate WAL file to 0 bytes
         with open(snap_wal, "wb") as f_wal:
@@ -664,6 +679,18 @@ class _WalState:
         )
 
 
+def _wal_tip(
+    frames: int, header: bytes, body: bytes | memoryview, first_header: bytes = b""
+) -> dict:
+    return {
+        "salt": header[8:16].hex(),
+        "frames": frames,
+        "first_checksum": first_header[16:].hex() if first_header else "",
+        "checksum": header[16:].hex(),
+        "crc": zlib.crc32(body),
+    }
+
+
 def _inspect_wal(path: Path) -> _WalState:
     """Probe generation and commit boundary, leaving checksum validation to replay."""
     stride = PAGE_SZ + 24
@@ -711,12 +738,12 @@ def _inspect_wal(path: Path) -> _WalState:
                 last = frame_header(lo - 1)
         if not lo:
             return _WalState(st, salt, occupied)
+        first_header = frame_header(0)
         f.seek(32 + (lo - 1) * stride + 24)
         body = f.read(PAGE_SZ)
         if len(body) != PAGE_SZ:
             raise _SnapshotChanged("WAL truncated during probe")
-        tip = {"salt": salt.hex(), "frames": lo, "checksum": last[16:].hex(), "crc": zlib.crc32(body)}
-        return _WalState(st, salt, occupied, tip)
+        return _WalState(st, salt, occupied, _wal_tip(lo, last, body, first_header))
 
 
 def _base_changed(path: Path, before: os.stat_result) -> bool:
@@ -758,8 +785,10 @@ def _publish(staged: Path, dst: Path) -> None:
                 raise OSError("Refusing symlink sidecar")
             side.unlink(missing_ok=True)
         safe_replace(staged, dst)
+    fsync_dir_best_effort(dst.parent)
     # A crash between renames is detected by dst_fp.
     safe_replace(_syncstate_path(staged), _syncstate_path(dst))
+    fsync_dir_best_effort(dst.parent)
 
 
 def _matching_syncstate(
@@ -806,18 +835,22 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     try:
         # A commit after snapshot capture can predate publication. Compare what
         # was copied, not the time at which decryption happened to finish.
-        if (isinstance(src, DatabaseEntry) and src.is_encrypted) or (
-            isinstance(src, Path) and _syncstate_path(dst_path).exists()
-        ):
+        state_path = _syncstate_path(dst_path)
+        if (isinstance(src, DatabaseEntry) and src.is_encrypted) or os.path.lexists(state_path):
             path = src.abs_path if isinstance(src, DatabaseEntry) else src
             state = _matching_syncstate(dst_path, dst_st, path, _stat_regular_nofollow(path))
             if state is None:
                 return True
             wal_path = Path(str(path) + "-wal")
             wal = _inspect_wal(wal_path)
-            return state["wal_tip"] != wal.tip or (
-                wal.tip is not None and state["wal_fp"] != _stat_fingerprint(wal.stat)
-            )
+            if state["wal_tip"] != wal.tip:
+                return True
+            if wal.tip is not None and wal.stat is not None:
+                if state["wal_fp"] != _stat_fingerprint(wal.stat):
+                    return True
+                if state.get("wal_ctime_ns") != int(wal.stat.st_ctime_ns):
+                    return True
+            return False
 
         dst_mtime = dst_st.st_mtime
         dst_mtime_ns = dst_st.st_mtime_ns
@@ -874,6 +907,7 @@ def _write_syncstate(
     payload = {
         "dst_fp": _stat_fingerprint(dst_path.lstat()),
         "wal_fp": _stat_fingerprint(wal_stat) if wal_tip else None,
+        "wal_ctime_ns": int(wal_stat.st_ctime_ns) if wal_tip and wal_stat is not None else None,
         "wal_tip": wal_tip,
         "src_dev": int(src_stat.st_dev),
         "src_ino": int(src_stat.st_ino),
@@ -906,14 +940,59 @@ def _make_private_staging_dir(dst_path: Path) -> Path:
     return stage
 
 
+def _reap_retired_staging(dst: Path) -> None:
+    """Best-effort cleanup of marked staging dirs left by a crash mid-publish/discard."""
+    stage = _stage_path(dst)
+    parent = stage.parent
+    prefix = f".wxmcp_sync_{dst.name}."
+    expected = os.fsencode(dst.name)
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    for candidate in entries:
+        if candidate.name == stage.name or not candidate.name.startswith(prefix):
+            continue
+        suffix = candidate.name[len(prefix):]
+        try:
+            st = candidate.lstat()
+            if (
+                not stat.S_ISDIR(st.st_mode)
+                or candidate.is_symlink()
+                or getattr(st, "st_reparse_tag", 0)
+                or (
+                    os.name == "posix"
+                    and (st.st_uid != os.geteuid() or st.st_mode & 0o077)
+                )
+            ):
+                continue
+            children = list(candidate.iterdir())
+            owner = candidate / ".owner"
+            if children:
+                if len(children) != 1 or children[0].name != ".owner":
+                    continue
+                if owner.is_symlink():
+                    continue
+                if _read_regular_prefix(owner, len(expected) + 1) != expected:
+                    continue
+                owner.unlink()
+            elif len(suffix) != 16 or any(ch not in "0123456789abcdef" for ch in suffix):
+                # Empty dirs are only recognizable as retired staging by our hex suffix.
+                continue
+            candidate.rmdir()
+        except OSError:
+            continue
+
+
 def _reap_staging(dst: Path) -> None:
     """Called only under this destination's cross-process lock."""
     stage = _stage_path(dst)
+    expected = os.fsencode(dst.name)
     try:
         st = stage.lstat()
     except FileNotFoundError:
+        _reap_retired_staging(dst)
         return
-    expected = os.fsencode(dst.name)
     if (
         not stat.S_ISDIR(st.st_mode)
         or getattr(st, "st_reparse_tag", 0)
@@ -923,6 +1002,7 @@ def _reap_staging(dst: Path) -> None:
     ):
         raise OSError("Refusing unrecognized staging path")
     _discard_stage(stage)
+    _reap_retired_staging(dst)
 
 
 def _discard_stage(stage: Path) -> None:
@@ -938,6 +1018,69 @@ def _discard_stage(stage: Path) -> None:
     retired.rmdir()
 
 
+def _wal_prefix_matches(
+    wal_path: Path,
+    tip: Dict[str, Any],
+    page_size: int = PAGE_SZ,
+) -> bool:
+    """Verify *wal_path* still begins with the exact committed prefix recorded in *tip*."""
+    try:
+        frames = int(tip["frames"])
+        expected_salt = bytes.fromhex(str(tip["salt"]))
+        expected_checksum = str(tip["checksum"])
+        expected_crc = tip.get("crc")
+    except (KeyError, TypeError, ValueError):
+        return False
+    if frames <= 0 or len(expected_salt) != 8:
+        return False
+    try:
+        if wal_path.is_symlink():
+            return False
+        fd = os.open(wal_path, _NOFOLLOW_FLAGS)
+    except OSError:
+        return False
+    frame_len = 24 + page_size
+    last_frame: Optional[bytes] = None
+    try:
+        with os.fdopen(fd, "rb", buffering=page_size) as handle:
+            header = handle.read(32)
+            if len(header) != 32 or header[16:24] != expected_salt:
+                return False
+            magic, version, hdr_page_size, _seq, hdr_salt1, hdr_salt2, cksum1, cksum2 = (
+                _WAL_HDR_STRUCT.unpack(header)
+            )
+            if magic == _WAL_MAGIC_LE:
+                le_words = True
+            elif magic == _WAL_MAGIC_BE:
+                le_words = False
+            else:
+                return False
+            if version != _WAL_VERSION or hdr_page_size != page_size:
+                return False
+            if _wal_checksum_bytes(header[:24], le_words) != (cksum1, cksum2):
+                return False
+            s0, s1 = cksum1, cksum2
+            for _ in range(frames):
+                frame = handle.read(frame_len)
+                if len(frame) != frame_len:
+                    return False
+                pgno, _db_size, fs1, fs2, fc1, fc2 = _WAL_FRAME_HDR_STRUCT.unpack(frame[:24])
+                if pgno == 0 or (fs1, fs2) != (hdr_salt1, hdr_salt2):
+                    return False
+                s0, s1 = _wal_checksum_bytes(frame[:8], le_words, s0, s1)
+                s0, s1 = _wal_checksum_bytes(memoryview(frame)[24:], le_words, s0, s1)
+                if (s0, s1) != (fc1, fc2):
+                    return False
+                last_frame = frame
+    except OSError:
+        return False
+    if last_frame is None or last_frame[16:24].hex() != expected_checksum:
+        return False
+    if expected_crc is not None and zlib.crc32(last_frame[24:]) != expected_crc:
+        return False
+    return True
+
+
 def _try_incremental_wal_sync(
     entry: DatabaseEntry,
     dst_path: Path,
@@ -945,6 +1088,8 @@ def _try_incremental_wal_sync(
     tmp_dir: Path,
 ) -> bool:
     """Attempt safe incremental WAL page-level decryption. Returns False to fall back."""
+    if not entry.is_encrypted:
+        return False
     dst_st = _stat_regular_nofollow(dst_path)
     if dst_st is None or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
         return False
@@ -965,28 +1110,35 @@ def _try_incremental_wal_sync(
     wal_st, tip = wal.stat, wal.tip
     if wal_st is None or not tip:
         return False
+    # Reject a reset before making a redundant incremental snapshot.
+    previous, prior_tip = state["wal_fp"], state["wal_tip"]
+    if previous is not None or prior_tip is not None:
+        if (
+            not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int)
+            or previous[:2] != [wal_st.st_dev, wal_st.st_ino]
+            or previous[2] > wal_st.st_size
+            or not isinstance(prior_tip, dict)
+            or prior_tip.get("salt") != tip["salt"]
+            or not isinstance(prior_tip.get("frames"), int)
+            or prior_tip["frames"] > tip["frames"]
+            or (prior_tip["frames"] == tip["frames"] and prior_tip != tip)
+        ):
+            return False
+
     snap_wal = tmp_dir / "inc.db-wal"
     _capture_wal(src_wal, snap_wal, wal)
     if _base_changed(entry.abs_path, st_before):
         return False
 
-    # Never overlay a different or shortened generation on previously patched pages.
-    previous = state["wal_fp"]
-    if previous is not None:
-        if not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int):
-            return False
-        if (
-            previous[:2] != [wal_st.st_dev, wal_st.st_ino]
-            or previous[2] > wal_st.st_size
-            or not isinstance(state["wal_tip"], dict)
-            or state["wal_tip"].get("salt") != tip["salt"]
-            or not isinstance(state["wal_tip"].get("frames"), int)
-            or state["wal_tip"]["frames"] > tip["frames"]
-        ):
-            return False
+    if previous is not None and not _wal_prefix_matches(
+        snap_wal, state["wal_tip"], page_size=page_size
+    ):
+        return False
 
     try:
-        committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
+        committed_pages, committed_db_size = parse_committed_wal_frames(
+            snap_wal, page_size=page_size, previous_commit=prior_tip
+        )
     except Exception:
         return False
 
@@ -1173,14 +1325,20 @@ def sync_database_file(
                         snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
 
                         staged = tmp_dir / "staged.db"
-                        decrypted_ok = decrypt_database(snap_db, staged, key_bytes)
+                        snapshot_is_plaintext = is_sqlite_plaintext(snap_db)
+                        if snapshot_is_plaintext:
+                            clone_or_copy(snap_db, staged)
+                            os.chmod(staged, 0o600)
+                            decrypted_ok = True
+                        else:
+                            decrypted_ok = decrypt_database(snap_db, staged, key_bytes)
                         snap_page1: Optional[bytes] = None
                         mismatch_cb = (
                             on_key_mismatch
                             if on_key_mismatch is not None
                             else getattr(_KEY_MISMATCH_CALLBACK, "fn", None)
                         )
-                        if not decrypted_ok:
+                        if not decrypted_ok and not snapshot_is_plaintext:
                             snap_page1 = _read_regular_prefix(snap_db, PAGE_SZ)
                             if (
                                 not healed_once
@@ -1779,6 +1937,16 @@ def run_sync_watch(
     fallback_s = max(0.2, float(fallback_interval))
     full_s = max(5.0, float(full_sync_interval))
 
+    watcher: Optional[VnodeWatch] = None
+    try:
+        watcher = VnodeWatch(
+            manager.config.db_dir,
+            debounce_interval_ms=max(50.0, float(debounce_ms)),
+            auto_rescan=True,
+        )
+    except Exception as exc:
+        logger.warning("Falling back to polling sync watcher (%s)", type(exc).__name__)
+
     last_summary = SyncSummary()
     try:
         last_summary = manager.sync_all(
@@ -1795,16 +1963,6 @@ def run_sync_watch(
 
     last_full_ts = time.monotonic()
     last_fallback_ts = last_full_ts
-
-    watcher: Optional[VnodeWatch] = None
-    try:
-        watcher = VnodeWatch(
-            manager.config.db_dir,
-            debounce_interval_ms=max(50.0, float(debounce_ms)),
-            auto_rescan=True,
-        )
-    except Exception as exc:
-        logger.warning("Falling back to polling sync watcher (%s)", type(exc).__name__)
 
     try:
         while not (stop_event is not None and stop_event.is_set()):
@@ -1843,16 +2001,21 @@ def run_sync_watch(
                 if watcher is not None and not has_kqueue:
                     watcher.rescan()
 
-                core_summary = manager.sync_core_if_stale(min_interval_seconds=0.0)
+                if core_only:
+                    cycle_summary = manager.sync_core_if_stale(min_interval_seconds=0.0)
+                else:
+                    # Watcher events cover non-core databases too; falling back to
+                    # core-only sync here would leave them stale until the full sweep.
+                    cycle_summary = manager.sync_all(force=False, failure_cooldown_seconds=30.0)
                 last_fallback_ts = time.monotonic()
-                if core_summary is not None and (
-                    core_summary.synced > 0 or changed or (due_fallback and core_summary.failed > 0)
+                if cycle_summary is not None and (
+                    cycle_summary.synced > 0 or changed or (due_fallback and cycle_summary.failed > 0)
                 ):
-                    if core_summary.synced > 0 or core_summary.failed > 0:
-                        last_summary = core_summary
-                        _safe_write_status(core_summary)
-                    if on_cycle is not None and (core_summary.synced > 0 or changed or core_summary.source_busy):
-                        on_cycle(core_summary, "incremental" if changed else "fallback_core")
+                    if cycle_summary.synced > 0 or cycle_summary.failed > 0:
+                        last_summary = cycle_summary
+                        _safe_write_status(cycle_summary)
+                    if on_cycle is not None and (cycle_summary.synced > 0 or changed or cycle_summary.source_busy):
+                        on_cycle(cycle_summary, "incremental" if changed else "fallback_core")
             except Exception as exc:
                 logger.warning("Sync watcher cycle error (%s); retrying", type(exc).__name__)
                 _safe_write_status(last_summary, cli_exit=1)

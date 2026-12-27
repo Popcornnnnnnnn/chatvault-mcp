@@ -307,9 +307,15 @@ def parse_update_order_proposal(
 class ProposalBook:
     """Tracks the latest pending proposal per conversation target so revisions supersede."""
 
-    def __init__(self) -> None:
+    def __init__(self, pending: Iterable[ActionProposal] = ()) -> None:
         self._by_id: dict[str, ActionProposal] = {}
         self._active: dict[tuple[str, str], str] = {}
+        for proposal in pending:
+            session = proposal.evidence[0].session
+            if not session or proposal.status != "preview" or self.active(session, proposal.target):
+                raise ValueError("invalid pending proposal")
+            self._by_id[proposal.proposal_id] = proposal
+            self._active[session, proposal.target] = proposal.proposal_id
 
     def get(self, proposal_id: str) -> ActionProposal | None:
         return self._by_id.get(proposal_id)

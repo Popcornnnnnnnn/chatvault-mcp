@@ -1084,20 +1084,54 @@ def format_message_for_agent(
     }
 
 
+def _find_case_insensitive_span(text: str, needle: str) -> Optional[tuple[int, int]]:
+    """Find a lower-cased match while mapping spans back to the original string.
+
+    ``str.lower`` can expand one character into several (for example ``İ``), so
+    an offset found in the lowered text cannot be used to slice the original.
+    """
+    if not text or not needle:
+        return None
+    low_text = text.lower()
+    low_needle = needle.lower()
+    start_low = low_text.find(low_needle)
+    if start_low < 0:
+        return None
+    end_low = start_low + len(low_needle)
+    if len(low_text) == len(text):
+        return start_low, end_low
+    orig_start: Optional[int] = None
+    orig_end: Optional[int] = None
+    low_pos = 0
+    for index, char in enumerate(text):
+        chunk_len = len(char.lower())
+        if orig_start is None and chunk_len and low_pos + chunk_len > start_low:
+            orig_start = index
+        low_pos += chunk_len
+        if orig_start is not None and low_pos >= end_low:
+            orig_end = index + 1
+            break
+    if orig_start is None or orig_end is None:
+        return None
+    return orig_start, orig_end
+
+
 def extract_match_snippet(text: str, query: str, *, radius: int = 90) -> str:
     """Return a bounded excerpt centered around the first case-insensitive match."""
     collapsed = " ".join((text or "").split())
     if not collapsed:
         return ""
     radius = max(10, int(radius))
-    q = (query or "").strip()
-    if not q:
+    q_raw = (query or "").strip()
+    if not q_raw:
         return collapsed[: 2 * radius] + ("…" if len(collapsed) > 2 * radius else "")
-    idx = collapsed.lower().find(q.lower())
-    if idx < 0:
+    q = " ".join(q_raw.split())
+    span = _find_case_insensitive_span(collapsed, q)
+    if span is None:
         return collapsed[: 2 * radius] + ("…" if len(collapsed) > 2 * radius else "")
+    idx, match_end = span
     start = max(0, idx - radius)
-    end = min(len(collapsed), idx + len(q) + radius)
+    end = min(len(collapsed), match_end + radius)
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(collapsed) else ""
     return f"{prefix}{collapsed[start:end]}{suffix}"

@@ -293,7 +293,7 @@ def test_cli_mcp_and_serve_toolsets_read_only_forwarding_and_validation(
 
     # Forwarding through serve --mode mcp and --mode all
     with (
-        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.api.server.create_api_app"),
         patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
         patch("threading.Thread"),
         patch("uvicorn.run"),
@@ -407,15 +407,17 @@ def test_cli_mcp_streamable_http_single_account_dispatch(
 
 def test_cli_api_dispatch(cli_runner: CliRunner):
     """wechat-mcp api starts uvicorn server with specified host and port."""
-    with patch("uvicorn.run") as mock_uvicorn_run:
-        with patch("chatvault_mcp.api.create_api_app") as mock_create_app:
-            mock_create_app.return_value = MagicMock()
-            result = cli_runner.invoke(main, ["api", "--host", "127.0.0.1", "--port", "8300"])
-            assert result.exit_code == 0
-            assert mock_uvicorn_run.called
-            args, kwargs = mock_uvicorn_run.call_args
-            assert kwargs["host"] == "127.0.0.1"
-            assert kwargs["port"] == 8300
+    with (
+        patch("chatvault_mcp.cli.load_config", return_value=None),
+        patch("chatvault_mcp.api.server.create_api_app"),
+        patch("uvicorn.run") as run,
+    ):
+        result = cli_runner.invoke(main, ["api", "--host", "127.0.0.1", "--port", "8300"])
+        assert result.exit_code == 0
+        kwargs = run.call_args.kwargs
+        assert kwargs["host"] == "127.0.0.1"
+        assert kwargs["port"] == 8300
+        assert kwargs["access_log"] is False
 
 
 def test_cli_recall_once_mode(cli_runner: CliRunner, tmp_path: Path):
@@ -606,7 +608,7 @@ def test_cli_serve_modes(cli_runner: CliRunner, tmp_path: Path, monkeypatch: pyt
     # Test mode=all composite runner (default secured SSE)
     with (
         patch("chatvault_mcp.cli.load_config", side_effect=WeChatConfigError("no local account")),
-        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.api.server.create_api_app"),
         patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
         patch("threading.Thread") as mock_thread_cls,
         patch("uvicorn.run") as run,
@@ -628,10 +630,15 @@ def test_cli_serve_modes(cli_runner: CliRunner, tmp_path: Path, monkeypatch: pyt
         assert isinstance(app, LocalSSE)
         assert app.token_file == runtime_dir / "mcp-http-token"
 
+        # Execute the REST thread target synchronously with uvicorn mocked.
+        mock_thread_cls.call_args.kwargs["target"]()
+        assert run.call_args.kwargs["port"] == 8300
+        assert run.call_args.kwargs["access_log"] is False
+
     # Test mode=all composite runner with Streamable HTTP (/mcp)
     with (
         patch("chatvault_mcp.cli.load_config", side_effect=WeChatConfigError("no local account")),
-        patch("chatvault_mcp.api.create_api_app", return_value=MagicMock()),
+        patch("chatvault_mcp.api.server.create_api_app"),
         patch("chatvault_mcp.mcp.create_mcp_server") as mock_create_mcp,
         patch("threading.Thread") as mock_thread_cls,
         patch("uvicorn.run") as run,

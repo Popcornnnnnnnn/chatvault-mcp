@@ -84,7 +84,7 @@ class ReaderPollSource:
         try:
             chats = self.reader.list_chats(limit=self.all_sessions_limit)
         except Exception as e:
-            logger.debug("list_chats failed: %s", e)
+            logger.debug("list_chats failed (%s)", type(e).__name__)
             return []
         return [c.get("username") for c in chats if c.get("username")]
 
@@ -100,7 +100,7 @@ class ReaderPollSource:
                     session, limit=self.per_session_limit, since_time=since or None
                 )
             except Exception as e:
-                logger.debug("get_messages(%s) failed: %s", session, e)
+                logger.debug("get_messages failed (%s)", type(e).__name__)
                 continue
             rows = res.get("messages", []) if isinstance(res, dict) else []
             max_ts = since

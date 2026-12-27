@@ -46,6 +46,12 @@ pytest -q tests/test_sanitization.py
 python -m build
 ```
 
+### When CI runs again after a merge
+
+Pull requests still run the platform tests, apart from the existing documentation-only exceptions. On the first push of a merged PR to `main`, CI can reuse the macOS, Windows and Linux test results if the PR came from this repository, its latest CI run passed all seven jobs within the last seven days, and the tested Git tree matches the merged files exactly. The `changes` job links to the run it reused. Lint, privacy checks, packaging and installation smoke tests still run.
+
+Direct pushes, fork merges, missing records and changed trees run the full suites. To force fresh platform tests on `main`, choose **Re-run all jobs**. Scheduled checks and releases are separate.
+
 ## Client update checks
 
 For each new desktop client version **or build**, record the OS, client version and build, and ChatVault version. Start each result as **unverified**.
