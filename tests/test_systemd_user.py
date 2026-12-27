@@ -112,7 +112,7 @@ def test_user_session_lifecycle_and_counts(linux, tmp_path, monkeypatch):
     assert [op[0] for op in ops] == ["show", "daemon-reload", "show", "enable"]
     assert ops[-1] == ["enable", "--now", path.name]
     status = Path(installed["status_file"])
-    assert status.name == "scheduled-sync-work.status"
+    assert status.name == "scheduled-sync.work.status"
     status.parent.mkdir(parents=True)
     status.write_text("2026-01-01T00:00:00Z ok (CLI exit 0)\n Synced: 2\n Other: secret-marker\n")
     state = report("status", *label)

@@ -43,6 +43,18 @@ Use one [connection profile](COMPANION.md) per account for read-only access. For
 
 Media tools return the actual output path. Configured exports use private subdirectories based on local source paths, the configured account when available, media type and content. Do not construct the path from the original filename or assume an old file was updated in place. Embedders passing both a history reader and a configuration must use the same snapshot directory for both.
 
+Give each worker its own MCP client entry and pass its configuration as a separate argument. For example, run these commands in separate processes after the isolation check passes.
+
+```sh
+chatvault-mcp maintenance isolation "$config_a" "$config_b" --strict
+chatvault-mcp mcp --config "$config_a" --transport stdio
+chatvault-mcp mcp --config "$config_b" --transport stdio
+```
+
+Use distinct loopback ports for simultaneous HTTP workers. The client entry name and the scheduler label only identify the process. The configuration selects its data. Check inherited `CHATVAULT_*` and legacy `WECHAT_*` path overrides, especially `CHATVAULT_MCP_HTTP_TOKEN_FILE`. Use separate token files and keep their contents private.
+
+Single-account `mcp`, `api` and `serve` stop on an unreadable, missing or malformed explicitly selected file, including duplicate JSON keys. With only a configured `decrypted_dir` and no source or account selector, these services use the snapshot without discovering a live account. Supply `db_dir` for live sync. The REST and MCP workers in `serve --mode all` share one resolved configuration. When source and snapshot are the same directory, service reads can refresh the snapshot view but cannot run source sync.
+
 ## Configuration Precedence
 
 **Explicit CLI Flags > Environment Variables > JSON Config File > Auto-Discovery Defaults**
@@ -405,6 +417,21 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 - **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `chatvault-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `chatvault-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If the desktop chat client later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `chatvault-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `chatvault-mcp doctor`.
 
 ### Linux and Windows background sync
+
+Use absolute paths inside each configuration. Keep one stable label per account and avoid names that differ only by case. On macOS, preview the generated arguments with `--print-only` before installing.
+
+```sh
+chatvault-mcp daemon install --label local.chatvault.alpha --config "$config_a" --print-only
+chatvault-mcp daemon install --label local.chatvault.alpha --config "$config_a"
+chatvault-mcp daemon install --label local.chatvault.bravo --config "$config_b"
+chatvault-mcp daemon status --label local.chatvault.alpha --config "$config_a" --json
+chatvault-mcp daemon uninstall --label local.chatvault.alpha --config "$config_a"
+```
+
+- Install records absolute config and status paths, including a config selected through `CHATVAULT_CONFIG_FILE`. The default job keeps `~/.local/share/chatvault-mcp/scheduled-sync.status`. Custom jobs default to `scheduled-sync.<label>.status` in the same directory. If you supply `--status-file`, use a different file for each job.
+- Reinstall older custom jobs with the same label and configuration to move future writes off the shared default. Status cannot attribute that legacy file to a custom label. Existing status files and account data remain after uninstall.
+- Status and uninstall accept an optional `--config` path check against the installed job. A different label inside the plist, an unrecognized command or an attempt to change the installed config path stops the operation. To reassign a label, uninstall the old job first. Without a matching plist, uninstall skips launchctl.
+- On Windows, use `chatvault-mcp daemon task install --label alpha --config "$config_a"` with absolute `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir`. Repeat with a separate label and file for the other account. Use the exact label for `status`, `stop` and `uninstall`. Supplying `--config` also checks the registered arguments, even after the file is removed. Task Scheduler coverage is synthetic.
 
 Use a persistent installation and a separate JSON config for each account. Set **absolute paths** for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir`. Run `chatvault-mcp sync --core-only --config FILE` first and check the counts. The background watcher reads these four paths from the file at each start. A missing or incomplete file prevents startup and automatic account discovery. Keep the file private and use a regular file without symlink components.
 

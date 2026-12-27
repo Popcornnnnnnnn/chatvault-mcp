@@ -341,6 +341,12 @@ def _normalize_config_file_env(raw: str | None) -> str | None:
     return cleaned
 
 
+def selected_config_file(config_file: Path | str | None = None) -> Path | None:
+    """Return only an explicit CLI or environment selection, never a discovered default."""
+    raw = config_file if config_file is not None else _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
+    return Path(raw).expanduser() if raw is not None else None
+
+
 def config_path(config_file: Path | str | None = None) -> Path:
     """Resolve the config location without reading it or discovering accounts."""
     default = get_app_dirs(home=get_user_home()).config_file
@@ -360,6 +366,13 @@ def _read_config_file(
     return path, data if isinstance(data, dict) else {}
 
 
+def _unique_config_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("Duplicate config field")
+    return data
+
+
 def _read_config_file_strict(
     config_file: Path | str | None = None,
     *,
@@ -367,12 +380,8 @@ def _read_config_file_strict(
 ) -> tuple[Path, Dict[str, Any]]:
     """Read and validate config JSON strictly, raising WeChatConfigError on invalid JSON or missing explicit file."""
     default = get_app_dirs(home=get_user_home()).config_file
-    explicit: Path | str | None = (
-        config_file
-        if config_file is not None
-        else _normalize_config_file_env(get_env("CHATVAULT_CONFIG_FILE"))
-    )
-    path = Path(explicit if explicit is not None else default).expanduser()
+    explicit = selected_config_file(config_file)
+    path = explicit or default
     if not path.exists():
         if explicit is not None or require_explicit:
             raise WeChatConfigError(f"Config file not found: {path}")
@@ -381,8 +390,8 @@ def _read_config_file_strict(
         raise WeChatConfigError(f"Config path is not a regular file: {path}")
     try:
         with path.open(encoding="utf-8") as source:
-            data = json.load(source)
-    except (OSError, ValueError) as exc:
+            data = json.load(source, object_pairs_hook=_unique_config_fields)
+    except (OSError, ValueError, RecursionError) as exc:
         raise WeChatConfigError(
             f"Config file could not be read or parsed as JSON: {path}"
         ) from exc
@@ -1075,11 +1084,29 @@ def load_config(
     wxid: Optional[str] = None,
     keys_file: Optional[Union[Path, str]] = None,
     decrypted_dir: Optional[Union[Path, str]] = None,
+    *,
+    strict: bool = False,
 ) -> Config:
     """Load configuration with full precedence hierarchy: args > env > file > discovery."""
+    read = _read_config_file_strict if strict else _read_config_file
     return resolve_config(
-        *_read_config_file(config_file), db_dir=db_dir, wxid=wxid, keys_file=keys_file, decrypted_dir=decrypted_dir
+        *read(config_file), db_dir=db_dir, wxid=wxid, keys_file=keys_file, decrypted_dir=decrypted_dir
     )
+
+
+def load_service_config(
+    config_file: Path | str | None = None, db_dir: Path | str | None = None,
+) -> Config | None:
+    """Bind a selected file once. Only an absent default permits legacy startup."""
+    selected = selected_config_file(config_file)
+    path, data = _read_config_file_strict(selected)
+    source = db_dir or get_env("CHATVAULT_DB_DIR", "CHATVAULT_WXID", "CHATVAULT_DECRYPTED_DIR")
+    if selected is None and not source and not data and not path.exists():
+        return None
+    try:
+        return resolve_config(path, data, db_dir=db_dir, allow_snapshot=True)
+    except (OSError, TypeError, ValueError, RuntimeError, OverflowError) as exc:
+        raise WeChatConfigError("Invalid service configuration.") from exc
 
 
 def resolve_config(
@@ -1091,6 +1118,7 @@ def resolve_config(
     keys_file: Optional[Union[Path, str]] = None,
     decrypted_dir: Optional[Union[Path, str]] = None,
     runtime_dir: Optional[Union[Path, str]] = None,
+    allow_snapshot: bool = False,
 ) -> Config:
     """Resolve an already read document so preflight and startup use the same path rules."""
     dirs = get_app_dirs(home=get_user_home())
@@ -1115,37 +1143,35 @@ def resolve_config(
             resolved_db_dir = p
             resolved_wxid = str(explicit_wxid or json_cfg.get("wxid") or "").strip()
 
-    # 2. If not directly set, discover accounts
+    env_dec = decrypted_dir or get_env("CHATVAULT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
+    resolved_dec = Path(env_dec or dirs.decrypted_dir).expanduser().resolve()
+
+    # A snapshot-only service must never attach the most active local account.
     if not resolved_db_dir:
         target_wxid = wxid or get_env("CHATVAULT_WXID") or json_cfg.get("wxid")
-        accounts = discover_accounts()
-        if not accounts:
+        snapshot = allow_snapshot and bool(env_dec)
+        accounts = [] if snapshot and not target_wxid else discover_accounts()
+        account = next((a for a in accounts if not target_wxid or a.wxid == target_wxid), None)
+        if account is not None:
+            resolved_db_dir = account.db_storage_dir
+            resolved_wxid = account.wxid
+        elif snapshot or (allow_snapshot and not target_wxid):
+            resolved_db_dir = resolved_dec
+            resolved_wxid = target_wxid or ""
+        elif accounts:
+            raise WeChatConfigError(f"Specified WeChat account wxid '{target_wxid}' not found.")
+        else:
             raise WeChatConfigError(
                 "No WeChat accounts found. Ensure WeChat is installed and logged in, "
                 "or specify CHATVAULT_DB_DIR manually."
             )
-        if target_wxid:
-            matched = [a for a in accounts if a.wxid == target_wxid]
-            if not matched:
-                raise WeChatConfigError(f"Specified WeChat account wxid '{target_wxid}' not found.")
-            account = matched[0]
-        else:
-            account = accounts[0]  # Most active account
 
-        resolved_db_dir = account.db_storage_dir
-        resolved_wxid = account.wxid
-
-    resolved_base_dir = resolved_db_dir.parent
+    resolved_base_dir = resolved_dec if allow_snapshot and resolved_db_dir == resolved_dec else resolved_db_dir.parent
 
     # Resolve keys_file
     default_keys = dirs.keys_file
     env_keys = keys_file or get_env("CHATVAULT_KEYS_FILE") or json_cfg.get("keys_file")
     resolved_keys = Path(env_keys or default_keys).expanduser().resolve()
-
-    # Resolve decrypted_dir
-    default_dec = dirs.decrypted_dir
-    env_dec = decrypted_dir or get_env("CHATVAULT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
-    resolved_dec = Path(env_dec or default_dec).expanduser().resolve()
 
     # Runtime and image dirs
     default_img = dirs.decoded_image_dir

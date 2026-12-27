@@ -36,7 +36,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 
 from chatvault_mcp import __version__
-from chatvault_mcp.config import Config, get_user_home, load_config
+from chatvault_mcp.config import Config, WeChatConfigError, get_user_home, load_config, load_service_config
 from chatvault_mcp.env import get_env
 from chatvault_mcp.crypto.sync import SyncManager
 from chatvault_mcp.db.dossier import DossierBuilder
@@ -284,7 +284,14 @@ def create_api_app(
 ) -> FastAPI:
     """Create the authenticated REST query service."""
 
+    reader_dir = getattr(reader, "db_dir", None)
+    if config is not None and isinstance(reader_dir, (str, Path)):
+        if Path(reader_dir).resolve() != Path(config.decrypted_dir).resolve():
+            raise WeChatConfigError("REST snapshot does not match the configured data directory")
+
     if reader is None:
+        if config is None:
+            config = load_service_config()
         if config is None:
             try:
                 config = load_config()
@@ -307,7 +314,7 @@ def create_api_app(
     expected = api_token.encode("utf-8")
     bearer = HTTPBearer(auto_error=False)
     sync_lock = threading.Lock()
-    sync_manager = SyncManager(config) if config is not None else None
+    sync_manager = SyncManager(config) if config is not None and config.db_dir != config.decrypted_dir else None
 
     def require_token(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),

@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -44,16 +45,45 @@ def _unit_path(label: str, directory: Path | None) -> Path:
 
 
 def _status_path(label: str, status_file: Path | None) -> Path:
-    path = _resolve_status_file(status_file).absolute()
-    if status_file is None and label != DEFAULT_DAEMON_LABEL:
-        return path.with_name(f"scheduled-sync-{label}.status")
-    return path
+    return _resolve_status_file(status_file, label).absolute()
 
+
+
+def _unit_config_path(path: Path) -> Path | None:
+    """Extract the configured --config path from a managed unit file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if not line.startswith("ExecStart="):
+            continue
+        tokens = re.findall(r'"(?:\\.|[^"\\])*"', line.split("=", 1)[1])
+        try:
+            args = [json.loads(token) for token in tokens]
+        except ValueError:
+            return None
+        for index, arg in enumerate(args[:-1]):
+            if arg == "--config":
+                return Path(args[index + 1].replace("%%", "%")).expanduser().absolute()
+        return None
+    return None
+
+
+def _check_unit_config(path: Path, config_file: Path | None) -> None:
+    if config_file is None or not path.exists():
+        return
+    installed = _unit_config_path(path)
+    selected = Path(config_file).expanduser().absolute()
+    if installed != selected:
+        raise ValueError("Service configuration differs. Choose another --label or uninstall first.")
 
 def _managed(path: Path) -> bool:
     if not path.exists():
         return False
-    if path.is_file() and path.stat().st_uid == os.geteuid():
+    geteuid = getattr(os, "geteuid", None)
+    owned = geteuid is None or path.stat().st_uid == geteuid()
+    if path.is_file() and owned:
         with path.open("rb") as stream:
             if stream.readline(128) == (_MARKER + "\n").encode():
                 return True
@@ -140,6 +170,7 @@ class SystemdUserServiceManager:
         args = _watch_args(
             core_only=core_only, debounce_ms=debounce_ms, fallback_interval=fallback_interval,
             full_sync_interval=full_sync_interval, status_file=status, config_file=config,
+            label=label,
         )
         text = _render([*args, "--scheduled"])
         report = {
@@ -170,10 +201,12 @@ class SystemdUserServiceManager:
     def uninstall(
         self, *, label: str = DEFAULT_DAEMON_LABEL, plist_dir: Path | None = None,
         unload: bool = True, keep_plist: bool = False,
+        config_file: Path | None = None,
     ) -> dict:
         label = _validate_label(label)
         path = _unit_path(label, plist_dir)
         exists = _managed(path)
+        _check_unit_config(path, config_file)
         if exists and unload:
             if path != _unit_path(label, None):
                 raise ValueError("Use --no-unload for a custom unit directory.")
@@ -192,9 +225,11 @@ class SystemdUserServiceManager:
     def status(
         self, *, label: str = DEFAULT_DAEMON_LABEL, plist_dir: Path | None = None,
         status_file: Path | None = None,
+        config_file: Path | None = None,
     ) -> dict:
         label = _validate_label(label)
         path = _unit_path(label, plist_dir)
+        _check_unit_config(path, config_file)
         status = _status_path(label, status_file)
         report = {
             "schema": "wechat.core.daemon-status.v1", "label": label, "unit_name": path.name,

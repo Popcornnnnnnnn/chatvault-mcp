@@ -109,6 +109,30 @@ def test_task_refusal_does_not_echo_private_output(monkeypatch, code, expected):
     assert "private diagnostic" not in result.output
 
 
+@pytest.mark.parametrize("operation", ["status", "stop", "uninstall"])
+def test_task_management_checks_config_even_after_file_removal(tmp_path, monkeypatch, operation):
+    config = tmp_path / "account bravo.json"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setenv("CV_ARGUMENTS", "inherited")
+
+    def run(command, *, env, **options):
+        script = command[-1]
+        assert env["CV_LABEL"] == "bravo"
+        assert env["CV_ARGUMENTS"] == subprocess.list2cmdline([
+            "-m", "chatvault_mcp.cli", "sync", "--watch", "--scheduled", "--config", str(config.resolve()),
+        ])
+        assert script.index("$job.Name -cne $name") < script.index("$job.Stop(")
+        assert script.index("$a.Arguments -cne $env:CV_ARGUMENTS") < script.index('if ($op -eq "install")')
+        raise subprocess.CalledProcessError(42, command)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = CliRunner().invoke(main, ["-c", str(config), "daemon", "task", operation, "--label", "bravo"])
+    assert result.exit_code == 1
+    assert "configuration differs" in result.output
+    assert str(config) not in result.output
+
+
 def test_windows_launchagent_error_does_not_write_plist(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "win32")
     directory = tmp_path / "agents"

@@ -21,9 +21,11 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Protocol
+from xml.parsers.expat import ExpatError
 
 from chatvault_mcp.config import get_user_home
 from chatvault_mcp.private_files import _reject_path_symlinks, invoking_user_owner, private_output
@@ -37,7 +39,7 @@ _STATUS_HEADER_RE = re.compile(r"^(\S+)\s+(ok|failed)\s+\(CLI exit\s+(-?\d+)\)\s
 
 
 def _validate_label(label: str) -> str:
-    cleaned = (label or "").strip()
+    cleaned = label or ""
     if not cleaned or cleaned.startswith(".") or ".." in cleaned or not _SAFE_LABEL_RE.fullmatch(cleaned):
         raise ValueError("Invalid daemon label: must match ^[A-Za-z0-9._-]{1,128}$")
     return cleaned
@@ -52,12 +54,68 @@ def _resolve_plist_dir(plist_dir: Optional[Path] = None) -> Path:
     return _reject_path_symlinks(base, check_leaf=True)
 
 
-def _resolve_status_file(status_file: Optional[Path] = None) -> Path:
-    return (
-        Path(status_file).expanduser()
-        if status_file is not None
-        else (get_user_home() / DEFAULT_STATUS_REL)
-    )
+def _resolve_status_file(status_file: Path | None, label: str, installed: Path | None = None) -> Path:
+    if status_file is not None:
+        return Path(status_file).expanduser().absolute()
+    default = get_user_home() / DEFAULT_STATUS_REL
+    if installed is not None:
+        # Older custom jobs all wrote the default account's status file.
+        if installed.is_absolute() and (label == DEFAULT_DAEMON_LABEL or installed != default):
+            return installed
+    if label == DEFAULT_DAEMON_LABEL:
+        return default
+    return default.with_name(f"scheduled-sync.{label}.status")
+
+
+def _installed_status_path(
+    path: Path, label: str, config_file: Path | None, *, installing: bool = False,
+) -> Path | None:
+    """Only manage an exact-label ChatVault sync job, including on case-folding filesystems."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
+        raise ValueError("Expected a regular LaunchAgent plist with a single link")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            job = plistlib.loads(stream.read(65537))
+    except (plistlib.InvalidFileException, ExpatError, ValueError, OverflowError, RecursionError) as exc:
+        raise ValueError("Cannot verify existing LaunchAgent plist") from exc
+    args = job.get("ProgramArguments") if isinstance(job, dict) else None
+    if (
+        not isinstance(args, list) or not all(isinstance(a, str) for a in args)
+        or job.get("Label") != label or "Program" in job
+    ):
+        raise ValueError("LaunchAgent label or command mismatch")
+    executable = Path(args[0]).name
+    if executable.lower().endswith(".exe"):
+        executable = executable[:-4]
+    if args and executable in {"chatvault-mcp", "popcornnn-chatvault-mcp", "wechat-mcp", "popcornnn-wechat-mcp"}:
+        cmd = args[1:]
+    elif (
+        args[1:3] in (["-m", "chatvault_mcp.cli"], ["-m", "wechat_mcp.cli"])
+        and Path(args[0]).name.lower().startswith("python")
+    ):
+        cmd = args[3:]
+    else:
+        raise ValueError("Unrecognized LaunchAgent command")
+    if cmd[:2] != ["sync", "--watch"]:
+        raise ValueError("Unrecognized LaunchAgent sync command")
+    options = cmd[2:]
+    if "--core-only" in options:
+        options.remove("--core-only")
+    values = dict(zip(options[::2], options[1::2]))
+    required = {"--debounce-ms", "--fallback-interval", "--full-sync-interval", "--status-file"}
+    if len(options) != 2 * len(values) or values.keys() - {"--config"} != required:
+        raise ValueError("Unrecognized LaunchAgent sync arguments")
+    if installing or config_file is not None:
+        previous = Path(values["--config"]) if "--config" in values else None
+        selected = Path(config_file).expanduser().absolute() if config_file is not None else None
+        if previous != selected:
+            raise ValueError("LaunchAgent configuration differs. Choose another label or uninstall first.")
+    return Path(values["--status-file"])
 
 
 def _target_uid() -> int:
@@ -86,6 +144,7 @@ def resolve_daemon_command() -> List[str]:
 def _watch_args(
     *, core_only: bool, debounce_ms: int, fallback_interval: float, full_sync_interval: float,
     status_file: Optional[Path], config_file: Optional[Path], command: Optional[List[str]] = None,
+    label: str = DEFAULT_DAEMON_LABEL,
 ) -> List[str]:
     if debounce_ms < 50:
         raise ValueError("debounce_ms must be >= 50")
@@ -94,7 +153,7 @@ def _watch_args(
     if full_sync_interval < 10.0:
         raise ValueError("full_sync_interval must be >= 10.0")
 
-    resolved_status = _resolve_status_file(status_file)
+    resolved_status = _resolve_status_file(status_file, label)
     base_cmd = list(command) if command else resolve_daemon_command()
     if not base_cmd:
         raise ValueError("Resolved daemon command must not be empty")
@@ -115,7 +174,7 @@ def _watch_args(
     if core_only:
         program_args.append("--core-only")
     if config_file is not None:
-        program_args.extend(["--config", str(Path(config_file).expanduser())])
+        program_args.extend(["--config", str(Path(config_file).expanduser().absolute())])
     return program_args
 
 
@@ -135,6 +194,7 @@ def build_launchagent_plist(
     program_args = _watch_args(
         core_only=core_only, debounce_ms=debounce_ms, fallback_interval=fallback_interval,
         full_sync_interval=full_sync_interval, status_file=status_file, config_file=config_file, command=command,
+        label=valid_label,
     )
     return {
         "Label": valid_label,
@@ -257,6 +317,7 @@ class ServiceManager(Protocol):
         plist_dir: Optional[Path] = None,
         unload: bool = True,
         keep_plist: bool = False,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]: ...
 
     def status(
@@ -265,6 +326,7 @@ class ServiceManager(Protocol):
         label: str = DEFAULT_DAEMON_LABEL,
         plist_dir: Optional[Path] = None,
         status_file: Optional[Path] = None,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]: ...
 
 
@@ -288,7 +350,7 @@ class _BaseLaunchAgentManager:
         print_only: bool,
     ) -> tuple[str, Path, Optional[Path], Optional[Dict[str, Any]]]:
         valid_label = _validate_label(label)
-        resolved_status = _resolve_status_file(status_file)
+        resolved_status = _resolve_status_file(status_file, label)
         plist_bytes = render_launchagent_plist(
             label=valid_label,
             core_only=core_only,
@@ -315,9 +377,8 @@ class _BaseLaunchAgentManager:
             )
         target_dir = _resolve_plist_dir(plist_dir)
         plist_path = target_dir / f"{valid_label}.plist"
-        if plist_path.is_symlink():
-            raise ValueError(f"Refusing symlink LaunchAgent plist: {plist_path}")
-        with private_output(plist_path, "wb", owner=invoking_user_owner()) as fh:
+        installed = _installed_status_path(plist_path, valid_label, config_file, installing=True)
+        with private_output(plist_path, "wb", owner=invoking_user_owner(), replace=installed is not None) as fh:
             fh.write(plist_bytes)
         return valid_label, resolved_status, plist_path, None
 
@@ -386,15 +447,15 @@ class LaunchdServiceManager(_BaseLaunchAgentManager):
         plist_dir: Optional[Path] = None,
         unload: bool = True,
         keep_plist: bool = False,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]:
         valid_label = _validate_label(label)
         target_dir = _resolve_plist_dir(plist_dir)
         plist_path = target_dir / f"{valid_label}.plist"
-        if plist_path.is_symlink():
-            raise ValueError(f"Refusing symlink LaunchAgent plist: {plist_path}")
+        installed = _installed_status_path(plist_path, valid_label, config_file)
 
         unloaded = False
-        if unload:
+        if unload and installed is not None:
             domain = f"gui/{_target_uid()}"
             boot_res = _run_launchctl(["bootout", f"{domain}/{valid_label}"])
             if boot_res.returncode != 0 and plist_path.is_file():
@@ -402,9 +463,7 @@ class LaunchdServiceManager(_BaseLaunchAgentManager):
             unloaded = boot_res.returncode == 0
 
         removed = False
-        if not keep_plist and plist_path.exists():
-            if not plist_path.is_file():
-                raise ValueError(f"LaunchAgent plist path is not a regular file: {plist_path}")
+        if not keep_plist and installed is not None:
             plist_path.unlink()
             removed = True
 
@@ -422,14 +481,13 @@ class LaunchdServiceManager(_BaseLaunchAgentManager):
         label: str = DEFAULT_DAEMON_LABEL,
         plist_dir: Optional[Path] = None,
         status_file: Optional[Path] = None,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]:
         valid_label = _validate_label(label)
         target_dir = _resolve_plist_dir(plist_dir)
         plist_path = target_dir / f"{valid_label}.plist"
-        if plist_path.is_symlink():
-            raise ValueError(f"Refusing symlink LaunchAgent plist: {plist_path}")
-
-        resolved_status = _resolve_status_file(status_file)
+        installed = _installed_status_path(plist_path, valid_label, config_file)
+        resolved_status = _resolve_status_file(status_file, valid_label, installed)
         plist_exists = plist_path.is_file()
 
         loaded = False
@@ -513,17 +571,15 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
         plist_dir: Optional[Path] = None,
         unload: bool = True,
         keep_plist: bool = False,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]:
         valid_label = _validate_label(label)
         target_dir = _resolve_plist_dir(plist_dir)
         plist_path = target_dir / f"{valid_label}.plist"
-        if plist_path.is_symlink():
-            raise ValueError(f"Refusing symlink LaunchAgent plist: {plist_path}")
+        installed = _installed_status_path(plist_path, valid_label, config_file)
 
         removed = False
-        if not keep_plist and plist_path.exists():
-            if not plist_path.is_file():
-                raise ValueError(f"LaunchAgent plist path is not a regular file: {plist_path}")
+        if not keep_plist and installed is not None:
             plist_path.unlink()
             removed = True
 
@@ -541,14 +597,13 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
         label: str = DEFAULT_DAEMON_LABEL,
         plist_dir: Optional[Path] = None,
         status_file: Optional[Path] = None,
+        config_file: Optional[Path] = None,
     ) -> Dict[str, Any]:
         valid_label = _validate_label(label)
         target_dir = _resolve_plist_dir(plist_dir)
         plist_path = target_dir / f"{valid_label}.plist"
-        if plist_path.is_symlink():
-            raise ValueError(f"Refusing symlink LaunchAgent plist: {plist_path}")
-
-        resolved_status = _resolve_status_file(status_file)
+        installed = _installed_status_path(plist_path, valid_label, config_file)
+        resolved_status = _resolve_status_file(status_file, valid_label, installed)
         return {
             "schema": "wechat.core.daemon-status.v1",
             "label": valid_label,
@@ -608,6 +663,7 @@ def uninstall_launchagent(
     plist_dir: Optional[Path] = None,
     unload: bool = True,
     keep_plist: bool = False,
+    config_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Unload and remove the sync LaunchAgent plist without disturbing local databases."""
     return get_service_manager().uninstall(
@@ -615,6 +671,7 @@ def uninstall_launchagent(
         plist_dir=plist_dir,
         unload=unload,
         keep_plist=keep_plist,
+        config_file=config_file,
     )
 
 
@@ -623,10 +680,12 @@ def get_launchagent_status(
     label: str = DEFAULT_DAEMON_LABEL,
     plist_dir: Optional[Path] = None,
     status_file: Optional[Path] = None,
+    config_file: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Inspect LaunchAgent plist presence, live launchd job PID, and last aggregate sync counts."""
     return get_service_manager().status(
         label=label,
         plist_dir=plist_dir,
         status_file=status_file,
+        config_file=config_file,
     )

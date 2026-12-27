@@ -40,7 +40,7 @@ from pydantic import Field
 from chatvault_mcp.config import (
     Config,
     WeChatConfigError,
-    _read_config_file_strict,
+    load_service_config,
     load_config,
     load_send_config_fallback,
     resolve_imported_archive_path,
@@ -299,8 +299,9 @@ def create_mcp_server(
 
     reader_was_auto_created = reader is None
     if reader is None and config is None:
+        config = load_service_config()
+    if reader is None and config is None:
         try:
-            _read_config_file_strict(require_explicit=False)
             config = load_config()
         except WeChatConfigError as e:
             if "No WeChat accounts found" in str(e):
@@ -319,6 +320,7 @@ def create_mcp_server(
         and config is not None
         and getattr(config, "db_dir", None) is not None
         and getattr(config, "keys_file", None) is not None
+        and config.db_dir != config.decrypted_dir
         and config.db_dir.is_dir()
         and config.keys_file.is_file()
     ):
