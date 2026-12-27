@@ -172,13 +172,33 @@ class VnodeWatch:
         with self._lock:
             if self._closed:
                 raise ValueError("VnodeWatch is closed")
-            if p not in self.watches and len(self.watches) >= self.max_watches:
+            existing = p in self.watches
+            old_flags = self.watches.get(p)
+            if not existing and len(self.watches) >= self.max_watches:
                 raise OSError(errno.EMFILE, "Too many open files")
             self.watches[p] = flags
 
-            # If real kqueue is available and file exists on disk, arm OS descriptor
-            if self._queue is not None and p.exists() and p not in self.handles:
-                self._arm_os_watch(p, flags)
+            # If real kqueue is available and file exists on disk, arm or re-arm
+            # the descriptor when the target was replaced or the flags changed.
+            if self._queue is not None and p.exists():
+                fd = self.handles.get(p)
+                needs_arm = (
+                    fd is None
+                    or old_flags != flags
+                    or not self._same_file_identity(p, fd)
+                )
+                if needs_arm:
+                    if fd is not None:
+                        self._disarm_os_watch(p)
+                    try:
+                        self._arm_os_watch(p, flags)
+                    except BaseException:
+                        if not existing:
+                            self.watches.pop(p, None)
+                            self._last_event_time.pop(p, None)
+                        elif old_flags is not None:
+                            self.watches[p] = old_flags
+                        raise
 
     def add_watch(
         self,
@@ -192,6 +212,19 @@ class VnodeWatch:
     ) -> None:
         """Alias for watch_file."""
         self.watch_file(path, flags)
+
+    def _same_file_identity(self, path: Path, fd: int) -> bool:
+        """Return True when *fd* still refers to the current file at *path*."""
+        try:
+            path_st = os.lstat(path)
+            fd_st = os.fstat(fd)
+        except OSError:
+            return False
+        return (
+            stat.S_IFMT(path_st.st_mode) == stat.S_IFMT(fd_st.st_mode)
+            and path_st.st_dev == fd_st.st_dev
+            and path_st.st_ino == fd_st.st_ino
+        )
 
     def unwatch_file(self, path: Union[str, Path]) -> None:
         """Deregister a monitored file path."""
@@ -314,8 +347,13 @@ class VnodeWatch:
                 if p.is_symlink():
                     continue
                 resolved = p.resolve()
-                if resolved in self.handles:
-                    continue
+                fd = self.handles.get(resolved)
+                if fd is not None:
+                    if self._same_file_identity(resolved, fd):
+                        continue
+                    # A same-name replacement has a new inode; the old descriptor
+                    # would otherwise watch an unlinked file forever.
+                    self._disarm_os_watch(resolved)
                 active_count = max(len(self.watches), len(self.handles))
                 if resolved not in self.watches and active_count >= self.max_watches:
                     if not self._cap_warned:
@@ -366,6 +404,15 @@ class VnodeWatch:
         try:
             events = queue.control(None, 64, timeout)
         except (OSError, ValueError, AttributeError):
+            # A broken kqueue must degrade to polling instead of spinning on every call.
+            with self._lock:
+                if not self._closed and self._queue is queue:
+                    try:
+                        queue.close()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                    self._queue = None
+                    self.queue = None
             return False
 
         changed = False
@@ -414,13 +461,14 @@ class VnodeWatch:
         with self._lock:
             if self._closed or self._queue is None:
                 return changed
-            before = set(self.handles)
             try:
                 self.rescan()
             except OSError as exc:
                 logger.warning("Watcher rescan error (%s)", type(exc).__name__)
             if dir_changed:
-                changed |= bool(set(self.handles) - before)
+                # Directory events cover same-name replacement and deletion, where
+                # the handle set may be unchanged.
+                changed = True
 
         return changed
 

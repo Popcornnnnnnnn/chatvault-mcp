@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Issue #64 design spike: zero-knowledge encrypted multi-device delta sync."""
+"""Encrypted directory snapshots and the experimental multi-device delta engine."""
 from __future__ import annotations
 
 from chatvault_mcp.sync_e2e.crypto import (
@@ -60,8 +60,20 @@ from chatvault_mcp.sync_e2e.model import (
     verify_grant_payload,
 )
 from chatvault_mcp.sync_e2e.relay import FileRelay, MemoryRelay, Relay, RelayError, RelayRecord
+from chatvault_mcp.sync_e2e.snapshot import (
+    DirectoryTransport,
+    SnapshotClient,
+    SnapshotConflict,
+    SnapshotStatus,
+    SnapshotTransport,
+)
 
 __all__ = [
+    "DirectoryTransport",
+    "SnapshotClient",
+    "SnapshotConflict",
+    "SnapshotStatus",
+    "SnapshotTransport",
     "AuthenticationError",
     "DEFAULT_PBKDF2_ITERATIONS",
     "DOMAIN_CONTROL",

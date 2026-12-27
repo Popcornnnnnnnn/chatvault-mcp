@@ -24,7 +24,7 @@ rate limits, quotas, quiet hours, circuit breaker, and human-approval gating.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -98,7 +98,7 @@ class SendAdapterConfig:
     """Resolved settings for the optional external outbound send adapter."""
 
     api_url: Optional[str] = None
-    token: Optional[str] = None
+    token: Optional[str] = field(default=None, repr=False)
     timeout: float = 15.0
     allowed_targets: Tuple[str, ...] = ()
     blocked_targets: Tuple[str, ...] = ()
@@ -205,7 +205,7 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
     reason = str(detail.get("reason") or "")
     if status == "conflict":
         raise IdempotencyConflictError(
-            "idempotency_key already exists for a different target or body, account or message reference"
+            "idempotency_key already exists for a different target or body, display name, account or message reference"
         )
     if status == "staged_conflict":
         existing_meta: Dict[str, Any] = {}
@@ -291,9 +291,11 @@ def send_text(
     """
     if not target or not isinstance(target, str) or not target.strip():
         raise ValueError("target is required")
-    if not body or not isinstance(body, str):
+    if not isinstance(body, str) or not body.strip() or "\x00" in body:
         raise ValueError("body is required")
     clean_target = target.strip()
+    if not clean_target.isprintable():
+        raise ValueError("Invalid target")
 
     if idempotency_key is not None and (not isinstance(idempotency_key, str) or not idempotency_key.strip()):
         raise ValueError("An explicit idempotency_key must not be blank")
@@ -351,7 +353,7 @@ def send_text(
         meta["display_name"] = clean_display
     if approval_metadata:
         for mk, mv in approval_metadata.items():
-            if mk not in ("draft_only", "is_group", "approved", "approved_at"):
+            if mk not in ("draft_only", "is_group", "display_name", "approved", "approved_at"):
                 meta[str(mk)] = mv
 
     req = OutboundRequest(
@@ -498,13 +500,16 @@ def resolve_approval(
     """Fence decisions linked to the local ledger. Remote-only decisions depend on the bridge."""
     import sqlite3
 
-    from chatvault_mcp.bridge_client import BridgeClientError, derive_bridge_base_url, resolve_bridge_approval
+    from chatvault_mcp.bridge_client import (
+        BridgeClientError, derive_bridge_base_url, resolve_bridge_approval, validate_send_timeout,
+    )
     from chatvault_mcp.reply.receipts import bridge_scope, classify_http, external_id
 
     approval = external_id(approval_id)
     if not approval:
         raise ValueError("Invalid bridge approval ID")
     derive_bridge_base_url(adapter.api_url or "", require_loopback=True)
+    validate_send_timeout(adapter.timeout)
     if profile is not None and ledger is None:
         raise ValueError("Profile decisions require a linked local hold")
     claim = ledger.claim_bridge_approval(
@@ -520,7 +525,7 @@ def resolve_approval(
             stamp = json.loads(claim["metadata"])["connection_stamp"]
             profile.check_approval(account_id, claim["target"], stamp)
         response = resolve_bridge_approval(
-            adapter.api_url or "", approval, approve=approve, token=adapter.token, note=note,
+            adapter.api_url or "", approval, approve=approve, token=adapter.token, note=note, timeout=adapter.timeout,
         )
         echoed = response.get("approval", {})
         if (
