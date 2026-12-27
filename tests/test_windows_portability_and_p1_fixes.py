@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
@@ -36,6 +37,20 @@ from chatvault_mcp.db.shards import ShardManager, md5_table
 from chatvault_mcp.db.timeline import TimelineReader
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.watcher.triggers import TriggerRule, WatchTriggerEngine
+
+
+@pytest.mark.parametrize("demo", [True, False])
+def test_non_posix_companion_init_leaves_no_partial_profile(tmp_path, monkeypatch, demo):
+    from chatvault_mcp.companion import profile
+
+    monkeypatch.setattr(profile, "os", SimpleNamespace(name="nt"))
+    root = tmp_path / "profile"
+    with pytest.raises(profile.ConnectionProblem, match="unsupported_platform"):
+        if demo:
+            profile.initialize_demo(root, "alpha")
+        else:
+            profile.initialize_registered(root, "wxid_test_alpha", "demo-v1")
+    assert not root.exists()
 
 
 def _create_msg_table(db: sqlite3.Connection, table_name: str) -> None:

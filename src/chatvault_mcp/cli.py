@@ -7055,6 +7055,68 @@ def open_loops_cmd(
     click.echo(format_open_loops_markdown(res))
 
 
+@main.command("triage")
+@click.argument("input_file", default="-")
+@click.option("--rules", type=click.Path(path_type=Path), help="JSON triage settings.")
+@click.option("--state-file", type=click.Path(path_type=Path), help="Dedicated private SQLite history (default in memory).")
+@click.option("--stats", is_flag=True, help="Write disposition counts to stderr at EOF.")
+@click.pass_context
+def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None, stats: bool) -> None:
+    """Filter message or trigger archive JSONL into local, metadata-only alerts on stdout.
+
+    Read INPUT_FILE or stdin (-). No notifications, network, model or account discovery.
+    Use the root --config option for privacy exclusions.
+    """
+    from collections import Counter
+    import sqlite3
+
+    from pydantic import ValidationError
+
+    from chatvault_mcp.config import _extract_privacy_and_live_settings, _read_config_file_strict
+    from chatvault_mcp.maintenance.common import MaintenanceError, document
+    from chatvault_mcp.privacy import PrivacyPolicy
+    from chatvault_mcp.superagent.local import LocalTriage, Settings, alert_history
+
+    try:
+        _, config = _read_config_file_strict(ctx.obj["config_file"])
+        privacy = PrivacyPolicy.from_env_and_config(_extract_privacy_and_live_settings(config))
+        if privacy.excluded_tags:
+            raise click.ClickException("Cannot resolve excluded tags from JSONL. Triage stopped.")
+        settings = Settings()
+        if rules:
+            with rules.expanduser().open("rb") as source:
+                settings = Settings.model_validate(document(source.read(65537)))
+    except ValidationError as exc:
+        location = exc.errors(include_input=False)[0]["loc"]
+        label = location[0] if location and location[0] in Settings.model_fields else "unknown field"
+        raise click.ClickException(f"Invalid triage rules ({label}).") from None
+    except (WeChatConfigError, OSError, ValueError, MaintenanceError, RecursionError):
+        raise click.ClickException("Invalid or unreadable triage rules or privacy configuration.") from None
+
+    def emit(alert: dict) -> None:
+        click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
+
+    counts: Counter[str] = Counter()
+    limit = 1024 * 1024
+    try:
+        path = state_file.expanduser() if state_file else None
+        if path and path.exists() and input_file != "-" and path.samefile(input_file):
+            raise click.ClickException("Use separate input and state files.")
+        with click.open_file(input_file, "rb") as stream, alert_history(path) as history:
+            pipeline = LocalTriage(settings, privacy, history)
+            for number, line in enumerate(iter(lambda: stream.readline(limit + 1), b""), 1):
+                if len(line) <= limit and not line.strip():
+                    continue
+                try:
+                    counts[pipeline.process(document(line, limit), emit)] += 1
+                except (ValueError, MaintenanceError, RecursionError, OverflowError):
+                    raise click.ClickException(f"Invalid triage input on line {number}.") from None
+    except (OSError, sqlite3.Error, ValueError):
+        raise click.ClickException("Cannot read input, write alerts or access triage state.") from None
+    if stats:
+        click.echo(json.dumps(counts, sort_keys=True), err=True)
+
+
 @main.group("triggers")
 def triggers_group() -> None:
     """Inspect and evaluate config-driven read-only watch triggers."""

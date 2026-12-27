@@ -388,6 +388,8 @@ def _wal_checksum_bytes(
 def parse_committed_wal_frames(
     wal_path: Path,
     page_size: Optional[int] = None,
+    *,
+    previous_commit: Optional[dict] = None,
 ) -> Tuple[Dict[int, bytes], int]:
     """Validate SQLite WAL header & frames and return (committed_pages, committed_db_size)."""
     if wal_path.is_symlink():
@@ -439,6 +441,7 @@ def parse_committed_wal_frames(
         committed_pages: Dict[int, bytes] = {}
         committed_db_size = 0
 
+        frame_number = 0
         while True:
             frame = f_wal.read(frame_len)
             if len(frame) < frame_len:
@@ -457,12 +460,22 @@ def parse_committed_wal_frames(
             if (s0, s1) != (f_cksum1, f_cksum2):
                 break
 
+            # A reused WAL can have the same salts and length but different
+            # history. Require the published commit in the validated prefix.
+            frame_number += 1
+            if previous_commit is not None and frame_number == previous_commit["frames"]:
+                if not db_size or previous_commit != _wal_tip(frame_number, frame[:24], memoryview(frame)[24:]):
+                    raise ValueError("Previous WAL commit was replaced")
+                previous_commit = None
+
             pending[pgno] = frame[24:frame_len]
             if db_size > 0:
                 committed_pages.update(pending)
                 pending.clear()
                 committed_db_size = db_size
 
+    if previous_commit is not None:
+        raise ValueError("Previous WAL commit was not reached")
     if committed_db_size <= 0:
         return {}, 0
 
@@ -585,6 +598,7 @@ def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4
                     f_db.write(page_data)
                 f_db.truncate(committed_db_size * page_size)
                 f_db.flush()
+                os.fsync(f_db.fileno())
 
         # Truncate WAL file to 0 bytes
         with open(snap_wal, "wb") as f_wal:
@@ -665,6 +679,18 @@ class _WalState:
         )
 
 
+def _wal_tip(
+    frames: int, header: bytes, body: bytes | memoryview, first_header: bytes = b""
+) -> dict:
+    return {
+        "salt": header[8:16].hex(),
+        "frames": frames,
+        "first_checksum": first_header[16:].hex() if first_header else "",
+        "checksum": header[16:].hex(),
+        "crc": zlib.crc32(body),
+    }
+
+
 def _inspect_wal(path: Path) -> _WalState:
     """Probe generation and commit boundary, leaving checksum validation to replay."""
     stride = PAGE_SZ + 24
@@ -717,14 +743,7 @@ def _inspect_wal(path: Path) -> _WalState:
         body = f.read(PAGE_SZ)
         if len(body) != PAGE_SZ:
             raise _SnapshotChanged("WAL truncated during probe")
-        tip = {
-            "salt": salt.hex(),
-            "frames": lo,
-            "first_checksum": first_header[16:].hex(),
-            "checksum": last[16:].hex(),
-            "crc": zlib.crc32(body),
-        }
-        return _WalState(st, salt, occupied, tip)
+        return _WalState(st, salt, occupied, _wal_tip(lo, last, body, first_header))
 
 
 def _base_changed(path: Path, before: os.stat_result) -> bool:
@@ -1091,29 +1110,35 @@ def _try_incremental_wal_sync(
     wal_st, tip = wal.stat, wal.tip
     if wal_st is None or not tip:
         return False
+    # Reject a reset before making a redundant incremental snapshot.
+    previous, prior_tip = state["wal_fp"], state["wal_tip"]
+    if previous is not None or prior_tip is not None:
+        if (
+            not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int)
+            or previous[:2] != [wal_st.st_dev, wal_st.st_ino]
+            or previous[2] > wal_st.st_size
+            or not isinstance(prior_tip, dict)
+            or prior_tip.get("salt") != tip["salt"]
+            or not isinstance(prior_tip.get("frames"), int)
+            or prior_tip["frames"] > tip["frames"]
+            or (prior_tip["frames"] == tip["frames"] and prior_tip != tip)
+        ):
+            return False
+
     snap_wal = tmp_dir / "inc.db-wal"
     _capture_wal(src_wal, snap_wal, wal)
     if _base_changed(entry.abs_path, st_before):
         return False
 
-    # Never overlay a different or shortened generation on previously patched pages.
-    previous = state["wal_fp"]
-    if previous is not None:
-        if not isinstance(previous, list) or len(previous) != 4 or not isinstance(previous[2], int):
-            return False
-        if (
-            previous[:2] != [wal_st.st_dev, wal_st.st_ino]
-            or previous[2] > wal_st.st_size
-            or not isinstance(state["wal_tip"], dict)
-            or state["wal_tip"].get("salt") != tip["salt"]
-            or not isinstance(state["wal_tip"].get("frames"), int)
-            or state["wal_tip"]["frames"] >= tip["frames"]
-            or not _wal_prefix_matches(snap_wal, state["wal_tip"], page_size=page_size)
-        ):
-            return False
+    if previous is not None and not _wal_prefix_matches(
+        snap_wal, state["wal_tip"], page_size=page_size
+    ):
+        return False
 
     try:
-        committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
+        committed_pages, committed_db_size = parse_committed_wal_frames(
+            snap_wal, page_size=page_size, previous_commit=prior_tip
+        )
     except Exception:
         return False
 

@@ -275,6 +275,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "resolve",
     "threads",
     "timeline",
+    "triage",
     "triggers check",
     "workflow evaluate",
 }
@@ -1017,6 +1018,15 @@ def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
         if fpath.is_file():
             txt = fpath.read_text(encoding="utf-8", errors="replace")
             _assert_no_leaks(txt, label=f"CLI_FILE:{fpath.name}")
+
+    # JSONL cannot resolve the corpus's excluded contact tags, even for a visible sender.
+    row = json.dumps({"session": VISIBLE_USER, "create_time": 1800000000, "content": "urgent"})
+    visible = runner.invoke(cli_main, ["--config", str(corpus.baseline_config_path), "triage"], input=row)
+    assert visible.exit_code == 0 and json.loads(visible.output)["priority"] == "P2"
+    _assert_no_leaks(visible.output, label="CLI:triage")
+    blocked = runner.invoke(cli_main, ["--config", cfg, "triage"], input=row)
+    assert blocked.exit_code != 0 and not blocked.stdout and "excluded tags" in blocked.stderr
+    _assert_no_leaks(blocked.output, label="CLI:triage_tag_exclusion")
 
     # Triggers check CLI (dry-run on hidden DM keyword must match 0)
     rules_file = tmp_path / "rules.json"

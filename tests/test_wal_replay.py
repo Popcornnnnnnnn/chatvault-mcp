@@ -720,7 +720,9 @@ def test_wal_reset_never_overlays_unrelated_generation(wal_pair):
         stamp = dst.stat().st_mtime_ns + 1_000_000
         os.utime(wal, ns=(stamp, stamp))
         current = sync.DatabaseCatalog(entry.abs_path.parent).scan()[entry.rel_path]
-        assert sync_database_file(current, dst, key).status == SyncStatus.SYNCED
+        with patch.object(sync, "_capture_wal", wraps=sync._capture_wal) as capture:
+            assert sync_database_file(current, dst, key).status == SyncStatus.SYNCED
+            assert capture.call_count == 1
         assert _counts(dst) == counts
 
 
@@ -1112,6 +1114,27 @@ def test_sync_after_clock_rollback(tmp_path: Path):
         assert db.execute("SELECT n FROM t").fetchall() == [(2,)]
 
 
+@pytest.mark.parametrize("length", [1, 2])
+def test_rewritten_wal_prefix_does_not_retain_old_pages(wal_pair, length):
+    entry, dst, key, wal, (first, second) = wal_pair
+    wal.write_bytes(_build_wal_bytes([(2, 3, first[56:])]))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (1, 0)
+    # Same inode and salts, but a different first commit. Replaying onto dst
+    # would retain the row in a, which is absent from both the base and WAL.
+    wal.write_bytes(_build_wal_bytes([(3, 3, second[56:])] * length))
+    assert sync_database_file(entry, dst, key).status == SyncStatus.SYNCED
+    assert _counts(dst) == (0, 1)
+
+
+def test_checkpoint_flush_failure_leaves_wal_replayable(wal_pair):
+    entry, _, _, wal, (first, _) = wal_pair
+    wal.write_bytes(first)
+    with patch.object(os, "fsync", side_effect=OSError("write failed")):
+        assert not checkpoint_wal_pure_python(entry.abs_path, wal)
+    assert wal.read_bytes() == first
+    assert checkpoint_wal_pure_python(entry.abs_path, wal)
+    assert wal.stat().st_size == 0
 def test_plaintext_database_and_wal_sync_with_clock_rollback(tmp_path: Path):
     key = b"\x41" * 32
     source_root = tmp_path / "src"

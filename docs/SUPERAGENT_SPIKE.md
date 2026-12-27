@@ -1,5 +1,7 @@
 # SuperAgent Spike
 
+需要从本地消息或 watcher 的 JSONL 归档生成告警，请参阅 [本地分流 CLI](LOCAL_TRIAGE.md)。下文的 Python API 会在 SQLite 保存事件正文，CLI 仅保存可选的告警标识和时间。
+
 ## 最小架构
 
 `src/chatvault_mcp/superagent/` 切片：
@@ -20,6 +22,6 @@ agent = SuperAgent(store, triage=TriageEngine(Tier0Rules(p0_senders=("wxid_alice
 d = agent.process_once(consumer="attention")["digest"]
 ```
 
-## 差距与下一步
+## 接入范围
 
-未接 `sync --watch`/daemon、pub/sub、通知通道、重试、Tier1/2 模型/worker/沙箱、`PrivacyPolicy`、多账户隔离、清理与指标；水位跳过晚到旧消息。下一步：watch `on_cycle` 接读取器与隐私；常驻 consumer 失败不 ack，接通知适配器（默认 dry-run）；Tier1 只读检索、Tier2 复用审批；补隐私、隔离、保留与 CLI/MCP 入口。
+CLI 复用单条消息的事件生成、Tier 0 和 AttentionFirewall，支持隐私过滤、限流、冷却和重启去重。它只读取显式输入，不自动订阅 daemon。原型的 EventStore 水位仍会跳过晚到旧消息，调用方需自行处理隐私和账户隔离。通知、定时摘要、模型和 worker 尚未接入。
