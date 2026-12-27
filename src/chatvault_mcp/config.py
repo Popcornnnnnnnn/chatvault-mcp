@@ -839,6 +839,148 @@ def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _config_int(
+    raw: Any,
+    *,
+    name: str,
+    minimum: int = 0,
+    maximum: Optional[int] = None,
+) -> int:
+    """Parse a bounded configuration integer with a clear error naming the setting."""
+    try:
+        value = parse_non_negative_int(raw, name=name)
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+    if value < minimum or (maximum is not None and value > maximum):
+        if maximum is None:
+            bound = f">= {minimum}"
+        else:
+            bound = f"between {minimum} and {maximum}"
+        raise WeChatConfigError(f"{name} must be {bound}, got {raw!r}")
+    return value
+
+
+def _extract_runtime_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse account-independent API, watcher, summary, media, and embedding settings."""
+    api_host = get_env("CHATVAULT_API_HOST") or json_cfg.get("api_host", "127.0.0.1")
+    api_port = _config_int(
+        get_env("CHATVAULT_API_PORT") or json_cfg.get("api_port", 8300),
+        name="api_port",
+        minimum=1,
+        maximum=65535,
+    )
+    sync_interval = _config_int(
+        get_env("CHATVAULT_SYNC_INTERVAL", "CHATVAULT_SYNC_INTERVAL_SECONDS")
+        or json_cfg.get("sync_interval_seconds", 20),
+        name="sync_interval_seconds",
+    )
+    log_level = get_env("CHATVAULT_LOG_LEVEL") or json_cfg.get("log_level", "INFO")
+
+    debounce_val = (
+        get_env("CHATVAULT_DEBOUNCE_INTERVAL_MS", "CHATVAULT_WATCHER_DEBOUNCE_MS")
+        or json_cfg.get("debounce_interval_ms")
+        or json_cfg.get("watcher_debounce_ms", 500)
+    )
+    debounce_interval_ms = _config_int(debounce_val, name="debounce_interval_ms")
+
+    max_watches_val = (
+        get_env("CHATVAULT_MAX_WATCHES", "CHATVAULT_WATCHER_MAX_WATCHES")
+        or json_cfg.get("max_watches")
+        or json_cfg.get("watcher_max_watches", 50)
+    )
+    max_watches = _config_int(max_watches_val, name="max_watches")
+
+    recall_interval_val = (
+        get_env("CHATVAULT_RECALL_INTERVAL_SECONDS", "CHATVAULT_RECALL_INTERVAL")
+        or json_cfg.get("recall_interval_seconds")
+        or json_cfg.get("recall_scan_interval_seconds", 3)
+    )
+    recall_interval_seconds = _config_int(
+        recall_interval_val, name="recall_interval_seconds"
+    )
+
+    env_recall_archive = (
+        get_env("CHATVAULT_RECALL_ARCHIVE_PATH")
+        or json_cfg.get("recall_archive_path")
+    )
+    recall_archive_path = (
+        Path(env_recall_archive).expanduser().resolve() if env_recall_archive else None
+    )
+
+    summary_base_url = (
+        get_env("CHATVAULT_SUMMARY_BASE_URL")
+        or json_cfg.get("summary_base_url", "https://api.openai.com/v1")
+    )
+    summary_api_key = (
+        get_env("CHATVAULT_SUMMARY_API_KEY")
+        or json_cfg.get("summary_api_key")
+        or None
+    )
+    summary_model = (
+        get_env("CHATVAULT_SUMMARY_MODEL")
+        or json_cfg.get("summary_model", "gpt-4o-mini")
+    )
+    summary_default_tone = (
+        get_env("CHATVAULT_SUMMARY_DEFAULT_TONE")
+        or json_cfg.get("summary_default_tone", "analytical")
+    )
+    summary_default_template = (
+        get_env("CHATVAULT_SUMMARY_DEFAULT_TEMPLATE")
+        or json_cfg.get("summary_default_template", "quick_brief")
+    )
+    summary_timeout_seconds = _config_int(
+        get_env("CHATVAULT_SUMMARY_TIMEOUT_SECONDS", "CHATVAULT_SUMMARY_TIMEOUT")
+        or json_cfg.get("summary_timeout_seconds", 30),
+        name="summary_timeout_seconds",
+    )
+
+    image_aes_key = (
+        get_env("CHATVAULT_IMAGE_AES_KEY")
+        or json_cfg.get("image_aes_key")
+        or None
+    )
+    raw_xor = get_env("CHATVAULT_IMAGE_XOR_KEY")
+    if raw_xor is None or raw_xor == "":
+        raw_xor = json_cfg.get("image_xor_key")
+    image_xor_key: Optional[int] = None
+    if raw_xor is not None and raw_xor != "":
+        try:
+            image_xor_key = int(str(raw_xor).strip(), 0) & 0xFF
+        except ValueError as exc:
+            raise WeChatConfigError("Invalid image_xor_key configuration") from exc
+
+    raw_whisper_model = get_env("CHATVAULT_WHISPER_MODEL") or json_cfg.get("whisper_model_path")
+    resolved_whisper_model = (
+        Path(raw_whisper_model).expanduser().resolve() if raw_whisper_model else None
+    )
+    raw_transcribe_cmd = get_env("CHATVAULT_TRANSCRIBE_CMD") or json_cfg.get("transcribe_cmd")
+    resolved_transcribe_cmd = (
+        str(raw_transcribe_cmd).strip() if raw_transcribe_cmd and str(raw_transcribe_cmd).strip() else None
+    )
+
+    return {
+        "api_host": api_host,
+        "api_port": api_port,
+        "sync_interval_seconds": sync_interval,
+        "log_level": log_level,
+        "debounce_interval_ms": debounce_interval_ms,
+        "max_watches": max_watches,
+        "recall_interval_seconds": recall_interval_seconds,
+        "recall_archive_path": recall_archive_path,
+        "summary_base_url": summary_base_url,
+        "summary_api_key": summary_api_key,
+        "summary_model": summary_model,
+        "summary_default_tone": summary_default_tone,
+        "summary_default_template": summary_default_template,
+        "summary_timeout_seconds": summary_timeout_seconds,
+        "image_aes_key": image_aes_key,
+        "image_xor_key": image_xor_key,
+        "whisper_model_path": resolved_whisper_model,
+        "transcribe_cmd": resolved_transcribe_cmd,
+        **_extract_embed_settings(json_cfg),
+    }
+
+
 def load_send_config_fallback(
     config_file: Optional[Union[Path, str]] = None,
     *,
@@ -850,6 +992,7 @@ def load_send_config_fallback(
         config_file=config_file,
         require_explicit=require_explicit,
     )
+    runtime_settings = _extract_runtime_settings(json_cfg)
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
     imported_archive_path = _extract_imported_archive_path(json_cfg)
@@ -891,6 +1034,7 @@ def load_send_config_fallback(
         media_export_dir=resolved_media_export,
         audio_export_dir=resolved_audio_export,
         imported_archive_path=imported_archive_path,
+        **runtime_settings,
         **send_settings,
         **privacy_live_settings,
     )
@@ -992,82 +1136,6 @@ def resolve_config(
     env_runtime = runtime_dir or get_env("CHATVAULT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
     resolved_runtime = Path(env_runtime or default_runtime).expanduser().resolve()
 
-    # API options
-    api_host = get_env("CHATVAULT_API_HOST") or json_cfg.get("api_host", "127.0.0.1")
-    api_port_val = get_env("CHATVAULT_API_PORT") or json_cfg.get("api_port", 8300)
-    api_port = int(api_port_val)
-
-    sync_interval = int(
-        get_env("CHATVAULT_SYNC_INTERVAL", "CHATVAULT_SYNC_INTERVAL_SECONDS")
-        or json_cfg.get("sync_interval_seconds", 20)
-    )
-    log_level = get_env("CHATVAULT_LOG_LEVEL") or json_cfg.get("log_level", "INFO")
-
-    sqlcipher_bin = find_sqlcipher_binary()
-
-    # Watcher debounce settings
-    debounce_val = (
-        get_env("CHATVAULT_DEBOUNCE_INTERVAL_MS", "CHATVAULT_WATCHER_DEBOUNCE_MS")
-        or json_cfg.get("debounce_interval_ms")
-        or json_cfg.get("watcher_debounce_ms", 500)
-    )
-    debounce_interval_ms = int(debounce_val)
-
-    max_watches_val = (
-        get_env("CHATVAULT_MAX_WATCHES", "CHATVAULT_WATCHER_MAX_WATCHES")
-        or json_cfg.get("max_watches")
-        or json_cfg.get("watcher_max_watches", 50)
-    )
-    max_watches = int(max_watches_val)
-
-    # Anti-recall watcher settings
-    recall_interval_val = (
-        get_env("CHATVAULT_RECALL_INTERVAL_SECONDS", "CHATVAULT_RECALL_INTERVAL")
-        or json_cfg.get("recall_interval_seconds")
-        or json_cfg.get("recall_scan_interval_seconds", 3)
-    )
-    recall_interval_seconds = int(recall_interval_val)
-
-    env_recall_archive = (
-        get_env("CHATVAULT_RECALL_ARCHIVE_PATH")
-        or json_cfg.get("recall_archive_path")
-    )
-    recall_archive_path = Path(env_recall_archive).expanduser().resolve() if env_recall_archive else None
-
-    # Summary pipeline settings
-    summary_base_url = (
-        get_env("CHATVAULT_SUMMARY_BASE_URL")
-        or json_cfg.get("summary_base_url", "https://api.openai.com/v1")
-    )
-
-    summary_api_key = (
-        get_env("CHATVAULT_SUMMARY_API_KEY")
-        or json_cfg.get("summary_api_key")
-        or None
-    )
-
-    summary_model = (
-        get_env("CHATVAULT_SUMMARY_MODEL")
-        or json_cfg.get("summary_model", "gpt-4o-mini")
-    )
-
-    summary_default_tone = (
-        get_env("CHATVAULT_SUMMARY_DEFAULT_TONE")
-        or json_cfg.get("summary_default_tone", "analytical")
-    )
-
-    summary_default_template = (
-        get_env("CHATVAULT_SUMMARY_DEFAULT_TEMPLATE")
-        or json_cfg.get("summary_default_template", "quick_brief")
-    )
-
-    summary_timeout_val = (
-        get_env("CHATVAULT_SUMMARY_TIMEOUT_SECONDS", "CHATVAULT_SUMMARY_TIMEOUT")
-        or json_cfg.get("summary_timeout_seconds", 30)
-    )
-    summary_timeout_seconds = int(summary_timeout_val)
-
-    # Media export & decoding settings
     default_media_export = dirs.media_export_dir
     env_media_export = get_env("CHATVAULT_MEDIA_EXPORT_DIR") or json_cfg.get("media_export_dir")
     resolved_media_export = Path(env_media_export or default_media_export).expanduser().resolve()
@@ -1076,34 +1144,10 @@ def resolve_config(
     env_audio_export = get_env("CHATVAULT_AUDIO_EXPORT_DIR") or json_cfg.get("audio_export_dir")
     resolved_audio_export = Path(env_audio_export or default_audio_export).expanduser().resolve()
 
-    image_aes_key = (
-        get_env("CHATVAULT_IMAGE_AES_KEY")
-        or json_cfg.get("image_aes_key")
-        or None
-    )
-    raw_xor = get_env("CHATVAULT_IMAGE_XOR_KEY")
-    if raw_xor is None or raw_xor == "":
-        raw_xor = json_cfg.get("image_xor_key")
-    image_xor_key: Optional[int] = None
-    if raw_xor is not None and raw_xor != "":
-        try:
-            image_xor_key = int(str(raw_xor).strip(), 0) & 0xFF
-        except ValueError as exc:
-            raise WeChatConfigError("Invalid image_xor_key configuration") from exc
-
-    # Optional outbound send adapter settings
-    raw_whisper_model = get_env("CHATVAULT_WHISPER_MODEL") or json_cfg.get("whisper_model_path")
-    resolved_whisper_model = (
-        Path(raw_whisper_model).expanduser().resolve() if raw_whisper_model else None
-    )
-    raw_transcribe_cmd = get_env("CHATVAULT_TRANSCRIBE_CMD") or json_cfg.get("transcribe_cmd")
-    resolved_transcribe_cmd = (
-        str(raw_transcribe_cmd).strip() if raw_transcribe_cmd and str(raw_transcribe_cmd).strip() else None
-    )
-
+    runtime_settings = _extract_runtime_settings(json_cfg)
+    sqlcipher_bin = find_sqlcipher_binary()
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
-    embed_settings = _extract_embed_settings(json_cfg)
     imported_archive_path = _extract_imported_archive_path(json_cfg)
 
     return Config(
@@ -1114,30 +1158,12 @@ def resolve_config(
         decoded_image_dir=resolved_img,
         runtime_dir=resolved_runtime,
         wxid=resolved_wxid,
-        api_host=api_host,
-        api_port=api_port,
-        sync_interval_seconds=sync_interval,
-        log_level=log_level,
         sqlcipher_bin=sqlcipher_bin,
         config_file=target_config if target_config.is_file() else None,
-        debounce_interval_ms=debounce_interval_ms,
-        max_watches=max_watches,
-        recall_interval_seconds=recall_interval_seconds,
-        recall_archive_path=recall_archive_path,
-        imported_archive_path=imported_archive_path,
-        summary_base_url=summary_base_url,
-        summary_api_key=summary_api_key,
-        summary_model=summary_model,
-        summary_default_tone=summary_default_tone,
-        summary_default_template=summary_default_template,
-        summary_timeout_seconds=summary_timeout_seconds,
         media_export_dir=resolved_media_export,
         audio_export_dir=resolved_audio_export,
-        image_aes_key=image_aes_key,
-        image_xor_key=image_xor_key,
-        whisper_model_path=resolved_whisper_model,
-        transcribe_cmd=resolved_transcribe_cmd,
-        **embed_settings,
+        imported_archive_path=imported_archive_path,
+        **runtime_settings,
         **send_settings,
         **privacy_live_settings,
     )

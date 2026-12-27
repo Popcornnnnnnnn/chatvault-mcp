@@ -36,6 +36,7 @@ from chatvault_mcp.config import (
     get_active_db_storage,
     get_user_home,
     load_config,
+    load_send_config_fallback,
 )
 
 
@@ -583,3 +584,185 @@ def test_blank_or_placeholder_config_file_env_falls_back_to_default(
     with pytest.raises(WeChatConfigError, match="Config file not found"):
         load_send_config_fallback()
 
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("api_port", "not-a-port"),
+        ("api_port", 70000),
+        ("api_port", 0),
+        ("sync_interval_seconds", "abc"),
+        ("debounce_interval_ms", -5),
+        ("max_watches", "1.5"),
+        ("recall_interval_seconds", "NaN"),
+        ("summary_timeout_seconds", 0.5),
+    ],
+)
+def test_config_invalid_numeric_fields_raise_named_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, bad_value
+) -> None:
+    """Malformed numeric config/env values report the setting name instead of leaking raw int errors."""
+    for env_name in (
+        "CHATVAULT_API_PORT",
+        "WECHAT_API_PORT",
+        "CHATVAULT_SYNC_INTERVAL",
+        "CHATVAULT_SYNC_INTERVAL_SECONDS",
+        "WECHAT_SYNC_INTERVAL",
+        "CHATVAULT_DEBOUNCE_INTERVAL_MS",
+        "WECHAT_DEBOUNCE_INTERVAL_MS",
+        "CHATVAULT_MAX_WATCHES",
+        "WECHAT_MAX_WATCHES",
+        "CHATVAULT_RECALL_INTERVAL_SECONDS",
+        "WECHAT_RECALL_INTERVAL_SECONDS",
+        "CHATVAULT_SUMMARY_TIMEOUT_SECONDS",
+        "WECHAT_SUMMARY_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    db_dir = tmp_path / "wxid_cfg" / "db_storage"
+    db_dir.mkdir(parents=True)
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(json.dumps({"db_dir": str(db_dir), field: bad_value}), encoding="utf-8")
+
+    with pytest.raises(WeChatConfigError, match=field):
+        load_config(config_file=cfg_file)
+    with pytest.raises(WeChatConfigError, match=field):
+        load_send_config_fallback(config_file=cfg_file, require_explicit=True)
+
+
+def test_config_env_invalid_api_port_raises_named_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CHATVAULT_CONFIG_FILE", raising=False)
+    monkeypatch.delenv("WECHAT_CONFIG_FILE", raising=False)
+    db_dir = tmp_path / "wxid_env" / "db_storage"
+    db_dir.mkdir(parents=True)
+    monkeypatch.setenv("CHATVAULT_API_PORT", "not-a-port")
+    with pytest.raises(WeChatConfigError, match="api_port"):
+        load_config(db_dir=db_dir)
+    # CLI turns the config error into a readable failure with the setting name.
+    from click.testing import CliRunner
+
+    from chatvault_mcp.cli import main
+
+    res = CliRunner().invoke(main, ["timeline", "--db-dir", str(tmp_path)])
+    assert res.exit_code == 1
+    assert "api_port" in res.output
+
+
+def test_fallback_config_preserves_non_account_runtime_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Snapshot-only fallback parses the same embed/media/summary/archive settings as full config."""
+    from chatvault_mcp.config import load_send_config_fallback
+
+    for name in (
+        "CHATVAULT_API_HOST",
+        "WECHAT_API_HOST",
+        "CHATVAULT_API_PORT",
+        "WECHAT_API_PORT",
+        "CHATVAULT_SYNC_INTERVAL",
+        "WECHAT_SYNC_INTERVAL",
+        "CHATVAULT_LOG_LEVEL",
+        "WECHAT_LOG_LEVEL",
+        "CHATVAULT_DEBOUNCE_INTERVAL_MS",
+        "WECHAT_DEBOUNCE_INTERVAL_MS",
+        "CHATVAULT_MAX_WATCHES",
+        "WECHAT_MAX_WATCHES",
+        "CHATVAULT_RECALL_INTERVAL_SECONDS",
+        "WECHAT_RECALL_INTERVAL_SECONDS",
+        "CHATVAULT_RECALL_ARCHIVE_PATH",
+        "WECHAT_RECALL_ARCHIVE_PATH",
+        "CHATVAULT_SUMMARY_BASE_URL",
+        "WECHAT_SUMMARY_BASE_URL",
+        "CHATVAULT_SUMMARY_API_KEY",
+        "WECHAT_SUMMARY_API_KEY",
+        "CHATVAULT_SUMMARY_MODEL",
+        "WECHAT_SUMMARY_MODEL",
+        "CHATVAULT_SUMMARY_DEFAULT_TONE",
+        "WECHAT_SUMMARY_DEFAULT_TONE",
+        "CHATVAULT_SUMMARY_DEFAULT_TEMPLATE",
+        "WECHAT_SUMMARY_DEFAULT_TEMPLATE",
+        "CHATVAULT_SUMMARY_TIMEOUT_SECONDS",
+        "WECHAT_SUMMARY_TIMEOUT_SECONDS",
+        "CHATVAULT_IMAGE_AES_KEY",
+        "WECHAT_IMAGE_AES_KEY",
+        "CHATVAULT_IMAGE_XOR_KEY",
+        "WECHAT_IMAGE_XOR_KEY",
+        "CHATVAULT_WHISPER_MODEL",
+        "WECHAT_WHISPER_MODEL",
+        "CHATVAULT_TRANSCRIBE_CMD",
+        "WECHAT_TRANSCRIBE_CMD",
+        "CHATVAULT_EMBED_URL",
+        "WECHAT_EMBED_URL",
+        "CHATVAULT_EMBED_MODEL",
+        "WECHAT_EMBED_MODEL",
+        "CHATVAULT_EMBED_PROVIDER",
+        "WECHAT_EMBED_PROVIDER",
+        "CHATVAULT_EMBED_TIMEOUT_SECONDS",
+        "WECHAT_EMBED_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    db_dir = tmp_path / "raw_wxid" / "db_storage"
+    db_dir.mkdir(parents=True)
+    runtime_dir = tmp_path / "runtime"
+    cfg_data = {
+        "db_dir": str(db_dir),
+        "decrypted_dir": str(tmp_path / "snapshot"),
+        "runtime_dir": str(runtime_dir),
+        "api_host": "127.0.0.2",
+        "api_port": 8456,
+        "sync_interval_seconds": 12,
+        "log_level": "DEBUG",
+        "debounce_interval_ms": 123,
+        "max_watches": 17,
+        "recall_interval_seconds": 4,
+        "recall_archive_path": str(tmp_path / "recalls.sqlite"),
+        "summary_base_url": "http://127.0.0.1:9999/v1",
+        "summary_api_key": "synthetic-key",
+        "summary_model": "synthetic-model",
+        "summary_default_tone": "casual",
+        "summary_default_template": "deep_dive",
+        "summary_timeout_seconds": 44,
+        "image_aes_key": "0" * 32,
+        "image_xor_key": "0xe5",
+        "whisper_model_path": str(tmp_path / "ggml.bin"),
+        "transcribe_cmd": "whisper {wav}",
+        "embed_url": "http://127.0.0.1:11434",
+        "embed_model": "nomic-embed-text",
+        "embed_provider": "ollama",
+        "embed_timeout_seconds": 9.5,
+    }
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+    full = load_config(config_file=cfg_file)
+    fallback = load_send_config_fallback(config_file=cfg_file, require_explicit=True)
+    fields = (
+        "api_host",
+        "api_port",
+        "sync_interval_seconds",
+        "log_level",
+        "debounce_interval_ms",
+        "max_watches",
+        "recall_interval_seconds",
+        "recall_archive_path",
+        "summary_base_url",
+        "summary_api_key",
+        "summary_model",
+        "summary_default_tone",
+        "summary_default_template",
+        "summary_timeout_seconds",
+        "image_aes_key",
+        "image_xor_key",
+        "whisper_model_path",
+        "transcribe_cmd",
+        "embed_url",
+        "embed_model",
+        "embed_provider",
+        "embed_timeout_seconds",
+    )
+    for field in fields:
+        assert getattr(fallback, field) == getattr(full, field), field
