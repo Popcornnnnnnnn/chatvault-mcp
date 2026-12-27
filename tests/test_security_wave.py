@@ -26,7 +26,6 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-import urllib.request
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -671,12 +670,11 @@ async def test_pending_ledger_row_does_not_bypass_elicitation_or_toxic_flow(
         def __exit__(self, *a):
             return None
 
-        def read(self):
+        def read(self, size=None):
             return b'{"status":"ok","retcode":0}'
 
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeResp(),
     )
 

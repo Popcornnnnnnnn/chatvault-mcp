@@ -735,7 +735,6 @@ def test_health_queue_operation_reconcile_and_honest_unsupported_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Verify real health/queue/ledger integration and honest NotImplementedError on unsupported tools."""
-    import urllib.request
 
     db_storage = tmp_path / "db_storage"
     msg_dir = db_storage / "message"
@@ -807,10 +806,10 @@ def test_health_queue_operation_reconcile_and_honest_unsupported_tools(
             return self
         def __exit__(self, *a):
             return None
-        def read(self):
+        def read(self, size=None):
             return b'{"status":"ok","retcode":0}'
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: _Resp())
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", lambda req, timeout: _Resp())
     sent = server.call_tool_sync(
         "wechat_core_send_text",
         {"target": "filehelper", "body": "ping", "idempotency_key": "k_mcp_1"},

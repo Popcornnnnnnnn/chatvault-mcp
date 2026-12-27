@@ -143,6 +143,8 @@ def _classify_adapter(data: dict[str, Any], http_status: int | None, *, draft: b
         return outcome(DeliveryState.UNKNOWN, "result_unknown")
     if http_status is not None and not 200 <= http_status < 300:
         return outcome(DeliveryState.UNKNOWN, "unexpected_http_status")
+    if status == "ok" and (data.get("success", True) is not True or data.get("error")):
+        return outcome(DeliveryState.UNKNOWN, "conflicting_response")
     if "draft_only" in data and not isinstance(data["draft_only"], bool):
         return outcome(DeliveryState.UNKNOWN, "invalid_draft_flag")
     if command and not state:
@@ -192,6 +194,8 @@ def _classify_adapter(data: dict[str, Any], http_status: int | None, *, draft: b
             return outcome(DeliveryState.UNKNOWN, "missing_approval_id")
         marker = f"bridge_approval_required:{approval}"
         return outcome(DeliveryState.AWAITING_APPROVAL, "approval_required", marker)
+    if "approval_id" in data:
+        return outcome(DeliveryState.UNKNOWN, "unexpected_approval")
     if "state" in data and state not in (
         "submitted",
         "sending",
@@ -214,7 +218,14 @@ def _classify_adapter(data: dict[str, Any], http_status: int | None, *, draft: b
     if state == "rejected" or status == "rejected":
         return outcome(DeliveryState.REJECTED, "adapter_rejected")
     if status == "failed" or state == "failed" or phase == "before_dispatch":
-        if state in ("sent", "staged") or http_status == 202 or submission_only or "server_id" in data:
+        if (
+            state in ("sent", "staged")
+            or http_status == 202
+            or submission_only
+            or "server_id" in data
+            or "delivery" in data
+            or data.get("draft_only") is True
+        ):
             return outcome(DeliveryState.UNKNOWN, "conflicting_response")
         return outcome(DeliveryState.FAILED, "adapter_failed")
     if not rc_ok:
@@ -222,6 +233,8 @@ def _classify_adapter(data: dict[str, Any], http_status: int | None, *, draft: b
     if status != "ok":
         return outcome(DeliveryState.UNKNOWN, "unexpected_response")
     if state == "staged" or ("state" not in data and data.get("draft_only") is True):
+        if http_status == 202 or submission_only or "server_id" in data or "delivery" in data:
+            return outcome(DeliveryState.UNKNOWN, "conflicting_response")
         return outcome(DeliveryState.STAGED, "draft_staged")
     if draft:
         return outcome(
