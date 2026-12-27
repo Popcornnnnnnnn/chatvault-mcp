@@ -124,7 +124,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
         logging.getLogger().setLevel(logging.DEBUG)
         logger.setLevel(logging.DEBUG)
 
-    def notify_on_close():
+    def notify_on_close() -> None:
         if not ctx.meta.get("skip_update_check"):
             _notify_update_safe(ctx.invoked_subcommand)
 
@@ -3548,7 +3548,7 @@ def calls_cmd(
 @click.option("--max-seconds", type=int, default=None, help="Seconds (policy value or 120 local / 240 live)")
 @click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
 @click.option("--vad-rms", type=float, default=350.0, show_default=True, help="Speech energy threshold (RMS)")
-@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for the WeChat mic before routing (older systems wait for audio)")
+@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for a call. Silent mode may switch input and output while ringing. Answer manually.")
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
 @click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for silent and loopback) and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
