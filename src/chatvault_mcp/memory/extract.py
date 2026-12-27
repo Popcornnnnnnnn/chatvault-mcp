@@ -265,7 +265,7 @@ _CN_VERB_CHANGE_RE = re.compile(
 )
 
 
-def _extract_topics(text: str) -> List[Tuple[str, str]]:
+def extract_topics(text: str) -> List[Tuple[str, str]]:
     topics: List[Tuple[str, str]] = []
     seen: set[Tuple[str, str]] = set()
 
@@ -398,7 +398,7 @@ def _parse_change(text: str) -> Optional[Tuple[Optional[str], Any, Any]]:
         parsed = _finish_change(match.group("field"), None, match.group("new"))
         if parsed is not None:
             return parsed
-    match = _ARROW_CHANGE_RE.search(text)
+    match = _ARROW_CHANGE_RE.search(text) if any(a in text for a in ("->", "→", "=>", "⇒")) else None
     if match and (marker or match.groupdict().get("field")):
         parsed = _finish_change(
             match.groupdict().get("field"), match.groupdict().get("old"), match.groupdict().get("new")
@@ -476,7 +476,7 @@ def _extract_commitment(text: str, summary: str) -> Optional[FactCandidate]:
     due = _extract_due(text)
     if due:
         attributes["due"] = due
-    topics = _extract_topics(text)
+    topics = extract_topics(text)
     if topics:
         attributes["item"] = topics[0][1]
     return FactCandidate(
@@ -494,7 +494,7 @@ def _extract_decision(text: str, summary: str) -> Optional[FactCandidate]:
     date = _extract_decision_date(text)
     if date:
         attributes["date"] = date
-    topics = _extract_topics(text)
+    topics = extract_topics(text)
     if topics:
         attributes["topic"] = topics[0][1]
     return FactCandidate(
@@ -508,7 +508,7 @@ def _extract_preference(text: str, summary: str) -> Optional[FactCandidate]:
     attributes = _extract_preference_attributes(text)
     if not attributes:
         return None
-    topics = _extract_topics(text)
+    topics = extract_topics(text)
     return FactCandidate(
         kind="preference", attributes=attributes, summary=summary, topics=topics, confidence=0.85
     )
@@ -545,7 +545,7 @@ class DeterministicExtractor:
                     kind=kind,
                     attributes=attributes,
                     summary=summary,
-                    topics=_extract_topics(text),
+                    topics=extract_topics(text),
                     correction=True,
                     correction_field=field,
                     old_value=old_value,

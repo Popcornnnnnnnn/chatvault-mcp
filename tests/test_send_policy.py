@@ -23,7 +23,6 @@ import random
 import sqlite3
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -65,7 +64,7 @@ class _FakeResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
+    def read(self, size=None) -> bytes:
         return self._body
 
 
@@ -149,7 +148,7 @@ def test_default_require_allowlist_and_opt_out(tmp_path: Path, monkeypatch: pyte
     monkeypatch.delenv("WECHAT_SEND_ALLOWED_TARGETS", raising=False)
     monkeypatch.delenv("WECHAT_SEND_REQUIRE_ALLOWLIST", raising=False)
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
 
     # Default require_allowlist=True rejects unlisted targets
     with pytest.raises(send_mod.SendTargetBlockedError):
@@ -189,7 +188,7 @@ def test_group_target_xml_and_length_blocks(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setenv("WECHAT_SEND_MIN_GLOBAL_INTERVAL", "0")
     monkeypatch.setenv("WECHAT_SEND_MIN_TARGET_INTERVAL", "0")
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
 
     # Group blocked by default even if listed in allowed_targets
     with pytest.raises(send_mod.SendTargetBlockedError):
@@ -229,8 +228,7 @@ def test_concurrent_send_threads_respect_rate_and_global_interval(
     calls: list = []
     lock = threading.Lock()
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: (time.sleep(0.02), lock.acquire(), calls.append(req), lock.release(), _FakeResponse(b'{"status":"ok"}'))[-1],
     )
 
@@ -275,7 +273,7 @@ def test_concurrent_send_threads_respect_rate_and_global_interval(
         max_per_minute=10,
     )
     calls2: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls2))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls2))
     barrier2 = threading.Barrier(5)
     outcomes2: list[str] = []
 
@@ -495,8 +493,7 @@ def test_circuit_breaker_trips_and_mcp_queue_control_resets(
 
     # 1st failure -> consecutive_failures=1, not paused
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: _FakeResponse(b'{"status":"failed","retcode":1}'),
     )
     res1 = server.call_tool_sync(
@@ -521,7 +518,7 @@ def test_circuit_breaker_trips_and_mcp_queue_control_resets(
 
     # 3rd attempt refuses immediately while paused
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
     res3 = server.call_tool_sync(
         "wechat_core_send_text",
         {"target": "filehelper", "body": "msg3", "idempotency_key": "cb3"},
@@ -552,7 +549,7 @@ def test_approval_queue_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("WECHAT_SEND_MIN_TARGET_INTERVAL", "0")
 
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
 
     # filehelper is allowlisted -> sends directly in non_allowlist mode
     self_res = send_mod.send_text("filehelper", "hello self", "k_ap_self")
@@ -761,7 +758,7 @@ def test_cli_send_queue_and_doctor_warnings(
     monkeypatch.setenv("WECHAT_SEND_APPROVAL_MODE", "non_allowlist")
     monkeypatch.setenv("WECHAT_SEND_MIN_GLOBAL_INTERVAL", "0")
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
 
     res_send1 = runner.invoke(
         main,
@@ -1290,8 +1287,7 @@ def test_p2_2_p2_3_p2_6_approval_retry_finite_validation_and_self_closing_xml(
     assert queued["status"] == "awaiting_approval"
 
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: _FakeResponse(b'{"status":"failed","retcode":500}'),
     )
     failed_once = send_mod.approve_and_send("k_ap_retry", ledger=ledger_ap)
@@ -1300,7 +1296,7 @@ def test_p2_2_p2_3_p2_6_approval_retry_finite_validation_and_self_closing_xml(
     assert meta["approved"] is True
 
     calls: list = []
-    monkeypatch.setattr(urllib.request, "urlopen", _ok_urlopen(calls))
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", _ok_urlopen(calls))
     retried = send_mod.approve_and_send("k_ap_retry", ledger=ledger_ap)
     assert retried["status"] == "ok"
     assert len(calls) == 1
@@ -1370,3 +1366,25 @@ def test_send_queue_status_json_without_ledger_includes_staged(tmp_path: Path, m
     assert data["exists"] is False
     assert data["counts"]["staged"] == 0
     assert data["counts"] == OutboundLedger(tmp_path / "fresh.sqlite").counts()
+
+
+@pytest.mark.parametrize(
+    "policy, target, expected",
+    [
+        (SendSafetyPolicy.unrestricted(max_per_minute=2), "peer-c", 40),
+        (SendSafetyPolicy.unrestricted(max_per_hour=1), "peer-c", 3590),
+        (SendSafetyPolicy.unrestricted(dedupe_window_seconds=90), "peer-a", 80),
+        (SendSafetyPolicy.unrestricted(dedupe_window_seconds=90, max_identical_targets_in_window=2), "peer-c", 70),
+    ],
+)
+def test_retry_after_waits_for_enough_expirations(tmp_path, policy, target, expected):
+    ledger = OutboundLedger(tmp_path / "q")
+    for offset, peer in enumerate(("peer-a", "peer-b", "peer-a")):
+        req = OutboundRequest(str(offset), peer, "same")
+        ledger.enqueue(req)
+        ledger.mark_sent(req.idempotency_key, now=1000 + 10 * offset)
+    next_req = OutboundRequest("next", target, "same")
+    status, info = ledger.claim_for_send_guarded(next_req, policy, now=1030)
+    assert status in ("rate_limited", "quota_exceeded", "content_blocked")
+    assert info["retry_after"] == expected
+    assert ledger.claim_for_send_guarded(next_req, policy, now=1030 + expected)[0] == "claimed"

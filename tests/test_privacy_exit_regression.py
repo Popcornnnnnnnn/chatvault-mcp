@@ -264,6 +264,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "export obsidian",
     "favorites",
     "find",
+    "graph",
     "index",
     "info",
     "open-loops",
@@ -949,6 +950,28 @@ def test_connection_and_social_clean_exits_and_zip_export(
             _assert_no_leaks(res_grp, label="MCP_SOCIAL:group")
 
         asyncio.run(_check_social_mcp())
+
+
+async def test_local_graph_clean_exits(corpus: PrivacyCorpus, reader: HistoryReader, monkeypatch):
+    runner = CliRunner()
+    monkeypatch.setenv("CHATVAULT_MCP_GRAPH", "1")
+    server = create_mcp_server(config=corpus.hidden_config, reader=reader, read_only=True, spotlighting=False)
+    templates = {t.uriTemplate for t in await server.list_resource_templates()}
+    assert templates == COVERED_MCP_RESOURCE_TEMPLATES | {"wechat-core://graph/{view}", "wechat-core://graph/{view}/{target}"}
+    for view in ("update", "stats", "people", "groups", "interactions", "members", "neighbors", "topics", "facts"):
+        target = [VISIBLE_GROUP] if view in ("members", "neighbors") else []
+        args = ["graph", view, *target, "--config", str(corpus.hidden_config_path), "--json"]
+        res = runner.invoke(cli_main, args)
+        assert res.exit_code == 0, view
+        payload = json.loads(res.output)
+        _assert_no_leaks(payload, label=f"CLI:graph:{view}")
+        if view == "update":
+            assert payload["messages"] > 0
+            continue
+        uri = "wechat-core://graph/" + "/".join([view, *target])
+        response = json.loads((await server.read_resource(uri))[0].content)
+        _assert_no_leaks(response, label=f"MCP:graph:{view}")
+        assert response == payload
 
 
 def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):

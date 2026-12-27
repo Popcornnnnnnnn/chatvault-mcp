@@ -15,6 +15,7 @@
 
 """Comprehensive unit tests for chatvault_mcp.watcher kqueue monitor and EventJournal."""
 import contextlib
+import errno
 import os
 from pathlib import Path
 import sqlite3
@@ -345,3 +346,110 @@ def test_kqueue_watcher_truncation_detection(tmp_path: Path):
 
     watcher.close()
 
+
+
+class _FakeQueue:
+    """Minimal kqueue stand-in so replacement/rearm logic is deterministic cross-platform."""
+
+    def __init__(self, events=None) -> None:
+        self.events = list(events or [])
+
+    def control(self, *_args, **_kwargs):
+        return list(self.events)
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace an open watched file")
+def test_kqueue_watcher_rescan_rearms_same_name_replacement(tmp_path: Path):
+    target = tmp_path / "message_0.db"
+    target.write_bytes(b"v1")
+    watcher = VnodeWatch(tmp_path, auto_rescan=False)
+    watcher._queue = _FakeQueue()
+    watcher.queue = watcher._queue
+
+    def fake_arm(path: Path, _flags: VnodeFlags) -> None:
+        if path.suffix == ".db":
+            watcher.handles[path] = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+
+    watcher._arm_os_watch = fake_arm  # type: ignore[method-assign]
+    try:
+        watcher.watch_file(target, VnodeFlags.NOTE_WRITE)
+        watched = target.resolve()
+        old_fd = watcher.handles[watched]
+        old_ino = os.fstat(old_fd).st_ino
+        staged = tmp_path / "staged.db"
+        staged.write_bytes(b"v2")
+        os.replace(staged, target)
+        new_ino = target.stat().st_ino
+        assert new_ino != old_ino
+
+        watcher.rescan()
+
+        assert watched in watcher.handles
+        assert os.fstat(watcher.handles[watched]).st_ino == new_ino
+    finally:
+        watcher.close()
+
+
+def test_kqueue_watcher_directory_event_is_change_even_without_new_handle(tmp_path: Path):
+    base = tmp_path.resolve()
+    holder = tmp_path / "holder"
+    holder.write_bytes(b"x")
+    holder_fd = os.open(holder, os.O_RDONLY)
+    watcher = VnodeWatch(tmp_path, auto_rescan=False, debounce_interval_ms=0.0)
+
+    class _Event:
+        ident = holder_fd
+        fflags = 0
+
+    watcher._queue = _FakeQueue([_Event()])
+    watcher.queue = watcher._queue
+    watcher.handles[base] = holder_fd
+    watcher.watches[base] = VnodeFlags.NOTE_WRITE
+    watcher._watched_dirs = {base}
+    watcher._arm_os_watch = lambda _p, _f: None  # type: ignore[method-assign]
+    try:
+        assert watcher.wait(timeout=0.0) is True
+    finally:
+        watcher.close()
+
+
+def test_kqueue_watcher_arm_failure_rolls_back_and_flag_update_rearms(tmp_path: Path):
+    target = tmp_path / "contact.db"
+    target.write_bytes(b"x")
+    watcher = VnodeWatch(tmp_path, auto_rescan=False)
+    watcher._queue = _FakeQueue()
+    watcher.queue = watcher._queue
+    watched = target.resolve()
+    calls = []
+
+    def fail_arm(path: Path, flags: VnodeFlags) -> None:
+        calls.append((path, flags))
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    watcher._arm_os_watch = fail_arm  # type: ignore[method-assign]
+    try:
+        with pytest.raises(OSError):
+            watcher.watch_file(target, VnodeFlags.NOTE_WRITE)
+        assert watched not in watcher.watches
+
+        calls.clear()
+
+        def ok_arm(path: Path, flags: VnodeFlags) -> None:
+            calls.append((path, flags))
+            if path == watched:
+                watcher.handles[path] = os.open(path, os.O_RDONLY)
+
+        watcher._arm_os_watch = ok_arm  # type: ignore[method-assign]
+        watcher.watch_file(target, VnodeFlags.NOTE_WRITE)
+        assert calls == [(watched, VnodeFlags.NOTE_WRITE)]
+        watcher.watch_file(target, VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_DELETE)
+        assert calls == [
+            (watched, VnodeFlags.NOTE_WRITE),
+            (watched, VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_DELETE),
+        ]
+        assert watcher.watches[watched] == VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_DELETE
+    finally:
+        watcher.close()

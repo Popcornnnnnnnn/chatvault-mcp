@@ -18,10 +18,6 @@ store.query_facts(contact="wxid_alice", topic="SKU-42")  # 300
 store.history(contact="wxid_alice")  # 500->300
 ```
 
-## 差距与未做
-无 LLM/向量/混合检索；Org/Quote 仅建模未抽取；未接 MCP/REST/CLI 与 reader 自动同步；无隐式矛盾检测、仲裁、重建、置信度校准；隐私仅查询时过滤，未额外加密/分片。
+## 本地产品入口
 
-## 下一步
-以 FactExtractor 接可选 LLM（失败回退规则）；接 MultimodalIndex 与 MCP/REST；接 reader 水位同步并加矛盾检测；扩展隐私/索引测试。
-
-文件：src/chatvault_mcp/memory/{__init__,extract,store}.py、tests/test_memory_graph.py。测试：相关 pytest 48 passed；ruff 全量通过。
+后续实现见 [Local memory graph](MEMORY_GRAPH.md)。在已经解密的快照上运行 `chatvault-mcp graph update`，用 `graph stats`、`graph members`、`graph topics`、`graph facts --history` 等命令查询。CLI 使用独立缓存，写入前执行隐私过滤，数据源或策略变化后需要重新更新。MCP 只读资源默认关闭。上面的独立 Python 示例仍由调用方负责传入查询策略，不能直接替代 CLI 的隐私检查。
