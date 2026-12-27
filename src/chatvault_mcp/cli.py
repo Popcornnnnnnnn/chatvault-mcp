@@ -59,6 +59,7 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
 from chatvault_mcp.workflow.cli import workflow
 
@@ -126,6 +127,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
 main.add_command(workflow)
 
