@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 from unittest.mock import patch
 
 from click.testing import CliRunner
@@ -129,14 +130,22 @@ def test_snapshot_worker_does_not_borrow_active_source(accounts, args, monkeypat
 def test_label_status_and_uninstall_are_independent(accounts, platform):
     manager = daemon.get_service_manager(platform=platform)
     status = {}
-    with patch("chatvault_mcp.daemon._run_launchctl") as launchctl:
+    with (
+        patch("chatvault_mcp.daemon._run_launchctl") as launchctl,
+        patch("chatvault_mcp.systemd_user._systemctl", return_value="LoadState=not-found\n"),
+    ):
         launchctl.return_value.returncode = 1
         for count, config in enumerate(accounts, 1):
             label = config.parent.name
             result = manager.install(label=label, config_file=Path(label) / "config.json", load=False)
             path = Path(result["status_file"])
-            args = plistlib.loads(Path(result["plist_path"]).read_bytes())["ProgramArguments"]
-            assert args[args.index("--config") + 1] == str(config)
+            if platform == "darwin":
+                args = plistlib.loads(Path(result["plist_path"]).read_bytes())["ProgramArguments"]
+            else:
+                unit = Path(result["unit_path"]).read_text(encoding="utf-8")
+                exec_line = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+                args = [json.loads(token) for token in re.findall(r'"(?:\\.|[^"\\])*"', exec_line)]
+            assert args[args.index("--config") + 1] == str(config.resolve())
             assert args[args.index("--status-file") + 1] == str(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"2026-01-01T00:00:00Z ok (CLI exit 0)\nTotal: {count}\n")
@@ -146,7 +155,7 @@ def test_label_status_and_uninstall_are_independent(accounts, platform):
         assert manager.status(label="bravo")["last_sync"]["total"] == 2
         assert manager.status()["last_sync"] is None
         assert manager.uninstall(label="alpha", unload=False)["removed"]
-        assert manager.status(label="bravo")["plist_exists"]
+        assert manager.status(label="bravo")["plist_exists" if platform == "darwin" else "unit_exists"]
         assert all(path.exists() for path in status.values())
 
 

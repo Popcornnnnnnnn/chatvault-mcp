@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Built-in macOS launchd LaunchAgent manager for continuous sync (`chatvault-mcp daemon`)."""
+"""Platform service managers for continuous sync (`chatvault-mcp daemon`)."""
 from __future__ import annotations
 
 import os
@@ -41,7 +41,7 @@ _STATUS_HEADER_RE = re.compile(r"^(\S+)\s+(ok|failed)\s+\(CLI exit\s+(-?\d+)\)\s
 def _validate_label(label: str) -> str:
     cleaned = label or ""
     if not cleaned or cleaned.startswith(".") or ".." in cleaned or not _SAFE_LABEL_RE.fullmatch(cleaned):
-        raise ValueError("Invalid launchd label: must match ^[A-Za-z0-9._-]{1,128}$")
+        raise ValueError("Invalid daemon label: must match ^[A-Za-z0-9._-]{1,128}$")
     return cleaned
 
 
@@ -141,19 +141,11 @@ def resolve_daemon_command() -> List[str]:
     return [str(exe), "-m", "chatvault_mcp.cli"]
 
 
-def build_launchagent_plist(
-    *,
+def _watch_args(
+    *, core_only: bool, debounce_ms: int, fallback_interval: float, full_sync_interval: float,
+    status_file: Optional[Path], config_file: Optional[Path], command: Optional[List[str]] = None,
     label: str = DEFAULT_DAEMON_LABEL,
-    core_only: bool = False,
-    debounce_ms: int = 300,
-    fallback_interval: float = 15.0,
-    full_sync_interval: float = 300.0,
-    status_file: Optional[Path] = None,
-    config_file: Optional[Path] = None,
-    command: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """Construct a LaunchAgent property list dictionary for `chatvault-mcp sync --watch`."""
-    valid_label = _validate_label(label)
+) -> List[str]:
     if debounce_ms < 50:
         raise ValueError("debounce_ms must be >= 50")
     if fallback_interval < 1.0:
@@ -161,7 +153,7 @@ def build_launchagent_plist(
     if full_sync_interval < 10.0:
         raise ValueError("full_sync_interval must be >= 10.0")
 
-    resolved_status = _resolve_status_file(status_file, valid_label)
+    resolved_status = _resolve_status_file(status_file, label)
     base_cmd = list(command) if command else resolve_daemon_command()
     if not base_cmd:
         raise ValueError("Resolved daemon command must not be empty")
@@ -183,7 +175,27 @@ def build_launchagent_plist(
         program_args.append("--core-only")
     if config_file is not None:
         program_args.extend(["--config", str(Path(config_file).expanduser().absolute())])
+    return program_args
 
+
+def build_launchagent_plist(
+    *,
+    label: str = DEFAULT_DAEMON_LABEL,
+    core_only: bool = False,
+    debounce_ms: int = 300,
+    fallback_interval: float = 15.0,
+    full_sync_interval: float = 300.0,
+    status_file: Optional[Path] = None,
+    config_file: Optional[Path] = None,
+    command: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Construct a LaunchAgent property list dictionary for `chatvault-mcp sync --watch`."""
+    valid_label = _validate_label(label)
+    program_args = _watch_args(
+        core_only=core_only, debounce_ms=debounce_ms, fallback_interval=fallback_interval,
+        full_sync_interval=full_sync_interval, status_file=status_file, config_file=config_file, command=command,
+        label=valid_label,
+    )
     return {
         "Label": valid_label,
         "ProgramArguments": program_args,
@@ -338,7 +350,7 @@ class _BaseLaunchAgentManager:
         print_only: bool,
     ) -> tuple[str, Path, Optional[Path], Optional[Dict[str, Any]]]:
         valid_label = _validate_label(label)
-        resolved_status = _resolve_status_file(status_file, valid_label)
+        resolved_status = _resolve_status_file(status_file, label)
         plist_bytes = render_launchagent_plist(
             label=valid_label,
             core_only=core_only,
@@ -526,6 +538,8 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
         print_only: bool = False,
         load: bool = True,
     ) -> Dict[str, Any]:
+        if load and not print_only:
+            raise RuntimeError("LaunchAgents require macOS. On Windows use chatvault-mcp daemon task install --config FILE.")
         valid_label, resolved_status, plist_path, print_payload = self._prepare_install_plist(
             label=label,
             plist_dir=plist_dir,
@@ -540,9 +554,6 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
         if print_payload is not None:
             return print_payload
         assert plist_path is not None
-
-        if load:
-            raise RuntimeError("launchctl loading is only supported on macOS")
 
         return {
             "schema": "wechat.core.daemon-install.v1",
@@ -611,6 +622,10 @@ def get_service_manager(*, platform: Optional[str] = None) -> ServiceManager:
     plat = platform or sys.platform
     if plat == "darwin":
         return LaunchdServiceManager()
+    if plat.startswith("linux"):
+        from chatvault_mcp.systemd_user import SystemdUserServiceManager
+
+        return SystemdUserServiceManager()
     return UnsupportedServiceManager(plat)
 
 

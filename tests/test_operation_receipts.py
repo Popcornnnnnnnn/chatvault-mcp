@@ -351,7 +351,8 @@ def test_mcp_reconcile_requires_independent_account_bound_proof(tmp_path, adapte
     cfg = profile(tmp_path)
     now = int(time.time())
     rows = [(100 + i, 1, now - 20, f"prior {i}") for i in range(40)]
-    rows.extend([(701, 1, now, "receipt body"), (702, 1, now, "receipt body")])
+    receipt_ts = now + 60
+    rows.extend([(701, 1, receipt_ts, "receipt body"), (702, 1, receipt_ts, "receipt body")])
     reader = history(cfg, rows)
     ledger = OutboundLedger(tmp_path / "q")
     server = create_mcp_server(config=cfg, reader=reader, outbound_ledger=ledger)
@@ -423,7 +424,7 @@ def test_reconcile_does_not_guess(tmp_path, adapter, message, expected_id, reaso
 
 
 def test_same_text_does_not_confirm_or_expose_body(tmp_path, adapter):
-    now = int(time.time())
+    now = int(time.time()) + 60
     cfg = profile(tmp_path)
     reader = history(cfg, [(41, 1, now, "receipt body"), (42, 1, now, "receipt body")])
     ledger = OutboundLedger(tmp_path / "q")
@@ -451,7 +452,7 @@ def test_same_text_does_not_confirm_or_expose_body(tmp_path, adapter):
 
 def test_one_outbound_message_cannot_confirm_two_operations(tmp_path, adapter):
     cfg = profile(tmp_path)
-    reader = history(cfg, [(701, 1, int(time.time()), "receipt body")])
+    reader = history(cfg, [(701, 1, int(time.time()) + 60, "receipt body")])
     ledger = OutboundLedger(tmp_path / "q")
     adapter.side_effect = [Response({"status": "submitted", "server_id": "701"}) for _ in range(2)]
     server = create_mcp_server(config=cfg, reader=reader, outbound_ledger=ledger)

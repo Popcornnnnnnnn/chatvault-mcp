@@ -131,3 +131,11 @@ def test_task_management_checks_config_even_after_file_removal(tmp_path, monkeyp
     assert result.exit_code == 1
     assert "configuration differs" in result.output
     assert str(config) not in result.output
+
+
+def test_windows_launchagent_error_does_not_write_plist(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+    directory = tmp_path / "agents"
+    result = CliRunner().invoke(main, ["daemon", "install", "--plist-dir", str(directory)])
+    assert result.exit_code == 1 and "daemon task install" in result.output
+    assert not directory.exists()
