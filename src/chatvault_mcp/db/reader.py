@@ -252,6 +252,7 @@ def _ordered_rows(
     position: tuple | None,
     size: int,
     earlier: bool = False,
+    message_type: int | None = None,
 ) -> Iterator[Tuple[Any, str]]:
     db, table, forced, shard = source
     where, params = "", ()
@@ -259,6 +260,9 @@ def _ordered_rows(
         fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced is None else "?"))
         where = f"WHERE ({fields}) {'<' if earlier else '>'} (?, ?, ?, ?, ?)"
         params = (() if forced is None else (forced,)) + position
+    if message_type is not None:
+        where += (" AND " if where else "WHERE ") + "(local_type & 4294967295) = ?"
+        params += (message_type,)
     order = _message_order(earlier, attached=forced is None)
     packed_col = voice_column(db, table)
     rows = db.execute(
@@ -280,13 +284,14 @@ def _ordered_window(
     size: int,
     *,
     earlier: bool = False,
+    message_type: int | None = None,
 ) -> List[Tuple[Any, str]]:
     """Globally ordered neighbours, with a shard tie-breaker and no OFFSET scan."""
     if not size:
         return []
     pool: List[Tuple[Any, str]] = []
     for source in sources:
-        pool.extend(_ordered_rows(source, position, size, earlier))
+        pool.extend(_ordered_rows(source, position, size, earlier, message_type))
         pool.sort(key=_message_key)
         pool = pool[-size:] if earlier else pool[:size]
     return pool
@@ -1605,7 +1610,7 @@ class HistoryReader:
 
     @consistent_read
     def export_page(
-        self, session: str, position: tuple | None, limit: int = 128
+        self, session: str, position: tuple | None, limit: int = 128, *, message_type: int | None = None
     ) -> tuple[list[dict[str, Any]], tuple | None]:
         """Read a bounded transcript page. Reject ties that would skip a row at a page boundary."""
         if not 1 <= limit <= 1000:
@@ -1613,7 +1618,7 @@ class HistoryReader:
         self.sender.reload_if_changed()
         with self.shards.pinned():
             sources = self._transcript_sources(session)
-            rows = _ordered_window(sources, position, limit + 1)
+            rows = _ordered_window(sources, position, limit + 1, message_type=message_type)
             next_position = None
             if len(rows) > limit:
                 next_position = _message_key(rows[limit - 1])

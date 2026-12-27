@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime
+from io import TextIOWrapper
 from ipaddress import ip_address
 import json
 import logging
@@ -58,6 +59,7 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -103,6 +105,17 @@ class _ChatVaultGroup(click.Group):
 @click.pass_context
 def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
     """Unified macOS WeChat MCP server, database decryptor, and history service."""
+    # Windows pipes and redirected files can inherit a legacy ANSI code page.
+    stdout = sys.stdout
+    if isinstance(stdout, TextIOWrapper) and not stdout.isatty() and stdout.encoding != "utf-8":
+        encoding, errors = stdout.encoding, stdout.errors
+        stdout.reconfigure(encoding="utf-8", errors=errors)
+
+        @ctx.call_on_close
+        def restore_stdout() -> None:
+            if not stdout.closed:
+                stdout.reconfigure(encoding=encoding, errors=errors)
+
     ctx.ensure_object(dict)
     ctx.obj["config_file"] = config
     ctx.obj["verbose"] = verbose
@@ -113,6 +126,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
 
 
