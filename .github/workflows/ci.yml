@@ -145,6 +145,7 @@ jobs:
         run: |
           rm -rf dist build
           uv build
+          python -m tools.offline_kit check-dist dist
 
       - name: Smoke-test built wheel in isolated venv with blank HOME
         run: |
@@ -157,6 +158,8 @@ jobs:
           WHL_PATH="$(ls dist/*.whl | head -n 1)"
           uv pip install --python "$SMOKE_DIR/venv/bin/python" "$WHL_PATH"
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-chatvault-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" --help > /dev/null
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/chatvault-mcp" doctor --json > "$SMOKE_DIR/doctor.json"
@@ -266,7 +269,7 @@ jobs:
                   "PYTHONUTF8": "1",
               }
 
-              for exe in (cli_exe, legacy_cli_exe, alias_exe):
+              for exe in (cli_exe, scripts / "popcornnn-chatvault-mcp.exe", legacy_cli_exe, alias_exe):
                   res = subprocess.run(
                       [str(exe), "--version"],
                       env=env,
@@ -277,6 +280,7 @@ jobs:
                   )
                   assert res.stdout.strip(), f"Empty --version from {exe.name}"
 
+              subprocess.run([str(cli_exe), "--help"], env=env, capture_output=True, check=True)
               doc_res = subprocess.run(
                   [str(cli_exe), "doctor", "--json"],
                   env=env,

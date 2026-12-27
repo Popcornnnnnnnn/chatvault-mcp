@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Bi-temporal personal knowledge graph spike: typed nodes, fact edges, evidence."""
+"""Bi-temporal personal knowledge graph: typed nodes, fact edges, evidence."""
 from __future__ import annotations
 
 from chatvault_mcp.memory.extract import (

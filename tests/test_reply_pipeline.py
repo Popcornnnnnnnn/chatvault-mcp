@@ -9,8 +9,6 @@ import sys
 import threading
 import time
 
-import urllib.request
-
 import pytest
 
 from chatvault_mcp.reply import (
@@ -287,7 +285,8 @@ def test_engine_resolves_display_name(tmp_path):
     assert meta["display_name"] == "Resolved:wxid_alice"
 
 
-def test_engine_resolver_error_falls_back_to_session(tmp_path):
+def test_engine_resolver_error_falls_back_to_session(tmp_path, caplog):
+    caplog.set_level("DEBUG", logger="chatvault_mcp.reply")
     import json as _json
 
     led = OutboundLedger(tmp_path / "q.sqlite")
@@ -302,6 +301,7 @@ def test_engine_resolver_error_falls_back_to_session(tmp_path):
     eng.ingest([_msg(msg_id=13)])
     meta = _json.loads(led.get("reply:wxid_alice:13")["metadata"])
     assert meta["display_name"] == "wxid_alice"
+    assert "RuntimeError" in caplog.text and "wxid_alice" not in caplog.text and "nope" not in caplog.text
 
 
 def test_engine_no_resolver_defaults_to_session(tmp_path):
@@ -437,10 +437,10 @@ def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path, monkeypatch
         def __exit__(self, *_a):
             return None
 
-        def read(self):
+        def read(self, size=None):
             return b'{"status":"approval_required","approval_id":"apr_eng"}'
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_kw: _Fake202())
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", lambda *_a, **_kw: _Fake202())
     led3 = OutboundLedger(tmp_path / "q3.sqlite")
     eng_bridge = ReplyEngine(
         led3,

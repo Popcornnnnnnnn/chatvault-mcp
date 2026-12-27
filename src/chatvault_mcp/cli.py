@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import datetime
+from io import TextIOWrapper
 from ipaddress import ip_address
 import json
 import logging
@@ -58,6 +59,7 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -103,6 +105,17 @@ class _ChatVaultGroup(click.Group):
 @click.pass_context
 def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
     """Unified macOS WeChat MCP server, database decryptor, and history service."""
+    # Windows pipes and redirected files can inherit a legacy ANSI code page.
+    stdout = sys.stdout
+    if isinstance(stdout, TextIOWrapper) and not stdout.isatty() and stdout.encoding != "utf-8":
+        encoding, errors = stdout.encoding, stdout.errors
+        stdout.reconfigure(encoding="utf-8", errors=errors)
+
+        @ctx.call_on_close
+        def restore_stdout() -> None:
+            if not stdout.closed:
+                stdout.reconfigure(encoding=encoding, errors=errors)
+
     ctx.ensure_object(dict)
     ctx.obj["config_file"] = config
     ctx.obj["verbose"] = verbose
@@ -113,6 +126,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
 
 
@@ -2782,6 +2796,55 @@ def _load_reader_context(
         )
     reader = HistoryReader(target_db_dir)
     return cfg, target_db_dir, reader
+
+
+@main.command("graph")
+@click.argument("action", metavar="ACTION", type=click.Choice([
+    "update", "rebuild", "stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts",
+]))
+@click.argument("target", required=False, default="")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Path to config.json")
+@click.option("--db-dir", type=click.Path(file_okay=False), help="Decrypted database directory")
+@click.option("--limit", type=click.IntRange(1, 500), default=50, show_default=True)
+@click.option("--offset", type=click.IntRange(min=0), default=0, help="Skip this many matching rows")
+@click.option("--history", is_flag=True, help="Include superseded facts")
+@click.option("--json", "as_json", is_flag=True, help="Emit compact JSON")
+@click.pass_context
+def graph_cmd(
+    ctx: click.Context, action: str, target: str, config: str | None, db_dir: str | None,
+    limit: int, offset: int, history: bool, as_json: bool,
+) -> None:
+    """Build or query the local memory graph. TARGET is an exact ID or unique display name.
+
+    Run update after sync or rebuild to start over. Use stats, people and
+    groups for an overview. Use members or neighbors with a TARGET.
+    The interactions, topics and facts views optionally filter by TARGET.
+    """
+    from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
+    from chatvault_mcp.privacy_scope import PolicyProvider, PrivacyMetadataError
+
+    if history and action != "facts":
+        raise click.UsageError("--history only applies to facts.")
+    if target and action in ("update", "rebuild", "stats"):
+        raise click.UsageError("This action does not take a target.")
+    if action in ("neighbors", "members") and not target.strip():
+        raise click.UsageError("Supply a person or group ID or display name.")
+    try:
+        cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
+        with reader:
+            graph = LocalGraph(reader, PolicyProvider(cfg))
+            if action in ("update", "rebuild"):
+                result = graph.update(rebuild=action == "rebuild")
+            else:
+                result = graph.query(action, target, limit=limit, offset=offset, history=history)
+    except PrivacyMetadataError:
+        raise
+    except MemoryGraphError as exc:
+        raise click.ClickException(str(exc)) from None
+    except Exception:
+        raise click.ClickException("Cannot access the graph. Check config, privacy settings and decrypted databases.") from None
+    click.echo(json.dumps({"schema": "wechat.graph.v1", "view": action, **result},
+                          ensure_ascii=False, indent=None if as_json else 2))
 
 
 @main.command("dossier")

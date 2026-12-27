@@ -34,6 +34,22 @@ from chatvault_mcp.demo import clean_demo_workspace, create_demo_workspace
 from chatvault_mcp.watcher.recall import RecallArchive
 
 
+@pytest.mark.parametrize("charset", ["cp1252", "gbk"])
+def test_redirected_cli_outputs_utf8_on_legacy_code_pages(tmp_path: Path, monkeypatch, charset):
+    """Windows pipes default to the ANSI code page even with a Unicode console."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CHATVAULT_MCP_NO_UPDATE_CHECK", "1")
+    ws = create_demo_workspace(tmp_path / "sandbox")
+    runner = CliRunner(charset=charset)
+    for flags in (["--json"], []):
+        result = runner.invoke(main, ["timeline", "--db-dir", str(ws.decrypted_dir), *flags])
+        assert result.exit_code == 0, result.exception
+        text = result.stdout_bytes.decode("utf-8")
+        assert "明天下午" in text
+        if flags:
+            assert json.loads(text)["messages"]
+
+
 def test_demo_workspace_populates_full_end_to_end_synthetic_data(tmp_path: Path):
     """Demo workspace seeds chats, V2 image, SILK voice, Favorites, Moments, Recalls, and Dossier."""
     demo_root = tmp_path / "sandbox"

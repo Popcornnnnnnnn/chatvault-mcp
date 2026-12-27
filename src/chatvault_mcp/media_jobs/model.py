@@ -12,14 +12,15 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints, field_validator, model_validator
 
-from chatvault_mcp.companion.profile import Identifier, Positive, StrictRecord
+from chatvault_mcp.companion.profile import ConnectionProblem, Identifier, Positive, StrictRecord
 from chatvault_mcp.db.media_crypto import MAX_MEDIA_BYTES
 from chatvault_mcp.messaging.model import Key, Target
 from chatvault_mcp.reply.receipts import server_id
 
 JobID = Annotated[str, StringConstraints(pattern=r"^media-[0-9a-f]{32}$")]
 Variant = Literal["default", "preview", "thumbnail", "normal", "original"]
-Method = Literal["chat", "media", "wav", "stickers", "note", "acquire"]
+Method = Literal["chat", "media", "wav", "stickers", "chat_stickers", "note", "acquire"]
+Inventory = Literal["saved", "chat"]
 Document = Literal["txt", "jsonl", "md"]
 MediaKind = Literal["image", "video", "file"]
 Limit = Annotated[int, Field(ge=0, le=MAX_MEDIA_BYTES)]
@@ -55,6 +56,18 @@ class Reference(StrictRecord):
             raise ValueError("A note item requires an index")
         return self
 
+    def check_item(self, items: list[tuple[str, int | None]]) -> None:
+        if self.index is None or self.index >= len(items):
+            raise ConnectionProblem("invalid_item")
+        if self.name is not None or self.size is not None:
+            hits = [
+                i
+                for i, (name, size) in enumerate(items)
+                if (self.name is None or name == self.name) and (self.size is None or size == self.size)
+            ]
+            if hits != [self.index]:
+                raise ConnectionProblem("ambiguous_item" if len(hits) > 1 else "item_mismatch")
+
 
 class Request(StrictRecord):
     target: Target
@@ -84,12 +97,18 @@ class Request(StrictRecord):
             raise ValueError("Select a variant for a media export only")
         if self.method != "chat" and (self.format or self.include_media):
             raise ValueError("Format and media options require a transcript")
-        if (self.method == "stickers") != (self.stickers is not None):
+        if (self.method in ("stickers", "chat_stickers")) != (self.stickers is not None):
             raise ValueError("Select stickers explicitly")
         if isinstance(self.stickers, list) and (
             not 1 <= len(self.stickers) <= 500 or len(set(self.stickers)) != len(self.stickers)
         ):
             raise ValueError("Select up to 500 distinct sticker IDs")
+        if (
+            self.method == "chat_stickers"
+            and isinstance(self.stickers, list)
+            and not all(map(server_id, self.stickers))
+        ):
+            raise ValueError("Select sticker message IDs")
         return self
 
 

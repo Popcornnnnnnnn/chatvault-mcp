@@ -661,10 +661,11 @@ class MemoryGraphStore:
     ) -> Optional[sqlite3.Row]:
         placeholders = ",".join("?" for _ in FACT_RELATIONS)
         rows = conn.execute(
-            f"SELECT * FROM graph_edges WHERE src_id=? AND valid_to IS NULL "
-            f"AND superseded_by IS NULL AND relation IN ({placeholders}) "
-            f"ORDER BY valid_from DESC, recorded_at DESC, id DESC",
-            (actor_id, *sorted(FACT_RELATIONS)),
+            f"SELECT e.* FROM graph_edges e JOIN graph_evidence v ON v.edge_id=e.id "
+            f"WHERE e.src_id=? AND v.session_id=? AND e.valid_to IS NULL "
+            f"AND e.superseded_by IS NULL AND e.relation IN ({placeholders}) "
+            f"ORDER BY e.valid_from DESC, e.rowid DESC",
+            (actor_id, msg["session_id"], *sorted(FACT_RELATIONS)),
         ).fetchall()
         if not rows:
             return None
@@ -682,15 +683,7 @@ class MemoryGraphStore:
         candidates = [row for row in rows if not relation or row["relation"] == relation]
         if not candidates:
             return None
-        same_session = []
-        for row in candidates:
-            hit = conn.execute(
-                "SELECT 1 FROM graph_evidence WHERE edge_id=? AND session_id=? LIMIT 1",
-                (row["id"], msg["session_id"]),
-            ).fetchone()
-            if hit is not None:
-                same_session.append(row)
-        return (same_session or candidates)[0]
+        return candidates[0]
 
     def _topic_rows_for_fact_node(
         self, conn: sqlite3.Connection, fact_node_id: str
