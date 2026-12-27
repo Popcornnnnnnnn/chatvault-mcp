@@ -39,7 +39,9 @@ from chatvault_mcp.config import (
     discover_accounts,
     load_config,
     load_send_config_fallback,
+    load_service_config,
     resolve_imported_archive_path,
+    selected_config_file,
 )
 from chatvault_mcp.crypto.decrypt import decrypt_database
 from chatvault_mcp.crypto.sync import (
@@ -141,7 +143,7 @@ def _load_cli_config_strict(
         raise click.ClickException(str(exc)) from exc
 
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, strict=True)
         return cfg, None
     except WeChatConfigError as exc:
         err_msg = str(exc)
@@ -169,7 +171,7 @@ def info(ctx: click.Context, config: str | None, db_dir: str | None, wxid: str |
     click.echo("=" * 60)
 
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir, wxid=wxid)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, wxid=wxid, strict=True)
         click.echo(f"Active WXID:       {cfg.wxid}")
         click.echo(f"DB Storage Dir:    {cfg.db_dir}")
         click.echo(f"Decrypted Dir:     {cfg.decrypted_dir}")
@@ -345,8 +347,10 @@ def keys(
     config_file = _resolve_config_path(ctx, config)
     cfg = None
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, strict=True)
     except Exception as e:
+        if selected_config_file(config_file) is not None:
+            raise click.ClickException("Cannot resolve the selected account configuration.") from e
         logger.debug("Config load note: %s", e)
 
     raw_db_path = Path(db_dir).expanduser().resolve() if db_dir else (cfg.db_dir if cfg else None)
@@ -871,7 +875,7 @@ def sync(
                 raise ValueError("Scheduled sync requires --config.")
             cfg = task_config(Path(config_file))
         else:
-            cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
+            cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output, strict=True)
     except Exception as e:
         click.echo(f"Error loading configuration: {e}", err=True)
         sys.exit(1)
@@ -1283,11 +1287,11 @@ def mcp(
         )
     else:
         config_file = _resolve_config_path(ctx, config)
-        cfg, snapshot_dir = _load_cli_config_strict(
-            config_file,
-            db_dir=db_dir,
-            allow_snapshot_fallback=True,
-        )
+        cfg = _selected_service_config(config_file, db_dir)
+        if cfg is None:
+            cfg, snapshot_dir = _load_cli_config_strict(config_file, db_dir=db_dir, allow_snapshot_fallback=True)
+        else:
+            snapshot_dir = cfg.decrypted_dir if cfg.db_dir == cfg.decrypted_dir else None
         runtime_cfg = cfg
 
         if snapshot_dir is not None and snapshot_dir.is_dir():
@@ -2216,6 +2220,23 @@ def send_queue_review(
                 click.secho(f"  -> block failed: {redact_sensitive(str(exc))}", fg="red")
 
 
+def _selected_service_config(config_file: str | None, db_dir: str | None) -> Config | None:
+    try:
+        return load_service_config(config_file, db_dir)
+    except WeChatConfigError as exc:
+        raise click.ClickException(_redact_key_cli_error(exc)) from exc
+
+
+def _rest_config(config_file: str | None, db_dir: str | None) -> Config | None:
+    selected = _selected_service_config(config_file, db_dir)
+    if selected is not None:
+        return selected
+    try:
+        return load_config()
+    except (WeChatConfigError, RuntimeError):
+        return None
+
+
 def _loopback_api_host(host: str) -> str:
     if host.lower() == "localhost":
         return "127.0.0.1"
@@ -2241,11 +2262,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     from chatvault_mcp.api.server import create_api_app, loopback_allowed_hosts
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as e:
-        logger.debug("Config load note: %s", e)
+    cfg = _rest_config(config_file, db_dir)
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
@@ -2274,9 +2291,9 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     config_file = _resolve_config_path(ctx, config)
     cfg = None
     try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        cfg = load_config(config_file=config_file, db_dir=db_dir, strict=True)
     except Exception as e:
-        if config_file:
+        if selected_config_file(config_file) is not None:
             raise click.ClickException("Cannot verify recall privacy settings.") from e
         logger.debug("Config load note: %s", e)
 
@@ -2462,11 +2479,7 @@ def serve(
                 raise click.UsageError("--insecure-no-auth cannot be combined with --http-token-file.")
 
         config_file = _resolve_config_path(ctx, config)
-        cfg = None
-        try:
-            cfg = load_config(config_file=config_file, db_dir=db_dir)
-        except Exception as e:
-            logger.debug("Config load note: %s", e)
+        cfg = _rest_config(config_file, db_dir)
 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
@@ -6667,7 +6680,7 @@ def daemon_install(
     """Install (and start) a macOS LaunchAgent running `chatvault-mcp sync --watch`."""
     from chatvault_mcp.daemon import install_launchagent
 
-    resolved_cfg = _resolve_config_path(ctx, config_file)
+    resolved_cfg = selected_config_file(_resolve_config_path(ctx, config_file))
     try:
         res = install_launchagent(
             label=label,
@@ -6677,7 +6690,7 @@ def daemon_install(
             fallback_interval=fallback_interval,
             full_sync_interval=full_sync_interval,
             status_file=Path(status_file) if status_file else None,
-            config_file=Path(resolved_cfg) if resolved_cfg else None,
+            config_file=resolved_cfg,
             print_only=print_only,
             load=not no_load,
         )
@@ -6700,7 +6713,11 @@ def daemon_install(
 @click.option("--no-unload", is_flag=True, default=False, help="Remove plist file without calling launchctl bootout")
 @click.option("--keep-plist", is_flag=True, default=False, help="Unload launchd job but keep plist file on disk")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Require the installed config path to match")
+@click.pass_context
 def daemon_uninstall(
+    ctx: click.Context,
+    config: str | None,
     label: str,
     plist_dir: str | None,
     no_unload: bool,
@@ -6710,8 +6727,10 @@ def daemon_uninstall(
     """Stop and remove the macOS sync LaunchAgent."""
     from chatvault_mcp.daemon import uninstall_launchagent
 
+    expected = _resolve_config_path(ctx, config)
     try:
         res = uninstall_launchagent(
+            config_file=Path(expected) if expected is not None else None,
             label=label,
             plist_dir=Path(plist_dir) if plist_dir else None,
             unload=not no_unload,
@@ -6733,7 +6752,11 @@ def daemon_uninstall(
 @click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Require the installed config path to match")
+@click.pass_context
 def daemon_status(
+    ctx: click.Context,
+    config: str | None,
     label: str,
     plist_dir: str | None,
     status_file: str | None,
@@ -6742,8 +6765,10 @@ def daemon_status(
     """Inspect LaunchAgent status and last aggregate sync counts."""
     from chatvault_mcp.daemon import get_launchagent_status
 
+    expected = _resolve_config_path(ctx, config)
     try:
         res = get_launchagent_status(
+            config_file=Path(expected) if expected is not None else None,
             label=label,
             plist_dir=Path(plist_dir) if plist_dir else None,
             status_file=Path(status_file) if status_file else None,
