@@ -345,13 +345,13 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | `CHATVAULT_WHISPER_MODEL` | `whisper_model_path` | `null` | Optional path to local `ggml-*.bin` Whisper model for `whisper-cli` voice transcription |
 | `CHATVAULT_TRANSCRIBE_CMD` | `transcribe_cmd` | `null` | Optional local speech-to-text command template receiving `{wav}` (e.g. `mlx_whisper {wav}`) |
 
-- **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available.
+- **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available. On Linux and Windows, put Tesseract on `PATH` with `chi_sim` or `eng` language data. `doctor --json` reports the detected executable backend under `media_decoders`. It does not test language packs or OCR quality.
 - **Whisper model auto-discovery:** When `CHATVAULT_WHISPER_MODEL` / `whisper_model_path` is unset, `chatvault-mcp index --voice` scans `~/.local/share/chatvault-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `CHATVAULT_TRANSCRIBE_CMD` / `transcribe_cmd`.
 - **Chat history FTS5 indexing (`--chats`):** Opt in via `chatvault-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
-- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue`, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` and WAL burst debouncing (`--debounce-ms`) on macOS. Linux and Windows use polling. All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
   chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]
@@ -360,11 +360,45 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
   ```
 - **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `chatvault-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `chatvault-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If the desktop chat client later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `chatvault-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `chatvault-mcp doctor`.
 
+### Linux and Windows background sync
+
+Use a persistent installation and a separate JSON config for each account. Set **absolute paths** for `db_dir`, `keys_file`, `decrypted_dir` and `runtime_dir`. Run `chatvault-mcp sync --core-only --config FILE` first and check the counts. The background watcher reads these four paths from the file at each start. A missing or incomplete file prevents startup and automatic account discovery. Keep the file private and use a regular file without symlink components.
+
+#### Linux
+
+Run as your signed-in user without sudo in a session with `systemctl --user`. Preview and then install the polling watcher with these commands.
+
+```bash
+chatvault-mcp daemon install --config "$HOME/.config/chatvault-mcp/config.json" --core-only --print-only
+chatvault-mcp daemon install --config "$HOME/.config/chatvault-mcp/config.json" --core-only
+chatvault-mcp daemon status --json
+```
+
+Installation enables and starts `chatvault-mcp-sync.service` under `$XDG_CONFIG_HOME/systemd/user` (default `~/.config/systemd/user`). It runs `sync --watch` when the user manager starts and retries failures after ten seconds. It does not enable login lingering. Without a user manager, run `chatvault-mcp sync --watch --config FILE` in the foreground.
+
+- Check `active_state`, `enabled`, `pid` and `last_sync` separately. A loaded unit can be inactive. `last_sync` is a saved aggregate snapshot, not a heartbeat. If the manager is unreachable, `manager_error` explains the failure and live state is unknown. The unit discards console output. For diagnostics, stop it and run the foreground command.
+- Use the same `--label NAME` on every command for a separate account. This creates `chatvault-mcp-sync-NAME.service` and a separate aggregate status file. If you override `--status-file` at install time, pass it to `status` too.
+- `chatvault-mcp daemon uninstall --keep-unit` stops and disables the service. Repeat the same install command to resume. Use `chatvault-mcp daemon uninstall` before changing the executable, options or config path. It preserves your config, snapshots and status file.
+- `--print-only` renders without writing. `install --no-load` stages a file without checking the config or contacting systemd. Use `--unit-dir DIR` for offline staging. `uninstall --no-unload` removes only the file and does **not** stop or disable an active service. If activation fails, inspect `status` and retry the same install after restoring the user session.
+
+#### Windows
+
+Use a standard account and a Python installation with `pythonw.exe`. Task Scheduler starts the watcher immediately and at sign-in, then checks every minute for a missing process. Repeat install to resume after `stop`. Use the same `--label NAME` on each command for separate accounts.
+
+```powershell
+chatvault-mcp daemon task install --config "C:\ChatVault\config.json"
+chatvault-mcp daemon task status --json
+chatvault-mcp daemon task stop
+chatvault-mcp daemon task uninstall
+```
+
+The Windows status command reports task state only. Successful foreground sync does not verify Task Scheduler or systemd login startup.
+
 ## Troubleshooting & FAQ
 
 - **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS Desktop Chat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `chatvault-mcp doctor`, `chatvault-mcp demo`, `chatvault-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading client container directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In Desktop Chat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
-- **Linux and Windows key acquisition (Windows live scan unverified on a real Windows machine):** Linux has no built-in live key extraction (`--method lldb` and `--shadow-bootstrap` target macOS; `--method vm` targets macOS/Windows). Windows now includes built-in `ctypes` live key extraction (`chatvault-mcp keys --method auto` or `--method vm` scans `Weixin.exe` memory and verifies keys against `db_storage` Page 1 HMACs), implemented but not yet verified on a real Windows machine. Signing into the desktop client does not create `keys.json`. Supply your own authorized, matching key file or 32-byte raw passphrase via `chatvault-mcp keys --import <file>` (`wxkey`, `wechat-cli`, `wcdb-key-tool`, `greenbubbles`, or standard `keys.json`), `chatvault-mcp keys --passphrase-file <file>`, or `chatvault-mcp keys --discover-external` as a fallback; without keys, use `chatvault-mcp demo` or `chatvault-mcp import-zip`.
+- **Linux and Windows compatibility:** Check the [verified versions](KEY_COMPATIBILITY.md) for the desktop client and OS. Background sync requires a working local configuration. It does not acquire keys. Use `chatvault-mcp demo` or `chatvault-mcp import-zip` for an offline trial.
 - **`window_sharing` warning on macOS Desktop Chat 4.2.2 (`kCGWindowSharingState=0` / `NSWindowSharingNone`):** The main window blocks screenshots, which only affects screenshot/GUI tooling (such as `wxsend`); local database decryption, sync, search, MCP, and REST reads are unaffected.
 - **`database is locked` during decryption:** `chatvault-mcp` reads live WAL frames into memory snapshots; if contention persists, run `chatvault-mcp sync --force`.

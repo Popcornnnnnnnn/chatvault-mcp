@@ -26,6 +26,7 @@ import sys
 
 import click
 
+from chatvault_mcp.config import load_scheduled_config as task_config
 from chatvault_mcp.private_files import _reject_path_symlinks
 
 
@@ -100,20 +101,6 @@ if ($job -and $op -in "stop","uninstall") {
 if ($job) { $job = $root.GetTask($name) }
 @{installed=[bool]$job; enabled=[bool]$job.Enabled; running=($job.State -eq 4)} | ConvertTo-Json -Compress
 """
-
-
-def task_config(path: Path):
-    from chatvault_mcp.config import _read_config_file_strict, resolve_config
-
-    target, data = _read_config_file_strict(_reject_path_symlinks(path), require_explicit=True)
-    for key in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir"):
-        if not isinstance(data.get(key), str) or not Path(data[key]).is_absolute():
-            raise click.ClickException(f"Scheduled sync requires an absolute {key} in config.json.")
-    return resolve_config(
-        target, data, db_dir=data["db_dir"], keys_file=data["keys_file"],
-        decrypted_dir=data["decrypted_dir"], runtime_dir=data["runtime_dir"],
-        wxid=data.get("wxid") or "",
-    )
 
 
 def manage(operation: str, label: str, config: Path | None) -> dict:

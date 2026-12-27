@@ -107,3 +107,11 @@ def test_task_refusal_does_not_echo_private_output(monkeypatch, code, expected):
     assert result.exit_code == 1
     assert expected in result.output
     assert "private diagnostic" not in result.output
+
+
+def test_windows_launchagent_error_does_not_write_plist(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+    directory = tmp_path / "agents"
+    result = CliRunner().invoke(main, ["daemon", "install", "--plist-dir", str(directory)])
+    assert result.exit_code == 1 and "daemon task install" in result.output
+    assert not directory.exists()

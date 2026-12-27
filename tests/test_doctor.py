@@ -623,3 +623,26 @@ def test_doctor_run_wires_window_sharing_after_wechat_app(
     rep_idle = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
     ws_idle = {c["id"]: c for c in rep_idle["checks"]}["window_sharing"]
     assert ws_idle["status"] == "info"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_doctor_skips_bundle_probe_and_suggests_local_ocr(platform, tmp_path, monkeypatch):
+    from chatvault_mcp import doctor
+    from chatvault_mcp.db.multimodal_index import NullOCRBackend, NullTranscriber
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(doctor, "find_wechat_pid", lambda: pytest.fail("macOS process probe"))
+    check = doctor._check_wechat_app(tmp_path / "missing")
+    assert check["status"] == "info"
+    assert check["details"] == {"installed": None, "running": None}
+    assert "/Applications" not in str(check)
+
+    monkeypatch.setattr(doctor, "select_ocr_backend", NullOCRBackend)
+    monkeypatch.setattr(doctor, "select_transcriber", lambda **kw: NullTranscriber())
+    monkeypatch.setattr(doctor, "find_libopus", lambda: None)
+    for installed in (None, object()):
+        monkeypatch.setattr(doctor.importlib.util, "find_spec", lambda name: installed)
+        media = doctor._check_media_decoders(None)
+        assert not media["details"]["ocr_available"]
+        assert "Tesseract" in media["hint"]
+        assert "Apple Vision" not in media["hint"]

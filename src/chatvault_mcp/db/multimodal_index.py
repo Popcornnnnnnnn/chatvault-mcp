@@ -353,7 +353,7 @@ class TesseractOCRBackend:
         try:
             proc = subprocess.run(
                 [self.binary, "--list-langs"],
-                text=True,
+                encoding="utf-8", errors="replace",
                 capture_output=True,
                 timeout=5,
                 check=False,
@@ -378,7 +378,7 @@ class TesseractOCRBackend:
             try:
                 proc = subprocess.run(
                     [self.binary, p, "stdout", "-l", lang],
-                    text=True,
+                    encoding="utf-8", errors="replace",
                     capture_output=True,
                     timeout=self.timeout_seconds,
                     check=False,
