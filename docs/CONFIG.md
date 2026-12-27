@@ -189,6 +189,13 @@ The first launch of `chatvault-mcp api` or `chatvault-mcp serve --mode all` crea
 clients should read that file and send its contents as a bearer token. For remote
 clients, terminate HTTPS at a reverse proxy forwarding to the loopback listener.
 Stdio MCP clients use their existing configuration.
+
+The built-in REST and MCP HTTP servers disable Uvicorn access logs. Request paths
+and query strings can contain chat identifiers and search terms. Check logging
+separately if you run a reverse proxy or a custom ASGI server. REST validation
+errors report the field, error type and message without returning the submitted
+value. Unexpected REST failures return a generic 500 and log the exception type.
+
 When Desktop Chat 4.x source discovery fails, stdio can serve existing history from an
 explicitly configured `decrypted_dir` or `CHATVAULT_DECRYPTED_DIR`.
 

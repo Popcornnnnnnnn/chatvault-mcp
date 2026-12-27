@@ -2245,7 +2245,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir)
     except Exception as e:
-        logger.debug("Config load note: %s", e)
+        logger.debug("Config load note: %s", type(e).__name__)
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
@@ -2253,7 +2253,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
     allowed_hosts = loopback_allowed_hosts(bind_host, bind_port)
     app = create_api_app(cfg, allowed_hosts=allowed_hosts)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
-    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, ws="none")
+    uvicorn.run(app, host=bind_host, port=bind_port, proxy_headers=False, access_log=False, ws="none")
 
 
 @main.command()
@@ -2466,7 +2466,7 @@ def serve(
         try:
             cfg = load_config(config_file=config_file, db_dir=db_dir)
         except Exception as e:
-            logger.debug("Config load note: %s", e)
+            logger.debug("Config load note: %s", type(e).__name__)
 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
@@ -2526,6 +2526,7 @@ def serve(
                 port=api_p,
                 log_level="warning",
                 proxy_headers=False,
+                access_log=False,
                 ws="none",
             ),
             daemon=True,
