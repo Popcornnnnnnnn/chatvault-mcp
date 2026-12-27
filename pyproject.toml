@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "popcornnn-chatvault-mcp"
-version = "0.9.2"
+version = "0.10.0"
 description = "Search local Desktop Chat 4.x history, triage unread conversations and prepare meeting briefs with MCP. Includes an isolated read-only demo."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }

@@ -1,6 +1,6 @@
 {
   "name": "chatvault-mcp",
-  "version": "0.9.2",
+  "version": "0.10.0",
   "description": "Search local Desktop Chat 4.x history and triage unread messages with MCP. Includes setup and everyday workflow skills.",
   "author": {
     "name": "ChatVault MCP Contributors",

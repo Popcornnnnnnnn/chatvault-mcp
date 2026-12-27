@@ -3534,6 +3534,8 @@ def calls_cmd(
 @click.option("--capture-gain-db", type=click.FloatRange(0, 60), default=32.0, show_default=True,
               help="Caller gain in dB before limiting and PCM conversion")
 @click.option("--list-devices", is_flag=True, default=False, help="List ffmpeg capture/playback devices and exit")
+@click.option("--check-audio", is_flag=True,
+              help="Check the selected audio route without switching devices, starting a call or contacting a model.")
 @click.option("--policy", type=click.Path(exists=True, dir_okay=False), default=None, help="Screening policy JSON file")
 @click.option("--caller", default=None, help="Caller wxid/name keys (comma-separated) for allowlist/human-only checks")
 @click.option("--disclosure", default=None, help="Override the initial AI disclosure text")
@@ -3555,7 +3557,7 @@ def calls_cmd(
 @click.option("--max-seconds", type=int, default=None, help="Seconds (policy value or 120 local / 240 live)")
 @click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
 @click.option("--vad-rms", type=float, default=350.0, show_default=True, help="Speech energy threshold (RMS)")
-@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for the WeChat mic before routing (older systems wait for audio)")
+@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for a call. Silent mode may switch input and output while ringing. Answer manually.")
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
 @click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for silent and loopback) and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
@@ -3575,6 +3577,7 @@ def call_assistant_cmd(
     speaker_volume: float,
     capture_gain_db: float,
     list_devices: bool,
+    check_audio: bool,
     policy: Optional[str],
     caller: Optional[str],
     disclosure: Optional[str],
@@ -3611,12 +3614,10 @@ def call_assistant_cmd(
         AudioDeviceError,
         EnergyVad,
         VirtualAudioSession,
-        choose_playback_device,
-        choose_speakers,
-        recover_audio_route,
         list_capture_devices,
         list_playback_devices,
-        resolve_device,
+        recover_audio_route,
+        select_call_devices,
     )
     from chatvault_mcp.voice.screening import (
         DEFAULT_DISCLOSURE,
@@ -3626,6 +3627,8 @@ def call_assistant_cmd(
         decide_incoming_call,
     )
 
+    if check_audio and list_devices:
+        raise click.UsageError("Use --check-audio and --list-devices separately")
     if list_devices:
         try:
             captures = list_capture_devices()
@@ -3650,6 +3653,44 @@ def call_assistant_cmd(
 
     if sys.platform != "darwin":
         raise click.ClickException("call-assistant currently supports macOS virtual audio devices only")
+    if check_audio:
+        import subprocess
+
+        if engine == "openai-live" and route == "loopback":
+            raise click.UsageError("--engine openai-live requires a monitored silent or speaker route")
+        try:
+            cap, play = select_call_devices(route, capture_device, playback_device)
+            session = VirtualAudioSession(
+                capture_device=cap, playback_device=play, mic_device=mic_device, route=route,
+                switch_defaults=switch_defaults, state_path=DEFAULT_AUDIO_STATE_PATH,
+                speaker_volume=speaker_volume, capture_gain_db=capture_gain_db,
+            )
+            monitoring = session.check_audio(live=engine == "openai-live")
+        except AudioDeviceError as exc:
+            raise click.ClickException(str(exc)) from exc
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            raise click.ClickException("Could not inspect CoreAudio or ffmpeg devices. Retry --list-devices.") from None
+        report = {
+            "schema": "wechat.core.call_audio_check.v1", "route": route, "capture": cap.name,
+            "playback": play.name, "mic": mic_device if route == "silent" else None,
+            "monitoring": monitoring,
+        }
+        if as_json:
+            click.echo(json.dumps(report, ensure_ascii=False))
+        else:
+            click.echo(f"Audio device check passed ({route}). No call started.")
+            click.echo(f"Capture: {cap.name}\nPlayback: {play.name}")
+            if route == "silent":
+                click.echo(f"Microphone: {mic_device}")
+            elif route == "speaker":
+                click.echo("Speaker replies will be audible in the room.")
+            if monitoring:
+                click.echo("WeChat audio monitoring available.")
+            else:
+                click.echo("No automatic hang-up detection on this route. Stop with Ctrl+C.")
+            click.echo("This checks device configuration only. Verify two-way audio on a test call.")
+        return
+
     try:
         recover_audio_route(DEFAULT_AUDIO_STATE_PATH)
     except AudioDeviceError as exc:
@@ -3708,20 +3749,7 @@ def call_assistant_cmd(
             raise click.ClickException(f"Call screening declined: {decision.reason}")
 
     try:
-        captures = list_capture_devices()
-        playbacks = list_playback_devices()
-        capture_dev = resolve_device(capture_device, captures, kind="capture")
-        if route == "silent":
-            try:
-                playback_dev = resolve_device(playback_device or "ChatVault Mic Feed", playbacks, kind="feed")
-            except AudioDeviceError as exc:
-                raise AudioDeviceError(f"{exc}. Install the silent driver or use --route speaker.") from exc
-        elif playback_device:
-            playback_dev = resolve_device(playback_device, playbacks, kind="playback")
-        elif route == "speaker":
-            playback_dev = choose_speakers(playbacks)
-        else:
-            playback_dev = choose_playback_device(capture_dev, playbacks)
+        capture_dev, playback_dev = select_call_devices(route, capture_device, playback_device)
         session = VirtualAudioSession(
             capture_device=capture_dev,
             playback_device=playback_dev,
@@ -4058,6 +4086,7 @@ def index_cmd(
 @click.option("--embed-url", default=None, help="Loopback embedding endpoint URL for semantic/hybrid search")
 @click.option("--embed-model", default=None, help="Local embedding model name")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -4077,6 +4106,7 @@ def find_cmd(
     embed_url: Optional[str],
     embed_model: Optional[str],
     limit: int,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -4104,6 +4134,8 @@ def find_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
+        effective_policy = PrivacyPolicy() if include_hidden else policy
         meta_index = SessionMetaIndex.empty()
         target_session = session
         if not policy.is_empty:
@@ -4116,24 +4148,25 @@ def find_cmd(
             if session:
                 sess_arg = str(session).strip()
                 matched_entries = resolve_meta_matches_by_name(sess_arg, meta_index)
-                for entry in matched_entries:
-                    if is_session_excluded(
-                        policy, str(entry.get("username") or ""), meta_index
+                if not include_hidden:
+                    for entry in matched_entries:
+                        if is_session_excluded(
+                            policy, str(entry.get("username") or ""), meta_index
+                        ):
+                            raise click.ClickException(
+                                "Session is excluded by privacy policy (pass --include-hidden to override)."
+                            )
+                    if not matched_entries and (
+                        is_session_excluded(
+                            policy, sess_arg, meta_index, extra_display=sess_arg, is_group=False
+                        )
+                        or is_session_excluded(
+                            policy, sess_arg, meta_index, extra_display=sess_arg, is_group=True
+                        )
                     ):
                         raise click.ClickException(
                             "Session is excluded by privacy policy (pass --include-hidden to override)."
                         )
-                if not matched_entries and (
-                    is_session_excluded(
-                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=False
-                    )
-                    or is_session_excluded(
-                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=True
-                    )
-                ):
-                    raise click.ClickException(
-                        "Session is excluded by privacy policy (pass --include-hidden to override)."
-                    )
                 if matched_entries:
                     target_session = str(matched_entries[0].get("username") or sess_arg)
                 else:
@@ -4142,8 +4175,8 @@ def find_cmd(
         idx = MultimodalIndex(data_dir)
         fav_reader = FavoritesReader(data_dir, reader=reader)
 
-        if not policy.is_empty and sender and is_target_excluded(
-            policy, sender, meta_index, is_group=False
+        if not effective_policy.is_empty and sender and is_target_excluded(
+            effective_policy, sender, meta_index, is_group=False
         ):
             chat_hits = []
         elif index_only:
@@ -4158,16 +4191,16 @@ def find_cmd(
                 search_kw["sender"] = sender
             if compact:
                 search_kw["compact"] = True
-            if not policy.is_empty and target_session is None:
-                excluded_sessions = excluded_search_sessions(policy, meta_index)
+            if not effective_policy.is_empty and target_session is None:
+                excluded_sessions = excluded_search_sessions(effective_policy, meta_index)
                 if excluded_sessions:
                     search_kw["excluded_sessions"] = excluded_sessions
-            if policy.is_empty:
+            if effective_policy.is_empty:
                 chat_hits = reader.search_messages(query, limit=limit, **search_kw)[:max(0, limit)]
             else:
                 chat_hits = filter_transform_paged_items(
                     lambda lim, off: reader.search_messages(query, limit=lim, offset=off, **search_kw),
-                    lambda msg: policy.filter_message(
+                    lambda msg: effective_policy.filter_message(
                         msg, meta_index.meta_map, _name_index=meta_index.name_index, query=query
                     ),
                     limit=limit, offset=0,
@@ -4186,10 +4219,10 @@ def find_cmd(
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
-        if not policy.is_empty:
+        if not effective_policy.is_empty:
             _, vis_favs = (
                 query_visible_favorites(
-                    policy, fav_reader, meta_index, query=query, include_placeholders=False
+                    effective_policy, fav_reader, meta_index, query=query, include_placeholders=False
                 )
                 if (not kind or kind == "favorite") and fav_reader.available()
                 else (False, [])
@@ -4199,7 +4232,7 @@ def find_cmd(
                     f for f in vis_favs if target_session in (f.get("chat"), f.get("from_user"))
                 ]
             idx_res = search_scoped_index(
-                policy,
+                effective_policy,
                 idx,
                 fav_reader,
                 meta_index,
@@ -4259,10 +4292,18 @@ def find_cmd(
     }
     if idx_mode_info.get("fallback_reason"):
         payload["index_fallback_reason"] = idx_mode_info["fallback_reason"]
+    if privacy_bypassed:
+        payload["privacy_bypassed"] = True
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     click.echo(
         f"Matches for '{query}': {len(chat_hits)} chats, "
         f"{len(payload['index'])} indexed items, {len(payload['favorites'])} favorites"
@@ -4324,6 +4365,7 @@ def resolve_cmd(
 @click.option("--after", type=int, default=10, show_default=True, help="Messages after the anchor")
 @click.option("--raw", is_flag=True, default=False, help="Disable compact XML summarization")
 @click.option("--include-recalls/--no-include-recalls", default=True, show_default=True, help="Restore archived recalled messages in-place")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -4337,6 +4379,7 @@ def context_cmd(
     after: int,
     raw: bool,
     include_recalls: bool,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -4354,12 +4397,13 @@ def context_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
         meta_map: dict[str, dict[str, Any]] = {}
         target_session = session
         if not policy.is_empty:
             tl = TimelineReader(reader, privacy_policy=policy)
             resolved_sess, _, _, meta_map = _resolve_cli_session_target(
-                reader, tl, session, policy, include_hidden=False
+                reader, tl, session, policy, include_hidden=include_hidden
             )
             target_session = resolved_sess or session
         res = dict(
@@ -4402,14 +4446,14 @@ def context_cmd(
                         window_bounds=ctx_bounds,
                         filter_message_fn=(
                             None
-                            if policy.is_empty
+                            if (include_hidden or policy.is_empty)
                             else lambda m: policy.filter_message(m, session=target_session, session_meta_map=meta_map)
                         ),
                         reader=reader,
                     )
                     if msgs and not res.get("found") and around_ts is not None:
                         res["found"] = True
-        if not policy.is_empty and msgs:
+        if not include_hidden and not policy.is_empty and msgs:
             msgs = policy.filter_messages(msgs, session=target_session, session_meta_map=meta_map)
         anchor_index: Optional[int] = None
         for idx, msg in enumerate(msgs):
@@ -4428,11 +4472,13 @@ def context_cmd(
         if anchor_index is not None:
             res["before_count"] = anchor_index
             res["after_count"] = len(msgs) - anchor_index - 1
-        elif not policy.is_empty:
+        elif not include_hidden and not policy.is_empty:
             res["before_count"] = 0
             res["after_count"] = 0
             res["anchor_server_id"] = server_id
             res["found"] = server_id is None and bool(msgs)
+        if privacy_bypassed:
+            res["privacy_bypassed"] = True
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -4440,6 +4486,12 @@ def context_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     if not res.get("found"):
         click.echo(f"No anchor found in session '{res.get('session')}'.")
         return
@@ -6941,6 +6993,7 @@ def daemon_status(
 @click.option("--no-acks", is_flag=True, default=False, help="When --exclude-noise is set, keep trivial acknowledgement texts")
 @click.option("--min-messages", type=int, default=1, show_default=True, help="Minimum messages per returned thread")
 @click.option("--sort", "sort_by", type=click.Choice(["recency", "activity"]), default="recency", show_default=True, help="Thread sort order")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -6957,6 +7010,7 @@ def threads_cmd(
     no_acks: bool,
     min_messages: int,
     sort_by: str,
+    include_hidden: bool,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
@@ -6980,15 +7034,17 @@ def threads_cmd(
     cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
+        privacy_bypassed = bool(include_hidden and not policy.is_empty)
+        effective_policy = PrivacyPolicy() if include_hidden else policy
         tl = TimelineReader(reader, privacy_policy=policy)
         resolved_sess, _, _, _ = _resolve_cli_session_target(
-            reader, tl, session, policy, include_hidden=False
+            reader, tl, session, policy, include_hidden=include_hidden
         )
         target_session = resolved_sess or session
         meta_index = SessionMetaIndex.empty()
-        if not policy.is_empty:
+        if not effective_policy.is_empty:
             try:
-                meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+                meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=effective_policy)
             except PrivacyMetadataError as exc:
                 raise _privacy_metadata_click_exception(exc) from exc
 
@@ -7013,8 +7069,8 @@ def threads_cmd(
             if not raw_batch:
                 break
             for m in raw_batch:
-                if not policy.is_empty:
-                    fm = policy.filter_message(
+                if not effective_policy.is_empty:
+                    fm = effective_policy.filter_message(
                         m,
                         session=target_session, session_meta_map=meta_index.meta_map,
                         _name_index=meta_index.name_index,
@@ -7046,6 +7102,8 @@ def threads_cmd(
             sort_by=sort_by,
         )
         res["window_truncated"] = window_truncated
+        if privacy_bypassed:
+            res["privacy_bypassed"] = True
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -7053,6 +7111,12 @@ def threads_cmd(
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
         return
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
     click.echo(format_threads_text(res))
 
 

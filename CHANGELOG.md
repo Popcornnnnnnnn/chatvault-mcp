@@ -7,20 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.10.0 (release candidate)
+
+This candidate adds live call transcripts on macOS, offline tools for reviewing messages and orders, and a read-only starting point for agents.
+
+### Upgrading
+- Stop background sync and quit MCP clients before upgrading. Restart them afterward. The default MCP catalog still has 50 tools. Clients should use the input schemas in `tools/list` because calls with unknown fields now fail validation.
+- For Streamable HTTP, set `--toolsets`, `--core-only`, `--read-only` and `--demo-dir` on the server. Client setup now rejects these options. A client entry named with `--demo` can still point to a real server. Verify `demo_mode=true` before trying sample queries.
+- On macOS, `call-assistant` now defaults to silent routing. It requires BlackHole 2ch and a driver providing ChatVault Mic and ChatVault Mic Feed. The package does not include this driver. To play replies aloud, choose `--route speaker` explicitly. It starts at 40% volume. WeChat does not support the old two-loopback route.
+
 ### Added
-- Read both sides of a call with `call-assistant --view`. Optional `--save-transcript` keeps text and metadata on the Mac. List and reopen saved calls with `calls --transcripts`.
-- On macOS, `--route silent` supports a separate mic and feed driver (not yet shipped), pre-switches while ringing and confirms both devices. Both engines tolerate audio restarts and restore loopback mute. GPT-Live can connect while ringing without starting a session before answer.
-- Optional `call-assistant --engine openai-live` streams full-duplex audio to OpenAI with the `live` extra. The default stays local. Live sessions use `store:false`, default to 240 seconds and report usage and estimated cost. Brief microphone dropouts pause new speech in either engine.
+- **[Call assistant](docs/TOOLS.md#call-assistant-on-macos)**. Run `call-assistant --check-audio` to check devices and the silent mic/feed pair without switching devices or contacting a model. You still answer and hang up manually. On supported Macs, `--wait` detects microphone activity and stops the assistant on hang-up.
+- **Live transcripts**. Follow both speakers in a local browser with `--view`. Use `--save-transcript` to save text and metadata on the Mac and `calls --transcripts` to reopen them.
+- **Optional live voice**. The default engine runs locally. With the `live` extra, `--engine openai-live` streams all captured audio to OpenAI and may incur charges. Obtain consent and pause other audio first. Sessions default to 240 seconds and report estimated cost.
+- **[Visible chat OCR](docs/VISION_FALLBACK.md)**. On macOS 14 or later, `vision` reads text visible in one chat window using Apple Vision. It requires Xcode Command Line Tools and screen recording permission. It cannot read offscreen history.
+- **[Local triage](docs/LOCAL_TRIAGE.md) and [order workflows](docs/WORKFLOW.md)**. Filter JSONL messages into metadata-only alerts with duplicate suppression. Review and approve proposed order changes before exporting them to JSONL or CSV. Messages cannot approve changes.
+- **[Memory graph](docs/MEMORY_GRAPH.md)**. Run `graph update` to index relationships, topics and facts from a local snapshot. MCP access is opt-in.
+- **[Encrypted snapshots](docs/E2E_SYNC.md)**. Use `e2e-sync` to share a static export through a local relay. Review every file, including hidden ones, before sharing. Anyone with the passphrase can read the entire snapshot. Restoring it leaves live databases untouched.
+- **[Linux background sync](docs/CONFIG.md#linux-and-windows-background-sync)**. Run the polling watcher as a systemd user service. Use `daemon install --print-only` to preview the unit before installing it.
+- **[Media exports](docs/MEDIA_JOBS.md#sticker-messages-and-shared-notes)**. Export cached stickers from messages and attachments from shared notes.
 
 ### Changed
-- **Chinese README first:** `README.md` is now in Chinese and includes a read-only demo and a feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
-- On macOS, `call-assistant` defaults to silent routing. Audible playback at 40% through the physical mic requires `--route speaker`. WeChat rejects the old two-loopback route, still available for other apps via `--route loopback`. Answer manually and pause other audio. Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
-- On supported Macs, `--wait` detects the WeChat mic, confirms output routing and stops on hang-up. The local assistant boosts quiet speech, discards audio during playback, filters likely prompt echoes and restores output and volumes after interruptions. Unclear messages get a neutral reply while retaining the urgent flag for the owner. Plain console output omits transcripts.
-- **Windows and Linux are listed as in testing:** The platform table separates limited checks on individual desktop versions from full end-to-end validation.
+- The [Chinese README](README.md) and [English README](README_EN.md) now walk agents through a first query on fictional chats with ten read-only tools. The `open_loops_triage` prompt suggests only tools the server advertises.
+- Windows and Linux are in testing. Checks covered core sync on Windows 11 ARM64 with WeChat 4.2.2.13. On Ubuntu 24.04 ARM64 with WeChat 4.1.13.29, checks covered incremental sync and reading messages after a restart.
 
 ### Fixed
-- The `open_loops_triage` prompt now suggests only tools available on the connected server. Startup guidance also explains what to do when a name matches several people.
-- Codex setup preserves emoji in file paths. Streamable HTTP setup rejects server-only scope options that would otherwise have no effect on the client.
+- Sync handles preallocated databases, recovers after interrupted writes and detects replaced recall files even when size and timestamp stay the same. Thanks to @congpeijun for the database page count fix (#121).
+- Timeline pages use indexed lookups. Hybrid search now removes duplicate hits from rankings and falls back to keyword search when embedding dimensions differ.
+- Uncertain send receipts are held for verification to prevent duplicate sends. Failed snapshot restores clean up partial output.
+- Codex setup preserves emoji in paths. Redirected CLI output uses UTF-8 on systems with legacy code pages.
 
 ## [0.9.2] - 2026-12-26
 

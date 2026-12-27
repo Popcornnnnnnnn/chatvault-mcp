@@ -57,7 +57,7 @@ This example uses [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/
 
 ## Features
 
-This list covers MCP tools, CLI commands and optional components. Features marked “opt-in” are off by default. Features marked **`main` only** are not in [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/0.9.2/). See the [changelog](CHANGELOG.md) for release details.
+This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** require the candidate build. The demo above uses the published 0.9.2 package. Run `chatvault-mcp --version` to check your installation and see the [changelog](CHANGELOG.md) for details.
 
 Once you've connected your own chats, try asking:
 
@@ -85,6 +85,7 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Images** | Decode encrypted local images so that a vision-capable AI can look at them |
 | **Text in images** | Extract text from screenshots and photos, and index it for search |
+| [Visible chat OCR](docs/VISION_FALLBACK.md) (0.10.0, macOS 14+) | With screen recording permission, read the text visible in one chat window on your Mac |
 | **Voice to text** | Use transcripts the client already made, or transcribe with a local Whisper |
 | **File contents** | Extract text from PDF, Office and text files |
 | **Media export** | Export images, voice, video and files already cached on your machine |
@@ -108,6 +109,7 @@ Once you've connected your own chats, try asking:
 | **Contacts** | Find people by nickname, remark or ID, with candidates to choose from when names match |
 | **Meeting brief** | Summarise direct chats, shared groups, Moments and favorites for one person |
 | **Relationship signals** | See how often you talk, who has gone quiet and which groups you share, or compare two contacts |
+| [Local memory graph](docs/MEMORY_GRAPH.md) (0.10.0) | Index people, groups and topics from a local snapshot. MCP access is opt-in |
 | **Open loops** | Find unanswered direct messages, group mentions and promises not yet kept |
 
 ### Automation and export
@@ -116,11 +118,13 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Continuous sync** | Update incrementally in the background, optionally from sign-in |
 | **Watch rules** (opt-in) | Show a notification, save a copy or call a local webhook when a new message matches a rule |
+| [Offline triage](docs/LOCAL_TRIAGE.md) (0.10.0) | Filter JSONL messages and deduplicate metadata-only alerts |
+| [Order review](docs/WORKFLOW.md) (0.10.0) | Review proposed order changes from messages before approving and exporting them to JSONL or CSV |
 | **Reports** | Create offline HTML reports: daily digest, favorites, a person's portrait and messaging style |
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
-| **Call assistant** (experimental, macOS) | Answer manually and let AI respond. **On `main` only**, you can keep the Mac silent with a separate driver, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default engine runs locally. The optional GPT-Live engine on `main` sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup, costs and retention](docs/TOOLS.md#call-assistant-on-macos) |
+| **Call assistant** (experimental, macOS) | Answer manually and let AI respond. In **0.10.0**, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### Privacy and integration
 

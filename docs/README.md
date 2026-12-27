@@ -14,7 +14,9 @@ Start with the demo before connecting an account. The [changelog](../CHANGELOG.m
 | 解决连接问题 / Diagnose a connection | [Troubleshooting](CONFIG.md#troubleshooting--faq) · [Local maintenance](MAINTENANCE.md) |
 | 限制可访问的账号和内容 / Scope account access | [Separate accounts](CONFIG.md#separate-local-accounts) · [Connection profiles](TOOLS.md#connection-profile) |
 | 配置消息发送和人工确认 / Configure outbound approval | [Reply controls](REPLY.md) · [Message actions](MESSAGE_ACTIONS.md) |
-| 了解 Mac 通话助手 / Learn about calls on macOS | [Call assistant](TOOLS.md#call-assistant-on-macos) · [Transcript settings](CONFIG.md#local-call-transcripts) |
+| 检查 Mac 通话设备 / Check call devices | [静音预检](SILENT_AUDIO.md) · [Silent audio check](SILENT_AUDIO.md#macos-silent-audio-check) · [Call assistant](TOOLS.md#call-assistant-on-macos) · [Transcript settings](CONFIG.md#local-call-transcripts) |
+| 离线整理消息和订单 / Review messages and orders offline | [Local triage](LOCAL_TRIAGE.md) · [Order workflow](WORKFLOW.md) |
+| 识别窗口文字、查询关系 / Read visible text and explore relationships | [Visible chat OCR](VISION_FALLBACK.md) · [Memory graph](MEMORY_GRAPH.md) |
 
 ## 开发与维护 · Development
 

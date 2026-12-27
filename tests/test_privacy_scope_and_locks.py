@@ -960,3 +960,90 @@ def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
     assert "LaunchAudit Nested Excluded Fav" not in fav_titles
     quoted_fav = next(f for f in data["favorites"] if f["title"] == "LaunchAudit Quoted Excluded Fav")
     assert "quoted" not in quoted_fav
+
+
+def test_cli_find_context_threads_include_hidden_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """find/context/threads honor --include-hidden and fail closed on hidden sessions by default."""
+    db_dir, _cfg = _make_base_storage(tmp_path)
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+    monkeypatch.delenv("CHATVAULT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("CHATVAULT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("CHATVAULT_EXCLUDED_TAGS", raising=False)
+
+    hidden_table = md5_table("wxid_test_hidden")
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(1710000060);")
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_test_hidden', 0);")
+        _create_msg_table(mdb, hidden_table)
+        mdb.execute(
+            f'INSERT INTO "{hidden_table}" VALUES(1, 9001, 1, 1, 1, 1710000060, 2, "", ?, NULL, 0, 0);',
+            ("hidden-canary-note",),
+        )
+        mdb.commit()
+
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "db_dir": str(tmp_path / "raw_db"),
+                "decrypted_dir": str(db_dir),
+                "keys_file": str(tmp_path / "keys.json"),
+                "wxid": "wxid_me",
+                "excluded_contacts": ["wxid_test_hidden"],
+                "excluded_groups": ["secret_ops@chatroom"],
+                "excluded_tags": ["classified"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+
+    # Hidden messages are excluded by default, and the documented flag exposes them.
+    res = runner.invoke(cli_main, ["find", "hidden-canary", "--config", str(config), "--json"])
+    assert res.exit_code == 0, res.output
+    assert json.loads(res.output)["chats"] == []
+
+    res = runner.invoke(
+        cli_main, ["find", "hidden-canary", "--config", str(config), "--include-hidden", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["privacy_bypassed"] is True
+    assert any("hidden-canary-note" in hit.get("content", "") for hit in data["chats"])
+
+    # Explicit hidden session fails closed unless the override is passed.
+    for argv in (
+        ["find", "hidden-canary", "--session", "wxid_test_hidden"],
+        ["context", "wxid_test_hidden", "--server-id", "9001"],
+        ["threads", "wxid_test_hidden"],
+    ):
+        blocked = runner.invoke(cli_main, [*argv, "--config", str(config), "--json"])
+        assert blocked.exit_code == 1, blocked.output
+        assert "--include-hidden" in blocked.output
+
+    ctx = runner.invoke(
+        cli_main,
+        [
+            "context", "wxid_test_hidden", "--server-id", "9001",
+            "--config", str(config), "--include-hidden", "--json",
+        ],
+    )
+    assert ctx.exit_code == 0, ctx.output
+    ctx_data = json.loads(ctx.output)
+    assert ctx_data["found"] is True and ctx_data["privacy_bypassed"] is True
+    assert any("hidden-canary-note" in m.get("content", "") for m in ctx_data["messages"])
+
+    threads = runner.invoke(
+        cli_main,
+        ["threads", "wxid_test_hidden", "--config", str(config), "--include-hidden", "--json"],
+    )
+    assert threads.exit_code == 0, threads.output
+    threads_data = json.loads(threads.output)
+    assert threads_data["privacy_bypassed"] is True
+    assert "hidden-canary-note" in json.dumps(threads_data)

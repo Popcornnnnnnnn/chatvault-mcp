@@ -198,6 +198,12 @@ def wechat_audio() -> Optional[WeChatAudio]:
     return WeChatAudio(ringing=ringing)
 
 
+def stream_directions(device: int) -> tuple[bool, bool]:
+    """Return whether the device exposes input and output streams, respectively."""
+    ca, _ = _load()
+    return bool(_uints(ca, device, "stm#", _SCOPE_INPUT)), bool(_uints(ca, device, "stm#", _SCOPE_OUTPUT))
+
+
 def is_silent_pair(mic: int, feed: int) -> bool:
     """Require two one-way devices belonging to the same audio plug-in."""
     ca, _ = _load()
@@ -205,10 +211,8 @@ def is_silent_pair(mic: int, feed: int) -> bool:
     return bool(
         owner and owner == _uints(ca, feed, "stdv")
         and _uints(ca, mic, "tran") == (0,)
-        and _uints(ca, mic, "stm#", _SCOPE_INPUT)
-        and not _uints(ca, mic, "stm#", _SCOPE_OUTPUT)
-        and _uints(ca, feed, "stm#", _SCOPE_OUTPUT)
-        and not _uints(ca, feed, "stm#", _SCOPE_INPUT)
+        and stream_directions(mic) == (True, False)
+        and stream_directions(feed) == (False, True)
     )
 
 
@@ -254,11 +258,7 @@ def find_device(name: str) -> Optional[CoreAudioDevice]:
     needle = (name or "").strip().casefold()
     if not needle:
         return None
-    devices = list_devices()
-    for dev in devices:
-        if dev.name.strip().casefold() == needle:
-            return dev
-    matches = [d for d in devices if needle in d.name.strip().casefold()]
+    matches = [d for d in list_devices() if d.name.strip().casefold() == needle]
     return matches[0] if len(matches) == 1 else None
 
 

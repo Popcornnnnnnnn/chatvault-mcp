@@ -228,6 +228,30 @@ def choose_playback_device(capture: AudioDevice, devices: List[AudioDevice]) -> 
     )
 
 
+def select_call_devices(
+    route: str, capture_device: str, playback_device: Optional[str],
+) -> tuple[AudioDevice, AudioDevice]:
+    captures = list_capture_devices()
+    playbacks = list_playback_devices()
+    capture_dev = resolve_device(capture_device, captures, kind="capture")
+    if route == "silent":
+        try:
+            playback_dev = resolve_device(playback_device or "ChatVault Mic Feed", playbacks, kind="feed")
+        except AudioDeviceError as exc:
+            raise AudioDeviceError(
+                f"{exc}. Silent mode needs a separate driver. Use --route speaker only if audible replies are OK."
+            ) from exc
+    elif playback_device:
+        playback_dev = resolve_device(playback_device, playbacks, kind="playback")
+    elif route == "speaker":
+        playback_dev = choose_speakers(playbacks)
+    else:
+        playback_dev = choose_playback_device(capture_dev, playbacks)
+    _verify_device(capture_dev, captures, "Capture")
+    _verify_device(playback_dev, playbacks, "Playback")
+    return capture_dev, playback_dev
+
+
 def pcm16_rms(frame: bytes) -> float:
     """Root-mean-square amplitude of signed little-endian 16-bit PCM."""
     usable = len(frame) - (len(frame) % 2)
@@ -872,8 +896,8 @@ class VirtualAudioSession:
                 or (self.playback_device.uid and feed.uid != self.playback_device.uid)
                 or not macos_audio.is_silent_pair(mic.device_id, feed.device_id)):
             raise AudioDeviceError(
-                f"Silent route needs {self.mic_device!r} and its separate output-only feed "
-                f"{self.playback_device.name!r}. Install the driver or use --route speaker."
+                f"Silent route needs a unique {self.mic_device!r} and its separate output-only feed "
+                f"{self.playback_device.name!r}. Use --route speaker only if audible replies are OK."
             )
         return mic.device_id
 
@@ -986,14 +1010,34 @@ class VirtualAudioSession:
             )
         return False
 
-    def _apply_route(self) -> None:
+    def check_audio(self, *, live: bool) -> bool:
+        """Validate hardware without acquiring the route or recovering an earlier call."""
+        if self.state_path is not None and (self.state_path.exists() or self.state_path.is_symlink()):
+            raise AudioDeviceError(
+                "Audio route in use or pending recovery. End any active call, then run call-assistant "
+                "without --check-audio to restore the previous settings."
+            )
+        monitoring = self.route != "loopback" and macos_audio.wechat_audio() is not None
+        if not monitoring and (live or self.route == "silent"):
+            raise AudioDeviceError("Live and silent routes require CoreAudio process monitoring.")
+        data, _, _ = self._route_plan()
+        if macos_audio.stream_directions(data["capture_device_id"]) != (True, True):
+            raise AudioDeviceError("Capture needs a two-way loopback such as BlackHole 2ch.")
+        inputs, outputs = macos_audio.stream_directions(data["playback_device_id"])
+        if not outputs or (self.route == "loopback" and not inputs):
+            raise AudioDeviceError("Playback device does not support the selected route.")
+        return monitoring
+
+    def _route_plan(self):
         cap = macos_audio.find_device(self.capture_device.name)
         play = macos_audio.find_device(self.playback_device.name)
         if (not cap or not play or cap.device_id == play.device_id
                 or cap.name != self.capture_device.name or play.name != self.playback_device.name
                 or (self.capture_device.uid and cap.uid != self.capture_device.uid)
                 or (self.playback_device.uid and play.uid != self.playback_device.uid)):
-            raise AudioDeviceError("Need distinct capture and playback devices in CoreAudio")
+            raise AudioDeviceError(
+                "Need distinct capture and playback devices in CoreAudio with unique names. Check --list-devices."
+            )
         _, main_lstart = _process_identity(os.getpid())
         data: Dict[str, object] = {
             "schema": _AUDIO_STATE_SCHEMA,
@@ -1029,6 +1073,10 @@ class VirtualAudioSession:
             data[role + "_device_id"] = device
             data[role + "_volume"] = {str(k): v for k, v in previous.items()}
             data[role + "_volume_applied"] = {str(k): level for k in previous}
+        return data, defaults, volumes
+
+    def _apply_route(self) -> None:
+        data, defaults, volumes = self._route_plan()
         if self._mic_pid:
             self.check_call()
         self._save_state(data)
