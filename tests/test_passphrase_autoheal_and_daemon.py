@@ -336,7 +336,7 @@ def test_daemon_install_status_uninstall_and_security_guards(
     assert inst["loaded"] is False
     plist_path = Path(inst["plist_path"])
     assert plist_path.is_file()
-    if sys.platform != "win32":
+    if os.name != "nt":
         assert (plist_path.stat().st_mode & 0o777) == 0o600
 
     # 3. status parses launchctl output + aggregate status snapshot
