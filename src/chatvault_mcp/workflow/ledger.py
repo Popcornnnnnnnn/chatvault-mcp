@@ -35,6 +35,9 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 class ExecutionState(str, Enum):
     PREVIEW = "preview"
+    NEEDS_CLARIFICATION = "needs_clarification"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
     APPROVED = "approved"
     APPLYING = "applying"
     APPLIED = "applied"
@@ -136,6 +139,8 @@ class ExecutionLedger:
         policy: WorkflowPolicy,
         adapters: Mapping[str, WorkflowAdapter],
         clock: Callable[[], float] | None = None,
+        records: tuple[LedgerRecord, ...] = (),
+        audit: tuple[AuditEvent, ...] = (),
     ):
         self.policy = policy
         self._adapters = dict(adapters)
@@ -143,7 +148,20 @@ class ExecutionLedger:
         self._lock = threading.RLock()
         self._records: dict[str, LedgerRecord] = {}
         self._superseded: dict[str, str | None] = {}
-        self._audit: list[AuditEvent] = []
+        self._audit = list(audit)
+        for record in records:
+            key = record.idempotency_key
+            self._check_key(key)
+            if key in self._records or record.request_hash != proposal_digest(record.proposal):
+                raise IdempotencyConflictError("invalid stored proposal binding")
+            self._records[key] = record
+            if record.reason == "superseded":
+                self._superseded[record.proposal.proposal_id] = None
+
+    def snapshot(self) -> tuple[tuple[LedgerRecord, ...], tuple[AuditEvent, ...]]:
+        """Return records and events for serialization under the runner's workspace lock."""
+        with self._lock:
+            return tuple(self._records.values()), tuple(self._audit)
 
     @staticmethod
     def _check_key(idempotency_key: str) -> None:
@@ -219,6 +237,39 @@ class ExecutionLedger:
             )
             self._records[idempotency_key] = record
             self._audit_record("previewed", record, detail="proposal recorded for review")
+            return record
+
+    def notice(self, proposal: ActionProposal) -> LedgerRecord:
+        """Keep clarification and cancellation evidence outside the approval path."""
+        if proposal.status not in ("needs_clarification", "cancelled"):
+            raise InvalidTransitionError("expected a non-executable notice")
+        key = proposal.proposal_id
+        with self._lock:
+            if key in self._records:
+                raise IdempotencyConflictError("duplicate notice")
+            now = self._now()
+            record = LedgerRecord(
+                key, proposal_digest(proposal), proposal, ExecutionState(proposal.status),
+                created_at=now, updated_at=now,
+            )
+            self._records[key] = record
+            self._audit_record(proposal.status, record)
+            return record
+
+    def reject(self, idempotency_key: str, actor: str) -> LedgerRecord:
+        self._check_key(idempotency_key)
+        self.policy.validate_approver(actor)
+        with self._lock:
+            record = self._records.get(idempotency_key)
+            if record is None:
+                raise InvalidTransitionError("unknown idempotency key")
+            if record.state == ExecutionState.REJECTED:
+                return record
+            if record.state not in (ExecutionState.PREVIEW, ExecutionState.APPROVED):
+                raise InvalidTransitionError(f"cannot reject from state {record.state.value}")
+            record.state = ExecutionState.REJECTED
+            record.updated_at = self._now()
+            self._audit_record("rejected", record, actor=actor)
             return record
 
     def mark_superseded(self, proposal_id: str, *, by: str | None) -> None:

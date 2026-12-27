@@ -275,6 +275,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "threads",
     "timeline",
     "triggers check",
+    "workflow evaluate",
 }
 
 NON_READ_CLI_COMMANDS: Dict[str, str] = {
@@ -335,6 +336,12 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "setup": "onboarding wizard",
     "sync": "live WeChat DB sync",
     "upgrade": "package upgrade check",
+    "workflow approve": "local workflow decision",
+    "workflow dry-run": "local workflow export preview",
+    "workflow execute": "approved local workflow export",
+    "workflow list": "local workflow ledger list",
+    "workflow reject": "local workflow decision",
+    "workflow show": "local workflow ledger detail",
 }
 
 COVERED_EXPORT_FORMATS: Set[str] = {
@@ -997,6 +1004,31 @@ def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
     tr_payload = json.loads(tr_res.output)
     assert tr_payload["matched"] == 0
     _assert_no_leaks(tr_payload, label="CLI:triggers_check")
+
+
+def test_workflow_excludes_hidden_sessions_and_group_senders(corpus: PrivacyCorpus, tmp_path: Path):
+    rules = {
+        "approvers": ["reviewer"],
+        "adapters": {"orders": {"type": "jsonl"}},
+        "rules": [
+            {"target": target, "session": session, "sender": sender, "adapter": "orders", "initial": {"quantity": 1}}
+            for target, session, sender in (
+                ("direct", HIDDEN_USER, HIDDEN_USER),
+                ("group", VISIBLE_GROUP, HIDDEN_MEMBER),
+            )
+        ],
+    }
+    rules_path = tmp_path / "workflow.json"
+    rules_path.write_text(json.dumps(rules), encoding="utf-8")
+    args = ["workflow", "--rules", str(rules_path), "evaluate", "--db-dir", str(corpus.decrypted_dir),
+            "--since", "0", "--dry-run"]
+    runner = CliRunner()
+    for config, expected in ((corpus.baseline_config_path, {"direct", "group"}), (corpus.hidden_config_path, set())):
+        result = runner.invoke(cli_main, ["--config", str(config), *args])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert {p["target"] for p in payload["proposals"]} == expected
+        _assert_no_leaks(payload, label="CLI:workflow_evaluate")
 
 
 def test_direct_exporters_clean_on_filtered_messages(
