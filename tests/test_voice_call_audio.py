@@ -1459,10 +1459,10 @@ def live_call(route, monkeypatch):
             if state.scenario == "startup_hangup":
                 route.process = macos_audio.WeChatAudio()
                 assert state.finish_started.wait(5.0), "client did not detect startup hangup"
-            send("session.started")
             if state.scenario == "normal":
                 assert "start" not in route.events
                 assert route.process.outputs == (78,)
+            send("session.started")
             send("session.usage.updated", usage={"seconds": 3})
             send("session.input_transcript.delta", delta="不急，")
             send("session.input_transcript.delta", delta="快递到了")
