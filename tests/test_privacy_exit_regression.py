@@ -336,6 +336,7 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "setup": "onboarding wizard",
     "sync": "live WeChat DB sync",
     "upgrade": "package upgrade check",
+    "vision": "local screen OCR outside the archive, redacted by default (see test_vision_cli)",
     "workflow approve": "local workflow decision",
     "workflow dry-run": "local workflow export preview",
     "workflow execute": "approved local workflow export",
