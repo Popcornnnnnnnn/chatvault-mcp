@@ -59,6 +59,7 @@ from chatvault_mcp.private_files import (
     open_private_input,
     private_output,
 )
+from chatvault_mcp.sync_e2e.cli import e2e_sync
 from chatvault_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -125,6 +126,7 @@ def main(ctx: click.Context, config: str | None, verbose: bool) -> None:
 
 
 main.add_command(companion)
+main.add_command(e2e_sync)
 main.add_command(maintenance)
 
 
