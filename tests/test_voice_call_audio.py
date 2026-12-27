@@ -799,6 +799,7 @@ def test_call_temp_cleanup_skips_symlinks_and_write_json_ignores_predictable_sym
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 0600/0700 private permissions")
 def test_call_temp_workspace_is_private_and_stale_dirs_cleaned(monkeypatch, tmp_path):
     import chatvault_mcp.voice.audio as audio_mod
 
