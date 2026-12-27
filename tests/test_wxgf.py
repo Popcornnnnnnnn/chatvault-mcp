@@ -203,7 +203,10 @@ def test_empty_ocr_legacy_then_better_image(tmp_path, monkeypatch, auto_first):
 
     def run(auto):
         if auto:
-            enrich_messages([msg], multimodal_index=idx, media_manager=mgr, mode="auto", ocr_backend=ocr)
+            enrich_messages(
+                [msg], multimodal_index=idx, media_manager=mgr, mode="auto", ocr_backend=ocr,
+                wall_clock_budget_seconds=60, per_item_timeout_seconds=30,
+            )
         else:
             idx.index_images(Reader(), mgr, ocr_backend=ocr)
 
@@ -241,7 +244,10 @@ def test_new_local_variant_invalidates_empty_ocr_once(tmp_path, monkeypatch):
             self.seen.extend(p.name.split("_")[-1] for p in paths)
             return {str(p): "" for p in paths}
 
-    opts = dict(multimodal_index=MultimodalIndex(tmp_path), media_manager=mgr, mode="auto", ocr_backend=OCR())
+    opts = dict(
+        multimodal_index=MultimodalIndex(tmp_path), media_manager=mgr, mode="auto", ocr_backend=OCR(),
+        wall_clock_budget_seconds=60, per_item_timeout_seconds=30,
+    )
     for available in (False, False, True, True, False):
         resources[0]["exists_locally"] = available
         enrich_messages([dict(session="sample", server_id=1, type=3)], **opts)

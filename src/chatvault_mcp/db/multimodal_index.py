@@ -877,7 +877,7 @@ class MultimodalIndex:
             conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             """
-            SELECT f.rowid FROM index_entries e
+            SELECT f.rowid, e.title, e.text FROM index_entries e
             LEFT JOIN index_fts_rowids m ON m.doc_key=e.doc_key
             LEFT JOIN index_fts f ON f.rowid=m.fts_rowid AND f.doc_key=e.doc_key
             WHERE e.doc_key=?
@@ -885,6 +885,11 @@ class MultimodalIndex:
             (doc_key,),
         ).fetchone()
         rowid = existing[0] if existing else None
+        if existing and (existing[1] != title or existing[2] != text):
+            # Text changed: mark the stored vector stale for the next embedding run.
+            conn.execute(
+                "UPDATE index_embeddings SET content_hash = '' WHERE doc_key=?", (doc_key,)
+            )
         if existing and rowid is None:
             # A legacy writer may have changed a whole batch. Repair once, never
             # scan UNINDEXED doc_key for every stale document in that batch.
@@ -1206,7 +1211,7 @@ class MultimodalIndex:
             }
 
         tokens = [t for t in raw_q.split() if t]
-        use_fts = bool(tokens) and all(len(t) >= 3 for t in tokens)
+        use_fts = bool(tokens) and all(len(t) >= 3 and "\x00" not in t for t in tokens)
 
         where: List[str] = []
         params: List[Any] = []
@@ -1251,14 +1256,36 @@ class MultimodalIndex:
                         (fts_expr, *params, limit, offset),
                     ).fetchall()
                 else:
+                    def _needs_unicode_fold(token: str) -> bool:
+                        return "\x00" in token or any(
+                            ord(ch) > 127 and ch.lower() != ch.upper() for ch in token
+                        )
+
+                    if any(_needs_unicode_fold(tok) for tok in (tokens or [raw_q])):
+                        conn.create_function(
+                            "contains_lower",
+                            2,
+                            lambda haystack, needle: int(
+                                haystack is not None
+                                and needle is not None
+                                and str(needle) in str(haystack).lower()
+                            ),
+                            deterministic=True,
+                        )
                     like_clauses: List[str] = []
                     like_params: List[Any] = []
                     for tok in (tokens or [raw_q]):
-                        pat = f"%{_escape_like(tok)}%"
-                        like_clauses.append(
-                            "(e.title LIKE ? ESCAPE '\\' OR e.text LIKE ? ESCAPE '\\')"
-                        )
-                        like_params.extend([pat, pat])
+                        if _needs_unicode_fold(tok):
+                            like_clauses.append(
+                                "(contains_lower(e.title, ?) OR contains_lower(e.text, ?))"
+                            )
+                            like_params.extend([tok.lower(), tok.lower()])
+                        else:
+                            pat = f"%{_escape_like(tok)}%"
+                            like_clauses.append(
+                                "(e.title LIKE ? ESCAPE '\\' OR e.text LIKE ? ESCAPE '\\')"
+                            )
+                            like_params.extend([pat, pat])
                     all_where = like_clauses + where
                     where_sql = "WHERE " + " AND ".join(all_where)
                     all_params = like_params + params
@@ -2132,10 +2159,10 @@ class MultimodalIndex:
         where: List[str] = []
         params: List[Any] = []
         if kind:
-            where.append("source_kind = ?")
+            where.append("e.source_kind = ?")
             params.append(kind.strip())
         if session:
-            where.append("session = ?")
+            where.append("e.session = ?")
             params.append(session.strip())
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
@@ -2149,21 +2176,24 @@ class MultimodalIndex:
         with self._lock:
             with contextlib.closing(self._connect_rw()) as conn:
                 conn.row_factory = sqlite3.Row
-                existing = {
-                    str(r["doc_key"]): (str(r["model"]), str(r["content_hash"]), int(r["dim"]))
-                    for r in conn.execute(
-                        "SELECT doc_key, model, content_hash, dim FROM index_embeddings;"
-                    ).fetchall()
-                }
+                # Put entries with missing, model-mismatched or newer embeddings
+                # first so repeated bounded runs keep advancing through the index.
                 rows = conn.execute(
                     f"""
-                    SELECT doc_key, title, text
-                    FROM index_entries
+                    SELECT e.doc_key, e.title, e.text,
+                           emb.doc_key AS emb_doc_key, emb.model AS emb_model,
+                           emb.content_hash AS emb_content_hash, emb.dim AS emb_dim
+                    FROM index_entries e
+                    LEFT JOIN index_embeddings emb ON emb.doc_key = e.doc_key
                     {where_sql}
-                    ORDER BY created_at DESC, indexed_at DESC
+                    ORDER BY
+                        CASE WHEN emb.doc_key IS NULL OR emb.model != ? THEN 0
+                             WHEN emb.content_hash = '' OR e.indexed_at > emb.updated_at THEN 1
+                             ELSE 2 END,
+                        e.created_at DESC, e.indexed_at DESC, e.doc_key ASC
                     LIMIT ?;
                     """,
-                    (*params, eff_limit),
+                    (*params, client.model, eff_limit),
                 ).fetchall()
 
         for row in rows:
@@ -2173,7 +2203,11 @@ class MultimodalIndex:
                 skipped += 1
                 continue
             content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-            prev = existing.get(doc_key)
+            prev = (
+                (str(row["emb_model"] or ""), str(row["emb_content_hash"] or ""), int(row["emb_dim"] or 0))
+                if row["emb_doc_key"]
+                else None
+            )
             if not force and prev and prev[0] == client.model and prev[1] == content_hash:
                 dim_seen = dim_seen or prev[2]
                 skipped += 1
@@ -2308,12 +2342,16 @@ class MultimodalIndex:
                 except Exception as exc:
                     return _unavailable("embedding_request_failed", exc)
                 q_dim = len(q_norm)
+                candidates = 0
+                compatible = 0
                 # Score while reading, so the stored vectors never sit in memory together.
                 for row in conn.execute(
                     f"SELECT {_BRIEF_COLUMNS if brief else _ENTRY_COLUMNS}, emb.dim, emb.vector {source};", params
                 ):
+                    candidates += 1
                     if int(row["dim"]) != q_dim:
                         continue
+                    compatible += 1
                     try:
                         vec = unpack_vector(bytes(row["vector"]))
                     except ValueError:
@@ -2335,6 +2373,8 @@ class MultimodalIndex:
         except sqlite3.Error as exc:
             return _unavailable("sqlite_error", exc)
 
+        if candidates and not compatible:
+            return _unavailable("embedding_dim_mismatch")
         scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
         total = len(scored)
         paged = [item[4] for item in scored[offset : offset + limit]]
@@ -2415,16 +2455,18 @@ class MultimodalIndex:
         if client is None:
             return _lexical_fallback("embedding_client_unconfigured")
 
-        cand_limit = min(200, max(limit + offset, 50))
-        lex_res = self.search(query, kind=kind, session=session, limit=cand_limit, offset=0)
+        lex_res = self.search(
+            query, kind=kind, session=session, limit=limit, offset=0, brief=True
+        )
         sem_res = self.search_semantic(
             query,
             client,
             kind=kind,
             session=session,
-            limit=cand_limit,
+            limit=limit,
             offset=0,
             min_score=min_score,
+            brief=True,
         )
         if not sem_res.get("available"):
             return _lexical_fallback(
@@ -2432,30 +2474,56 @@ class MultimodalIndex:
                 err=sem_res.get("error"),
             )
 
-        lex_items = list(lex_res.get("results") or [])
+        lex_items = list(lex_res.get("results") or []) if lex_res.get("available") else []
         sem_items = list(sem_res.get("results") or [])
-        by_key: Dict[str, Dict[str, Any]] = {}
         lex_rank_map: Dict[str, int] = {}
         sem_score_map: Dict[str, float] = {}
         lex_ids: List[str] = []
         sem_ids: List[str] = []
 
-        for rank, item in enumerate(lex_items, start=1):
+        for item in lex_items:
             dk = str(item["doc_key"])
-            lex_ids.append(dk)
-            lex_rank_map.setdefault(dk, rank)
-            by_key.setdefault(dk, dict(item))
+            if dk not in lex_rank_map:
+                lex_rank_map[dk] = len(lex_rank_map) + 1
+                lex_ids.append(dk)
         for item in sem_items:
             dk = str(item["doc_key"])
-            sem_ids.append(dk)
+            if dk not in sem_ids:
+                sem_ids.append(dk)
             if "semantic_score" in item:
                 sem_score_map[dk] = float(item["semantic_score"])
-            by_key.setdefault(dk, dict(item))
 
         fused = rrf_fuse(lex_ids, sem_ids)
+        total = len(fused)
+        page = fused[offset : offset + limit]
+        page_keys = [dk for dk, _ in page]
+        entries: Dict[str, Dict[str, Any]] = {}
+        if page_keys:
+            try:
+                with self.snapshot() as read_conn:
+                    entries = self.read_entries(read_conn, page_keys)
+            except sqlite3.Error as exc:
+                return {
+                    "schema": "wechat.core.v1",
+                    "available": False,
+                    "mode": "hybrid",
+                    "requested_mode": "hybrid",
+                    "model": client.model,
+                    "query": query,
+                    "results": [],
+                    "total": total,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": offset < total,
+                    "error": redact_sensitive(str(exc)),
+                }
+
         combined: List[Dict[str, Any]] = []
-        for dk, score in fused:
-            entry = dict(by_key[dk])
+        for dk, score in page:
+            base = entries.get(dk)
+            if base is None:
+                continue
+            entry = dict(base)
             entry["rrf_score"] = round(score, 6)
             if dk in lex_rank_map:
                 entry["lexical_rank"] = lex_rank_map[dk]
@@ -2463,18 +2531,21 @@ class MultimodalIndex:
                 entry["semantic_score"] = sem_score_map[dk]
             combined.append(entry)
 
-        total = len(combined)
-        paged = combined[offset : offset + limit]
-        return {
+        out: Dict[str, Any] = {
             "schema": "wechat.core.v1",
             "available": True,
             "mode": "hybrid",
             "requested_mode": "hybrid",
             "model": client.model,
             "query": query,
-            "results": paged,
+            "results": combined,
             "total": total,
             "offset": offset,
             "limit": limit,
-            "has_more": (offset + len(paged)) < total,
+            "has_more": (offset + len(page)) < total,
         }
+        if not lex_res.get("available"):
+            out["fallback_reason"] = "lexical_search_failed"
+            if lex_res.get("error"):
+                out["lexical_error"] = lex_res["error"]
+        return out

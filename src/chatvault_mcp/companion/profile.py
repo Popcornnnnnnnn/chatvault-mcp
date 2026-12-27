@@ -242,14 +242,21 @@ class Profile:
         return hashlib.sha256(("connection:" + account).encode()).hexdigest()[:16]
 
 
+def _create_profile_directory(root: Path) -> Path:
+    if os.name != "posix":
+        raise ConnectionProblem("unsupported_platform")
+    root = _reject_path_symlinks(root.expanduser())
+    root.mkdir(mode=0o700, exist_ok=False)
+    return root
+
+
 def initialize_demo(root: Path, name: str) -> Profile:
     """Build an entirely new synthetic snapshot, private token and demo registration."""
     from chatvault_mcp.demo import create_demo_workspace
 
     if not name.isascii() or not name.isalnum() or len(name) > 24:
         raise ConnectionProblem("invalid_demo_name")
-    root = _reject_path_symlinks(root.expanduser())
-    root.mkdir(mode=0o700, exist_ok=False)
+    root = _create_profile_directory(root)
     workspace = create_demo_workspace(root / "snapshot", profile_name=name)
     actor = account_scope(workspace.wxid)
     settings = Policy(
@@ -298,8 +305,7 @@ def initialize_registered(root: Path, actor: str, build: str) -> Profile:
         )
     except ValidationError:
         raise ConnectionProblem("invalid_profile") from None
-    root = _reject_path_symlinks(root.expanduser())
-    root.mkdir(mode=0o700, exist_ok=False)
+    root = _create_profile_directory(root)
     (root / "snapshot").mkdir(mode=0o700)
     return _seed_profile(root, policy, [])
 

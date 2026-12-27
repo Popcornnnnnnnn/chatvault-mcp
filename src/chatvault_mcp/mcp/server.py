@@ -2678,9 +2678,12 @@ def create_mcp_server(
 
                 if policy.is_empty:
                     idx_res = (
-                        multimodal_index.search_hybrid(query, client=embed_client, mode="hybrid", limit=eff_limit, offset=0)
+                        multimodal_index.search_hybrid(
+                            query, client=embed_client, mode="hybrid",
+                            limit=eff_limit, offset=parsed_offset,
+                        )
                         if semantic
-                        else multimodal_index.search(query, limit=eff_limit, offset=0)
+                        else multimodal_index.search(query, limit=eff_limit, offset=parsed_offset)
                     )
                     idx_hits = idx_res.get("results", [])
                     completed_steps += 1
@@ -2688,7 +2691,13 @@ def create_mcp_server(
                     report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
                     fav_hits = [
                         strip_internal_favorite_fields(dict(f)) if isinstance(f, Mapping) else f
-                        for f in (favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", []) if favorites_reader.available() else [])
+                        for f in (
+                            favorites_reader.search_favorites(
+                                query, limit=eff_limit, offset=parsed_offset
+                            ).get("favorites", [])
+                            if favorites_reader.available()
+                            else []
+                        )
                     ]
                 else:
                     _, vis_favs = query_visible_favorites(
@@ -2696,14 +2705,15 @@ def create_mcp_server(
                     )
                     idx_res = search_scoped_index(
                         policy, multimodal_index, favorites_reader, meta_index, query,
-                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit, offset=0,
+                        reader=reader, mode=("hybrid" if semantic else "lexical"), limit=eff_limit,
+                        offset=parsed_offset,
                         embed_client=embed_client, visible_favorites=vis_favs, check_cancelled=check_cancelled,
                     )
                     idx_hits = list(idx_res.get("results") or [])
                     completed_steps += 1
                     check_cancelled()
                     report_progress(completed_steps, total=total_steps, message="Searching Favorites...")
-                    fav_hits = vis_favs[:eff_limit]
+                    fav_hits = vis_favs[parsed_offset : parsed_offset + eff_limit]
                 payload["index_results"] = idx_hits
                 payload["index_matches"] = len(idx_hits)
                 if semantic:
