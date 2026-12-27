@@ -205,6 +205,19 @@ def test_old_shared_status_is_not_attributed_to_custom_label(accounts):
         manager.uninstall(label=" alpha ")
 
 
+def test_installed_status_accepts_windows_console_script(tmp_path):
+    status = tmp_path / "alpha.status"
+    config = tmp_path / "config.json"
+    plist = tmp_path / "alpha.plist"
+    plist.write_bytes(daemon.render_launchagent_plist(
+        label="alpha",
+        status_file=status,
+        config_file=config,
+        command=["/opt/venv/bin/chatvault-mcp.exe"],
+    ))
+    assert daemon._installed_status_path(plist, "alpha", config) == status
+
+
 def test_two_rest_apps_keep_same_session_id_and_tokens_separate(accounts, monkeypatch):
     from contextlib import closing
     import sqlite3

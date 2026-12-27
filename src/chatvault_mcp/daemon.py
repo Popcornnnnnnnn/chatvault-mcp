@@ -89,7 +89,10 @@ def _installed_status_path(
         or job.get("Label") != label or "Program" in job
     ):
         raise ValueError("LaunchAgent label or command mismatch")
-    if args and Path(args[0]).name in {"chatvault-mcp", "popcornnn-chatvault-mcp", "wechat-mcp", "popcornnn-wechat-mcp"}:
+    executable = Path(args[0]).name
+    if executable.lower().endswith(".exe"):
+        executable = executable[:-4]
+    if args and executable in {"chatvault-mcp", "popcornnn-chatvault-mcp", "wechat-mcp", "popcornnn-wechat-mcp"}:
         cmd = args[1:]
     elif (
         args[1:3] in (["-m", "chatvault_mcp.cli"], ["-m", "wechat_mcp.cli"])
