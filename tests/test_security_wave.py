@@ -660,6 +660,7 @@ def test_rest_sync_checks_origin_before_work_and_omits_private_diagnostics(
     sync = Mock(side_effect=OSError("synthetic-private-diagnostic"))
     monkeypatch.setattr("chatvault_mcp.api.server.SyncManager.sync_all", sync)
     config, reader = _build_synthetic_db(tmp_path)
+    config.db_dir = tmp_path / "source"
     authority = "127.0.0.1:8300"
     app = create_api_app(config, reader, api_token=_TEST_TOKEN, allowed_hosts=[authority])
     with reader, TestClient(app, base_url=f"http://{authority}") as client:
