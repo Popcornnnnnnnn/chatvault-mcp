@@ -253,6 +253,7 @@ def _ordered_window(
     size: int,
     *,
     earlier: bool = False,
+    message_type: int | None = None,
 ) -> List[Tuple[Any, str]]:
     """Globally ordered neighbours, with a shard tie-breaker and no OFFSET scan."""
     if not size:
@@ -264,6 +265,9 @@ def _ordered_window(
             fields = ", ".join((*_ORDER_FIELDS, "_shard" if forced is None else "?"))
             where = f"WHERE ({fields}) {'<' if earlier else '>'} (?, ?, ?, ?, ?)"
             params = (() if forced is None else (forced,)) + position
+        if message_type is not None:
+            where += (" AND " if where else "WHERE ") + "(local_type & 4294967295) = ?"
+            params += (message_type,)
         order = _message_order(earlier, attached=forced is None)
         packed_col = voice_column(db, table)
         rows = db.execute(
@@ -1572,7 +1576,7 @@ class HistoryReader:
 
     @consistent_read
     def export_page(
-        self, session: str, position: tuple | None, limit: int = 128
+        self, session: str, position: tuple | None, limit: int = 128, *, message_type: int | None = None
     ) -> tuple[list[dict[str, Any]], tuple | None]:
         """Read a bounded transcript page. Reject ties that would skip a row at a page boundary."""
         if not 1 <= limit <= 1000:
@@ -1587,7 +1591,7 @@ class HistoryReader:
                 if not self.shards.ensure_table_view(table):
                     raise sqlite3.DatabaseError("Unavailable message view")
                 sources.append((self.shards.get_connection(), f'"v_{table}"', None, "_shard"))
-            rows = _ordered_window(sources, position, limit + 1)
+            rows = _ordered_window(sources, position, limit + 1, message_type=message_type)
             next_position = None
             if len(rows) > limit:
                 next_position = _message_key(rows[limit - 1])

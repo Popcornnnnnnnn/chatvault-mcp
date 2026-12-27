@@ -1233,6 +1233,31 @@ class MediaManager:
                     return bytes(audio)
         raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
 
+    def _embedded_candidate(
+        self, message: dict, kind: str, checksum: str, size: int | None, limit: int,
+    ) -> dict | None:
+        """Resolve a filtered record block by full digest. Never search by its display name."""
+        if not re.fullmatch(r"[0-9a-f]{32}", checksum) or (size is not None and not 0 < size <= limit):
+            raise MediaDecodeError("Invalid embedded reference")
+        if not self.wechat_base_dir:
+            return None
+        room = message["session"]
+        candidates = self._query_hardlink_candidates(kind, [checksum], room, message["create_time"])
+        attach = self.wechat_base_dir / "msg" / "attach"
+        scoped = attach / hashlib.md5(room.encode()).hexdigest()
+        matches = {
+            row["_path"]: row for row in candidates
+            if row["exists_locally"] and 0 < row["size"] <= limit
+            and (size is None or size == row["size"])
+            and row.get("_indexed_size", row["size"]) == row["size"]
+            and (not row["_path"].is_relative_to(attach) or row["_path"].is_relative_to(scoped))
+        }
+        if len(matches) > 1:
+            raise MediaDecodeError("Ambiguous embedded asset")
+        if not matches:
+            return None
+        return dict(next(iter(matches.values())), _verify_md5=True, md5=checksum)
+
     def local_blob(
         self,
         session: str,
