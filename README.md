@@ -13,7 +13,7 @@
 
 - **数据留在本机**：解密、索引和搜索都在本地完成，没有遥测。你接入的 AI 会看到它查到的内容，是否联网取决于你用的模型。
 - **默认只读**：不修改聊天客户端，不改原始数据。发送消息要你自己开启。
-- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 和 Linux 在测试阶段：目前只用模拟数据测过，需要自备数据库密钥。
+- **主要支持 macOS**（客户端 4.0 / 4.1 / 4.2）。Windows 和 Linux 仍处于测试阶段：活体取钥与核心库同步已在真实客户端实测，其余功能仍主要用模拟数据测试。
 
 装好后，可以直接这样问：
 
@@ -200,12 +200,16 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 **macOS 客户端 4.2.2（270861）**：已有配置可以继续读库。全新配置能否首次访问本地库仍[待验证](CONTRIBUTING.md#client-update-checks)。该版本主窗口禁止截图，不影响已有配置读库。
 
-**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** 两个平台都在测试阶段，自动测试只使用模拟数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。
+**Windows 与 Linux 仍处于测试阶段，但活体取钥与核心库同步已在真实桌面客户端上验证。**
 
-| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，仅模拟数据） | Linux（测试中，仅模拟数据） |
+- **Windows 11 ARM64 / 微信 4.2.2.13**：`keys --method vm`（ctypes 进程内存扫描）实测 19/19 库 HMAC 通过；隔离配置 `sync --core-only` 核心库 3/3 成功。
+- **Ubuntu 24.04 arm64 / 微信 4.1.13.29**：`keys --method vm`（读取 `/proc/<pid>/mem`）实测 19/19 库 HMAC 通过；`check-linux.py --live` 导入、增量、重启与媒体读取全部通过。`kernel.yama.ptrace_scope=1` 下需要 `sudo` 或 `CAP_SYS_PTRACE` 助手。
+- 其余功能（搜索、导出、后台同步、外发、OCR 等）在这两个平台仍主要使用模拟数据测试；也可自备授权且匹配的密钥文件或 32 字节原始口令（`keys --import` / `--passphrase-file` / `--discover-external`）或使用 `demo` / `import-zip`。取钥版本与方法矩阵见 [docs/KEY_COMPATIBILITY.md](docs/KEY_COMPATIBILITY.md)。
+
+| 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，取钥/核心同步已实测） | Linux（测试中，取钥/核心同步已实测） |
 | --- | --- | --- | --- | --- | --- |
 | 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 仅验证已有配置读库） | 支持 | 支持 |
-| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | 4.2.2 待验证 | 自备密钥导入 | 自备密钥导入 |
+| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | `lldb` 已实测（22/25） | `vm` 已实测；也可导入自备密钥 | `vm` 已实测；也可导入自备密钥 |
 | V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | 自备或手动指定 | 自备或手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 | 有 `sns.db` 可读 |
 | 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 | 轮询，暂无自启 |
@@ -214,7 +218,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ### Windows 后台同步
 
-仅通过合成数据测试，尚未验证 Windows 真实桌面聊天客户端。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
+核心库同步已在 Windows 11 / 微信 4.2.2.13 真机验证；后台 daemon 与计划任务自启仍仅通过合成数据测试，真实客户端长期运行尚未验证。配置中的 `db_dir`、`keys_file`、`decrypted_dir` 和 `runtime_dir` 需使用绝对路径。
 
 使用包含 `pythonw.exe` 的固定 Python 环境。普通用户运行
 `chatvault-mcp daemon task install --config "C:\ChatVault\config.json"` 即可立即启动，并在登录时自动启动。
