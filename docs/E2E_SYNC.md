@@ -1,0 +1,53 @@
+# Encrypted export snapshots (#64)
+
+Use `chatvault-mcp e2e-sync` to copy a reviewed, static directory between clients that share a passphrase. No account discovery, background watcher, update check, API server or network service runs for these commands. The existing `chatvault-mcp sync` database workflow and the [experimental signed delta engine](E2E_SYNC_SPIKE.md) remain separate.
+
+## Try two clients
+
+Run these commands from a fresh working directory. Enter the same strong, unique passphrase at each hidden prompt. Keep it in a password manager. Losing it means losing access.
+
+```sh
+mkdir export
+printf '%s\n' '{"text":"synthetic example"}' > export/archive.jsonl
+
+chatvault-mcp e2e-sync --state-dir client-a --relay relay init
+chatvault-mcp e2e-sync --state-dir client-a --relay relay push export
+
+chatvault-mcp e2e-sync --state-dir client-b --relay relay init
+chatvault-mcp e2e-sync --state-dir client-b --relay relay status
+chatvault-mcp e2e-sync --state-dir client-b --relay relay pull restored-b
+cmp export/archive.jsonl restored-b/archive.jsonl
+
+printf '%s\n' '{"text":"second example"}' >> restored-b/archive.jsonl
+chatvault-mcp e2e-sync --state-dir client-b --relay relay push restored-b
+chatvault-mcp e2e-sync --state-dir client-a --relay relay pull restored-a
+```
+
+For ChatVault data, use a fresh directory containing only the intended files, for example the result of `chatvault-mcp export jsonl --redact --output export/archive.jsonl`. Review it before pushing. **Every file, including hidden files, is shared with all passphrase holders.** Sync applies no additional privacy filters. Keep credentials, configuration, live databases and their sidecars out of this directory. Pull produces plaintext files for inspection, with no automatic import or changes to running databases.
+
+- Options go before the subcommand. Without options, the client and relay live under `~/.local/share/chatvault-mcp/e2e/` in separate `client` and `relay` directories. Use a dedicated `--state-dir` for each client and vault. Share only `--relay`. Keep both directories separate from the export and restore trees.
+- `init` creates revision zero if the relay is empty. Otherwise it authenticates and pins the existing head. Compare the returned `vault_id` with a trusted client out of band before sharing data. An existing client refuses reinitialization.
+- Successful commands emit JSON containing `vault_id`, `local_version`, `relay_version` and `needs_pull`. A client joining a populated vault starts with `local_version: null`. `status` authenticates the whole snapshot without advancing the checkpoint. Versions describe the last accepted snapshot, independent of subsequent edits to a directory.
+- `push SOURCE` replaces the **entire** snapshot. Unchanged bytes and names leave the version unchanged. On a stale base or failed conditional write, pull into a fresh directory, review both copies, merge manually and push the reconciled tree. Pulling enables the next push from any explicit source, so double-check that choice. There is no force flag.
+- `pull OUTPUT` requires a new directory under an existing trusted parent. Even an empty existing directory is refused. Authentication and manifest checks precede creation. On ordinary write failures the client removes its partial tree. A crash can leave partial plaintext. Use the output only after a successful exit. POSIX directories and files use modes 0700 and 0600. Use a private parent with appropriate ACLs on Windows.
+- For scripts, pipe one line from a trusted secret provider and add `--passphrase-stdin`. There is no passphrase argument or saved password. Errors exit nonzero. After interrupted writes, inspect `status` and any output before retrying. Publication and checkpoint writes are separate. If publication succeeded alone, pull to a fresh path before the next push.
+
+## Topology and wire format
+
+The Python API exports `SnapshotClient(state_dir, transport)`, `SnapshotStatus`, `SnapshotConflict`, `SnapshotTransport` and `DirectoryTransport` from `chatvault_mcp.sync_e2e`. Client calls are `init(passphrase)`, `status(passphrase)`, `push(passphrase, source)` and `pull(passphrase, output)`. A future transport needs only `local_root` (None for remote storage), `read()` returning bytes or None, and `compare_and_swap(expected, blob)`. Require an atomic conditional write against the SHA-256 digest of the previous blob, or create exclusively for None. Raise `SnapshotConflict` on mismatch. No filenames, passphrases or decryption operations belong in the transport.
+
+The default transport holds a process lock across comparison and atomic replacement of `chatvault-snapshots/head.bin`. One object keeps the manifest and file bytes at the same revision. Use a single filesystem with coherent locks and atomic rename, such as a local directory or removable drive in sequential use. Asynchronous cloud-folder replicas cannot serialize concurrent writers. Keep independent backups. Only the current snapshot is retained.
+
+Version 1 uses the spike's existing cryptographic helpers.
+
+1. The clear header is eight ASCII bytes `CVSNAP01` followed by a random 16-byte salt. Derive a 32-byte key using PBKDF2-HMAC-SHA256 (UTF-8 passphrase, 600,000 iterations), then HKDF-SHA256 (same salt, info `chatvault.snapshot.v1`, 32 bytes). The shared vault ID is the first 32 hex characters of SHA-256 over ASCII `chatvault.snapshot.id.v1` followed by the derived key.
+2. After the header come a fresh random 12-byte nonce and AES-256-GCM ciphertext with a 16-byte tag. The full header is authenticated as associated data. Plaintext contains a four-byte big-endian manifest length, canonical UTF-8 JSON manifest and concatenated file bytes. File names, directory layout, revision history and contents are encrypted together. The relay can observe format, salt, total size, changes and timing.
+3. Manifest `entries` are ordered pairs of relative POSIX path and byte length (null for a directory). Parents precede children. `history` lists the lowercase SHA-256 hex digests of all earlier encrypted blobs in revision order. Its length is the version. A private encrypted checkpoint pins the last accepted version and digest, or the head observed at join. Clients reject missing heads, rollback and forks inconsistent with that pin, even across skipped revisions. First use, deleted or rolled-back checkpoints, and forks hidden from a client have no external freshness guarantee.
+
+## Limits
+
+This shared-passphrase protocol has one vault identity. Anyone with the passphrase and relay can read and author data. There is no individual device authentication, revocation, recovery, automatic merge, network adapter, mobile client or independent security audit. To change access, create a fresh vault with a new passphrase and relay. Old copies remain accessible to prior holders.
+
+Each operation processes the whole encrypted object in memory. Limits are 128 MiB of data, 4 MiB of manifest including history, 20,000 entries and 64 path components. Start a new vault before history fills the manifest. Use static, trusted local directories. Reads check individual files for changes but cannot provide a transaction across files. Links, special files, traversal paths and case or Unicode name collisions are rejected. Only names, file bytes and directory structure are preserved. Ownership, timestamps, executable bits and extended attributes are omitted.
+
+Run `pytest -q tests/test_e2e_snapshot.py tests/test_e2e_sync.py tests/test_sanitization.py` for synthetic coverage.

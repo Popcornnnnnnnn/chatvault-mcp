@@ -25,7 +25,6 @@ import re
 import sqlite3
 import struct
 from types import SimpleNamespace
-import urllib.request
 import zipfile
 
 from click.testing import CliRunner
@@ -61,7 +60,7 @@ class _FakeHttpResponse:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def read(self) -> bytes:
+    def read(self, size=None) -> bytes:
         return self._body
 
 
@@ -559,8 +558,7 @@ def test_spotlighting_covers_timeline_search_dossier_media_ocr_stt_and_doc(
     # Cross-session exfiltration of OCR / STT / document text to wxid_bob must downgrade!
     http_calls: list = []
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeHttpResponse(),
     )
 
@@ -683,8 +681,7 @@ def test_mcp_read_to_send_exfiltration_downgrade_exemptions_and_human_approval(
     cfg, reader = _build_fixture_db(tmp_path)
     http_calls: list = []
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeHttpResponse(),
     )
 
@@ -755,8 +752,7 @@ def test_mcp_read_to_send_exfiltration_downgrade_exemptions_and_human_approval(
 
     # Step 6: draft_only=True is already staged and not converted to awaiting_approval
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req)
         or _FakeHttpResponse(b'{"status":"ok","state":"staged","draft_only":true}'),
     )
@@ -783,8 +779,7 @@ def test_mcp_read_to_send_exfiltration_downgrade_exemptions_and_human_approval(
 
     # Step 8: Explicit human approval via approve_and_send dispatches the held operation
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeHttpResponse(),
     )
     approved = send_mod.approve_and_send(
@@ -830,8 +825,7 @@ async def test_toxic_flow_blocks_elicitation_auto_dispatch_and_rechecks_edited_b
     cfg, reader = _build_fixture_db(tmp_path)
     http_calls: list = []
     monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
+        "chatvault_mcp.reply.transport._open_send",
         lambda req, timeout: http_calls.append(req) or _FakeHttpResponse(),
     )
 

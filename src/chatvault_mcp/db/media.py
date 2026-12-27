@@ -1233,6 +1233,31 @@ class MediaManager:
                     return bytes(audio)
         raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
 
+    def _embedded_candidate(
+        self, message: dict, kind: str, checksum: str, size: int | None, limit: int,
+    ) -> dict | None:
+        """Resolve a filtered record block by full digest. Never search by its display name."""
+        if not re.fullmatch(r"[0-9a-f]{32}", checksum) or (size is not None and not 0 < size <= limit):
+            raise MediaDecodeError("Invalid embedded reference")
+        if not self.wechat_base_dir:
+            return None
+        room = message["session"]
+        candidates = self._query_hardlink_candidates(kind, [checksum], room, message["create_time"])
+        attach = self.wechat_base_dir / "msg" / "attach"
+        scoped = attach / hashlib.md5(room.encode()).hexdigest()
+        matches = {
+            row["_path"]: row for row in candidates
+            if row["exists_locally"] and 0 < row["size"] <= limit
+            and (size is None or size == row["size"])
+            and row.get("_indexed_size", row["size"]) == row["size"]
+            and (not row["_path"].is_relative_to(attach) or row["_path"].is_relative_to(scoped))
+        }
+        if len(matches) > 1:
+            raise MediaDecodeError("Ambiguous embedded asset")
+        if not matches:
+            return None
+        return dict(next(iter(matches.values())), _verify_md5=True, md5=checksum)
+
     def local_blob(
         self,
         session: str,
@@ -1582,9 +1607,12 @@ class MediaManager:
             )
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
         warning = ""
+        fallback_from = ""
         try:
             decoded_bytes, container, fmt, width, height = self._decode_image(chosen)
-        except UnsupportedWXGFError as exc:
+        except MediaDecodeError as exc:
+            if isinstance(exc, ImageKeyRequiredError):
+                raise
             missing_key = None
             if (resource_id or "").strip() in ("", "default", "primary"):
                 for other in resources:
@@ -1598,12 +1626,16 @@ class MediaManager:
                     except (MediaDecodeError, OSError):
                         continue
                     chosen = other
+                    if isinstance(exc, UnsupportedWXGFError):
+                        fallback_from = "WXGF"
                     warning = f"Fallback image may have lower resolution. {exc}"
                     break
             if not warning:
-                if missing_key:
-                    raise missing_key from None
-                raise UnsupportedWXGFError(f"WXGF unavailable. {exc} Use export_media to save the original bytes.") from None
+                if isinstance(exc, UnsupportedWXGFError):
+                    if missing_key:
+                        raise missing_key from None
+                    raise UnsupportedWXGFError(f"WXGF unavailable. {exc} Use export_media to save the original bytes.") from None
+                raise
         ext = _format_extension(fmt)
 
         stem = _safe_token(Path(chosen["file_name"]).stem or chosen["md5"] or "image", "image")
@@ -1615,9 +1647,14 @@ class MediaManager:
         )
         publish_media(dest, decoded_bytes)
 
+        fallback_meta = {}
+        if warning:
+            if fallback_from:
+                fallback_meta["fallback_from"] = fallback_from
+            fallback_meta["warning"] = warning
         return {
             "schema": "wechat.core.media.image-derivation.v1",
-            **({"fallback_from": "WXGF", "warning": warning} if warning else {}),
+            **fallback_meta,
             "image_path": str(dest),
             "format": fmt,
             "width": width,
@@ -1812,6 +1849,13 @@ def prepare_inline_image(
             resizer_available = True
             with tempfile.TemporaryDirectory(prefix="wechat-sips-") as tmp_dir:
                 os.chmod(tmp_dir, 0o700)
+                # Resize the already-validated snapshot so a swapped/special source path is never followed.
+                sips_input = Path(tmp_dir) / f"input{_format_extension(fmt)}"
+                sips_input.write_bytes(raw)
+                try:
+                    os.chmod(sips_input, 0o600)
+                except OSError:
+                    pass
                 for idx, (target_dim, quality) in enumerate(attempts):
                     out_path = Path(tmp_dir) / f"inline_{idx}.jpg"
                     proc = subprocess.run(
@@ -1825,7 +1869,7 @@ def prepare_inline_image(
                             "-s",
                             "formatOptions",
                             str(quality),
-                            str(p),
+                            str(sips_input),
                             "--out",
                             str(out_path),
                         ],

@@ -14,7 +14,7 @@ from mcp.server.fastmcp import FastMCP
 
 from chatvault_mcp.companion.profile import ConnectionProblem, Identifier
 from chatvault_mcp.mcp.metadata import tool_annotation_for
-from chatvault_mcp.media_jobs.model import MAX_READ, JobID, Login, Reference, Request
+from chatvault_mcp.media_jobs.model import MAX_READ, Inventory, JobID, Login, Reference, Request
 from chatvault_mcp.media_jobs.service import Jobs, envelope
 from chatvault_mcp.messaging.model import Target
 from chatvault_mcp.privacy_scope import PrivacyMetadataError
@@ -41,14 +41,18 @@ def install_media(server: FastMCP, jobs: Jobs) -> None:
         return await call(jobs.inspect, target, reference)
 
     @server.tool(annotations=tool_annotation_for("wechat_media_stickers"))
-    async def wechat_media_stickers(target: Target, offset: int = 0, limit: int = 50) -> dict:
-        """Page scoped fixture stickers. Duplicate IDs refer to earlier content on any page."""
-        return await call(jobs.stickers, target, offset, limit)
+    async def wechat_media_stickers(
+        target: Target, offset: int = 0, limit: int = 50, inventory: Inventory = "saved"
+    ) -> dict:
+        """Page saved demo stickers or use inventory=chat for visible sticker messages in this snapshot."""
+        return await call(jobs.stickers, target, offset, limit, inventory)
 
     @server.tool(annotations=tool_annotation_for("wechat_media_sticker_preview"))
-    async def wechat_media_sticker_preview(target: Target, sticker_id: Identifier) -> dict:
-        """Return bounded original image bytes in base64 and the verified frame count."""
-        return await call(jobs.preview, target, sticker_id)
+    async def wechat_media_sticker_preview(
+        target: Target, sticker_id: Identifier, inventory: Inventory = "saved"
+    ) -> dict:
+        """Use the same inventory as the list. Return verified local image bytes and GIF frame count."""
+        return await call(jobs.preview, target, sticker_id, inventory)
 
     @server.tool(annotations=tool_annotation_for("wechat_media_scan"))
     async def wechat_media_scan(target: Target, advance: bool = False, offset: int = 0, limit: int = 50) -> dict:
@@ -57,7 +61,7 @@ def install_media(server: FastMCP, jobs: Jobs) -> None:
 
     @server.tool(annotations=tool_annotation_for("wechat_media_job_start"))
     async def wechat_media_job_start(request: Request) -> dict:
-        """Queue one scoped export or an owner-approved synthetic acquisition. Advance with job_run."""
+        """Queue a scoped export (chat_stickers for chat IDs) or approved demo acquisition. Advance with job_run."""
         return await call(jobs.start, request)
 
     @server.tool(annotations=tool_annotation_for("wechat_media_job_run"))

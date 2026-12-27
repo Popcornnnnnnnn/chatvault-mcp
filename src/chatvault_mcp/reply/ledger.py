@@ -123,6 +123,9 @@ def _check_existing_claim(
         if not bypass_approval:
             existing["deduplicated"] = True
             return "awaiting_approval", existing
+    # A UI bridge can route by display name. Only a read-only replay may omit or change it.
+    if existing_meta.get("display_name") != req.metadata.get("display_name"):
+        return "conflict", existing
     return None
 
 
@@ -447,6 +450,11 @@ class OutboundLedger:
 
     def begin_dispatch(self, claimed: dict[str, Any], req: OutboundRequest) -> bool:
         """Consume a claim once. No external call may precede this commit."""
+        if (
+            claimed["target"] != req.target
+            or _parse_metadata_dict(claimed["metadata"]).get("display_name") != req.metadata.get("display_name")
+        ):
+            raise ValueError("Dispatch claim target changed")
         with contextlib.closing(self._immediate_conn()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             now = time.time()
@@ -766,7 +774,7 @@ class OutboundLedger:
             minute_cutoff = now_ts - 60.0
             minute_times = [float(r["effective_ts"]) for r in active_rows if float(r["effective_ts"]) > minute_cutoff]
             if len(minute_times) >= policy.max_per_minute:
-                retry_after = max(0.0, min(minute_times) + 60.0 - now_ts)
+                retry_after = max(0.0, sorted(minute_times)[-policy.max_per_minute] + 60.0 - now_ts)
                 return "rate_limited", {
                     "code": "max_per_minute",
                     "reason": (f"Per-minute rate limit ({policy.max_per_minute}/min) exceeded"),
@@ -779,7 +787,7 @@ class OutboundLedger:
             hour_cutoff = now_ts - 3600.0
             hour_times = [float(r["effective_ts"]) for r in active_rows if float(r["effective_ts"]) > hour_cutoff]
             if len(hour_times) >= policy.max_per_hour:
-                retry_after = max(0.0, min(hour_times) + 3600.0 - now_ts)
+                retry_after = max(0.0, sorted(hour_times)[-policy.max_per_hour] + 3600.0 - now_ts)
                 return "quota_exceeded", {
                     "code": "max_per_hour",
                     "reason": (f"Hourly send quota ({policy.max_per_hour}/hr) exceeded"),
@@ -804,16 +812,19 @@ class OutboundLedger:
 
         if policy.dedupe_window_seconds > 0:
             dedupe_cutoff = now_ts - policy.dedupe_window_seconds
-            matching_body = [
+            matching_body = (
                 r
                 for r in active_rows
                 if float(r["effective_ts"]) > dedupe_cutoff
                 and (r["body_hash"] or normalize_body_hash(r["body"] or "")) == body_hash
-            ]
-            same_target_hits = [r for r in matching_body if r["target"] == target]
-            if same_target_hits:
-                oldest = min(float(r["effective_ts"]) for r in same_target_hits)
-                retry_after = max(0.0, oldest + policy.dedupe_window_seconds - now_ts)
+            )
+            # A stricter policy can see multiple earlier attempts per target.
+            latest: dict[str, float] = {}
+            for row in matching_body:
+                peer = row["target"]
+                latest[peer] = max(latest.get(peer, dedupe_cutoff), float(row["effective_ts"]))
+            if target in latest:
+                retry_after = latest[target] - dedupe_cutoff
                 return "content_blocked", {
                     "code": "duplicate_body",
                     "reason": (
@@ -824,17 +835,15 @@ class OutboundLedger:
                     "retry_after": round(retry_after, 3),
                 }
             if policy.max_identical_targets_in_window > 0:
-                other_targets = {r["target"] for r in matching_body if r["target"] != target}
-                if len(other_targets) >= policy.max_identical_targets_in_window:
-                    oldest = min(float(r["effective_ts"]) for r in matching_body)
-                    retry_after = max(0.0, oldest + policy.dedupe_window_seconds - now_ts)
+                if len(latest) >= policy.max_identical_targets_in_window:
+                    retry_after = sorted(latest.values())[-policy.max_identical_targets_in_window] - dedupe_cutoff
                     return "content_blocked", {
                         "code": "broadcast_dedupe",
                         "reason": (
-                            f"Identical message already attempted for {len(other_targets)} "
+                            f"Identical message already attempted for {len(latest)} "
                             f"other target(s) within {policy.dedupe_window_seconds}s window"
                         ),
-                        "distinct_targets": len(other_targets),
+                        "distinct_targets": len(latest),
                         "retry_after": round(retry_after, 3),
                     }
         return None
