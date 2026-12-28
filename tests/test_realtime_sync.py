@@ -919,7 +919,7 @@ def test_run_sync_watch_starts_watcher_before_initial_and_syncs_non_core_events(
         def sync_core_if_stale(self, **_kwargs):
             raise AssertionError("non-core watcher must not fall back to core-only sync")
 
-    monkeypatch.setattr("chatvault_mcp.watcher.kqueue.VnodeWatch", _FakeWatcher)
+    monkeypatch.setattr("chatvault_mcp.watcher.factory.create_watcher", _FakeWatcher)
     stop_event = threading.Event()
     reasons: List[str] = []
 

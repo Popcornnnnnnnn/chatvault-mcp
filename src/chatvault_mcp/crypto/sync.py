@@ -1920,8 +1920,8 @@ def run_sync_watch(
     stop_event: Optional[threading.Event] = None,
     on_cycle: Optional[Callable[[SyncSummary, str], None]] = None,
 ) -> SyncSummary:
-    """Run continuous kqueue-driven incremental sync with periodic full fallback sweeps."""
-    from chatvault_mcp.watcher.kqueue import VnodeWatch
+    """Run continuous native-watch (kqueue/inotify) incremental sync with fallback sweeps."""
+    from chatvault_mcp.watcher.factory import create_watcher
 
     def _safe_write_status(summary: SyncSummary, cli_exit: Optional[int] = None) -> None:
         if status_file is None:
@@ -1937,9 +1937,9 @@ def run_sync_watch(
     fallback_s = max(0.2, float(fallback_interval))
     full_s = max(5.0, float(full_sync_interval))
 
-    watcher: Optional[VnodeWatch] = None
+    watcher = None
     try:
-        watcher = VnodeWatch(
+        watcher = create_watcher(
             manager.config.db_dir,
             debounce_interval_ms=max(50.0, float(debounce_ms)),
             auto_rescan=True,
@@ -1968,8 +1968,8 @@ def run_sync_watch(
         while not (stop_event is not None and stop_event.is_set()):
             try:
                 changed = False
-                has_kqueue = watcher is not None and watcher.is_event_driven
-                if has_kqueue:
+                has_native_watch = watcher is not None and watcher.is_event_driven
+                if has_native_watch:
                     wait_s = min(fallback_s, 1.0) if stop_event is not None else fallback_s
                     changed = watcher.wait(timeout=wait_s)
                 else:
@@ -1997,8 +1997,8 @@ def run_sync_watch(
                     if _interruptible_sleep(debounce_s, stop_event):
                         break
 
-                # watcher.wait() already rescans internally; only rescan when polling without kqueue.
-                if watcher is not None and not has_kqueue:
+                # watcher.wait() already rescans internally; only rescan when polling.
+                if watcher is not None and not has_native_watch:
                     watcher.rescan()
 
                 if core_only:

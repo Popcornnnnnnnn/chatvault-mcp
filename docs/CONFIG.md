@@ -152,8 +152,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_API_PORT` | `8300` | REST API bind port |
 | `CHATVAULT_SYNC_INTERVAL` | `20` | Interval in seconds between WAL checks |
 | `CHATVAULT_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `CHATVAULT_DEBOUNCE_INTERVAL_MS` | `500` | Kqueue file event debounce duration |
-| `CHATVAULT_MAX_WATCHES` | `50` | Maximum file descriptors for kqueue |
+| `CHATVAULT_DEBOUNCE_INTERVAL_MS` | `500` | Native watcher file event debounce duration |
+| `CHATVAULT_MAX_WATCHES` | `50` | Maximum native watcher descriptors (kqueue/inotify) |
 | `CHATVAULT_RECALL_INTERVAL_SECONDS` | `3` | Anti-recall monitor polling interval |
 | `CHATVAULT_RECALL_ARCHIVE_PATH` | `~/.local/share/chatvault-mcp/recall-archive.sqlite` | SQLite file for preserved recalled messages |
 | `CHATVAULT_IMPORTED_ARCHIVE_PATH` | `<runtime_dir>/imported/imported.sqlite` | Optional override path to the private SQLite archive for imported forward-ZIP chats |
@@ -368,8 +368,8 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 | `SQLCIPHER_PATH`, `CHATVAULT_SQLCIPHER_PATH` | Auto-discovered (`PATH` / Homebrew) | Explicit path to the `sqlcipher` CLI binary |
 | `CHATVAULT_FFMPEG_PATH`, `FFMPEG_PATH` | Auto-discovered (`PATH` / common install paths) | Optional path to `ffmpeg` with HEVC decoding, used to read full-size WXGF images. An invalid `CHATVAULT_FFMPEG_PATH` disables decoding instead of using another binary. Without `ffmpeg`, the local thumbnail is used |
 | `CHATVAULT_SYNC_INTERVAL_SECONDS` | `20` (alias of `CHATVAULT_SYNC_INTERVAL`) | Interval in seconds between WAL sync checks |
-| `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Kqueue file event debounce duration in milliseconds |
-| `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum file descriptors watched by `kqueue` |
+| `CHATVAULT_WATCHER_DEBOUNCE_MS` | `500` (alias of `CHATVAULT_DEBOUNCE_INTERVAL_MS`) | Native watcher file event debounce duration in milliseconds |
+| `CHATVAULT_WATCHER_MAX_WATCHES` | `50` (alias of `CHATVAULT_MAX_WATCHES`) | Maximum descriptors watched by the native watcher (`kqueue`/`inotify`) |
 | `CHATVAULT_RECALL_INTERVAL` | `3` (alias of `CHATVAULT_RECALL_INTERVAL_SECONDS`) | Config polling interval in seconds for anti-recall scanning |
 | `CHATVAULT_SUMMARY_DEFAULT_TONE` | `analytical` (`Config`) / `technical` (`SummaryPipeline`) | Default editorial tone (`technical`, `executive`, `casual`, `bulletin`) |
 | `CHATVAULT_SUMMARY_DEFAULT_TEMPLATE` | `quick_brief` (`Config`) / `default_card` (`SummaryPipeline`) | Default visual card template for group link summaries |
@@ -460,7 +460,7 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
-- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` and WAL burst debouncing (`--debounce-ms`) on macOS. Linux and Windows use polling. All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` on macOS/BSD and `inotify` on Linux (polling fallback elsewhere, e.g. Windows), debouncing WAL bursts (`--debounce-ms`). All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
   chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]

@@ -365,7 +365,7 @@ class _FakeQueue:
 def test_kqueue_watcher_rescan_rearms_same_name_replacement(tmp_path: Path):
     target = tmp_path / "message_0.db"
     target.write_bytes(b"v1")
-    watcher = VnodeWatch(tmp_path, auto_rescan=False)
+    watcher = KqueueWatcher(tmp_path, auto_rescan=False)
     watcher._queue = _FakeQueue()
     watcher.queue = watcher._queue
 
@@ -398,7 +398,7 @@ def test_kqueue_watcher_directory_event_is_change_even_without_new_handle(tmp_pa
     holder = tmp_path / "holder"
     holder.write_bytes(b"x")
     holder_fd = os.open(holder, os.O_RDONLY)
-    watcher = VnodeWatch(tmp_path, auto_rescan=False, debounce_interval_ms=0.0)
+    watcher = KqueueWatcher(tmp_path, auto_rescan=False, debounce_interval_ms=0.0)
 
     class _Event:
         ident = holder_fd
@@ -419,7 +419,7 @@ def test_kqueue_watcher_directory_event_is_change_even_without_new_handle(tmp_pa
 def test_kqueue_watcher_arm_failure_rolls_back_and_flag_update_rearms(tmp_path: Path):
     target = tmp_path / "contact.db"
     target.write_bytes(b"x")
-    watcher = VnodeWatch(tmp_path, auto_rescan=False)
+    watcher = KqueueWatcher(tmp_path, auto_rescan=False)
     watcher._queue = _FakeQueue()
     watcher.queue = watcher._queue
     watched = target.resolve()

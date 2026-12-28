@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Platform watcher backends (#155)**: extract shared watcher logic, keep the macOS/BSD kqueue backend, and add a native Linux inotify backend for `sync --watch` with inode tracking, directory recreation handling and `poll()`-based waits. Polling remains the fallback on other platforms.
+
 ## [0.10.2] - 2026-12-28
 
 Diagnostics and documentation patch. All features and runtime behavior are preserved.
