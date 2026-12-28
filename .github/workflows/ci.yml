@@ -22,9 +22,12 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
+      statuses: read
       pull-requests: read
     outputs:
       tree: ${{ steps.diff.outputs.tree }}
+      offline-mac: ${{ steps.offline.outputs.result }}
       skip-mac: ${{ steps.diff.outputs.skip-mac }}
       skip-windows-tests: ${{ steps.diff.outputs.skip-windows-tests }}
       skip-suites: ${{ steps.diff.outputs.docs-only == 'true' || (steps.reuse.outcome == 'success' && steps.reuse.outputs.result == 'true') }}
@@ -69,6 +72,17 @@ jobs:
             echo "skip-windows-tests=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Verify offline macOS results after two unassigned runners
+        id: offline
+        if: github.event_name == 'pull_request' && github.run_attempt == '3' && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
+        uses: actions/github-script@v9
+        env:
+          TREE: ${{ steps.diff.outputs.tree }}
+        with:
+          script: |
+            const verify = require('./.github/scripts/macos-fallback.cjs')
+            return await verify(github, context, process.env.TREE, process.env.GITHUB_RUN_ATTEMPT)
+
       - name: Check for an identical, fully tested PR
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
@@ -92,16 +106,22 @@ jobs:
   macos-suite:
     needs: changes
     if: needs.changes.outputs.skip-suites != 'true' && needs.changes.outputs.skip-mac != 'true'
-    runs-on: macos-15
+    runs-on: ${{ needs.changes.outputs.offline-mac == 'true' && 'ubuntu-latest' || 'macos-15' }}
     timeout-minutes: 45
     steps:
+      - name: Confirm verified offline Python 3.10 and 3.13 suites
+        if: needs.changes.outputs.offline-mac == 'true'
+        run: echo "Both macOS suites passed offline for this merge tree." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v6
+        if: needs.changes.outputs.offline-mac != 'true'
       - uses: actions/setup-python@v6
+        if: needs.changes.outputs.offline-mac != 'true'
         with:
           python-version: |
             3.10
             3.13
       - uses: astral-sh/setup-uv@v7
+        if: needs.changes.outputs.offline-mac != 'true'
         id: uv
         with:
           enable-cache: true
@@ -109,6 +129,7 @@ jobs:
           cache-suffix: macos-3.10-3.13
 
       - name: Run full pytest suite on Python 3.10
+        if: needs.changes.outputs.offline-mac != 'true'
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-310
         run: |
@@ -116,7 +137,7 @@ jobs:
           uv run --no-sync --python 3.10 pytest -n auto -q
 
       - name: Run full pytest suite on Python 3.13
-        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.changes.outputs.offline-mac != 'true' && steps.uv.outcome == 'success' }}
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/venv-313
         run: |
@@ -199,7 +220,7 @@ jobs:
           cache-suffix: "lint-3.12"
 
       - name: Check CI reuse policy
-        run: node --test .github/scripts/reuse-ci.test.cjs
+        run: node --test .github/scripts/*.test.cjs
 
       - name: Run Ruff lint gate
         run: uvx ruff check src tests
