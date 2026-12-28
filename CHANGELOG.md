@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **[First query check](docs/CONFIG.md#first-connection)**. Run `chatvault-mcp demo --check` to verify a temporary read-only MCP connection and a sample search without configuring a client. Add `--json` for a machine-readable result.
 - **[Call agent](docs/CONFIG.md#call-agent)**. With GPT-Live, use `--agent FILE` to share public facts, type directions during a call or save local follow-ups. Each permission is off by default. Review tasks with `calls --tasks`.
 
 ## 0.10.0 (release candidate)

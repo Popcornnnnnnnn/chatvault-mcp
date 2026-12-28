@@ -6,6 +6,12 @@
 
 For your first query, use a separate **read-only demo**. It contains three synthetic conversations and needs no desktop account. If an agent is already connected, check its server name and `demo_mode` before running an example. Do not switch an existing account to demo mode.
 
+**Check your installation before connecting a client.** If `chatvault-mcp demo --help` lists `--check`, run `chatvault-mcp demo --check`. Add `--json` for scripts. This starts a temporary local stdio server, verifies the read-only catalog and demo data source, then searches Alice’s conversation for Coffee Lab. It removes the temporary workspace on exit and leaves existing demos and client settings alone.
+
+- Exit 0 means the local server answered. If your client still cannot connect, check its executable path, arguments and selected server.
+- Exit 1 includes the failing stage and a hint. Share only `stage` and `hint` when reporting a failure.
+- If the option is missing (including on PyPI 0.9.2), use the client example or the two-step CLI check below.
+
 **With an MCP client and uv**, use the [demo entry in the README](../README_EN.md). The client starts the stdio process. An idle terminal after starting the server directly means it may be waiting for MCP requests.
 
 **With the installed CLI**, choose your client and preview its entry. These examples do not write client configuration.
@@ -27,7 +33,7 @@ chatvault-mcp demo --json
 chatvault-mcp setup --demo --read-only --toolsets triage --verify --json
 ```
 
-After the owner chooses to connect an authorized local archive, use a separate entry without `--demo`. Keep `--read-only --toolsets triage` for daily queries. Check `demo_mode=false` and `db_available=true` on that server before interpreting real results. Real query results may be sent to the selected model. Read-only access still allows local snapshot refresh. See [client examples](#mcp-client-configurations) for other configurations.
+After the owner chooses to connect an authorized local archive, use a separate entry without `--demo`. Keep `--read-only --toolsets triage` for daily queries. Verify the selected server and archive, then check `db_available=true`. A demo reports `demo_mode=true`. Other servers can omit that field, so its absence alone cannot identify the archive. Real query results may be sent to the selected model. Read-only access still allows local snapshot refresh. See [client examples](#mcp-client-configurations) for other configurations.
 
 ## Visible chat without database access
 
@@ -413,9 +419,14 @@ chatvault-mcp call-assistant --list-devices
 chatvault-mcp call-assistant --check-audio --engine openai-live
 ```
 
-如果驱动名称和默认值不同，在检查和正式通话时都加上 `--mic-device "麦克风名称" --playback-device "回送设备名称"`，用列表中的实际名称替换。音频检查不会切换设备、接听电话或连接模型。通过后仍需实测双向声音。
+上面的预检和下方的通话示例都默认静音。核对设备时和通话时请用相同的参数。
 
-If the driver uses custom names, pass the same `--mic-device` and `--playback-device` when checking the route and starting the call. The audio check does not start a call, switch devices or connect to a model. Test two-way audio separately.
+- 静音需要单独的驱动。如果设备名称不同，用 `--capture-device` 指定来电回环、`--mic-device` 指定单向麦克风、`--playback-device` 指定配对的回送设备。
+- 只有允许旁人听到 AI 回复时，才使用外放。在预检和通话命令末尾都加上 `--route speaker`，省略 `--mic-device`。外放仍需来电回环。
+
+预检不会切换设备、接听电话或连接模型。通过后仍需实测双向声音。
+
+The check above and call below both default to silent mode. Use the same device options for both. For custom names, set `--capture-device` for the incoming loopback, `--mic-device` for the silent microphone and `--playback-device` for its feed. For audible replies, add `--route speaker` to both commands and omit `--mic-device`. You still need the incoming loopback. The audio check does not start a call, switch devices or connect to a model. Test two-way audio separately.
 
 All three permissions are off unless you explicitly pass `--agent FILE` with `--engine openai-live`. Create your own UTF-8 JSON file. This example enables all three for a test call.
 

@@ -32,6 +32,8 @@
 
 > 明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单，我发你最新设计稿。
 
+**已从源码安装，想先检查本机？** 运行 `chatvault-mcp demo --check`。它会启动临时的只读 MCP 服务，确认发送已禁用，再查找 Alice 的约会消息。通过后会显示 10 个只读工具和 3 个会话，临时数据随即清理。它不会修改客户端配置。PyPI 0.9.2 用户请用上面的演示。[排查首次连接](docs/CONFIG.md#first-connection)
+
 <details>
 <summary>手动配置演示服务（适用于使用 mcpServers 的客户端）</summary>
 
@@ -56,7 +58,7 @@
 
 ## 支持哪些功能
 
-下面列出 MCP、命令行和可选组件的功能。「需开启」表示默认关闭。标有 **0.10.0** 的新功能需要候选版，上面的演示固定使用已发布的 0.9.2。运行 `chatvault-mcp --version` 查看本机版本，版本差异见[更新记录](CHANGELOG.md)。
+下面列出 MCP、命令行和可选组件的功能。「需开启」表示默认关闭。标有 **0.10.0** 的新功能需要候选版，上面的演示固定使用已发布的 0.9.2。如果安装了 CLI，可用 `chatvault-mcp --version` 查看版本。同一候选版的功能可能不同，请以对应命令的 `--help` 为准。版本差异见[更新记录](CHANGELOG.md)。
 
 接入自己的记录后，可以这样问：
 
@@ -122,9 +124,9 @@
 | **报告** | 生成可离线打开的 HTML 日报、收藏报告、人物画像和聊天风格报告 |
 | **导出** | 导出为 Obsidian、HTML、CSV 或 JSONL |
 | **发送消息**（需开启） | 先存草稿再由你确认，或通过官方 iLink Bot 发给白名单里的一对一会话 |
-| **通话 Agent**（需开启） | 请按[源码安装说明](docs/CONFIG.md#call-agent)试用，接听前可用 `call-assistant --check-audio` 检查设备配对。使用 GPT-Live 时，可分别开启公开资料、通话中打字指导 AI 和本机待办。比如你打「问他几点到」，看 AI 怎么接话。公开资料和指示会发给 OpenAI，任何来电人都可能听到。即使逐字稿关闭，开启待办也会保存留言摘录。 |
+| **通话 Agent**（macOS，源码版，需开启） | 按[通话配置](docs/CONFIG.md#call-agent)确认帮助中有 `--agent`，接听前运行 `chatvault-mcp call-assistant --check-audio --engine openai-live`。使用 GPT-Live 时，可分别开启公开资料、通话中打字指导 AI 和本机待办。比如你打「问他几点到」，看 AI 怎么接话。公开资料和指示会发给 OpenAI，任何来电人都可能听到。即使逐字稿关闭，开启待办也会保存留言摘录。 |
 | **自动回复**（需开启） | 按你写的规则回复，带白名单、频率限制和人工审核队列 |
-| **通话助手**（macOS，实验） | 手动接听，AI 应答。**0.10.0** 可实时查看双方对话（`--view`），按需保存本地逐字稿（`--save-transcript`，默认关闭）。默认静音需另装驱动，请先做[音频预检](docs/SILENT_AUDIO.md)。默认使用本地引擎。选用 GPT-Live 会将音频发给 OpenAI 并产生费用。使用前请告知来电人并取得必要同意。[设置与费用](docs/TOOLS.md#call-assistant-on-macos) |
+| **通话助手**（macOS，0.10.0 候选版） | 手动接听，AI 应答。可实时查看双方对话（`--view`），按需保存本地逐字稿（`--save-transcript`，默认关闭）。默认静音需另装驱动，请先做[音频预检](docs/SILENT_AUDIO.md)。默认使用本地引擎。选用 GPT-Live 会将音频发给 OpenAI 并产生费用。使用前请告知来电人并取得必要同意。[设置与费用](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### 隐私和接入
 

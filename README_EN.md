@@ -33,6 +33,8 @@ we're going to discuss. Quote the original message.
 
 > 明天下午三点在 Coffee Lab 过一遍 v1.0 发布清单，我发你最新设计稿。
 
+**Installed from a recent checkout?** Run `chatvault-mcp demo --check` to start a temporary read-only MCP server, confirm sending is disabled and find Alice’s meeting. Expect 10 read-only tools and 3 conversations. The check cleans up the temporary data and leaves client settings alone. On PyPI 0.9.2, use the example above. [Troubleshoot the first connection](docs/CONFIG.md#first-connection)
+
 <details>
 <summary>Configure the demo manually in a client that uses mcpServers</summary>
 
@@ -57,7 +59,7 @@ This example uses [PyPI 0.9.2](https://pypi.org/project/popcornnn-chatvault-mcp/
 
 ## Features
 
-This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** require the candidate build. The demo above uses the published 0.9.2 package. Run `chatvault-mcp --version` to check your installation and see the [changelog](CHANGELOG.md) for details.
+This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** require the candidate build. The demo above uses the published 0.9.2 package. If you installed the CLI, check `chatvault-mcp --version` and the [changelog](CHANGELOG.md). Candidate builds can share a version number. Check the command’s `--help` for available options.
 
 Once you've connected your own chats, try asking:
 
@@ -123,9 +125,9 @@ Once you've connected your own chats, try asking:
 | **Reports** | Create offline HTML reports: daily digest, favorites, a person's portrait and messaging style |
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
-| **Call agent** (opt-in) | [Try the call agent from source](docs/CONFIG.md#call-agent) and check device pairing with `call-assistant --check-audio` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
+| **Call agent** (macOS, source build, opt-in) | [Check for the `--agent` option](docs/CONFIG.md#call-agent) and run `chatvault-mcp call-assistant --check-audio --engine openai-live` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
-| **Call assistant** (experimental, macOS) | Answer manually and let AI respond. In **0.10.0**, follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
+| **Call assistant** (macOS, 0.10.0 candidate) | Answer manually and let AI respond. Follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### Privacy and integration
 

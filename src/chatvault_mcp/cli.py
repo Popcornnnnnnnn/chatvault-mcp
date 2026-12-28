@@ -4636,15 +4636,34 @@ def doctor_cmd(
 
 
 @main.command("demo")
+@click.option("--check", is_flag=True, help="Test a temporary read-only MCP server and sample query, then remove it.")
 @click.option("--dir", "demo_dir", type=click.Path(), default=None, help="Directory for the synthetic demo sandbox")
 @click.option("--reset", is_flag=True, default=False, help="Rebuild the demo sandbox from scratch")
 @click.option("--clean", is_flag=True, default=False, help="Remove the demo sandbox directory")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
-def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -> None:
+def demo_cmd(check: bool, demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -> None:
     """Create, inspect, or remove an isolated synthetic demo sandbox."""
     import shlex
 
     from chatvault_mcp.demo import clean_demo_workspace, create_demo_workspace, default_demo_dir
+
+    if check:
+        if clean or reset or demo_dir is not None:
+            raise click.UsageError("--check uses a temporary demo. Run it without --dir, --reset or --clean.")
+        from chatvault_mcp.demo_check import check_demo
+
+        result = check_demo()
+        if as_json:
+            click.echo(json.dumps(result))
+        elif result["ok"]:
+            click.echo(f"Local MCP demo passed. {result['read_only_tools']} read-only tools, "
+                       f"{result['sessions']} conversations, sending disabled.")
+            click.echo("Found Alice's meeting at Coffee Lab tomorrow at 3 pm. No client settings changed.")
+        else:
+            click.echo(f"Demo check failed at {result['stage']}. {result['hint']}", err=True)
+        if not result["ok"]:
+            raise click.exceptions.Exit(1)
+        return
 
     if clean:
         try:
@@ -4689,8 +4708,8 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
         f"  Decrypted: {ws.decrypted_dir}\n"
         f"  Try CLI:   chatvault-mcp dossier wxid_alice --db-dir {quote(ws.decrypted_dir)}\n"
         f"             chatvault-mcp find Coffee --db-dir {quote(ws.decrypted_dir)}\n"
-        f"  Try MCP:   chatvault-mcp mcp {demo_args} --core-only\n"
-        f"  Client:    chatvault-mcp setup --client claude-desktop {demo_args} --print"
+        f"  Try MCP:   chatvault-mcp mcp {demo_args} --read-only --toolsets triage\n"
+        f"  Client:    chatvault-mcp setup --client claude-desktop {demo_args} --read-only --toolsets triage --print"
     )
 
 

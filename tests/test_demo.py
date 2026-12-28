@@ -232,3 +232,43 @@ def test_demo_reset_marker_guard_reseed_and_send_isolation(
     assert res_mcp_symlink.exit_code != 0
     assert res_mcp_symlink.exception is None or isinstance(res_mcp_symlink.exception, SystemExit)
     assert "symlink" in res_mcp_symlink.output.lower()
+
+
+def test_demo_check_uses_temporary_stdio_server_without_touching_existing_demo(tmp_path, monkeypatch):
+    for name in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path))
+    demo = tmp_path / ".local/share/chatvault-mcp/demo"
+    demo.mkdir(parents=True)
+    existing = demo / "existing.txt"
+    existing.write_text("keep", encoding="utf-8")
+    result = CliRunner().invoke(main, ["demo", "--check", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "schema": "wechat.core.demo_check.v1", "ok": True, "demo_mode": True, "send_scope": "disabled",
+        "read_only_tools": 10, "sessions": 3, "meeting_found": True,
+    }
+    assert list(demo.iterdir()) == [existing] and existing.read_text() == "keep"
+
+
+@pytest.mark.parametrize("args", [["--clean"], ["--reset"], ["--dir", "demo"]])
+def test_demo_check_rejects_workspace_options(args):
+    result = CliRunner().invoke(main, ["demo", "--check", *args])
+    assert result.exit_code == 2 and "temporary demo" in result.output
+
+
+def test_demo_check_stops_before_query_when_source_is_unconfirmed(monkeypatch):
+    from chatvault_mcp import demo_check
+
+    calls = []
+
+    async def wrong_source(session, name, **kwargs):
+        calls.append(name)
+        return {"demo_mode": False, "db_available": True, "send_scope": "disabled", "private": "do not print"}
+
+    monkeypatch.setattr(demo_check, "_query", wrong_source)
+    result = CliRunner().invoke(main, ["demo", "--check", "--json"])
+    assert calls == ["health"]
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert not payload["ok"] and payload["stage"] == "health"
+    assert "do not print" not in result.output
