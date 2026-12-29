@@ -280,6 +280,8 @@ async def test_mcp_opt_in_read_only_live_policy(graph, monkeypatch):
     graph.update()
     assert (await read("stats"))["messages"] == 6
     assert (await read("topics/Bob"))["items"][0]["name"] == "Project Secret"
+    assert (await read("facts/Bob"))["items"][0]["actor"] == "bob"
+    assert (await read("context/Bob"))["schema"] == "wechat.core.error.v1"
     monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Bob")
     assert (await read("topics/Bob"))["schema"] == "wechat.core.error.v1"
     graph.update()
@@ -422,6 +424,7 @@ def test_context_limits_and_empty_resolution(context_graph):
     context_graph.update()
     with pytest.raises(MemoryGraphError, match="Ambiguous"):
         _context(context_graph, "Bob")
+    assert _context(context_graph, "bob")["target"]["id"] == "bob"
     exact = _context(context_graph, "self")
     assert exact["target"] == {"id": "self", "name": "Bob", "kind": "person"}
     assert [f["attributes"]["quantity"] for f in exact["groups"]["commitments"]] == [20]
@@ -450,7 +453,7 @@ def test_context_privacy_exclusions(context_graph, monkeypatch):
     monkeypatch.setenv("CHATVAULT_EXCLUDED_GROUPS", "Team")
     context_graph.update()
     without_group = _context(context_graph, "Alice A")
-    assert "方案" not in json.dumps(without_group)
+    assert "方案" not in json.dumps(without_group, ensure_ascii=False)
     assert all(
         item["session"] != ROOM
         for items in without_group["groups"].values() for item in items
