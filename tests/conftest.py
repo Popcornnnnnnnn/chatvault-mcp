@@ -78,6 +78,7 @@ from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.decompress import decompress_content
 from chatvault_mcp.mcp.server import create_mcp_server, TOOL_REQUIRED
 from chatvault_mcp.api.server import create_api_app
+from chatvault_mcp.watcher.base import BaseWatcher
 from chatvault_mcp.watcher.recall import RecallArchive
 from chatvault_mcp.watcher.kqueue import VnodeWatch, VnodeFlags, WatcherEvent
 from chatvault_mcp.watcher.journal import EventJournal
@@ -152,6 +153,14 @@ ReferenceMCPHandler = MCPServerTestAdapter
 
 
 TEST_API_TOKEN = "test-rest-credential"
+
+
+def assert_windows_watcher_idle(watcher: BaseWatcher) -> None:
+    """Require a quiet interval between writes, even if a flush signals more than once."""
+    deadline = time.monotonic() + 2.0
+    while watcher.wait(timeout=0.05):
+        assert time.monotonic() < deadline, "Windows notifications did not settle"
+    assert watcher.is_event_driven, "Native notifications degraded to polling"
 
 
 def authenticated_api_client(app: FastAPI) -> TestClient:

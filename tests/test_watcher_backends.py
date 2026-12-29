@@ -29,6 +29,7 @@ from chatvault_mcp.watcher.base import PollingWatcher
 from chatvault_mcp.watcher.factory import backend_name_for_platform, create_watcher
 from chatvault_mcp.watcher.inotify_backend import HAS_INOTIFY, InotifyWatcher
 from chatvault_mcp.watcher.kqueue_backend import HAS_KQUEUE, KqueueWatcher
+from tests.conftest import assert_windows_watcher_idle
 
 
 @pytest.mark.parametrize(
@@ -77,20 +78,19 @@ def test_windows_watcher_rearms_after_nested_wal_write(tmp_path: Path) -> None:
     wal.parent.mkdir()
     wal.write_bytes(b"initial")
     with create_watcher(tmp_path, auto_rescan=True) as watcher:
-        assert watcher.is_event_driven
-        assert watcher.wait(timeout=0.05) is False
+        assert_windows_watcher_idle(watcher)
         for chunk in (b"first", b"second"):
             with wal.open("ab") as stream:
                 stream.write(chunk)
             assert watcher.wait(timeout=2) is True
-            assert watcher.wait(timeout=0.05) is False
+            assert_windows_watcher_idle(watcher)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows change notifications")
 def test_windows_close_interrupts_pending_wait(tmp_path: Path) -> None:
     started = threading.Event()
     with ThreadPoolExecutor(max_workers=1) as pool, create_watcher(tmp_path, auto_rescan=True) as watcher:
-        assert watcher.is_event_driven
+        assert_windows_watcher_idle(watcher)
 
         def wait():
             started.set()
