@@ -2955,6 +2955,7 @@ def _load_reader_context(
 @main.command("graph")
 @click.argument("action", metavar="ACTION", type=click.Choice([
     "update", "rebuild", "stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts",
+    "context",
 ]))
 @click.argument("target", required=False, default="")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), help="Path to config.json")
@@ -2975,20 +2976,23 @@ def graph_cmd(
     Run update after sync or rebuild to start over. Use stats, people and
     groups for an overview. Use members or neighbors with a TARGET.
     The interactions, topics and facts views optionally filter by TARGET.
+    Use context with a contact TARGET for a grouped fact card.
     """
     from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
     from chatvault_mcp.privacy_scope import PolicyProvider, PrivacyMetadataError
 
     if history and action != "facts":
         raise click.UsageError("--history only applies to facts.")
-    if at is not None and action != "facts":
-        raise click.UsageError("--at only applies to facts.")
+    if at is not None and action not in ("facts", "context"):
+        raise click.UsageError("--at only applies to facts and context.")
     if at is not None and history:
         raise click.UsageError("--at and --history cannot be combined.")
     if target and action in ("update", "rebuild", "stats"):
         raise click.UsageError("This action does not take a target.")
     if action in ("neighbors", "members") and not target.strip():
         raise click.UsageError("Supply a person or group ID or display name.")
+    if action == "context" and not target.strip():
+        raise click.UsageError("Supply a contact ID or display name.")
     try:
         cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
         with reader:

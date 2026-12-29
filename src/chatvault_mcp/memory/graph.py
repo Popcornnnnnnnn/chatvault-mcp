@@ -343,21 +343,68 @@ def _check_version(db: sqlite3.Connection) -> int:
     return version
 
 
+_CONTEXT_GROUPS = (("commitments", "commitment"), ("decisions", "decision"), ("preferences", "preference"))
+
+
+def _resolve_target(db: sqlite3.Connection, target: str) -> sqlite3.Row | None:
+    matches = db.execute(
+        "SELECT id,name,kind FROM entities WHERE id=? OR name=? COLLATE NOCASE ORDER BY id=? DESC LIMIT 2",
+        (target, target, target),
+    ).fetchall()
+    if not matches:
+        return None
+    row = matches[0]
+    if len(matches) > 1 and row["id"] != target:
+        raise MemoryGraphError("Ambiguous display name. Use an exact ID from 'graph people' or 'graph groups'.")
+    return row
+
+
+def _context_card(
+    db: sqlite3.Connection, target: sqlite3.Row, limit: int, offset: int, at: int | None,
+) -> dict:
+    """Group a contact's visible facts. Only their own posts or direct-chat facts qualify."""
+    validity = _VALID_AT_SQL.format(at=":at") if at is not None else "e.valid_to IS NULL"
+    groups = {}
+    for name, kind in _CONTEXT_GROUPS:
+        sql = f"""
+            SELECT e.id,n.kind,e.summary,e.attributes_json,e.valid_from,e.valid_to,e.superseded_by,
+                   v.session_id AS session,v.sender_wxid AS actor,v.server_id,v.local_id
+            FROM graph_edges e JOIN graph_nodes n ON n.id=e.dst_id JOIN graph_evidence v ON e.id=v.edge_id
+            WHERE e.relation!='about' AND n.kind=:kind AND {validity}
+              AND (v.sender_wxid=:uid OR v.session_id=:uid)
+            ORDER BY e.valid_from DESC,e.id,v.session_id,v.sender_wxid,v.server_id,v.local_id
+            LIMIT :limit OFFSET :offset
+        """
+        params = {"kind": kind, "uid": target["id"], "at": at, "limit": limit, "offset": offset}
+        items = [dict(row) for row in db.execute(sql, params)]
+        for item in items:
+            item["attributes"] = json.loads(item.pop("attributes_json"))
+        groups[name] = items
+    return {
+        "target": {"id": str(target["id"]), "name": str(target["name"]), "kind": str(target["kind"])},
+        "groups": groups,
+    }
+
+
 def _lookup(
     db: sqlite3.Connection, view: str, target: str, limit: int, offset: int, history: bool, at: int | None,
 ) -> dict:
     """Resolve exact IDs or unique names. An unresolved filter must never broaden a query."""
+    if view == "context":
+        if not target:
+            raise MemoryGraphError("Specify a contact ID or display name.")
+        resolved = _resolve_target(db, target)
+        if resolved is None:
+            return {"target": None, "groups": {name: [] for name, _ in _CONTEXT_GROUPS}}
+        if resolved["kind"] != "person":
+            raise MemoryGraphError("Context requires a contact, not a group. Use a person ID or display name.")
+        return _context_card(db, resolved, limit, offset, at)
     uid = None
     if target:
-        matches = db.execute(
-            "SELECT id FROM entities WHERE id=? OR name=? COLLATE NOCASE ORDER BY id=? DESC LIMIT 2",
-            (target, target, target),
-        ).fetchall()
-        if not matches:
+        resolved = _resolve_target(db, target)
+        if resolved is None:
             return {"items": []}
-        uid = matches[0][0]
-        if len(matches) > 1 and uid != target:
-            raise MemoryGraphError("Ambiguous display name. Use an exact ID from 'graph people' or 'graph groups'.")
+        uid = resolved["id"]
     if view in ("people", "groups"):
         sql = """
             SELECT e.id,e.name,
