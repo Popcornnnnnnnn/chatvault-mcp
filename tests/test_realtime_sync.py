@@ -887,6 +887,40 @@ def test_snapshot_clone_and_failure_cleanup(tmp_path):
             assert not dst.exists()
 
 
+def test_run_sync_watch_idle_sweep_rechecks_media_without_replaying_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    stop = threading.Event()
+    events = []
+    elapsed = 0.0
+
+    def wait(timeout):
+        nonlocal elapsed
+        elapsed += timeout
+        if elapsed > 2:
+            stop.set()
+        return False
+
+    def sync_all(**kwargs):
+        events.append("sync")
+        return SyncSummary(total=1, up_to_date=1)
+
+    watcher = SimpleNamespace(is_event_driven=True, wait=wait, close=lambda: None)
+    manager = SimpleNamespace(config=SimpleNamespace(db_dir=tmp_path), sync_all=sync_all)
+    monkeypatch.setattr("chatvault_mcp.watcher.factory.create_watcher", lambda *a, **kw: watcher)
+    monkeypatch.setattr("chatvault_mcp.crypto.sync.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    run_sync_watch(
+        manager,
+        fallback_interval=2,
+        stop_event=stop,
+        on_cycle=lambda summary, reason: events.append(reason),
+        on_idle=lambda: events.append("idle"),
+    )
+
+    assert events == ["sync", "initial", "sync", "idle"]
+
+
 def test_run_sync_watch_starts_watcher_before_initial_and_syncs_non_core_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

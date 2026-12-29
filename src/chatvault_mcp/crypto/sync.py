@@ -1919,6 +1919,7 @@ def run_sync_watch(
     status_file: Optional[Path] = None,
     stop_event: Optional[threading.Event] = None,
     on_cycle: Optional[Callable[[SyncSummary, str], None]] = None,
+    on_idle: Optional[Callable[[], None]] = None,
 ) -> SyncSummary:
     """Run continuous native-watch (kqueue/inotify) incremental sync with fallback sweeps."""
     from chatvault_mcp.watcher.factory import create_watcher
@@ -2016,6 +2017,9 @@ def run_sync_watch(
                         _safe_write_status(cycle_summary)
                     if on_cycle is not None and (cycle_summary.synced > 0 or changed or cycle_summary.source_busy):
                         on_cycle(cycle_summary, "incremental" if changed else "fallback_core")
+                elif due_fallback and on_idle is not None:
+                    # Attachment bytes may arrive without another database write.
+                    on_idle()
             except Exception as exc:
                 logger.warning("Sync watcher cycle error (%s); retrying", type(exc).__name__)
                 _safe_write_status(last_summary, cli_exit=1)

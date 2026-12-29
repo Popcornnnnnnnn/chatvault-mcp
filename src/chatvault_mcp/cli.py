@@ -1098,6 +1098,13 @@ def sync(
                         )
                 except Exception as exc:
                     click.echo(f"  triggers warning: {exc}", err=True)
+            _scan_images()
+
+        def _retry_images() -> None:
+            if group_join_watcher is not None and group_join_watcher.has_pending_images:
+                _scan_images()
+
+        def _scan_images() -> None:
             if group_join_watcher is not None and group_join_reader is not None:
                 try:
                     group_join_reader.refresh()
@@ -1131,6 +1138,7 @@ def sync(
                 status_file=status_path,
                 stop_event=stop_event,
                 on_cycle=_on_cycle,
+                on_idle=_retry_images,
             )
         finally:
             if trigger_reader is not None and hasattr(trigger_reader, "shards"):

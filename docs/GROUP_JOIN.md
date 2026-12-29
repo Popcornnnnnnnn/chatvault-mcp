@@ -45,7 +45,7 @@ chatvault-mcp group-join check --json
 chatvault-mcp group-join state --json
 ```
 
-`sync --watch` starts the watcher automatically when `auto_join_group.enabled` is true in the selected config. It scans image messages in the allowlisted chats after each sync cycle. Only type-3 image messages are considered, and unrelated images/QR codes do not create events.
+`sync --watch` starts the watcher automatically when `auto_join_group.enabled` is true in the selected config. It scans image messages in the allowlisted chats after each sync cycle. If the message arrives before the local image, the scanner keeps its place for up to 60 seconds, including across restarts. It checks again during sync and idle fallback sweeps, then reports `image_unavailable` once on expiry. This retry only covers missing local files and never repeats a decoder or adapter call. Keep `--fallback-interval` below 60 seconds to allow idle retries. Only type-3 image messages are considered, and unrelated images/QR codes do not create events.
 
 `GET /api/group-join/state` returns the recent recorded outcomes and non-secret configuration summary. It uses the existing REST Bearer token and loopback guard.
 

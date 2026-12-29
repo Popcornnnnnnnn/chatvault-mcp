@@ -105,6 +105,7 @@ _MAX_ADAPTER_STDOUT = 1024 * 1024
 _MAX_EVENT_RECORDS = 8000
 _MAX_SESSION_DONE_KEYS = 4000
 _MAX_SCAN_IMAGES = 200
+_IMAGE_WAIT_SECONDS = 60
 
 
 class GroupJoinError(RuntimeError):
@@ -1122,6 +1123,7 @@ class GroupJoinWatcher:
         self.config = config
         self.privacy_policy = privacy_policy
         self.media_manager = media_manager
+        self.has_pending_images = False
         self.dry_run = bool(dry_run)
         base_state = (
             Path(state_path).expanduser()
@@ -1185,7 +1187,7 @@ class GroupJoinWatcher:
         self,
         session: str,
         msg: Mapping[str, Any],
-    ) -> Optional[Path]:
+    ) -> Path:
         if self.media_manager is None:
             raise GroupJoinError("Media manager is required to resolve source images")
         derive = getattr(self.media_manager, "derive_image", None)
@@ -1227,13 +1229,14 @@ class GroupJoinWatcher:
                     )
                 ]
             result["scanned_sessions"] = len(resolved)
+            pending = False
             for session, display in resolved:
                 state = sessions_state.get(session)
                 if not isinstance(state, Mapping) or "floor" not in state:
                     seed_floor = max(0, now - max(0, self.backfill_seconds))
                     state = {"floor": seed_floor, "done": []}
                 else:
-                    state = {"floor": int(state.get("floor") or 0), "done": list(state.get("done") or [])}
+                    state = dict(state)
                 sessions_state[session] = state
                 floor = int(state.get("floor") or 0)
                 done_list = list(state.get("done") or [])
@@ -1252,7 +1255,11 @@ class GroupJoinWatcher:
                     result["errors"].append(
                         f"Could not read {display}: {type(exc).__name__}"
                     )
+                    pending |= bool(state.get("waiting"))
                     continue
+                waiting = state.get("waiting", {})
+                next_waiting = {}
+                earliest_missing = None
                 max_ts = floor
                 for raw_msg in messages:
                     if not isinstance(raw_msg, Mapping):
@@ -1275,9 +1282,19 @@ class GroupJoinWatcher:
                     result["scanned_images"] += 1
                     event: Optional[Dict[str, Any]] = None
                     try:
-                        image_path = self._resolve_image_path(session, raw_msg)
-                        if image_path is None:
-                            raise GroupJoinError("No decoded image path")
+                        deadline = waiting.get(keys[0], now + _IMAGE_WAIT_SECONDS)
+                        if now >= deadline:
+                            raise GroupJoinError("Timed out waiting for local image data")
+                        try:
+                            image_path = self._resolve_image_path(session, raw_msg)
+                        except FileNotFoundError:
+                            # Only retry local lookup. Once processing begins an
+                            # exception may represent an uncertain external outcome.
+                            if self.dry_run:
+                                raise
+                            next_waiting[keys[0]] = deadline
+                            earliest_missing = ts if earliest_missing is None else min(earliest_missing, ts)
+                            continue
                         event = self.engine.process_message(
                             session,
                             raw_msg,
@@ -1303,20 +1320,19 @@ class GroupJoinWatcher:
                         )
                         self.engine._emit_event(event)
                         result["events"].append(event)
-                    finally:
-                        for key in keys:
-                            if key not in done_set:
-                                done_set.add(key)
-                                done_list.append(key)
-                        if len(done_list) > _MAX_SESSION_DONE_KEYS:
-                            done_list = done_list[-_MAX_SESSION_DONE_KEYS:]
-                            done_set = set(done_list)
-                    if self.dry_run:
-                        result["events"] = result["events"]  # retained for CLI JSON
-                state["floor"] = max(0, max(floor, max_ts))
+                    done_set.update(keys)
+                    done_list.extend(keys)
+                if len(done_list) > _MAX_SESSION_DONE_KEYS:
+                    done_list = done_list[-_MAX_SESSION_DONE_KEYS:]
+                # since_time is inclusive. Keep the oldest missing row visible
+                # across restarts while skipping already processed newer rows.
+                state["floor"] = max(floor, earliest_missing if next_waiting else max_ts)
+                state["waiting"] = next_waiting
+                pending |= bool(next_waiting)
                 state["done"] = done_list
                 sessions_state[session] = state
             self._save_scan_state(scan_state)
+            self.has_pending_images = pending
         return result
 
 
