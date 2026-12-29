@@ -428,7 +428,10 @@ def test_watcher_scans_allowlisted_images_once_and_marks_done(tmp_path):
 
 
 @pytest.mark.parametrize("delay", [5, 61])
-def test_late_image_survives_restart_without_replaying_newer_images(tmp_path, monkeypatch, delay):
+@pytest.mark.parametrize("missing_page", [False, True])
+def test_late_image_survives_restart_without_replaying_newer_images(
+    tmp_path, monkeypatch, delay, missing_page
+):
     now = int(time.time())
     monkeypatch.setattr(time, "time", lambda: now)
     chats = [{"username": "123@chatroom", "display_name": "Demo source group", "is_group": True}]
@@ -457,7 +460,18 @@ def test_late_image_survives_restart_without_replaying_newer_images(tmp_path, mo
     assert decoded == ["2.png"]
     assert first["events"] == []
     assert not (tmp_path / "events.jsonl").exists()
-    now += delay
+    messages = reader.messages
+    start = now
+    if missing_page:
+        now += 3
+        for page in ([], messages[1:]):
+            reader.messages = page
+            watcher = restart()
+            assert watcher.evaluate_once()["events"] == []
+            assert watcher.has_pending_images
+        if delay == 5:
+            reader.messages = messages
+    now = start + delay
     (tmp_path / "1.png").write_bytes(b"late")
     watcher = restart()
     second = watcher.evaluate_once()
@@ -469,6 +483,8 @@ def test_late_image_survives_restart_without_replaying_newer_images(tmp_path, mo
     else:
         assert decoded == ["2.png"]
         assert [ev["status"] for ev in second["events"]] == ["image_unavailable"]
+        assert second["events"][0]["source_server_id"] == 1
+    reader.messages = messages
     assert restart().evaluate_once()["scanned_images"] == 0
 
 

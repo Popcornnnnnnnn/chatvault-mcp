@@ -1198,6 +1198,22 @@ class GroupJoinWatcher:
             raise GroupJoinError("Media manager returned no decoded image path")
         return Path(str(result["image_path"]))
 
+    def _image_unavailable(
+        self, session: str, display: str, sid: int, sender: str, message: str,
+    ) -> Dict[str, Any]:
+        event = self.engine._base_event(
+            status="image_unavailable",
+            submitted=False,
+            source_session=session,
+            source_display_name=display,
+            source_server_id=sid,
+            sender=sender,
+            code_digest="",
+        )
+        event["message"] = _clean_text(redact_sensitive(message), max_len=_MAX_MESSAGE_LENGTH)
+        self.engine._emit_event(event)
+        return event
+
     def evaluate_once(self) -> Dict[str, Any]:
         """Scan newly arrived image messages once and process group QR candidates."""
         result: Dict[str, Any] = {
@@ -1218,6 +1234,10 @@ class GroupJoinWatcher:
             try:
                 resolved = resolve_monitor_sessions(self.reader, self.config.monitor_groups)
             except MonitorGroupError as exc:
+                self.has_pending_images = any(
+                    isinstance(state, Mapping) and state.get("waiting")
+                    for state in sessions_state.values()
+                )
                 result["errors"].append(_clean_text(str(exc), max_len=_MAX_MESSAGE_LENGTH))
                 return result
             if self.privacy_policy is not None and not getattr(self.privacy_policy, "is_empty", True):
@@ -1255,11 +1275,11 @@ class GroupJoinWatcher:
                     result["errors"].append(
                         f"Could not read {display}: {type(exc).__name__}"
                     )
-                    pending |= bool(state.get("waiting"))
-                    continue
-                waiting = state.get("waiting", {})
+                    messages = []
+                unseen = dict(state.get("waiting", {}))
                 next_waiting = {}
                 earliest_missing = None
+                timeout_message = "Timed out waiting for local image data"
                 max_ts = floor
                 for raw_msg in messages:
                     if not isinstance(raw_msg, Mapping):
@@ -1270,6 +1290,9 @@ class GroupJoinWatcher:
                         continue
                     max_ts = max(max_ts, ts)
                     keys = self._message_keys(raw_msg)
+                    deadline = now + _IMAGE_WAIT_SECONDS
+                    for key in keys:
+                        deadline = min(deadline, unseen.pop(key, deadline))
                     if any(k in done_set for k in keys):
                         continue
                     sid = int(raw_msg.get("server_id") or 0)
@@ -1282,9 +1305,8 @@ class GroupJoinWatcher:
                     result["scanned_images"] += 1
                     event: Optional[Dict[str, Any]] = None
                     try:
-                        deadline = waiting.get(keys[0], now + _IMAGE_WAIT_SECONDS)
                         if now >= deadline:
-                            raise GroupJoinError("Timed out waiting for local image data")
+                            raise GroupJoinError(timeout_message)
                         try:
                             image_path = self._resolve_image_path(session, raw_msg)
                         except FileNotFoundError:
@@ -1306,26 +1328,25 @@ class GroupJoinWatcher:
                         else:
                             result["events"].append(event)
                     except Exception as exc:
-                        event = self.engine._base_event(
-                            status="image_unavailable",
-                            submitted=False,
-                            source_session=session,
-                            source_display_name=display,
-                            source_server_id=sid,
-                            sender=str(raw_msg.get("sender") or ""),
-                            code_digest="",
-                        )
-                        event["message"] = _clean_text(
-                            redact_sensitive(str(exc)), max_len=_MAX_MESSAGE_LENGTH
-                        )
-                        self.engine._emit_event(event)
-                        result["events"].append(event)
+                        result["events"].append(self._image_unavailable(
+                            session, display, sid, str(raw_msg.get("sender") or ""), str(exc),
+                        ))
                     done_set.update(keys)
                     done_list.extend(keys)
+                # A partial or failed read can omit a waiting message. Preserve
+                # the inclusive scan boundary and deadline, even across restarts.
+                for key, deadline in unseen.items():
+                    if now < deadline:
+                        next_waiting[key] = deadline
+                        earliest_missing = floor
+                    else:
+                        done_list.append(key)
+                        sid = int(key[2:]) if key.startswith("s:") else 0
+                        result["events"].append(
+                            self._image_unavailable(session, display, sid, "", timeout_message)
+                        )
                 if len(done_list) > _MAX_SESSION_DONE_KEYS:
                     done_list = done_list[-_MAX_SESSION_DONE_KEYS:]
-                # since_time is inclusive. Keep the oldest missing row visible
-                # across restarts while skipping already processed newer rows.
                 state["floor"] = max(floor, earliest_missing if next_waiting else max_ts)
                 state["waiting"] = next_waiting
                 pending |= bool(next_waiting)
