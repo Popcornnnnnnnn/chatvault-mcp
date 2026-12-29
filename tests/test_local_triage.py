@@ -288,9 +288,9 @@ def test_input_cannot_be_used_as_state(run, tmp_path):
 
 def test_batch_digest_groups_by_session_and_keeps_default_output(run):
     rows = [
-        {**message(1, "alpha", 0), "content": "ready?"},
+        {**message(1, "alpha", 10), "content": "ready?"},
         {**message(2, "beta", 5), "content": "help?"},
-        {**message(3, "alpha", 10), "content": "report?"},
+        {**message(3, "alpha", 0), "content": "report?"},
     ]
     rules = {"cooldown_seconds": 0}
     default_result = run(*rows, rules=rules)
@@ -435,3 +435,12 @@ def test_batch_digest_bounds_stop_safely(run, monkeypatch):
     assert result.exit_code != 0 and not result.stdout
     assert "at most 2 alerts" in result.stderr
     assert "alpha" not in result.output
+
+
+def test_batch_digest_drops_pending_summaries_on_invalid_input(run):
+    raw = lines(message(1), message(2, chat="other", sender_wxid="vip")) + "private-invalid-row\n"
+    result = run(raw=raw, args=["--batch-digest"], rules={"tier0": {"p0_senders": ["vip"]}})
+    assert result.exit_code != 0 and "line 3" in result.stderr
+    assert "private-invalid-row" not in result.output
+    interrupt = json.loads(result.stdout)
+    assert (interrupt["route"], interrupt["input_line"]) == ("interrupt", 2)

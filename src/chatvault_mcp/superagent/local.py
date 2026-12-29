@@ -136,29 +136,27 @@ def alert_history(path: Path | None = None, *, watch: bool = False) -> Iterator[
         yield db
 
 
-class DigestLimitError(ValueError):
+class DigestLimitError(Exception):
     """The bounded batch digest cannot accept more alerts or conversations."""
 
 
 class BatchDigest:
     """Collapse digest-routed alerts per opaque session without retaining message data."""
 
-    def __init__(self, *, max_groups: int | None = None, max_alerts: int | None = None) -> None:
-        self.max_groups = MAX_DIGEST_GROUPS if max_groups is None else max_groups
-        self.max_alerts = MAX_DIGEST_ALERTS if max_alerts is None else max_alerts
+    def __init__(self) -> None:
         self._total = 0
         self._groups: dict[str, list[int]] = {}
 
     def add(self, alert: dict) -> None:
-        if self._total >= self.max_alerts:
-            raise DigestLimitError(f"Batch digest supports at most {self.max_alerts} alerts.")
+        if self._total >= MAX_DIGEST_ALERTS:
+            raise DigestLimitError(f"Batch digest supports at most {MAX_DIGEST_ALERTS} alerts.")
         session_ref = alert["session_ref"]
         at = int(alert["occurred_at"])
         group = self._groups.get(session_ref)
         if group is None:
-            if len(self._groups) >= self.max_groups:
+            if len(self._groups) >= MAX_DIGEST_GROUPS:
                 raise DigestLimitError(
-                    f"Batch digest supports at most {self.max_groups} conversations."
+                    f"Batch digest supports at most {MAX_DIGEST_GROUPS} conversations."
                 )
             self._groups[session_ref] = [1, at, at]
         else:

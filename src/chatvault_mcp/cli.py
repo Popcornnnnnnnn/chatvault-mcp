@@ -7461,7 +7461,7 @@ def triage_cmd(
     digest = BatchDigest() if batch_digest else None
 
     def emit(alert: dict) -> None:
-        if digest is not None and alert["route"] != "interrupt":
+        if digest is not None and alert["route"] == "digest":
             digest.add(alert)
             return
         click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
@@ -7479,8 +7479,6 @@ def triage_cmd(
                     continue
                 try:
                     counts[pipeline.process(document(line, limit), emit)] += 1
-                except DigestLimitError:
-                    raise
                 except (ValueError, MaintenanceError, RecursionError, OverflowError):
                     raise click.ClickException(f"Invalid triage input on line {number}.") from None
         if digest is not None:
