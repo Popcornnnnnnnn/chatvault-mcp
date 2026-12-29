@@ -17,7 +17,8 @@
 
 Historically this module held the macOS kqueue monitor. The shared logic
 moved to :mod:`chatvault_mcp.watcher.base`, the native backends to
-``kqueue_backend`` (macOS/BSD) and ``inotify_backend`` (Linux), and
+``kqueue_backend`` (macOS/BSD), ``inotify_backend`` (Linux) and
+``windows_backend`` (Windows), and
 selection to :mod:`chatvault_mcp.watcher.factory`. ``VnodeWatch`` remains
 importable here and now returns the right backend for the platform;
 new code should call ``create_watcher`` directly.

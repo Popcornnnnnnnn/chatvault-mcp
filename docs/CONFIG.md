@@ -463,7 +463,7 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
-- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` on macOS/BSD and `inotify` on Linux (polling fallback elsewhere, e.g. Windows), debouncing WAL bursts (`--debounce-ms`). All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` on macOS/BSD, `inotify` on Linux and recursive directory change notifications on Windows, debouncing WAL bursts (`--debounce-ms`). On Windows a directory change wakes the sync loop, which checks for stale databases. If notifications fail, polling continues (5 seconds by default on Windows). All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
   chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]

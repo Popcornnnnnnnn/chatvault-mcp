@@ -937,7 +937,8 @@ def test_kqueue_watcher_cloexec_delete_purge_and_concurrent_close(tmp_path: Path
 
         watcher.watch_file(f1, VnodeFlags.NOTE_WRITE | VnodeFlags.NOTE_DELETE)
         for fd in watcher.handles.values():
-            assert os.get_inheritable(fd) is False
+            inheritable = os.get_handle_inheritable if sys.platform == "win32" else os.get_inheritable
+            assert inheritable(fd) is False
 
         # Deletion purges path from watches & _last_event_time
         f1.unlink()
@@ -945,6 +946,10 @@ def test_kqueue_watcher_cloexec_delete_purge_and_concurrent_close(tmp_path: Path
         assert ev is not None
         assert f1.resolve() not in watcher.watches
         assert f1.resolve() not in watcher._last_event_time
+
+        if watcher.backend_name == "windows":
+            # Manual dispatch above does not consume the OS directory notification.
+            assert watcher.wait(timeout=1.0)
 
         # Concurrent close while wait() is blocking returns False cleanly
         def close_soon():

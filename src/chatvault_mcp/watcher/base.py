@@ -15,7 +15,7 @@
 
 """Shared watcher contract and logic for every platform backend.
 
-Backends (kqueue on macOS/BSD, inotify on Linux, polling elsewhere) only
+Backends (kqueue on macOS/BSD, inotify on Linux, Windows notifications, polling elsewhere) only
 translate native file-system events into ``(path, VnodeFlags)`` pairs.
 Everything else -- the watch registry, DB/WAL discovery in :meth:`rescan`,
 debouncing, subscriber dispatch and the ``wait()`` template -- lives here

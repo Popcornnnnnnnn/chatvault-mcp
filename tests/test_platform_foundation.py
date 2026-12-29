@@ -90,6 +90,7 @@ def test_vnode_watch_wait_sleeps_without_kqueue_and_exposes_is_event_driven(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When no native watcher is available, wait() sleeps and close() wakes it."""
+    monkeypatch.setattr("chatvault_mcp.watcher.windows_backend.HAS_WINDOWS", False)
     monkeypatch.setattr("chatvault_mcp.watcher.kqueue_backend.HAS_KQUEUE", False)
     monkeypatch.setattr("chatvault_mcp.watcher.inotify_backend.HAS_INOTIFY", False)
     watcher = VnodeWatch(tmp_path)

@@ -607,7 +607,7 @@ def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
                 mgr,
                 core_only=True,
                 debounce_ms=50,
-                fallback_interval=0.25,
+                fallback_interval=60.0 if sys.platform == "win32" else 0.25,
                 status_file=status_file,
                 stop_event=stop_event,
                 on_cycle=_on_cycle,
@@ -634,6 +634,8 @@ def test_run_sync_watch_and_cli_core_only_status_file(tmp_path: Path):
         th.join(timeout=5.0)
 
     assert "initial" in cycles
+    if sys.platform == "win32":
+        assert "incremental" in cycles  # The fallback is longer than the test timeout.
     assert any(c in ("incremental", "fallback_core") for c in cycles)
     assert len(out_box) == 1
     assert out_box[0].total == 1

@@ -17,6 +17,7 @@
 
     macOS / BSD  -> kqueue   (EVFILT_VNODE)
     Linux        -> inotify
+    Windows      -> recursive directory change notifications
     anything else, or native backend unavailable -> polling
 
 Each backend guards its platform bindings at import, so unsupported
@@ -40,6 +41,8 @@ _BSD_PLATFORMS = ("darwin", "freebsd", "openbsd", "netbsd", "dragonfly")
 def backend_name_for_platform(platform: Optional[str] = None) -> str:
     """Return the preferred native backend name for *platform*."""
     plat = sys.platform if platform is None else platform
+    if plat == "win32":
+        return "windows"
     if plat.startswith("linux"):
         return "inotify"
     if plat.startswith(_BSD_PLATFORMS):
@@ -49,6 +52,10 @@ def backend_name_for_platform(platform: Optional[str] = None) -> str:
 
 def _backend_class(name: str) -> Optional[Type[BaseWatcher]]:
     """Import and return the backend class for *name*, if usable here."""
+    if name == "windows":
+        from chatvault_mcp.watcher.windows_backend import HAS_WINDOWS, WindowsWatcher
+
+        return WindowsWatcher if HAS_WINDOWS else None
     if name == "inotify":
         from chatvault_mcp.watcher.inotify_backend import HAS_INOTIFY, InotifyWatcher
 
