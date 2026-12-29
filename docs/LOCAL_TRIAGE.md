@@ -38,6 +38,47 @@ Use `input_line` to find the original locally. `--stats` writes only counts to
 stderr at EOF. Here the next three lines count as `duplicate`, `cooldown` and
 `filtered`. Without `--state-file`, every invocation starts fresh.
 
+## Batch digest mode
+
+Pass `--batch-digest` to collapse digest-routed alerts over the whole input.
+Default output is unchanged when the flag is absent.
+
+```sh
+chatvault-mcp triage --batch-digest --stats alerts.jsonl
+```
+
+Interrupt-routed alerts are still written immediately as ordinary alert lines
+with their own `alert_id`, `input_line` and existing fields. Digest-routed
+alerts are held in memory and written at EOF, one line per `session_ref`
+(the same opaque conversation hash as ordinary alerts), ordered by first
+occurrence then reference:
+
+```json
+{
+  "schema": "chatvault.superagent.alert_digest.v1",
+  "session_ref": "cdec2b9432e92ed3d3e5153306ef4012",
+  "count": 3,
+  "first_occurred_at": 1800000000,
+  "last_occurred_at": 1800000020,
+  "span_seconds": 20,
+  "route": "digest",
+  "notification_sent": false
+}
+```
+
+Digest lines contain only the existing opaque `session_ref`, counts and event
+timestamps; no message text, display names, senders or new identifying
+metadata is added. Privacy exclusions, deduplication, cooldown, rate limits,
+quiet/focus routing and `--stats` dispositions are evaluated per input row
+exactly as in default mode. Only accepted alerts are counted.
+
+Batch mode uses an in-memory history and refuses `--state-file`, so a failed or
+interrupted output cannot consume persistent budget or state. A batch accepts
+at most 10,000 digest-routed alerts and 100 distinct conversations; crossing
+either bound stops with a nonzero exit and a fixed, data-free message. Split
+larger inputs into separate explicit runs. Limits and time spans use input
+timestamps and never extend retention to the wall clock.
+
 ## Use an existing trigger archive
 
 ```sh
