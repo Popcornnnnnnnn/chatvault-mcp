@@ -488,6 +488,43 @@ def test_late_image_survives_restart_without_replaying_newer_images(
     assert restart().evaluate_once()["scanned_images"] == 0
 
 
+def test_duplicate_shard_rows_share_one_image_deadline(tmp_path, monkeypatch):
+    start = int(time.time())
+    chats = [{"username": "123@chatroom", "display_name": "Demo source group", "is_group": True}]
+    rows = [
+        {"shard": shard, "local_id": 1, "server_id": 101, "create_time": start}
+        for shard in ("main", "other")
+    ]
+    reader = _FakeReader(rows, chats)
+    media = _FakeMedia(tmp_path / "ready.png")
+    calls = []
+
+    def derive(resource_id, session, server_id):
+        calls.append(server_id)
+        if server_id == "101":
+            raise FileNotFoundError("ambiguous image")
+        return {"image_path": str(media.image_path)}
+
+    media.derive_image = derive
+    watcher = GroupJoinWatcher(
+        reader, _config(tmp_path), media_manager=media,
+        engine=_engine(tmp_path, decoder=lambda path: None), state_path=tmp_path / "state.json",
+    )
+    now = start
+    monkeypatch.setattr(time, "time", lambda: now)
+    for elapsed in (0, 5, 55):
+        now = start + elapsed
+        assert watcher.evaluate_once()["events"] == []
+    now = start + 60
+    rows.append({"server_id": 102, "create_time": now})
+    result = watcher.evaluate_once()
+    assert [(e["status"], e["source_server_id"]) for e in result["events"]] == [("image_unavailable", 101)]
+    assert calls == ["101", "101", "101", "102"]
+    assert not watcher.has_pending_images
+    assert watcher.evaluate_once()["scanned_images"] == 0
+    assert reader.calls[-1][1]["since_time"] == start + 60
+
+
 def test_missing_file_after_image_resolution_is_not_retried(tmp_path):
     chats = [{"username": "123@chatroom", "display_name": "Demo source group", "is_group": True}]
     reader = _FakeReader([{"server_id": 1, "create_time": int(time.time())}], chats)

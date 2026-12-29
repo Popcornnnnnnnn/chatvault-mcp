@@ -1260,7 +1260,7 @@ class GroupJoinWatcher:
                 sessions_state[session] = state
                 floor = int(state.get("floor") or 0)
                 done_list = list(state.get("done") or [])
-                done_set = set(done_list)
+                seen_keys = set(done_list)
                 try:
                     page = self.reader.get_messages(
                         session,
@@ -1293,14 +1293,14 @@ class GroupJoinWatcher:
                     deadline = now + _IMAGE_WAIT_SECONDS
                     for key in keys:
                         deadline = min(deadline, unseen.pop(key, deadline))
-                    if any(k in done_set for k in keys):
+                    if any(k in seen_keys for k in keys):
                         continue
+                    # A second shard may repeat this server ID. Skip it for this
+                    # scan without marking a still-downloading image as done.
+                    seen_keys.update(keys)
                     sid = int(raw_msg.get("server_id") or 0)
                     if sid <= 0 and int(raw_msg.get("local_id") or 0) <= 0:
-                        for key in keys:
-                            if key not in done_set:
-                                done_set.add(key)
-                                done_list.append(key)
+                        done_list.extend(keys)
                         continue
                     result["scanned_images"] += 1
                     event: Optional[Dict[str, Any]] = None
@@ -1331,7 +1331,6 @@ class GroupJoinWatcher:
                         result["events"].append(self._image_unavailable(
                             session, display, sid, str(raw_msg.get("sender") or ""), str(exc),
                         ))
-                    done_set.update(keys)
                     done_list.extend(keys)
                 # A partial or failed read can omit a waiting message. Preserve
                 # the inclusive scan boundary and deadline, even across restarts.
