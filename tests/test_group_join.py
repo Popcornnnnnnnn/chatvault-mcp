@@ -194,6 +194,7 @@ def test_external_qr_decoder_and_adapter_protocol(tmp_path):
     assert request["qr_content"] == QR
     assert request["auto_submit"] is True
     assert request["source_display_name"] == "Source Group"
+    assert request["image_path"] == str(image)
     assert "Source Group" in request["reason"]
     # The raw invite link is only given to the adapter, not written to events/state.
     assert QR not in (tmp_path / "events.jsonl").read_text(encoding="utf-8")
@@ -747,3 +748,12 @@ def test_split_command_preserves_windows_backslashes(monkeypatch):
         r"C:\Program Files\adapter.py",
         "--flag",
     ]
+
+
+def test_windows_reference_adapter_is_bundled_and_ascii_safe():
+    script = Path(__file__).resolve().parents[1] / "adapters" / "windows" / "group_join_adapter.ps1"
+    text = script.read_text(encoding="ascii")
+    assert "wechat.core.group_join.request.v1" in text
+    assert "wechat.core.group_join.result.v1" in text
+    assert "image_path" in text
+    assert "schema = \"wechat.core.group_join.result.v1\"" in text

@@ -65,9 +65,12 @@ Request on stdin (`wechat.core.group_join.request.v1`):
   "source_display_name": "Demo source group",
   "source_server_id": 42,
   "sender": "Alice",
-  "dedup_key": "<sha256>"
+  "dedup_key": "<sha256>",
+  "image_path": "C:\\Users\\Alice\\.local\\share\\chatvault-mcp\\images\\qr.png"
 }
 ```
+
+`image_path` is the locally decoded source image path (optional for older adapters). It is local-only: it is sent to the adapter on stdin and is not recorded in state, events, or webhooks.
 
 Result on stdout (`wechat.core.group_join.result.v1`):
 
@@ -84,6 +87,31 @@ Result on stdout (`wechat.core.group_join.result.v1`):
 Accepted `status` values: `joined`, `pending`, `already_member`, `expired`, `full`, `not_group`, `unclear`, `failed`. Exit `0` and print exactly one JSON object. A non-zero exit, timeout, or invalid JSON is treated as `unclear` — the workflow stops and reports it without resubmitting. A spawn failure (executable not found) is recorded as `adapter_unavailable` and may be retried for a later message. `retryable: true` is honored only when `submitted` is also `false`; submitted or unclear outcomes are never resubmitted.
 
 The adapter should use the official client's own QR recognition / join dialog and respect the normal approval flow and OS security controls. A Windows adapter can use UI Automation, WeChat's context menu (**Recognize QR Code in Image**), and the join dialog. Do not click or submit blindly if the client state is ambiguous; return `unclear`.
+
+### Bundled Windows reference adapter
+
+The repository ships `adapters/windows/group_join_adapter.ps1`, a Windows PowerShell 5.1+ adapter built for WeChat 4.x (validated with 4.2.2 on Windows 11). It needs a logged-in desktop WeChat session on the same interactive desktop as ChatVault, plus the built-in Windows OCR languages (English and/or Simplified Chinese). Configure it with the full path to the script:
+
+```json
+{
+  "auto_join_group": {
+    "enabled": true,
+    "monitor_groups": ["Demo source group"],
+    "adapter_cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\path\\to\\adapters\\windows\\group_join_adapter.ps1"
+  }
+}
+```
+
+It performs only official-client UI steps:
+
+1. Finds the logged-in WeChat main window and restores it if hidden in the tray.
+2. Stages the decoded source image (`image_path`) in **File Transfer / 文件传输助手** via the clipboard, then locates the newly rendered QR image on screen.
+3. Opens the image's context menu (**Open in new window**), then the viewer's **Extract QR code / 识别图中二维码** action.
+4. Reads the resulting WeChat join page/dialog with Windows OCR, fills the rendered `reason` into the request-message field, and, when `auto_submit` is true, clicks the join/apply button once and reads the confirmation.
+
+With `auto_submit: false` it fills the form and leaves the dialog open for a human to submit; the result is `pending` with `submitted: false`. Expired, full, already-member, pending-approval, busy and failure pages are mapped to the matching adapter statuses; when the outcome cannot be confirmed after a click it returns `unclear` rather than retrying. The adapter does not send the invite link to any external service, and staging uses only the local self-chat. Set `CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG=1` to write step diagnostics to stderr (stdout remains one JSON result).
+
+Because every run sends one image to File Transfer and may leave a page open, use `group-join state` to inspect outcomes and close stray WeChat dialogs before retrying. The adapter closes only its own leftover image viewer / embedded WeChat web view at startup; it never closes the main WeChat window.
 
 ## Outcome and deduplication rules
 

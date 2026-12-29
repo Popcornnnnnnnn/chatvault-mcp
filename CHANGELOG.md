@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- [Windows group-join reference adapter](docs/GROUP_JOIN.md#bundled-windows-reference-adapter) (#156): `adapters/windows/group_join_adapter.ps1` drives WeChat 4.2.2 through its official image viewer, **Extract QR code** action and join page via Windows OCR. The group-join request now also carries the local `image_path` for adapters that stage the decoded source image.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added

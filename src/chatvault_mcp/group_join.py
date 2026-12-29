@@ -56,6 +56,7 @@ from chatvault_mcp.private_files import (
 logger = logging.getLogger("chatvault_mcp.group_join")
 
 SCHEMA_EVENT = "wechat.core.group_join.v1"
+ADAPTER_DEBUG_ENV = "CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG"
 SCHEMA_REQUEST = "wechat.core.group_join.request.v1"
 SCHEMA_RESULT = "wechat.core.group_join.result.v1"
 
@@ -857,6 +858,7 @@ class GroupJoinEngine:
             source_server_id=int(msg.get("server_id") or 0),
             sender=sender,
             when=when,
+            image_path=image_path,
         )
 
     def _base_event(
@@ -896,6 +898,7 @@ class GroupJoinEngine:
         source_server_id: int = 0,
         sender: str = "",
         when: Optional[_dt.datetime] = None,
+        image_path: Optional[Path | str] = None,
     ) -> Dict[str, Any]:
         text = normalize_qr_text(qr_content)
         if not text:
@@ -1002,6 +1005,7 @@ class GroupJoinEngine:
                     "source_server_id": int(source_server_id or 0),
                     "sender": _clean_text(sender, max_len=80),
                     "dedup_key": digest,
+                    "image_path": str(Path(image_path).expanduser()) if image_path else "",
                 }
                 try:
                     result = self._adapter_runner(

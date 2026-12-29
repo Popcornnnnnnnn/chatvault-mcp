@@ -166,6 +166,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_IMAGE_AES_KEY` | Auto-derived offline (`kvcomm`) | Optional 16-byte / 32-hex AES-128 key override for Desktop Chat 4.1+ V2 `.dat` images (when unset and absent from `keys.json`, performs a bounded read-only scan of `msg/attach` `.dat` samples and `kvcomm` `uin` metadata) |
 | `CHATVAULT_IMAGE_XOR_KEY` | Auto-detected | Optional 1-byte XOR tail/legacy key override (e.g. `0xe5`) |
 | `CHATVAULT_GROUP_JOIN_ADAPTER_CMD` | Unset | Overrides `auto_join_group.adapter_cmd` for the opt-in [group-join workflow](GROUP_JOIN.md) |
+| `CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG` | Unset | Enables stderr step diagnostics in the bundled Windows group-join adapter |
 | `CHATVAULT_GROUP_JOIN_QR_DECODER_CMD` | Unset | Overrides `auto_join_group.qr_decoder_cmd` for local QR image recognition |
 | `CHATVAULT_SEND_API` | None | Optional HTTP send adapter URL (e.g. `http://127.0.0.1:<port>/send_private_msg`) |
 | `CHATVAULT_SEND_TOKEN` | None | Optional Bearer token for the outbound HTTP send adapter |
