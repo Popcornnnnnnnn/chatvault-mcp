@@ -18,8 +18,8 @@ function Write-DebugLog {}
 function Focus-Window {}
 function Assert-Foreground {}
 function Invoke-WindowOcr { return $script:ocr }
-function Set-PreviewReason { $script:attempts++; return $script:verified }
-function New-Line($text, $x, $y) { return @{Text=$text; X=$x; Y=$y; H=15} }
+function Set-PreviewReason { $script:attempts++; if ($null -eq $script:verified) { throw "Focus lost" }; return $script:verified }
+function New-Line($text, $x, $y) { return @{Text=$text; X=$x; Y=$y; W=105; H=15} }
 function Expect-Stop($action, $expected) {
     try { & $action } catch {
         if ($_.Exception.Message -eq $expected) { return }
@@ -33,6 +33,14 @@ $ocr.Lines = @((New-Line "File Transfer" 120 130), (New-Line "File Transfer" 350
 Expect-Stop { Assert-FileTransfer 1 } "Cannot confirm File Transfer header"
 $ocr.Lines += (New-Line "File Transfer" 350 30)
 Assert-FileTransfer 1
+$ocr.Rect = @(0,0,2000,1200)
+# The text from the chat body now overlaps the possible sidebar region.
+Expect-Stop { Assert-FileTransfer 1 } "Ambiguous File Transfer label"
+$ocr.Lines = @($ocr.Lines[0], $ocr.Lines[2])
+Assert-FileTransfer 1
+$ocr.Lines[1].X = 130
+Expect-Stop { Assert-FileTransfer 1 } "Cannot confirm File Transfer header"
+$ocr.Lines[1].X = 350
 $ocr.Lines += (New-Line "File Transfer" 140 240)
 Expect-Stop { Open-FileTransfer 1 1 } "Ambiguous File Transfer label"
 function Check-Preview($text, $kind, $status, $calls) {
@@ -50,4 +58,6 @@ Check-Preview "Apply to join" "main" "unclear" 0
 Check-Preview "Apply to join" "appex" "pending" 1
 $verified = $false
 Check-Preview "Apply to join" "weixin" "unclear" 1
+$verified = $null
+Check-Preview "Apply to join" "appex" "unclear" 1
 Write-Output "Preview checks passed"

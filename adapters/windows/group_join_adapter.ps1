@@ -501,22 +501,36 @@ function Assert-Foreground([IntPtr]$hwnd) {
 
 function Find-TransferLabel($ocr, [bool]$header) {
     $names = @("FileTransfer", (U "\u6587\u4ef6\u4f20\u8f93\u52a9\u624b"))
-    $found = $null
+    $sidebar = $null
+    $title = $null
     foreach ($line in $ocr.Lines) {
         if ($names -notcontains (([string]$line.Text) -replace '\s', '')) { continue }
-        if ($header) {
-            if ($line.X -lt $ocr.Rect[2] * 0.28 -or $line.Y -gt $ocr.Rect[3] * 0.10) { continue }
-        } elseif ($line.X -ge $ocr.Rect[2] * 0.28) { continue }
-        if ($null -ne $found) { throw "Ambiguous File Transfer label" }
-        $found = $line
+        # The left pane may stay fixed when maximized. Require a separate
+        # title above and to the right of the sidebar label, even on wide screens.
+        if ($line.Y -lt [Math]::Min($ocr.Rect[3] * 0.1, $line.H * 4.0)) {
+            if ($null -ne $title) { throw "Ambiguous File Transfer label" }
+            $title = $line
+        } elseif ($line.X -lt $ocr.Rect[2] * 0.28) {
+            if ($null -ne $sidebar) { throw "Ambiguous File Transfer label" }
+            $sidebar = $line
+        }
     }
-    return $found
+    if (-not $header) { return $sidebar }
+    if ($null -ne $sidebar -and $null -ne $title -and $title.X -gt ($sidebar.X + $sidebar.W)) {
+        return $title
+    }
+    return $null
 }
 
-function Assert-FileTransfer([IntPtr]$mainHwnd) {
-    $ocr = Invoke-WindowOcr $mainHwnd
-    if ($null -eq (Find-TransferLabel $ocr $true)) { throw "Cannot confirm File Transfer header" }
-    Assert-Foreground $mainHwnd
+function Assert-FileTransfer([IntPtr]$mainHwnd, [int]$attempts = 1) {
+    for ($i = 0; $i -lt $attempts; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 300 }
+        Assert-Foreground $mainHwnd
+        $ocr = Invoke-WindowOcr $mainHwnd
+        Assert-Foreground $mainHwnd
+        if ($null -ne (Find-TransferLabel $ocr $true)) { return }
+    }
+    throw "Cannot confirm File Transfer header"
 }
 
 function Open-FileTransfer([IntPtr]$mainHwnd, [uint32]$wxPid) {
@@ -527,8 +541,8 @@ function Open-FileTransfer([IntPtr]$mainHwnd, [uint32]$wxPid) {
     $pt = Get-LineScreenPoint $ocr $line
     Assert-Foreground $mainHwnd
     [GroupJoinWin]::Click($pt[0], $pt[1])
-    Start-Sleep -Milliseconds 900
-    Assert-FileTransfer $mainHwnd
+    Start-Sleep -Milliseconds 350
+    Assert-FileTransfer $mainHwnd 4
 }
 
 function Send-StagingImage([IntPtr]$mainHwnd, [uint32]$wxPid, [string]$imagePath) {
@@ -537,6 +551,7 @@ function Send-StagingImage([IntPtr]$mainHwnd, [uint32]$wxPid, [string]$imagePath
     Set-ClipboardImage $imagePath
     $x = [int]($rect[0] + 0.55 * $rect[2])
     $y = [int]($rect[1] + 0.92 * $rect[3])
+    Assert-Foreground $mainHwnd
     [GroupJoinWin]::Click($x, $y)
     Start-Sleep -Milliseconds 350
     Assert-FileTransfer $mainHwnd
@@ -729,8 +744,12 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
         $actions = @("Apply to join", "Request to join", "Join group", "Join chat",
                      (U "\u7533\u8bf7\u52a0\u5165"), (U "\u52a0\u5165\u7fa4\u804a"))
         $confirmed = @($ocr.Lines | Where-Object { $actions -contains ([string]$_.Text).Trim() })
-        if ($surface.Kind -ne "main" -and $confirmed.Count -eq 1 -and
-            -not [string]::IsNullOrWhiteSpace($reason) -and (Set-PreviewReason $hwnd $reason)) {
+        $verified = $false
+        if ($surface.Kind -in @("appex", "weixin") -and $confirmed.Count -eq 1 -and
+            -not [string]::IsNullOrWhiteSpace($reason)) {
+            try { $verified = Set-PreviewReason $hwnd $reason } catch { $verified = $false }
+        }
+        if ($verified) {
             return @{ Status = "pending"; Submitted = $false; Group = $group; Message = "join form ready; auto_submit=false"; Retryable = $false }
         }
         return @{ Status = "unclear"; Submitted = $false; Group = ""; Message = "join form or reason field not verified"; Retryable = $false }
