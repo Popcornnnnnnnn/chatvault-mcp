@@ -243,18 +243,19 @@ class SnapshotClient:
     def diff(self, passphrase: str, source: Path) -> SnapshotDiff:
         """Compare SOURCE with the authenticated relay head without writing any state."""
         source = self._tree_path(source)
-        with cross_process_file_lock(self.state):
-            head, status = self._load(passphrase)
-            tree = FileTree.capture(source)
-            added, changed, removed, unchanged = _compare_trees(tree, head.tree)
-            return SnapshotDiff(
-                direction="source_to_relay",
-                added=added,
-                changed=changed,
-                removed=removed,
-                unchanged=unchanged,
-                needs_pull=status.needs_pull,
-            )
+        # Read atomic snapshots as observed. Taking the writer lock would
+        # create state directories and a persistent lock even before init.
+        head, status = self._load(passphrase)
+        tree = FileTree.capture(source)
+        added, changed, removed, unchanged = _compare_trees(tree, head.tree)
+        return SnapshotDiff(
+            direction="source_to_relay",
+            added=added,
+            changed=changed,
+            removed=removed,
+            unchanged=unchanged,
+            needs_pull=status.needs_pull,
+        )
 
     def push(self, passphrase: str, source: Path) -> SnapshotStatus:
         source = self._tree_path(source)

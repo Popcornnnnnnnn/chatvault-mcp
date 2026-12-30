@@ -436,6 +436,7 @@ def test_diff_failures_are_redacted_and_leave_state_untouched(tmp_path, source):
     uninitialized = invoke("diff", source)
     assert uninitialized.exit_code == 1 and "not initialized" in uninitialized.output
     assert str(tmp_path) not in uninitialized.output and FILENAME not in uninitialized.output
+    assert not home.exists() and not relay.exists()
 
     assert invoke("init").exit_code == 0
     assert invoke("push", source).exit_code == 0
