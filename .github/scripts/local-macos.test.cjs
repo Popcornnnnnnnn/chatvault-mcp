@@ -61,3 +61,24 @@ test("ignores foreign, stale and superseded results", async () => {
   fork.payload.pull_request.head.repo = { id: 99 };
   await assert.rejects(run([[status("success")]], fork), /only accepted/);
 });
+
+test("daily runs accept only a matching owner result for that commit", async () => {
+  const sha = "c".repeat(40);
+  const ctx = { eventName: "schedule", repo: {}, runId: 42, sha, payload: { repository: repo } };
+  const daily = (state, extra) => status(state, { context: "ChatVault/daily-macOS",
+    description: `v2 3.11+3.12 daily run42.1 ${sha}`, ...extra });
+  const check = (statuses, c = ctx) => {
+    let clock = 0;
+    const github = { rest: { repos: { listCommitStatusesForRef: async ({ ref }) => {
+      assert.equal(ref, sha);
+      return { data: statuses };
+    } } } };
+    return local.waitDaily(github, c, "1", { claimMs: 10, resultMs: 20, intervalMs: 10,
+      now: () => clock, sleep: async ms => { clock += ms; } });
+  };
+  assert.equal(await check([daily("success")]), true);
+  await assert.rejects(check([daily("failure")]), /reported failure/);
+  await assert.rejects(check([daily("success", { creator: { id: 7 } })]), /did not start/);
+  await assert.rejects(check([daily("success", { context: "ChatVault/offline-macOS" })]), /did not start/);
+  await assert.rejects(check([daily("success")], { ...ctx, eventName: "pull_request" }), /not accepted/);
+});

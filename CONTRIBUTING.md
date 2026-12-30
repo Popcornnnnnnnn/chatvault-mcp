@@ -48,7 +48,7 @@ python -m build
 
 ### Where macOS tests run
 
-Pull requests opened by the repository owner from this repository run both macOS suites in the owner's disposable local macOS VM. CI accepts only an owner-posted result for that exact run attempt and merge tree. Pull requests from forks and other contributors keep using GitHub-hosted macOS runners. Clearing the `LOCAL_MACOS_CI` repository variable returns every pull request to hosted runners.
+Pull requests opened by the repository owner from this repository run both macOS suites in the owner's disposable local macOS VM. CI accepts only an owner-posted result for that exact run attempt and merge tree. The daily Python 3.11 and 3.12 suites run there too. Pull requests from forks and other contributors keep using GitHub-hosted macOS runners. Clearing the `LOCAL_MACOS_CI` repository variable returns all of these runs to hosted runners.
 
 ### When CI runs again after a merge
 

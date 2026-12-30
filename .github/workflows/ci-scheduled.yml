@@ -12,8 +12,33 @@ permissions:
 env:
   UV_PYTHON_PREFERENCE: system
 
+concurrency:
+  group: ci-scheduled-${{ github.ref }}
+
 jobs:
+  # The owner's local macOS VM runs both suites. Unset LOCAL_MACOS_CI to use hosted runners.
+  test-macos-local:
+    if: vars.LOCAL_MACOS_CI == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    permissions:
+      contents: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # The local worker looks for this step name.
+      - name: Await local daily macOS suites
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const local = require('./.github/scripts/local-macos.cjs')
+            await local.waitDaily(github, context, process.env.GITHUB_RUN_ATTEMPT)
+
   test-macos:
+    if: vars.LOCAL_MACOS_CI != 'true'
     runs-on: macos-15
     strategy:
       fail-fast: false
