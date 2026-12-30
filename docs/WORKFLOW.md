@@ -41,7 +41,7 @@ To exercise CSV in a fresh workspace, use `approve` followed by `execute` for th
 
 ## Review pending changes
 
-Use `review` for a bounded, read-only view of pending previews and approvals before deciding. It shows each proposal's before/after values and field changes, destination adapter, target and output file, expected and resulting revision, evidence references, and whether it is a compensation or an ordinary change. Stale rows, export mismatches and multiple pending proposals for the same adapter and target are flagged; proposals competing for one row can each become stale after another executes. `--limit` defaults to 20 and accepts 1–100. The result reports `total` and `truncated`, and never writes the ledger, exports or locks.
+Use `review` for a bounded, read-only view of pending previews and approvals before deciding. It shows each proposal's before/after values and field changes, destination adapter, target and output file, expected and resulting revision, evidence references, and whether it is a compensation or an ordinary change. Stale rows, export mismatches and multiple pending proposals for the same adapter and target are flagged; proposals competing for one row can each become stale after another executes. `--limit` defaults to 20 and accepts 1–100. The result reports `total` and `truncated`. For each visible row with competing proposals, `row_conflicts` counts all contenders but lists only IDs in the result. A proposal is marked `fresh` only if no conflict was detected in this snapshot. An interrupted export blocks other changes until recovery. Review never writes the ledger, exports or locks and grants no approval.
 
 ```sh
 run_workflow review

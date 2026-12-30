@@ -268,6 +268,11 @@ def test_resume_after_export_before_final_ledger_save(work, monkeypatch):
     output = work / "orders.jsonl"
     inode = output.stat().st_ino
     assert invoke("list")["proposals"][0]["interrupted"]
+    before = _files(work)
+    interrupted = invoke("review")["proposals"][0]
+    assert interrupted["interrupted"] and not interrupted["fresh"]
+    assert interrupted["conflicts"] == ["interrupted"]
+    assert _files(work) == before
     invoke("reject", key, *APPROVER, error="Interrupted")
     evaluate(EVENTS[1], error="Interrupted")
     assert invoke("execute", key)["state"] == "applied"
@@ -333,26 +338,22 @@ def test_review_pending_changes_and_compensation_are_bounded_and_read_only(work)
     assert view["limit"] == 20 and view["total"] == 2 and view["truncated"] is False
     order, packing = view["proposals"]
     assert order["proposal_id"] == "prop-480c51f79a65fe5e10f8c1a3"
-    assert order["state"] == "preview" and order["kind"] == "ordinary" and order["compensation"] is False
-    assert order["destination"] == {
-        "adapter": "orders",
-        "target": "orders/ORD-1001",
-        "output": "orders.jsonl",
-    }
-    assert order["revision"] == 2 and order["expected_revision"] == 1
-    assert order["changes"] == order["diff"]
-    assert order["before"] == order["pre_state"] and order["after"] == order["post_state"]
-    assert {change["field"]: (change["before"], change["after"]) for change in order["changes"]} == {
+    assert order["state"] == "preview" and order["kind"] == "ordinary"
+    assert order["adapter"] == "orders" and order["target"] == "orders/ORD-1001"
+    assert order["output"] == "orders.jsonl"
+    assert order["revision"] == 2 and order["preconditions"]["expected_revision"] == 1
+    assert order["pre_state"]["quantity"] == 300 and order["post_state"]["quantity"] == 600
+    assert {change["field"]: (change["before"], change["after"]) for change in order["diff"]} == {
         "color": ("蓝色", "黑色"),
         "quantity": (300, 600),
         "quote_status": ("quoted", "pending_requote"),
         "quote_version": (3, 4),
     }
     assert len(order["evidence"]) == 2 and all(item["sha256"] for item in order["evidence"])
-    assert order["fresh"] is True and order["freshness"] == "fresh" and order["conflicts"] == []
-    assert packing["destination"]["output"] == "packing.csv"
+    assert order["fresh"] is True and order["conflicts"] == []
+    assert packing["output"] == "packing.csv"
     assert packing["revision"] == 2
-    assert packing["changes"] == [{"field": "quantity", "before": 40, "after": 80}]
+    assert packing["diff"] == [{"field": "quantity", "before": 40, "after": 80}]
     assert packing["fresh"] is True and not view["row_conflicts"]
     text = json.dumps(view, ensure_ascii=False)
     for private in ("buyer_a", "sample-sales", "sample-warehouse", "planner_b", "还是昨天", "修正"):
@@ -368,10 +369,10 @@ def test_review_pending_changes_and_compensation_are_bounded_and_read_only(work)
     assert _files(work) == before
     assert reverse_view["total"] == 2
     undo_item = next(item for item in reverse_view["proposals"] if item["proposal_id"] == undo["proposal_id"])
-    assert undo_item["kind"] == "compensation" and undo_item["compensation"] is True
-    assert undo_item["destination"] == order["destination"]
-    assert undo_item["revision"] == 3 and undo_item["expected_revision"] == 2
-    assert {change["field"]: (change["before"], change["after"]) for change in undo_item["changes"]} == {
+    assert undo_item["kind"] == "compensation"
+    assert all(undo_item[k] == order[k] for k in ("adapter", "target", "output"))
+    assert undo_item["revision"] == 3 and undo_item["preconditions"]["expected_revision"] == 2
+    assert {change["field"]: (change["before"], change["after"]) for change in undo_item["diff"]} == {
         "color": ("黑色", "蓝色"),
         "quantity": (600, 300),
         "quote_status": ("pending_requote", "quoted"),
@@ -379,7 +380,7 @@ def test_review_pending_changes_and_compensation_are_bounded_and_read_only(work)
     }
     assert undo_item["evidence"][0]["kind"] == "operation"
     assert undo_item["evidence"][0]["ref_id"] == order["proposal_id"]
-    assert undo_item["fresh"] is True and undo_item["freshness"] == "fresh" and undo_item["conflicts"] == []
+    assert undo_item["fresh"] is True and undo_item["conflicts"] == []
 
 
 def test_review_flags_same_row_proposals_stale_revisions_and_export_conflicts(work):
@@ -396,10 +397,14 @@ def test_review_flags_same_row_proposals_stale_revisions_and_export_conflicts(wo
     conflict = view["row_conflicts"][0]
     assert conflict["adapter"] == "orders" and conflict["target"] == "orders/ORD-1001"
     assert set(conflict["proposal_ids"]) == {undo, newer}
+    limited = invoke("review", "--limit", "1")
+    assert limited["truncated"] and newer not in json.dumps(limited)
+    assert limited["row_conflicts"][0]["total"] == 2
+    assert limited["proposals"][0]["conflicts"] == ["same_row"]
+    assert _files(work) == before
     for item in view["proposals"]:
-        assert item["fresh"] is False and item["freshness"] == "fresh"
+        assert item["fresh"] is False
         assert "same_row" in item["conflicts"]
-        assert item["same_row_proposals"] == [newer if item["proposal_id"] == undo else undo]
         assert "stale" not in item["conflicts"]
 
     invoke("approve", newer, *APPROVER)
@@ -408,8 +413,8 @@ def test_review_flags_same_row_proposals_stale_revisions_and_export_conflicts(wo
     assert stale["total"] == 1 and not stale["row_conflicts"]
     stale_item = stale["proposals"][0]
     assert stale_item["proposal_id"] == undo
-    assert stale_item["fresh"] is False and stale_item["freshness"] == "stale"
-    assert "stale" in stale_item["conflicts"] and stale_item["same_row_proposals"] == []
+    assert stale_item["fresh"] is False
+    assert "stale" in stale_item["conflicts"]
 
     next_key = evaluate(dict(EVENTS[1], message_id="m-export", text="数量改成800"))["proposals"][0]["proposal_id"]
     output = work / "orders.jsonl"
@@ -418,7 +423,7 @@ def test_review_flags_same_row_proposals_stale_revisions_and_export_conflicts(wo
     conflict_view = invoke("review")
     assert _files(work) == before
     item = next(i for i in conflict_view["proposals"] if i["proposal_id"] == next_key)
-    assert item["fresh"] is False and item["freshness"] == "conflict"
+    assert item["fresh"] is False
     assert "export_conflict" in item["conflicts"]
 
 

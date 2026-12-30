@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterable, Iterator, Literal
@@ -25,7 +26,7 @@ from pydantic import BaseModel, ConfigDict
 
 from chatvault_mcp.private_files import cross_process_file_lock, private_output, reject_path_symlinks
 from chatvault_mcp.workflow.adapters import AdapterError, ConflictError
-from chatvault_mcp.workflow.files import FileAdapter
+from chatvault_mcp.workflow.files import FileAdapter, StaleProposal
 from chatvault_mcp.workflow.ledger import (
     AuditEvent,
     ExecutionLedger,
@@ -186,77 +187,42 @@ class Runner:
             for record in self.by_id.values()
             if record.state in (ExecutionState.PREVIEW, ExecutionState.APPROVED)
         ]
+        counts = Counter((r.proposal.adapter, r.proposal.target) for r in pending)
+        # Count all contenders, but only expose IDs from the requested page.
         rows: dict[tuple[str, str], list[str]] = {}
-        for record in pending:
-            proposal = record.proposal
-            rows.setdefault((proposal.adapter, proposal.target), []).append(record.idempotency_key)
-        row_conflicts = [
-            {"adapter": adapter, "target": target, "proposal_ids": ids}
-            for (adapter, target), ids in rows.items()
-            if len(ids) > 1
-        ]
         items = []
         for record in pending[:limit]:
             proposal = record.proposal
             view = record_projection(record)
             adapter = self.adapters[proposal.adapter]
-            is_compensation = proposal.evidence[0].kind == "operation"
+            interrupted = self.stored.executing == record.idempotency_key
             conflicts: list[str] = []
-            freshness = "fresh"
+            if self.stored.executing is not None:
+                conflicts.append("interrupted" if interrupted else "recovery_pending")
             try:
                 self.ledger.policy.validate_proposal(proposal)
+                adapter.check(proposal, recovering=interrupted)
             except PolicyError:
                 conflicts.append("policy_invalid")
-                freshness = "invalid"
-            current = adapter.read(proposal.target)
-            if (
-                current.revision != proposal.preconditions.expected_revision
-                or current.fields != proposal.pre_state
-            ):
+            except StaleProposal:
                 conflicts.append("stale")
-                freshness = "stale"
-            try:
-                adapter.check(proposal, recovering=self.stored.executing == record.idempotency_key)
-            except ConflictError as exc:
-                if "stale" in str(exc):
-                    if "stale" not in conflicts:
-                        conflicts.append("stale")
-                    if freshness == "fresh":
-                        freshness = "stale"
-                else:
-                    conflicts.append("export_conflict")
-                    freshness = "conflict"
+            except ConflictError:
+                conflicts.append("export_conflict")
             except AdapterError:
                 conflicts.append("adapter_conflict")
-                freshness = "conflict"
-            same_row = [
-                key
-                for key in rows[proposal.adapter, proposal.target]
-                if key != record.idempotency_key
-            ]
-            if same_row:
+            row = proposal.adapter, proposal.target
+            if counts[row] > 1:
                 conflicts.append("same_row")
-            output = adapter.path.name
+                rows.setdefault(row, []).append(record.idempotency_key)
             items.append(
                 {
                     **view,
-                    "kind": "compensation" if is_compensation else "ordinary",
-                    "compensation": is_compensation,
-                    "destination": {
-                        "adapter": proposal.adapter,
-                        "target": proposal.target,
-                        "output": output,
-                    },
-                    "output": output,
+                    "kind": "compensation" if proposal.evidence[0].kind == "operation" else "ordinary",
+                    "output": adapter.path.name,
                     "revision": proposal.preconditions.expected_revision + 1,
-                    "expected_revision": proposal.preconditions.expected_revision,
-                    "changes": view["diff"],
-                    "before": view["pre_state"],
-                    "after": view["post_state"],
-                    "fresh": freshness == "fresh" and "same_row" not in conflicts,
-                    "freshness": freshness,
+                    "interrupted": interrupted,
+                    "fresh": not conflicts,
                     "conflicts": conflicts,
-                    "same_row_proposals": same_row,
                 }
             )
         return {
@@ -264,7 +230,10 @@ class Runner:
             "total": len(pending),
             "truncated": len(pending) > len(items),
             "proposals": items,
-            "row_conflicts": row_conflicts,
+            "row_conflicts": [
+                {"adapter": a, "target": t, "total": counts[a, t], "proposal_ids": ids}
+                for (a, t), ids in rows.items()
+            ],
         }
 
     def show(self, key: str) -> dict:

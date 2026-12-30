@@ -28,6 +28,10 @@ from chatvault_mcp.workflow.adapters import AdapterError, ConflictError, Resourc
 from chatvault_mcp.workflow.model import ActionProposal, Precondition
 
 
+class StaleProposal(ConflictError):
+    """The target row no longer matches the reviewed snapshot."""
+
+
 class FileAdapter(WorkflowAdapter):
     def __init__(
         self,
@@ -72,7 +76,7 @@ class FileAdapter(WorkflowAdapter):
     def check(self, proposal: ActionProposal, *, recovering: bool) -> None:
         current = self.read(proposal.target)
         if current.revision != proposal.preconditions.expected_revision or current.fields != proposal.pre_state:
-            raise ConflictError("stale proposal")
+            raise StaleProposal("stale proposal")
         self._needs_write(self.row(proposal), recovering=recovering)
 
     def _needs_write(self, row: dict, *, recovering: bool) -> bool:
@@ -102,7 +106,7 @@ class FileAdapter(WorkflowAdapter):
         if current.revision != preconditions.expected_revision or any(
             current.fields.get(key) != value for key, value in preconditions.expected_fields.items()
         ):
-            raise ConflictError("stale proposal")
+            raise StaleProposal("stale proposal")
         row = {"proposal_id": idempotency_key, "target": resource, "revision": current.revision + 1, **post_state}
         if self._needs_write(row, recovering=True):
             with private_output(self.path, replace=bool(self.rows)) as output:
