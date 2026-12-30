@@ -79,6 +79,7 @@ packages = ["src/chatvault_mcp", "src/wechat_mcp"]
 include = [
     "/src/chatvault_mcp",
     "/src/wechat_mcp",
+    "/adapters/windows/group_join_adapter.ps1",
     "/companion/Package.swift",
     "/companion/Sources",
     "/desktop/Package.swift",
