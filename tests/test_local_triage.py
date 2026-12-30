@@ -28,7 +28,7 @@ import pytest
 
 from chatvault_mcp.cli import main
 from chatvault_mcp.privacy import PrivacyPolicy
-from chatvault_mcp.superagent.local import ALERT_SCHEMA, LocalTriage, Settings, alert_history
+from chatvault_mcp.superagent.local import ALERT_DIGEST_SCHEMA, ALERT_SCHEMA, LocalTriage, Settings, alert_history
 from chatvault_mcp.update import should_check_updates
 from chatvault_mcp.watcher.triggers import TriggerRule, WatchTriggerEngine
 
@@ -284,3 +284,163 @@ def test_input_cannot_be_used_as_state(run, tmp_path):
     path.touch()
     result = run(args=[str(path), "--state-file", str(path)])
     assert result.exit_code != 0 and "private-input" not in result.output and not path.read_bytes()
+
+
+def test_batch_digest_groups_by_session_and_keeps_default_output(run):
+    rows = [
+        {**message(1, "alpha", 10), "content": "ready?"},
+        {**message(2, "beta", 5), "content": "help?"},
+        {**message(3, "alpha", 0), "content": "report?"},
+    ]
+    rules = {"cooldown_seconds": 0}
+    default_result = run(*rows, rules=rules)
+    default = alerts(default_result)
+    assert [a["schema"] for a in default] == [ALERT_SCHEMA] * 3
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    digest = alerts(result)
+    assert [a["schema"] for a in digest] == [ALERT_DIGEST_SCHEMA, ALERT_DIGEST_SCHEMA]
+    assert [a["session_ref"] for a in digest] == [default[0]["session_ref"], default[1]["session_ref"]]
+    assert digest == [
+        {
+            "schema": ALERT_DIGEST_SCHEMA,
+            "session_ref": default[0]["session_ref"],
+            "count": 2,
+            "first_occurred_at": BASE,
+            "last_occurred_at": BASE + 10,
+            "span_seconds": 10,
+            "route": "digest",
+            "notification_sent": False,
+        },
+        {
+            "schema": ALERT_DIGEST_SCHEMA,
+            "session_ref": default[1]["session_ref"],
+            "count": 1,
+            "first_occurred_at": BASE + 5,
+            "last_occurred_at": BASE + 5,
+            "span_seconds": 0,
+            "route": "digest",
+            "notification_sent": False,
+        },
+    ]
+    assert json.loads(result.stderr) == json.loads(default_result.stderr) == {"emitted": 3}
+    for marker in ("alpha", "beta", "ready?", "help?", "report?"):
+        assert marker not in result.output
+
+
+def test_batch_digest_keeps_interrupt_alerts_immediate_and_separate(run):
+    rows = [
+        {**message(1, "alpha", 0), "content": "ready?"},
+        {**message(2, "alpha", 5), "content": "help?", "sender_wxid": "vip"},
+        {**message(3, "beta", 10), "content": "report?"},
+    ]
+    rules = {"cooldown_seconds": 0, "tier0": {"p0_senders": ["vip"]}}
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    output = alerts(result)
+    assert [a["schema"] for a in output] == [
+        ALERT_SCHEMA,
+        ALERT_DIGEST_SCHEMA,
+        ALERT_DIGEST_SCHEMA,
+    ]
+    urgent = output[0]
+    assert (urgent["priority"], urgent["route"], urgent["input_line"]) == ("P0", "interrupt", 2)
+    assert "alert_id" in urgent and "occurred_at" in urgent and "count" not in urgent
+    assert output[1]["count"] == 1
+    assert (output[1]["first_occurred_at"], output[1]["last_occurred_at"]) == (BASE, BASE)
+    assert output[2]["count"] == 1 and output[2]["first_occurred_at"] == BASE + 10
+    assert json.loads(result.stderr) == {"emitted": 3}
+    for marker in ("alpha", "beta", "vip"):
+        assert marker not in result.output
+
+    quiet_rules = {
+        **rules,
+        "attention": {"quiet_start": "07:00", "quiet_end": "09:00", "p0_interrupt_in_quiet": False},
+    }
+    quiet = alerts(run(*rows, args=["--batch-digest"], rules=quiet_rules))
+    assert [a["schema"] for a in quiet] == [ALERT_DIGEST_SCHEMA, ALERT_DIGEST_SCHEMA]
+    assert [(a["count"], a["first_occurred_at"], a["last_occurred_at"]) for a in quiet] == [
+        (2, BASE, BASE + 5),
+        (1, BASE + 10, BASE + 10),
+    ]
+
+
+def test_batch_digest_preserves_privacy_and_rejects_state(run, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"privacy": {"excluded_contacts": ["hidden"], "excluded_groups": ["team"]}}))
+    secret = "never-export-batch"
+    rows = [
+        {**message(1, "room", 0), "content": f"{secret}?", "session_display_name": secret, "sender": secret},
+        {**message(2, "room", 1), "content": "second?", "sender_wxid": "visible"},
+        {**message(3, "hidden", 0), "content": secret},
+        {**message(4, "team", 0), "content": secret},
+        {**message(5, "room@chatroom", 0), "content": secret, "sender_wxid": "hidden"},
+    ]
+    rules = {"cooldown_seconds": 0}
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    digest = alerts(result)
+    assert len(digest) == 1
+    assert digest[0]["count"] == 2
+    assert set(digest[0]) == {
+        "schema", "session_ref", "count", "first_occurred_at", "last_occurred_at",
+        "span_seconds", "route", "notification_sent",
+    }
+    assert json.loads(result.stderr) == {"emitted": 2, "excluded": 3}
+    for marker in (secret, "room", "hidden", "team", "visible"):
+        assert marker not in result.output
+
+    state = tmp_path / "batch.sqlite"
+    rejected = run(*rows, args=["--batch-digest", "--state-file", str(state)], rules=rules)
+    assert rejected.exit_code != 0 and not rejected.stdout and not state.exists()
+    assert "batch.sqlite" not in rejected.output and secret not in rejected.output
+
+
+def test_batch_digest_preserves_duplicates_cooldown_and_rate_limits(run):
+    rows = [
+        {**message(1, "alpha", 0), "content": "ready?"},
+        {**message(1, "alpha", 0), "content": "ready?"},
+        {**message(2, "alpha", 29), "content": "help?"},
+        {**message(3, "alpha", 30), "content": "report?"},
+        {**message(4, "beta", 31), "content": "check?"},
+    ]
+    rules = {"cooldown_seconds": 30, "max_per_minute": 2}
+    default_result = run(*rows, rules=rules)
+    default = alerts(default_result)
+    assert [a["occurred_at"] for a in default] == [BASE, BASE + 30]
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    digest = alerts(result)
+    assert len(digest) == 1
+    assert digest[0]["session_ref"] == default[0]["session_ref"]
+    assert (digest[0]["count"], digest[0]["first_occurred_at"], digest[0]["last_occurred_at"]) == (
+        2, BASE, BASE + 30,
+    )
+    expected_counts = {"emitted": 2, "duplicate": 1, "cooldown": 1, "rate_limited": 1}
+    assert json.loads(default_result.stderr) == expected_counts
+    assert json.loads(result.stderr) == expected_counts
+
+
+def test_batch_digest_bounds_stop_safely(run, monkeypatch):
+    from chatvault_mcp.superagent import local as local_mod
+
+    rules = {"cooldown_seconds": 0, "max_per_minute": 600}
+    groups = local_mod.MAX_DIGEST_GROUPS
+    assert groups > 0 and local_mod.MAX_DIGEST_ALERTS > 0
+    rows = [message(i, chat=f"room-{i}", offset=i) for i in range(1, groups + 2)]
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    assert result.exit_code != 0 and not result.stdout
+    assert f"at most {groups} conversations" in result.stderr
+    assert "room-" not in result.output
+
+    monkeypatch.setattr(local_mod, "MAX_DIGEST_ALERTS", 2)
+    rows = [message(i, chat="alpha", offset=i - 1) for i in range(1, 4)]
+    result = run(*rows, args=["--batch-digest"], rules=rules)
+    assert result.exit_code != 0 and not result.stdout
+    assert "at most 2 alerts" in result.stderr
+    assert "alpha" not in result.output
+
+
+def test_batch_digest_drops_pending_summaries_on_invalid_input(run):
+    raw = lines(message(1), message(2, chat="other", sender_wxid="vip")) + "private-invalid-row\n"
+    result = run(raw=raw, args=["--batch-digest"], rules={"tier0": {"p0_senders": ["vip"]}})
+    assert result.exit_code != 0 and "line 3" in result.stderr
+    assert "private-invalid-row" not in result.output
+    interrupt = json.loads(result.stdout)
+    assert (interrupt["route"], interrupt["input_line"]) == ("interrupt", 2)

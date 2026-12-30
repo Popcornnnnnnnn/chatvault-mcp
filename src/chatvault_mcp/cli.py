@@ -7430,12 +7430,21 @@ def open_loops_cmd(
 @click.option("--rules", type=click.Path(path_type=Path), help="JSON triage settings.")
 @click.option("--state-file", type=click.Path(path_type=Path), help="Dedicated private SQLite history (default in memory).")
 @click.option("--stats", is_flag=True, help="Write disposition counts to stderr at EOF.")
+@click.option(
+    "--batch-digest",
+    is_flag=True,
+    help="Collapse digest-routed alerts per conversation over this input (in memory; no --state-file).",
+)
 @click.pass_context
-def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None, stats: bool) -> None:
+def triage_cmd(
+    ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None,
+    stats: bool, batch_digest: bool,
+) -> None:
     """Filter message or trigger archive JSONL into local, metadata-only alerts on stdout.
 
     Read INPUT_FILE or stdin (-). No notifications, network, model or account discovery.
-    Use the root --config option for privacy exclusions.
+    Use the root --config option for privacy exclusions. Batch digest collapses
+    digest-routed alerts by opaque conversation reference and keeps interrupts separate.
     """
     from collections import Counter
     import sqlite3
@@ -7445,7 +7454,10 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
     from chatvault_mcp.config import _extract_privacy_and_live_settings, _read_config_file_strict
     from chatvault_mcp.maintenance.common import MaintenanceError, document
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.superagent.local import LocalTriage, Settings, alert_history
+    from chatvault_mcp.superagent.local import BatchDigest, DigestLimitError, LocalTriage, Settings, alert_history
+
+    if batch_digest and state_file is not None:
+        raise click.ClickException("Batch digest uses in-memory history; omit --state-file.")
 
     try:
         _, config = _read_config_file_strict(ctx.obj["config_file"])
@@ -7460,7 +7472,12 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
     except (WeChatConfigError, OSError, ValueError, MaintenanceError, RecursionError):
         raise click.ClickException("Invalid or unreadable triage rules or privacy configuration.") from None
 
+    digest = BatchDigest() if batch_digest else None
+
     def emit(alert: dict) -> None:
+        if digest is not None and alert["route"] == "digest":
+            digest.add(alert)
+            return
         click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
 
     counts: Counter[str] = Counter()
@@ -7478,6 +7495,11 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
                     counts[pipeline.process(document(line, limit), emit)] += 1
                 except (ValueError, MaintenanceError, RecursionError, OverflowError):
                     raise click.ClickException(f"Invalid triage input on line {number}.") from None
+        if digest is not None:
+            for entry in digest.entries():
+                click.echo(json.dumps(entry, separators=(",", ":")))
+    except DigestLimitError as exc:
+        raise click.ClickException(str(exc)) from None
     except (OSError, sqlite3.Error, ValueError):
         raise click.ClickException("Cannot read input, write alerts or access triage state.") from None
     if stats:

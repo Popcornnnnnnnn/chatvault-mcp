@@ -38,6 +38,52 @@ Use `input_line` to find the original locally. `--stats` writes only counts to
 stderr at EOF. Here the next three lines count as `duplicate`, `cooldown` and
 `filtered`. Without `--state-file`, every invocation starts fresh.
 
+## Batch digest mode
+
+Pass `--batch-digest` to collapse digest-routed alerts over the whole input.
+Default output is unchanged when the flag is absent.
+
+```sh
+chatvault-mcp triage --batch-digest --stats <<'EOF'
+{"session":"ops","create_time":1800000000,"server_id":1,"content":"Ready?"}
+{"session":"ops","create_time":1800000060,"server_id":2,"content":"Any news?"}
+{"session":"ops","create_time":1800000120,"server_id":3,"content":"Done?"}
+EOF
+```
+
+Interrupt-routed alerts are still written immediately as ordinary alert lines
+with their own `alert_id`, `input_line` and existing fields. Digest-routed
+alerts are held in memory and written at EOF, one line per `session_ref`
+(the same opaque conversation hash as ordinary alerts), ordered by earliest
+event time then reference:
+
+```json
+{
+  "schema": "chatvault.superagent.alert_digest.v1",
+  "session_ref": "cdec2b9432e92ed3d3e5153306ef4012",
+  "count": 3,
+  "first_occurred_at": 1800000000,
+  "last_occurred_at": 1800000120,
+  "span_seconds": 120,
+  "route": "digest",
+  "notification_sent": false
+}
+```
+
+Digest lines contain only the existing opaque `session_ref`, counts and event
+timestamps; no message text, display names, senders or new identifying
+metadata is added. Privacy exclusions, deduplication, cooldown, rate limits,
+quiet/focus routing and `--stats` dispositions are evaluated per input row
+exactly as in default mode. Only accepted alerts are counted.
+
+Batch mode uses an in-memory history and refuses `--state-file`, so a failed or
+interrupted output cannot consume persistent budget or state. A batch accepts
+at most 10,000 digest-routed alerts and 100 distinct conversations; crossing
+either bound stops with a nonzero exit and a fixed, data-free message. Split
+larger inputs into separate runs. On an input error, queued summaries are
+discarded. Interrupts already written can repeat on retry. Deduplicate them
+by `alert_id` downstream.
+
 ## Use an existing trigger archive
 
 ```sh
@@ -113,13 +159,13 @@ Example `triage.json` with a 30-second cooldown and quiet hours in UTC+8:
   text escalate. Muting or do-not-disturb suppresses even P0.
 - `attention` accepts [AttentionPolicy](../src/chatvault_mcp/superagent/firewall.py)
   options. Quiet hours use message time and a fixed offset (default UTC).
-  `interrupt` and `digest` are routing suggestions only. Consumers receive
-  both immediately. There is no scheduler.
+  `interrupt` and `digest` are routing suggestions only. By default, consumers receive
+  both immediately. With `--batch-digest`, only interrupts are immediate. There is no scheduler.
 - Unknown rule fields, invalid types, duplicate JSONL or rules keys, or malformed
   records stop the command with a nonzero exit. The limits are 64 KiB for
   rules and 1 MiB per line including newline. Blank lines are skipped. Input
-  errors identify the line without printing message text. Earlier successful
-  lines remain committed.
+  errors identify the line without printing message text. When using `--state-file`,
+  earlier successful lines remain committed.
 
 ## Replay and delivery
 
@@ -138,6 +184,6 @@ Example `triage.json` with a 30-second cooldown and quiet hours in UTC+8:
   cooldown for late messages. Use a fresh state file for an independent replay.
 - SQLite stores only stable alert and session hashes and timestamps. These
   hashes are linkable and guessable. Treat outputs and state as private.
-  The CLI flushes stdout before committing each alert. A crash between output
+  With `--state-file`, the CLI flushes stdout before committing each alert. A crash between output
   and commit can cause a repeat. Deduplicate by `alert_id` downstream. A pipe
   write cannot confirm that the consumer completed its own work.
