@@ -27,13 +27,13 @@ NATIVE = ("wechat-companion", "wechat-desk")
 ROOT_FILES = frozenset(
     {
         ".gitignore",
-        "adapters/windows/group_join_adapter.ps1",
         "CHANGELOG.md",
         "DISCLAIMER.md",
         "LICENSE",
         "README.md",
         "README_CN.md",
         "README_EN.md",
+        "adapters/windows/group_join_adapter.ps1",
         "config.example.json",
         "reply-rules.example.json",
         "docs/key-compatibility.json",
