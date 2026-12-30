@@ -3533,6 +3533,8 @@ def _call_runtime_dir(config_file: str | None) -> Path:
 @click.option("--done", "done_id", metavar="ID", help="Mark a local follow-up complete with --tasks")
 @click.option("--transcripts", is_flag=True, help="List saved assistant calls without accessing chat databases")
 @click.option("--open", "open_id", metavar="ID", help="Open a saved conversation with --transcripts")
+@click.option("--handoff", "--handoff-summary", "handoff", is_flag=True,
+              help="Print a read-only handoff summary with --transcripts --open ID")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--days", type=int, default=30, show_default=True, help="Look back this many days (ignored when --since is set)")
@@ -3549,6 +3551,7 @@ def calls_cmd(
     done_id: Optional[str],
     transcripts: bool,
     open_id: Optional[str],
+    handoff: bool,
     db_dir: Optional[str],
     config: Optional[str],
     days: int,
@@ -3576,7 +3579,7 @@ def calls_cmd(
     if done_id is not None and not tasks:
         raise click.UsageError("--done requires --tasks")
     if tasks:
-        if transcripts or open_id is not None:
+        if transcripts or open_id is not None or handoff:
             raise click.UsageError("Use --tasks separately from transcript options")
         from chatvault_mcp.voice.tasks import complete_followup, list_followups
 
@@ -3597,8 +3600,12 @@ def calls_cmd(
         except (OSError, ValueError):
             raise click.ClickException("Cannot access the local call task. Check the ID and storage permissions.") from None
         return
+    if handoff and not transcripts:
+        raise click.UsageError("--handoff requires --transcripts --open ID")
     if open_id is not None and not transcripts:
         raise click.UsageError("--open requires --transcripts")
+    if handoff and open_id is None:
+        raise click.UsageError("--handoff requires --open ID")
     if transcripts:
         from chatvault_mcp.voice.transcripts import list_saved, load_saved
 
@@ -3606,11 +3613,18 @@ def calls_cmd(
         try:
             if open_id is not None:
                 saved = load_saved(directory, open_id)
-                saved.open_view()
-                saved.close()
-                if as_json:
-                    click.echo(json.dumps({"id": saved.id, "engine": saved.engine,
-                                           "started": saved.started, "transcript": saved.turns}, ensure_ascii=False))
+                if handoff:
+                    from chatvault_mcp.voice.handoff import handoff_summary, render_handoff
+
+                    summary = handoff_summary(saved)
+                    click.echo(json.dumps(summary, ensure_ascii=False) if as_json else render_handoff(summary))
+                else:
+                    saved.open_view()
+                    saved.close()
+                    if as_json:
+                        click.echo(json.dumps({"id": saved.id, "engine": saved.engine,
+                                               "started": saved.started, "transcript": saved.turns},
+                                              ensure_ascii=False))
             else:
                 entries = list_saved(directory, min(limit, 1000))
                 if as_json:

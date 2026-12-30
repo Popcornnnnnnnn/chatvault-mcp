@@ -460,7 +460,7 @@ chatvault-mcp calls --tasks --done ID
 
 Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
 
-`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
+`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. Use `calls --transcripts --open ID --handoff` for a read-only handoff summary of one saved call. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
 
 ## Continuous Sync Daemon & Salt-Rotation Auto-Heal
 
