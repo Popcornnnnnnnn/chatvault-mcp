@@ -336,3 +336,198 @@ def test_preview_cannot_mix_capture_options_or_omit_inputs():
     for extra in (["--watch"], ["--show-text"], ["--window-id", "1"], ["--interval", "1"], ["--check"]):
         assert runner.invoke(cli.main, ["vision", "--reconcile", "a", "b", *extra]).exit_code == 2
     assert runner.invoke(cli.main, ["vision", "--reconcile", "a"]).exit_code == 2
+    assert runner.invoke(cli.main, ["vision", "--poll-session", "sample"]).exit_code == 2
+    assert runner.invoke(
+        cli.main, ["vision", "--poll-session", "sample", "--reconcile", "a", "b", "--watch"]
+    ).exit_code == 2
+
+
+def _poll_record(*, poll=1, observed_at=1001.0, status="updated", messages=(), resynced=True):
+    return {
+        "schema_version": 1,
+        "status": status,
+        "poll": poll,
+        "observed_at": observed_at,
+        "resynced": resynced,
+        "messages": list(messages),
+    }
+
+
+def _poll_message(text, *, sender="peer", confidence=0.9, low_confidence=False):
+    return {"sender": sender, "confidence": confidence, "low_confidence": low_confidence, "text": text}
+
+
+def test_poll_reconciliation_expands_multipoll_with_source_references(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: pytest.fail("Unexpected DB access"))
+    monkeypatch.setattr(runtime, "run_vision", lambda *args: pytest.fail("Unexpected capture"))
+    polls = tmp_path / "private-polls.jsonl"
+    existing = tmp_path / "private-existing.jsonl"
+    snapshot = [
+        {"session": "private-session", "message_id": "private-m1", "sender": "peer", "text": "Ready?", "timestamp": 1000},
+        {"session": "private-session", "message_id": "private-m2", "sender": "peer", "text": "Room 8", "timestamp": 1004},
+    ]
+    existing.write_text("\n".join(map(json.dumps, snapshot)), encoding="utf-8")
+    poll_rows = [
+        _poll_record(poll=1, observed_at=1001, resynced=True, messages=[
+            _poll_message("Ready?", confidence=0.93),
+            _poll_message("Private aside", confidence=0.6, low_confidence=True),
+        ]),
+        _poll_record(poll=2, observed_at=1002, status="unchanged", resynced=False),
+        _poll_record(poll=3, observed_at=1002, resynced=False, messages=[
+            _poll_message("  ready?  ", confidence=0.89),
+            _poll_message("Private reply", sender="self", confidence=0.4, low_confidence=True),
+        ]),
+        _poll_record(poll=4, observed_at=1004, resynced=False, messages=[
+            _poll_message("Room 9", confidence=0.95),
+        ]),
+        _poll_record(poll=5, observed_at=1005, status="empty", resynced=False),
+        _poll_record(poll=6, observed_at=1005, resynced=False, messages=[
+            _poll_message("  private   reply ", sender="self", confidence=0.88),
+        ]),
+    ]
+    polls.write_text("\n".join(map(json.dumps, poll_rows)), encoding="utf-8")
+    for path in (polls, existing):
+        path.chmod(0o644)
+
+    def files():
+        return {p: (p.read_bytes(), p.stat().st_mode) for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = files()
+    args = ["vision", "--poll-session", "private-session", "--reconcile", str(polls), str(existing)]
+    first = CliRunner().invoke(cli.main, args)
+    assert first.exit_code == 0, first.output
+    assert first.output == CliRunner().invoke(cli.main, args).output
+    assert files() == before
+    for private in (
+        "Ready", "Room", "Private", "private-session", "private-m1", "private-m2",
+        str(tmp_path), polls.name, existing.name,
+    ):
+        assert private.lower() not in first.output.lower()
+    result = json.loads(first.output)
+    assert result["schema_version"] == 1 and result["status"] == "preview"
+    assert result["counts"] == {"matched": 1, "new": 2, "duplicate": 2, "conflict": 1}
+    candidates = result["candidates"]
+    assert [(c["poll_line"], c["poll_message"]) for c in candidates] == [
+        (1, 1), (1, 2), (3, 1), (3, 2), (4, 1), (6, 1),
+    ]
+    assert [c["status"] for c in candidates] == [
+        "matched", "new", "duplicate", "new", "conflict", "duplicate",
+    ]
+    assert candidates[0]["existing_line"] == 1
+    assert candidates[1]["confidence"] == 0.6 and candidates[1]["low_confidence"] is True
+    assert candidates[2]["duplicate_of"] == {"poll_line": 1, "poll_message": 1}
+    assert candidates[3]["confidence"] == 0.4 and candidates[3]["low_confidence"] is True
+    assert candidates[4]["existing_line"] == 2
+    assert candidates[5]["duplicate_of"] == {"poll_line": 3, "poll_message": 2}
+    assert all("perceived_line" not in candidate for candidate in candidates)
+
+
+def test_poll_session_rejects_blank_label_without_leaks(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: pytest.fail("Unexpected DB access"))
+    monkeypatch.setattr(runtime, "run_vision", lambda *args: pytest.fail("Unexpected capture"))
+    polls = tmp_path / "private-polls.jsonl"
+    existing = tmp_path / "private-existing.jsonl"
+    polls.touch()
+    existing.touch()
+    for label in ("", "   ", "\t"):
+        result = CliRunner().invoke(
+            cli.main,
+            ["vision", "--poll-session", label, "--reconcile", str(polls), str(existing)],
+        )
+        assert result.exit_code == 1 and "private" not in result.output.lower()
+        assert json.loads(result.output)["reason"] == "invalid_perceived"
+
+
+def test_poll_reconciliation_rejects_redacted_poll_without_leaks(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: pytest.fail("Unexpected DB access"))
+    monkeypatch.setattr(runtime, "run_vision", lambda *args: pytest.fail("Unexpected capture"))
+    polls = tmp_path / "private-polls.jsonl"
+    existing = tmp_path / "private-existing.jsonl"
+    existing.touch()
+    redacted = _poll_record(messages=[
+        {"sender": "peer", "confidence": 0.9, "low_confidence": False},
+    ])
+    polls.write_text(json.dumps(redacted), encoding="utf-8")
+    result = CliRunner().invoke(
+        cli.main,
+        ["vision", "--poll-session", "private-session", "--reconcile", str(polls), str(existing)],
+    )
+    assert result.exit_code == 1 and "private" not in result.output.lower()
+    error = json.loads(result.output)
+    assert error["reason"] == "invalid_perceived" and "candidates" not in error
+
+
+@pytest.mark.parametrize("bad", [
+    b"private-invalid",
+    b"\xff",
+    b"[]",
+    b"{\"schema_version\":1,\"status\":\"updated\",\"poll\":1,\"observed_at\":1,\"resynced\":true,\"messages\":[]",
+    json.dumps({**_poll_record(), "schema_version": 2}).encode(),
+    json.dumps({**_poll_record(), "schema_version": True}).encode(),
+    json.dumps({**_poll_record(), "schema_version": 1.0}).encode(),
+    json.dumps({**_poll_record(status="error")}).encode(),
+    json.dumps({**_poll_record(poll=0)}).encode(),
+    json.dumps({**_poll_record(observed_at=-1)}).encode(),
+    json.dumps({**_poll_record(resynced="false")}).encode(),
+    json.dumps({**_poll_record(status="empty", messages=[_poll_message("private")])}).encode(),
+    json.dumps({**_poll_record(messages=[_poll_message("private", confidence=1.1)])}).encode(),
+    json.dumps({**_poll_record(messages=[_poll_message("private", confidence=float("nan"))])}).encode(),
+    json.dumps({**_poll_record(messages=[_poll_message(" ")])}).encode(),
+    json.dumps({**_poll_record(messages=[_poll_message("private", sender="other")])}).encode(),
+    json.dumps({**_poll_record(), "private": "field"}).encode(),
+    b'{"schema_version":1,"schema_version":1,"status":"updated","poll":1,"observed_at":1,"resynced":true,"messages":[]}',
+    br'{"schema_version":1,"status":"updated","poll":1,"observed_at":1,"resynced":true,"messages":[{"sender":"peer","confidence":1,"low_confidence":false,"text":"\ud800"}]}',
+])
+def test_poll_reconciliation_rejects_malformed_polls_without_partial_output(tmp_path, monkeypatch, bad):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: pytest.fail("Unexpected DB access"))
+    monkeypatch.setattr(runtime, "run_vision", lambda *args: pytest.fail("Unexpected capture"))
+    polls = tmp_path / "private-polls.jsonl"
+    existing = tmp_path / "private-existing.jsonl"
+    existing.touch()
+    valid = json.dumps(_poll_record(messages=[_poll_message("private")])).encode()
+    polls.write_bytes(valid + b"\n" + bad)
+    result = CliRunner().invoke(
+        cli.main,
+        ["vision", "--poll-session", "private-session", "--reconcile", str(polls), str(existing)],
+    )
+    assert result.exit_code == 1 and "private" not in result.output.lower()
+    error = json.loads(result.output)
+    assert error["reason"] == "invalid_perceived" and "candidates" not in error
+
+
+@pytest.mark.parametrize("mode", ["bytes", "lines", "expanded"])
+def test_poll_reconciliation_enforces_file_and_expansion_limits(tmp_path, monkeypatch, mode):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(cli, "load_config", lambda **kwargs: pytest.fail("Unexpected DB access"))
+    monkeypatch.setattr(runtime, "run_vision", lambda *args: pytest.fail("Unexpected capture"))
+    polls = tmp_path / "private-polls.jsonl"
+    existing = tmp_path / "private-existing.jsonl"
+    existing.touch()
+    if mode == "bytes":
+        polls.write_bytes(b" " * (8 * 1024 * 1024 + 1))
+    elif mode == "lines":
+        line = json.dumps(_poll_record(status="unchanged", resynced=False)).encode()
+        polls.write_bytes((line + b"\n") * 10_001)
+    else:
+        messages = [_poll_message(f"line {index}") for index in range(10_001)]
+        polls.write_text(json.dumps(_poll_record(messages=messages)), encoding="utf-8")
+    result = CliRunner().invoke(
+        cli.main,
+        ["vision", "--poll-session", "private-session", "--reconcile", str(polls), str(existing)],
+    )
+    assert result.exit_code == 1 and "private" not in result.output.lower()
+    assert json.loads(result.output)["reason"] == "invalid_perceived"

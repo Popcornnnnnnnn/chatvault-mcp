@@ -39,7 +39,7 @@ from .reconcile import ReconcileState
 
 
 _HINTS = {
-    "invalid_perceived": "Check the perceived JSONL file, including session, sender, text, observed_at and confidence.",
+    "invalid_perceived": "Check the perceived JSONL file (or saved poll JSONL with --poll-session), including session, sender, text, observed_at and confidence.",
     "invalid_existing": "Check the existing JSONL file, including session, sender, text, timestamp and message_id.",
     "unsupported_platform": "Use macOS 14 or newer.",
     "compiler_unavailable": "Install Xcode Command Line Tools with xcode-select --install.",
@@ -194,10 +194,10 @@ def _consume(command: list[str], interval: int, polls: int, show_text: bool) -> 
     return 0 if count == polls and polls > 0 else _error("helper_failed")
 
 
-def run_preview(perceived: Path, existing: Path) -> int:
+def run_preview(perceived: Path, existing: Path, poll_session: str | None = None) -> int:
     from .preview import preview
 
-    result = preview(perceived, existing)
+    result = preview(perceived, existing, poll_session=poll_session)
     if result["status"] == "error":
         return _error(result["reason"])
     _emit(**result)

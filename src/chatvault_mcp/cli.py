@@ -139,6 +139,10 @@ main.add_command(workflow)
     "--reconcile", type=Path, nargs=2, metavar="PERCEIVED EXISTING",
     help="Preview two JSONL files offline. Report matches, new rows, duplicates and conflicts by line number.",
 )
+@click.option(
+    "--poll-session", metavar="SESSION",
+    help="With --reconcile, read PERCEIVED as saved --show-text poll JSONL for one session label.",
+)
 @click.option("--check", is_flag=True, help="Check local setup and Screen Recording permission without capturing.")
 @click.option("--list-windows", is_flag=True, help="List visible WeChat window IDs and sizes without titles.")
 @click.option("--once", is_flag=True, help="Read the visible chat pane once (default).")
@@ -152,6 +156,7 @@ main.add_command(workflow)
 def vision(
     ctx: click.Context,
     reconcile: tuple[Path, Path] | None,
+    poll_session: str | None,
     check: bool,
     list_windows: bool,
     once: bool,
@@ -165,6 +170,7 @@ def vision(
     """Read visible WeChat bubbles on macOS 14+ or preview JSONL offline.
 
     --reconcile runs without screen, key or DB access and never imports messages.
+    Add --poll-session SESSION to read the first file as saved --show-text poll JSONL.
     Capture outputs one JSON object per poll. Text is omitted unless --show-text is set.
     Keep a single chat visible. Window tracking cannot detect chat switches.
     """
@@ -173,7 +179,9 @@ def vision(
     if reconcile is not None:
         if any((check, list_windows, once, watch, interval, max_polls, window_id, viewport, show_text)):
             raise click.UsageError("--reconcile cannot be combined with capture or diagnostic options.")
-        ctx.exit(run_preview(*reconcile))
+        ctx.exit(run_preview(*reconcile, poll_session=poll_session))
+    if poll_session is not None:
+        raise click.UsageError("--poll-session requires --reconcile.")
     if sum((check, list_windows, once, watch)) > 1:
         raise click.UsageError("Choose one of --check, --list-windows, --once or --watch.")
     if not watch and (max_polls is not None or interval is not None):
