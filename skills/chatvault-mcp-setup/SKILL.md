@@ -21,7 +21,7 @@ macOS is the primary platform. Windows and Linux are in testing. Use native path
 When the host supports a temporary stdio connection, have **the client** launch this command. A stdio server waits for a client and does not open a chat UI.
 
 ```bash
-uvx --from popcornnn-chatvault-mcp==0.12.0 chatvault-mcp mcp --demo --read-only --toolsets triage
+uvx --from popcornnn-chatvault-mcp==0.13.0 chatvault-mcp mcp --demo --read-only --toolsets triage
 ```
 
 With an installed CLI, use `chatvault-mcp mcp --demo --read-only --toolsets triage`. For a persistent connection see section 3. To verify data without an MCP client, run `chatvault-mcp demo --json` and then `chatvault-mcp setup --demo --verify --json`. Check `verify.ok` and `verify.sessions_found`. This verifies local data only.

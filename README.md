@@ -25,7 +25,7 @@
 
 ```text
 请在当前 AI 客户端添加名为 chatvault-demo 的 stdio MCP 服务，保留其他配置。
-启动命令为 uvx --from popcornnn-chatvault-mcp==0.12.0 chatvault-mcp mcp --demo --read-only --toolsets triage
+启动命令为 uvx --from popcornnn-chatvault-mcp==0.13.0 chatvault-mcp mcp --demo --read-only --toolsets triage
 安装 uv 或写入配置前，请先征得我同意。只连 chatvault-demo，确认 demo_mode=true 后再查询。
 列出会话，查 Alice 约我明天几点、在哪里见面，要讨论什么。请附上聊天原话。
 ```
@@ -46,13 +46,13 @@
   "mcpServers": {
     "chatvault-demo": {
       "command": "uvx",
-      "args": ["--from", "popcornnn-chatvault-mcp==0.12.0", "chatvault-mcp", "mcp", "--demo", "--read-only", "--toolsets", "triage"]
+      "args": ["--from", "popcornnn-chatvault-mcp==0.13.0", "chatvault-mcp", "mcp", "--demo", "--read-only", "--toolsets", "triage"]
     }
   }
 }
 ```
 
-示例使用 [PyPI 0.12.0](https://pypi.org/project/popcornnn-chatvault-mcp/0.12.0/)。`--demo` 使用模拟数据，`--read-only --toolsets triage` 提供 10 个日常查询工具，包括未读整理、搜索、时间线和见面前简报。
+示例使用 [PyPI 0.13.0](https://pypi.org/project/popcornnn-chatvault-mcp/0.13.0/)。`--demo` 使用模拟数据，`--read-only --toolsets triage` 提供 10 个日常查询工具，包括未读整理、搜索、时间线和见面前简报。
 
 [连接排查](docs/CONFIG.md#first-connection) · [核对首次查询结果](docs/TOOLS.md#first-query)
 
@@ -60,7 +60,7 @@
 
 ## 支持哪些功能
 
-下面列出 MCP、命令行和可选组件的功能。「需开启」表示默认关闭。标有 **0.10.0** 的功能从 0.10.0 起提供，上面的演示使用 PyPI 0.12.0。如果安装了 CLI，可用 `chatvault-mcp --version` 查看版本。不同版本的功能可能有差异，请以对应命令的 `--help` 为准。版本差异见[更新记录](CHANGELOG.md)。
+下面列出 MCP、命令行和可选组件的功能。「需开启」表示默认关闭。标有 **0.10.0** 的功能从 0.10.0 起提供，上面的演示使用 PyPI 0.13.0。如果安装了 CLI，可用 `chatvault-mcp --version` 查看版本。不同版本的功能可能有差异，请以对应命令的 `--help` 为准。版本差异见[更新记录](CHANGELOG.md)。
 
 接入自己的记录后，可以这样问：
 

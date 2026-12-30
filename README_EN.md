@@ -24,7 +24,7 @@ Paste this into an agent that can configure MCP. The demo runs without a chat ac
 
 ```text
 Add a stdio MCP server called chatvault-demo to this AI client. Keep all existing entries.
-Launch it with uvx --from popcornnn-chatvault-mcp==0.12.0 chatvault-mcp mcp --demo --read-only --toolsets triage
+Launch it with uvx --from popcornnn-chatvault-mcp==0.13.0 chatvault-mcp mcp --demo --read-only --toolsets triage
 Ask before installing uv or writing configuration. Use only chatvault-demo and confirm
 demo_mode=true before querying.
 List the conversations, then find out when and where I'm meeting Alice tomorrow and what
@@ -47,13 +47,13 @@ Install [uv](https://docs.astral.sh/uv/), add the `chatvault-demo` entry to your
   "mcpServers": {
     "chatvault-demo": {
       "command": "uvx",
-      "args": ["--from", "popcornnn-chatvault-mcp==0.12.0", "chatvault-mcp", "mcp", "--demo", "--read-only", "--toolsets", "triage"]
+      "args": ["--from", "popcornnn-chatvault-mcp==0.13.0", "chatvault-mcp", "mcp", "--demo", "--read-only", "--toolsets", "triage"]
     }
   }
 }
 ```
 
-This example uses [PyPI 0.12.0](https://pypi.org/project/popcornnn-chatvault-mcp/0.12.0/). The `--demo` flag selects synthetic data. The `--read-only --toolsets triage` options expose 10 tools for everyday tasks including unread triage, search, timelines and meeting briefs.
+This example uses [PyPI 0.13.0](https://pypi.org/project/popcornnn-chatvault-mcp/0.13.0/). The `--demo` flag selects synthetic data. The `--read-only --toolsets triage` options expose 10 tools for everyday tasks including unread triage, search, timelines and meeting briefs.
 
 [Check the connection](docs/CONFIG.md#first-connection) · [Verify the first query](docs/TOOLS.md#first-query)
 
@@ -61,7 +61,7 @@ This example uses [PyPI 0.12.0](https://pypi.org/project/popcornnn-chatvault-mcp
 
 ## Features
 
-This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** are available since 0.10.0, and the demo above uses the PyPI 0.12.0 package. If you installed the CLI, check `chatvault-mcp --version` and the [changelog](CHANGELOG.md). Available options can differ between versions; check the command’s `--help`.
+This list covers MCP tools, CLI commands and optional components. Opt-in features are off by default. Features marked **0.10.0** are available since 0.10.0, and the demo above uses the PyPI 0.13.0 package. If you installed the CLI, check `chatvault-mcp --version` and the [changelog](CHANGELOG.md). Available options can differ between versions; check the command’s `--help`.
 
 Once you've connected your own chats, try asking:
 

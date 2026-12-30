@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "chatvault-mcp",
   "display_name": "ChatVault MCP",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Search local Desktop Chat 4.x history, check unread conversations and prepare meeting briefs.",
   "long_description": "Connect an MCP client to local chat history. Search messages, read the surrounding conversation and review unread chats. Try the synthetic demo before connecting an account. macOS is the primary platform. Windows and Linux are in testing.",
   "author": {

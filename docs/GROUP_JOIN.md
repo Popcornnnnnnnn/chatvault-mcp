@@ -60,7 +60,7 @@ Request on stdin (`wechat.core.group_join.request.v1`):
   "qr_content": "https://weixin.qq.com/g/...",
   "qr_content_kind": "group_invite",
   "reason": "Hi, I'd like to join the project discussion as Alice.",
-  "auto_submit": true,
+  "auto_submit": false,
   "source_session": "123@chatroom",
   "source_display_name": "Demo source group",
   "source_server_id": 42,
@@ -77,9 +77,9 @@ Result on stdout (`wechat.core.group_join.result.v1`):
 ```json
 {
   "status": "pending",
-  "submitted": true,
+  "submitted": false,
   "group_name": "Project discussion",
-  "message": "request submitted; waiting for approval",
+  "message": "join form ready; auto_submit=false",
   "retryable": false
 }
 ```
@@ -90,7 +90,7 @@ The adapter should use the official client's own QR recognition / join dialog an
 
 ### Bundled Windows reference adapter
 
-The repository ships `adapters/windows/group_join_adapter.ps1`, a Windows PowerShell 5.1+ adapter built for WeChat 4.x (validated with 4.2.2 on Windows 11). It needs a logged-in desktop WeChat session on the same interactive desktop as ChatVault, plus the built-in Windows OCR languages (English and/or Simplified Chinese). Configure it with the full path to the script:
+The repository ships `adapters/windows/group_join_adapter.ps1`, a Windows PowerShell 5.1+ adapter built for WeChat 4.x. Testing on Windows 11 with WeChat 4.2.2 covered QR extraction. Form checks used synthetic controls. A real group application form and submission remain unverified. It needs a logged-in desktop WeChat session on the same interactive desktop as ChatVault, plus the built-in Windows OCR languages (English and/or Simplified Chinese). Configure it with the full path to the script:
 
 ```json
 {

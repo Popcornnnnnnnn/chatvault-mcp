@@ -7,7 +7,7 @@ This bundle connects Claude Code or Antigravity to ChatVault and includes two ag
 Use the quick start’s `chatvault-demo` stdio connection or reuse the CLI’s `wechat-demo` entry. The client launches this command using `uvx` from uv.
 
 ```bash
-uvx --from popcornnn-chatvault-mcp==0.12.0 chatvault-mcp mcp --demo --read-only --toolsets triage
+uvx --from popcornnn-chatvault-mcp==0.13.0 chatvault-mcp mcp --demo --read-only --toolsets triage
 ```
 
 The demo uses synthetic data and requires no desktop account. Confirm `wechat_core_health` returns `demo_mode: true`. Ask **“Where and when did Alice suggest meeting?”** The standard demo has three conversations and one match for “Coffee Lab” at 3 pm tomorrow.

@@ -64,7 +64,7 @@
     "enabled": false,
     "monitor_groups": [],
     "apply_reason": "Hi, I'd like to join the group.",
-    "auto_submit": true,
+    "auto_submit": false,
     "deduplicate": true,
     "adapter_cmd": "",
     "qr_decoder_cmd": "",

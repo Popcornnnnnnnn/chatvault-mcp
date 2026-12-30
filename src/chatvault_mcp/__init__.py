@@ -15,4 +15,4 @@
 
 """ChatVault MCP (chatvault-mcp): on-device Desktop Chat 4.x MCP server, database decryptor, and history service."""
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"

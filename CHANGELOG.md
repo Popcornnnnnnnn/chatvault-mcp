@@ -7,8 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - Pending release
+
 ### Added
-- [Windows group-join reference adapter](docs/GROUP_JOIN.md#bundled-windows-reference-adapter) (#156): `adapters/windows/group_join_adapter.ps1` drives WeChat 4.2.2 through its official image viewer, **Extract QR code** action and join page via Windows OCR. The group-join request now also carries the local `image_path` for adapters that stage the decoded source image.
+- [Call handoff](docs/TOOLS.md) (#60). Use `calls --transcripts --open ID --handoff` to review a saved call without opening the viewer.
+- [Batch triage](docs/LOCAL_TRIAGE.md#batch-digest-mode) (#61). `triage --batch-digest` groups routine alerts by conversation at the end of the input and emits interruptions immediately.
+- [OCR reconciliation](docs/VISION_FALLBACK.md#offline-reconciliation) (#62). Compare saved poll output with existing messages using `vision --poll-session SESSION --reconcile POLLS EXISTING` without importing data.
+- [Contact context](docs/MEMORY_GRAPH.md) (#63). `graph context TARGET` shows facts with supporting evidence. Use `--at` to review an earlier point in time.
+- [Snapshot preview](docs/E2E_SYNC.md) (#64). `e2e-sync diff SOURCE` reports what a push would change without writing to the relay or local checkpoint.
+- [Order review](docs/WORKFLOW.md#review-pending-changes) (#65). `workflow review` shows pending changes, reversals, stale revisions and conflicting proposals without approving or exporting them.
+- [Desktop demo guide](docs/DESKTOP.md) (#66). A dismissible English and Chinese walkthrough introduces sample messages and read-only rule previews in synthetic workspaces.
+- [Windows reference adapter](docs/GROUP_JOIN.md#bundled-windows-reference-adapter) (#156). The source distribution includes an experimental desktop adapter and the adapter request supports a local `image_path`. Set `auto_submit` to `false` for preview. Preview still sends an image to File Transfer. The live group application form remains unverified.
+
+### Changed
+- On Windows, `sync --watch` uses directory notifications to detect database changes and falls back to polling when needed.
+
+### Fixed
+- The opt-in group QR scanner waits up to 60 seconds for delayed local images. Restarts and duplicate records preserve the original deadline.
+- Windows previews stop when the chat or input field is ambiguous, focus changes, or a draft already exists.
 
 ## [0.12.0] - 2026-12-29
 
@@ -335,7 +351,8 @@ This release fixes privacy leaks in the hide list. Upgrade if you use one.
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.10.2...v0.11.0
 [0.10.2]: https://github.com/Popcornnnnnnnn/chatvault-mcp/compare/v0.10.1...v0.10.2
