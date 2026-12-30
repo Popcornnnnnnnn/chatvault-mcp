@@ -467,7 +467,8 @@ function Set-ClipboardImage([string]$path) {
     }
 }
 
-function Send-Keys([string]$keys) {
+function Send-Keys([IntPtr]$hwnd, [string]$keys) {
+    Assert-Foreground $hwnd
     [System.Windows.Forms.SendKeys]::SendWait($keys)
 }
 
@@ -555,10 +556,10 @@ function Send-StagingImage([IntPtr]$mainHwnd, [uint32]$wxPid, [string]$imagePath
     [GroupJoinWin]::Click($x, $y)
     Start-Sleep -Milliseconds 350
     Assert-FileTransfer $mainHwnd
-    Send-Keys "^v"
+    Send-Keys $mainHwnd "^v"
     Start-Sleep -Milliseconds 1400
     Assert-FileTransfer $mainHwnd
-    Send-Keys "{ENTER}"
+    Send-Keys $mainHwnd "{ENTER}"
     Start-Sleep -Milliseconds 2200
     # Re-select File Transfer so the chat pane is rendered and scrolled to the new image.
     Open-FileTransfer $mainHwnd $wxPid
@@ -596,8 +597,17 @@ function Find-StagedQrPoint([IntPtr]$mainHwnd) {
     return $null
 }
 
+function Assert-ImageMenu([IntPtr]$owner, [IntPtr]$popup, [uint32]$wxPid) {
+    # A non-activating menu can leave its owner in the foreground.
+    if ([GroupJoinWin]::FindWeixinPopup($wxPid) -ne $popup -or
+        [GroupJoinWin]::GetForegroundWindow() -notin @($owner, $popup)) {
+        throw "Expected image menu lost focus"
+    }
+}
+
 function Open-ViewerFromImage([IntPtr]$mainHwnd, [uint32]$wxPid, [int[]]$qrPoint) {
     Focus-Window $mainHwnd
+    Assert-Foreground $mainHwnd
     [GroupJoinWin]::RightClick($qrPoint[0], $qrPoint[1])
     Start-Sleep -Milliseconds 800
     $popup = [GroupJoinWin]::FindWeixinPopup($wxPid)
@@ -607,6 +617,7 @@ function Open-ViewerFromImage([IntPtr]$mainHwnd, [uint32]$wxPid, [int[]]$qrPoint
     $line = Find-OcrLine $popOcr $needles
     if ($line -ne $null) {
         $pt = Get-LineScreenPoint $popOcr $line
+        Assert-ImageMenu $mainHwnd $popup $wxPid
         [GroupJoinWin]::Click($pt[0], $pt[1])
     } else {
         throw "Required image menu action not recognized"
@@ -624,6 +635,7 @@ function Open-ViewerFromImage([IntPtr]$mainHwnd, [uint32]$wxPid, [int[]]$qrPoint
 function Request-ExtractQr([uint32]$wxPid, [IntPtr]$viewer) {
     Focus-Window $viewer
     $vr = [GroupJoinWin]::RectOf($viewer)
+    Assert-Foreground $viewer
     [GroupJoinWin]::RightClick([int]($vr[0] + $vr[2] * 0.5), [int]($vr[1] + $vr[3] * 0.5))
     Start-Sleep -Milliseconds 800
     $popup = [GroupJoinWin]::FindWeixinPopup($wxPid)
@@ -633,6 +645,7 @@ function Request-ExtractQr([uint32]$wxPid, [IntPtr]$viewer) {
     $line = Find-OcrLine $popOcr $needles
     if ($line -ne $null) {
         $pt = Get-LineScreenPoint $popOcr $line
+        Assert-ImageMenu $viewer $popup $wxPid
         [GroupJoinWin]::Click($pt[0], $pt[1])
     } else {
         throw "Required image menu action not recognized"
@@ -770,11 +783,12 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
     }
     if ($inputLine -ne $null) {
         $pt = Get-LineScreenPoint $ocr $inputLine
+        Assert-Foreground $hwnd
         [GroupJoinWin]::Click($pt[0], $pt[1])
         Start-Sleep -Milliseconds 300
         Set-ClipboardText $reason
-        Send-Keys "^a"
-        Send-Keys "^v"
+        Send-Keys $hwnd "^a"
+        Send-Keys $hwnd "^v"
         Start-Sleep -Milliseconds 350
         Write-DebugLog "filled reason"
     } else {
@@ -807,6 +821,7 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
 
     $pt = Get-LineScreenPoint $ocr $buttonLine
     Write-DebugLog ("click join button=[" + $buttonLine.Text + "]")
+    Assert-Foreground $hwnd
     [GroupJoinWin]::Click($pt[0], $pt[1])
     $script:Submitted = $true
     Start-Sleep -Milliseconds 2200

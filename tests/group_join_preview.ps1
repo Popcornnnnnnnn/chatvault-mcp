@@ -7,7 +7,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile(
     (Resolve-Path $Adapter).Path, [ref]$null, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$allowed = @("U", "Find-TransferLabel", "Assert-FileTransfer", "Open-FileTransfer",
+$allowed = @("U", "Open-ViewerFromImage", "Get-LineScreenPoint", "Find-TransferLabel", "Assert-FileTransfer", "Open-FileTransfer",
     "Get-OcrTextLower", "Test-AnyText", "Get-GroupNameGuess", "Handle-JoinSurface")
 foreach ($node in $ast.EndBlock.Statements) {
     if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $allowed -contains $node.Name) {
@@ -60,4 +60,11 @@ $verified = $false
 Check-Preview "Apply to join" "weixin" "unclear" 1
 $verified = $null
 Check-Preview "Apply to join" "appex" "unclear" 1
+# Reject focus changes before any native click. The native click type is never loaded.
+function Assert-Foreground { throw "Lost test focus" }
+Expect-Stop { Open-ViewerFromImage 1 1 @(10,20) } "Lost test focus"
+foreach ($label in @("Enter a message", "Apply to join")) {
+    $ocr = @{Rect=@(0,0,1000,800); Text=$label; Lines=@((New-Line $label 50 50))}
+    Expect-Stop { Handle-JoinSurface @{Kind="appex"; Hwnd=1} "Synthetic reason" $true } "Lost test focus"
+}
 Write-Output "Preview checks passed"
