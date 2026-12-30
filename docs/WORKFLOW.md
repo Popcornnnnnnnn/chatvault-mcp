@@ -39,6 +39,15 @@ run_workflow reject "$packing" --approver reviewer_b
 
 To exercise CSV in a fresh workspace, use `approve` followed by `execute` for the packing ID in place of the rejection. The output is `packing.csv`. A rejected ID stays closed, including after input replay. All successful commands print JSON. Errors exit nonzero.
 
+## Review pending changes
+
+Use `review` for a bounded, read-only view of pending previews and approvals before deciding. It shows each proposal's before/after values and field changes, destination adapter, target and output file, expected and resulting revision, evidence references, and whether it is a compensation or an ordinary change. Stale rows, export mismatches and multiple pending proposals for the same adapter and target are flagged; proposals competing for one row can each become stale after another executes. `--limit` defaults to 20 and accepts 1–100. The result reports `total` and `truncated`. For each visible row with competing proposals, `row_conflicts` counts all contenders but lists only IDs in the result. A proposal is marked `fresh` only if no conflict was detected in this snapshot. An interrupted export blocks other changes until recovery. Review never writes the ledger, exports or locks and grants no approval.
+
+```sh
+run_workflow review
+run_workflow review --limit 1
+```
+
 ## Reverse an applied change
 
 After the order example, run `compensate` with the **applied** ID. It saves a new preview with the exact inverse diff. Review the new ID before approving it.
@@ -81,7 +90,7 @@ Repeated matching events with the same target, session and message ID return the
 Use an explicit decrypted directory containing message shards. The optional global `--config` selects ChatVault privacy settings. The command reads existing data without syncing or decrypting anything.
 
 ```sh
-chatvault-mcp --config archive.json workflow --rules rules.json --workspace review \
+chatvault-mcp --config archive.json workflow --rules rules.json --workspace review-workspace \
   evaluate --db-dir decrypted --since 1796083200 --until 1796169599 --dry-run
 ```
 
@@ -89,7 +98,7 @@ chatvault-mcp --config archive.json workflow --rules rules.json --workspace revi
 
 ## Decisions and recovery
 
-* `show ID` includes before/after values, diff, evidence hashes, approval, audit and receipt. The ledger stores business fields and hashed message, session and sender references. Original message bodies are omitted. Hashes can be linkable. Protect the ledger and exports as sensitive business data.
+* `review` reports pending previews and approvals with freshness and conflicts without approving or writing anything. `show ID` includes before/after values, diff, evidence hashes, approval, audit and receipt. The ledger stores business fields and hashed message, session and sender references. Original message bodies are omitted. Hashes can be linkable. Protect the ledger and exports as sensitive business data.
 * `dry-run ID` checks preconditions and previews a pending row without approving or writing it. `approve` accepts a preview. `reject` closes a preview or revokes an unexecuted approval. A correction also invalidates an earlier approval and requires fresh review. A cancellation closes the prior proposal. A `needs_clarification` notice cannot execute and leaves any earlier pending change in place. Reject that change if it should be withdrawn.
 * `execute ID` checks approval, policy, expected revision, before values and the previous export. Each row contains the proposal ID, target, resulting revision and full new state. CSV has a header and the union of fields configured for that adapter. Later changes use the last applied state. Re-executing an applied ID returns its receipt without rewriting the export.
 * Writers share a workspace lock. The runner saves an execution marker in `ledger.json` before atomically replacing the export. If interrupted, find `interrupted: true` in `list` and retry **the same ID**. It can finish from the exact previous file or acknowledge the exact new file. Other mutations wait for recovery. If an export diverges, preserve the files and reconcile against a trusted backup. Never edit the ledger or delete the lock to force a retry.

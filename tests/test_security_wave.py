@@ -1874,6 +1874,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "workflow execute",
         "workflow list",
         "workflow reject",
+        "workflow review",
         "workflow show",
     }
 
