@@ -292,3 +292,210 @@ def test_checkpoint_write_failure_rolls_back_and_allows_retry(tmp_path, source, 
     assert not output.exists()
     assert reader.status(PASSPHRASE) == joined
     assert reader.pull(PASSPHRASE, output) == pushed
+
+
+def test_diff_reports_source_to_relay_counts_without_mutation(tmp_path, source):
+    runner = CliRunner()
+    relay = tmp_path / "relay"
+
+    def run(home, command, *paths, error=None, password=PASSPHRASE):
+        args = ["e2e-sync", "--relay", str(relay), "--passphrase-stdin", command, *map(str, paths)]
+        result = runner.invoke(
+            main, args, input=password + "\n", env={"HOME": str(tmp_path / home), "USERPROFILE": str(tmp_path / home)}
+        )
+        if error:
+            assert result.exit_code == 1 and error in result.output, result.output
+            return result.output
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)
+
+    def files(root: Path) -> dict[str, tuple[bytes, int]]:
+        return {
+            path.relative_to(root).as_posix(): (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in sorted(root.rglob("*"))
+            if path.is_file()
+        }
+
+    a_home = tmp_path / "a"
+    a_home.mkdir()
+    assert run("a", "init")["relay_version"] == 0
+    a_state = a_home / ".local/share/chatvault-mcp/e2e/client/chatvault-client/checkpoint.bin"
+    a_checkpoint = a_state.read_bytes()
+    a_relay = relay / "chatvault-snapshots/head.bin"
+    a_relay_bytes = a_relay.read_bytes()
+    a_source = files(source)
+    empty_source = tmp_path / "empty-source"
+    empty_source.mkdir()
+    before_paths = set(tmp_path.rglob("*"))
+
+    # An empty relay has nothing to remove or change. Directory entries are not counted as files.
+    preview = run("a", "diff", source)
+    assert preview == {
+        "direction": "source_to_relay",
+        "added": 2,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 0,
+        "needs_pull": False,
+    }
+    assert list(preview) and set(preview) == {"direction", "added", "changed", "removed", "unchanged", "needs_pull"}
+    assert run("a", "diff", empty_source) == {
+        "direction": "source_to_relay",
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 0,
+        "needs_pull": False,
+    }
+    assert a_state.read_bytes() == a_checkpoint
+    assert a_relay.read_bytes() == a_relay_bytes
+    assert files(source) == a_source
+    assert set(tmp_path.rglob("*")) == before_paths
+
+    run("a", "push", source)
+    pushed_checkpoint = a_state.read_bytes()
+    pushed_relay = a_relay.read_bytes()
+    unchanged = run("a", "diff", source)
+    assert unchanged == {
+        "direction": "source_to_relay",
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 2,
+        "needs_pull": False,
+    }
+    assert a_state.read_bytes() == pushed_checkpoint and a_relay.read_bytes() == pushed_relay
+
+    # A newly joined client is stale but still previews the authenticated relay head read-only.
+    run("b", "init")
+    b_state = tmp_path / "b/.local/share/chatvault-mcp/e2e/client/chatvault-client/checkpoint.bin"
+    b_checkpoint = b_state.read_bytes()
+    joined = run("b", "diff", source)
+    assert joined == {**unchanged, "needs_pull": True}
+    assert b_state.read_bytes() == b_checkpoint and a_relay.read_bytes() == pushed_relay
+
+    # Fix b at revision 1, then move the relay to revision 2 so b is stale with a known local base.
+    run("b", "pull", tmp_path / "copy")
+    assert run("b", "status")["local_version"] == 1
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "synthetic-keep-name.txt").write_bytes(b"synthetic-keep-content")
+    (tree / "synthetic-edit-name.txt").write_bytes(b"before")
+    (tree / "synthetic-drop-name.txt").write_bytes(b"drop")
+    run("a", "push", tree)
+    b_checkpoint = b_state.read_bytes()
+    relay_before = a_relay.read_bytes()
+    (tree / "synthetic-edit-name.txt").write_bytes(b"after")
+    (tree / "synthetic-drop-name.txt").unlink()
+    (tree / "synthetic-new-name.txt").write_bytes(b"new")
+    source_before = files(tree)
+
+    for home, needs_pull in (("a", False), ("b", True)):
+        result = runner.invoke(
+            main,
+            ["e2e-sync", "--relay", str(relay), "--passphrase-stdin", "diff", str(tree)],
+            input=PASSPHRASE + "\n",
+            env={"HOME": str(tmp_path / home), "USERPROFILE": str(tmp_path / home)},
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {
+            "direction": "source_to_relay",
+            "added": 1,
+            "changed": 1,
+            "removed": 1,
+            "unchanged": 1,
+            "needs_pull": needs_pull,
+        }
+        leaked = (PASSPHRASE, "synthetic-keep-name", "synthetic-edit-name", "synthetic-drop-name", "synthetic-new-name",
+                  "synthetic-keep-content", str(tmp_path))
+        assert all(secret not in result.output for secret in leaked)
+    assert b_state.read_bytes() == b_checkpoint
+    assert a_relay.read_bytes() == relay_before
+    assert files(tree) == source_before
+    assert run("a", "diff", empty_source) == {
+        "direction": "source_to_relay",
+        "added": 0,
+        "changed": 0,
+        "removed": 3,
+        "unchanged": 0,
+        "needs_pull": False,
+    }
+
+
+def test_diff_failures_are_redacted_and_leave_state_untouched(tmp_path, source):
+    runner = CliRunner()
+    relay = tmp_path / "relay"
+    home = tmp_path / "a"
+
+    def invoke(command, *paths, input_text=PASSPHRASE + "\n"):
+        args = ["e2e-sync", "--relay", str(relay), "--passphrase-stdin", command, *map(str, paths)]
+        return runner.invoke(
+            main, args, input=input_text, env={"HOME": str(home), "USERPROFILE": str(home)}
+        )
+
+    uninitialized = invoke("diff", source)
+    assert uninitialized.exit_code == 1 and "not initialized" in uninitialized.output
+    assert str(tmp_path) not in uninitialized.output and FILENAME not in uninitialized.output
+    assert not home.exists() and not relay.exists()
+
+    assert invoke("init").exit_code == 0
+    assert invoke("push", source).exit_code == 0
+    checkpoint = (home / ".local/share/chatvault-mcp/e2e/client/chatvault-client/checkpoint.bin").read_bytes()
+    relay_bytes = (relay / "chatvault-snapshots/head.bin").read_bytes()
+    source_bytes = (source / "资料" / FILENAME).read_bytes()
+
+    cases = [
+        (invoke("diff", source, input_text="wrong synthetic passphrase\n"), "Authentication failed"),
+        (invoke("diff", tmp_path / "missing-source"), "Snapshot I/O failed"),
+        (invoke("diff", home), "Keep client state"),
+        (invoke("diff", relay), "Keep client state"),
+    ]
+    for result, message in cases:
+        assert result.exit_code == 1 and message in result.output, result.output
+        leaked = (PASSPHRASE, "wrong synthetic passphrase", FILENAME, str(tmp_path), PAYLOAD.decode("utf-8", "ignore"))
+        assert all(secret not in result.output for secret in leaked)
+
+    assert (home / ".local/share/chatvault-mcp/e2e/client/chatvault-client/checkpoint.bin").read_bytes() == checkpoint
+    assert (relay / "chatvault-snapshots/head.bin").read_bytes() == relay_bytes
+    assert (source / "资料" / FILENAME).read_bytes() == source_bytes
+
+
+def test_diff_default_options_preview_unchanged_snapshot_read_only(tmp_path):
+    runner = CliRunner()
+    home = tmp_path / "home"
+    home.mkdir()
+    export = tmp_path / "export"
+    export.mkdir()
+    (export / "synthetic-export-file.jsonl").write_text('{"text":"synthetic default"}\n', encoding="utf-8")
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+
+    def run(command, *paths, password=PASSPHRASE):
+        result = runner.invoke(
+            main, ["e2e-sync", "--passphrase-stdin", command, *map(str, paths)], input=password + "\n", env=env
+        )
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    run("init")
+    run("push", export)
+    base = home / ".local/share/chatvault-mcp/e2e"
+    checkpoint = base / "client/chatvault-client/checkpoint.bin"
+    relay = base / "relay/chatvault-snapshots/head.bin"
+    checkpoint_bytes, relay_bytes = checkpoint.read_bytes(), relay.read_bytes()
+    source_mtime = (export / "synthetic-export-file.jsonl").stat().st_mtime_ns
+    before_paths = set(home.rglob("*"))
+
+    output = run("diff", export)
+    assert json.loads(output) == {
+        "direction": "source_to_relay",
+        "added": 0,
+        "changed": 0,
+        "removed": 0,
+        "unchanged": 1,
+        "needs_pull": False,
+    }
+    assert all(secret not in output for secret in (PASSPHRASE, "synthetic-export-file", "synthetic default", str(tmp_path)))
+    assert checkpoint.read_bytes() == checkpoint_bytes
+    assert relay.read_bytes() == relay_bytes
+    assert (export / "synthetic-export-file.jsonl").stat().st_mtime_ns == source_mtime
+    assert set(home.rglob("*")) == before_paths

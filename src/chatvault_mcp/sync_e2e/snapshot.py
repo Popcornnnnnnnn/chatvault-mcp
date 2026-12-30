@@ -79,6 +79,16 @@ class SnapshotStatus:
     needs_pull: bool
 
 
+@dataclass(frozen=True)
+class SnapshotDiff:
+    direction: str
+    added: int
+    changed: int
+    removed: int
+    unchanged: int
+    needs_pull: bool
+
+
 @dataclass(frozen=True, repr=False)
 class _Head:
     header: bytes
@@ -116,6 +126,30 @@ class _Head:
         version = len(self.history)
         vault_id = sha256(b"chatvault.snapshot.id.v1" + self.key).hexdigest()[:32]
         return SnapshotStatus(vault_id, local, version, local != version)
+
+
+def _regular_files(tree: FileTree) -> dict[str, memoryview]:
+    files: dict[str, memoryview] = {}
+    offset = 0
+    data = memoryview(tree.data)
+    for name, size in tree.entries:
+        if size is not None:
+            files[name] = data[offset : offset + size]
+            offset += size
+    return files
+
+
+def _compare_trees(source: FileTree, relay: FileTree) -> tuple[int, int, int, int]:
+    left = _regular_files(source)
+    right = _regular_files(relay)
+    shared = left.keys() & right.keys()
+    changed = sum(left[name] != right[name] for name in shared)
+    return (
+        sum(name not in right for name in left),
+        changed,
+        sum(name not in left for name in right),
+        len(shared) - changed,
+    )
 
 
 def _snapshot_key(passphrase: str, header: bytes) -> bytes:
@@ -205,6 +239,23 @@ class SnapshotClient:
     def status(self, passphrase: str) -> SnapshotStatus:
         with cross_process_file_lock(self.state):
             return self._load(passphrase)[1]
+
+    def diff(self, passphrase: str, source: Path) -> SnapshotDiff:
+        """Compare SOURCE with the authenticated relay head without writing any state."""
+        source = self._tree_path(source)
+        # Read atomic snapshots as observed. Taking the writer lock would
+        # create state directories and a persistent lock even before init.
+        head, status = self._load(passphrase)
+        tree = FileTree.capture(source)
+        added, changed, removed, unchanged = _compare_trees(tree, head.tree)
+        return SnapshotDiff(
+            direction="source_to_relay",
+            added=added,
+            changed=changed,
+            removed=removed,
+            unchanged=unchanged,
+            needs_pull=status.needs_pull,
+        )
 
     def push(self, passphrase: str, source: Path) -> SnapshotStatus:
         source = self._tree_path(source)
