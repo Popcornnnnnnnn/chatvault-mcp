@@ -72,17 +72,14 @@ final class OnboardingTests: XCTestCase {
         }
         XCTAssertTrue(model.guideBody(.overview).contains("微信"))
         XCTAssertTrue(model.guideBody(.overview).contains("不会发送"))
-        XCTAssertTrue(model.guideScope.contains("本地"))
-        XCTAssertTrue(model.guideScope.contains("不对外发送"))
-        XCTAssertTrue(model.guideBody(.messages).contains("消息"))
+        XCTAssertTrue(model.guideSampleText.contains("清单"))
+        XCTAssertTrue(model.guideBody(.messages).contains("载入示例"))
         XCTAssertTrue(model.guideBody(.rule).contains("示例消息"))
         XCTAssertTrue(model.guideBody(.rule).contains("试算本条"))
         model.languageOverride = false
         XCTAssertTrue(model.guideBody(.overview).contains("Weixin"))
         XCTAssertTrue(model.guideBody(.overview).contains("does not connect"))
-        XCTAssertTrue(model.guideScope.contains("Demo only"))
-        XCTAssertTrue(model.guideScope.contains("Nothing sent"))
-        XCTAssertTrue(model.guideBody(.messages).contains("Messages"))
+        XCTAssertTrue(model.guideBody(.messages).contains("Load samples"))
         XCTAssertTrue(model.guideBody(.rule).contains("sample message"))
         XCTAssertTrue(model.guideBody(.rule).contains("Test rule"))
         XCTAssertEqual(model.guideSampleText, "Can you share the release checklist?")
@@ -111,6 +108,14 @@ final class OnboardingTests: XCTestCase {
         model.openGuide()
         XCTAssertEqual(model.guideStep, .overview)
 
+        model.guideAdvance()
+        model.switchSection(.settings)
+        XCTAssertNil(model.guideStep)
+        model.openGuide()
+        model.guideAdvance()
+        model.data = ["settings": ["book": ["rows": []]]]
+        model.guideAdvance()
+        XCTAssertNil(model.guideStep)
         let after = await pipe.total()
         XCTAssertEqual(after, before)
     }

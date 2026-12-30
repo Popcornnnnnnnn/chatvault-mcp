@@ -17,18 +17,16 @@ struct GuideCard: View {
                 HStack(spacing: 8) {
                     Text(m.guideTitle(step)).font(.system(size: 13, weight: .semibold))
                     Text(m.guideProgress(step)).captionStyle()
-                    Chip(m.t("仅本地演示", "Local demo"), "jade", icon: "lock.shield")
                 }
                 Text(m.guideBody(step)).font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(
                     horizontal: false, vertical: true)
-                Text(m.guideScope).font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.accent)
             }
             Spacer(minLength: 12)
             HStack(spacing: 8) {
                 if step != .overview {
                     Button(m.t("上一步", "Back")) { m.guideBack() }.buttonStyle(ActionStyle())
                 }
-                Button(m.guideAction(step)) { m.guideAdvance() }.buttonStyle(ActionStyle(primary: true))
+                Button(m.guideAction(step)) { m.guideAdvance() }.buttonStyle(ActionStyle(primary: step != .rule))
                 Button {
                     m.dismissGuide()
                 } label: {
@@ -51,7 +49,7 @@ struct GuideCard: View {
 }
 
 extension DeskModel {
-    var guideSampleText: String { "Can you share the release checklist?" }
+    var guideSampleText: String { t("能发一下发布清单吗？", "Can you share the release checklist?") }
 
     func openGuide() {
         guard demo, data != .null, !locked else { return }
@@ -66,7 +64,8 @@ extension DeskModel {
             guideStep = .messages
         case .messages:
             switchSection(.rules)
-            if rows.contains(where: { $0.id == "launch" }) { focusedRule = "launch" }
+            guard rows.contains(where: { $0.id == "launch" }) else { return }
+            focusedRule = "launch"
             guideStep = .rule
         case .rule, .none:
             guideStep = nil
@@ -87,8 +86,8 @@ extension DeskModel {
     }
     func guideTitle(_ step: GuideStep) -> String {
         switch step {
-        case .overview: return t("快速了解一下", "Take a quick look around")
-        case .messages: return t("查看合成会话", "Explore a sample conversation")
+        case .overview: return t("体验本地演示", "Take a quick look around")
+        case .messages: return t("查看示例消息", "Explore sample messages")
         case .rule: return t("预览回复规则", "Preview a reply rule")
         }
     }
@@ -100,16 +99,19 @@ extension DeskModel {
         switch step {
         case .overview:
             return t(
-                "此工作台是使用合成会话的本地演示，不连接微信，也不会发送消息。",
-                "This workspace is a local demo with synthetic chats. It does not connect to Weixin or send messages.")
+                "这里使用本地示例数据，不连接微信，也不会发送消息。",
+                "This demo uses sample chats. It does not connect to Weixin or send messages.")
         case .messages:
+            if data["inbox"].items.isEmpty {
+                return t("点“载入示例”添加本地示例消息。", "Choose Load samples to add local examples to Messages.")
+            }
             return t(
-                "在“消息”中打开会话，查看示例消息、撤回和提醒。所有内容仅保存在此演示中。",
-                "Open a chat in Messages to inspect sample messages, recalls and alerts. Everything stays in this demo.")
+                "在“消息”中按会话筛选，查看发送者、消息类型和时间。",
+                "Filter Messages by chat to see the sender, message type and time.")
         case .rule:
             return t(
-                "下方已填入示例消息。点“试算本条”预览已停用的“发布清单”回复，不会保存或发送。",
-                "The sample message is filled in below. Choose Test rule to preview the disabled Launch checklist reply. Nothing is saved or sent.")
+                "点击下方的“试算本条”，预览示例消息的回复。试算不会保存或发送消息。",
+                "Choose Test rule to preview the reply to this sample message without saving or sending it.")
         }
     }
     func guideAction(_ step: GuideStep) -> String {
@@ -118,8 +120,5 @@ extension DeskModel {
         case .messages: return t("预览回复规则", "Preview a reply rule")
         case .rule: return t("完成", "Done")
         }
-    }
-    var guideScope: String {
-        t("仅限演示 · 本地合成数据 · 不对外发送", "Demo only · Local synthetic data · Nothing sent externally")
     }
 }

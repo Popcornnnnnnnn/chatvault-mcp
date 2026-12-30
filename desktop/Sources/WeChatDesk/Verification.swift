@@ -50,19 +50,12 @@ enum Verification {
         var actions = 0
         var guideFrames = [String]()
         var guideChecks = 0
-        func capture(_ name: String, compact: Bool = false) async throws {
+        func capture(_ name: String, compact: Bool = false, onboarding: Bool = false) async throws {
             let result = try await Offscreen.capture(model, directory: directory, name: name, compact: compact)
             inputs += result.inputs
             actions += result.actions
             if result.lockPressed { lockPresses += 1 }
-            frames.append(name)
-        }
-        func proof(_ name: String) async throws {
-            let result = try await Offscreen.capture(model, directory: directory, name: name, compact: false)
-            inputs += result.inputs
-            actions += result.actions
-            if result.lockPressed { lockPresses += 1 }
-            guideFrames.append(name)
+            if onboarding { guideFrames.append(name) } else { frames.append(name) }
         }
         let first = model.profiles[0]
         if model.profiles.count > 1 {
@@ -91,15 +84,15 @@ enum Verification {
             model.openGuide()
             try assertThat(
                 model.demo && model.guideStep == .overview && model.section == .rules, "guide_overview_failed")
-            try await proof(lang + "-guide-scope")
+            try await capture(lang + "-guide-scope", onboarding: true)
             model.guideAdvance()
             try assertThat(model.guideStep == .messages && model.section == .inbox, "guide_messages_failed")
-            try await proof(lang + "-guide-messages")
+            try await capture(lang + "-guide-messages", onboarding: true)
             model.guideAdvance()
             try assertThat(
                 model.guideStep == .rule && model.section == .rules && model.focusedRule == "launch",
                 "guide_rule_failed")
-            try await proof(lang + "-guide-rule")
+            try await capture(lang + "-guide-rule", onboarding: true)
             model.guideAdvance()
             try assertThat(model.guideStep == nil, "guide_finish_failed")
             model.openGuide()

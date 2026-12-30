@@ -165,6 +165,7 @@ final class DeskModel: ObservableObject {
     }
 
     func switchSection(_ tab: SectionID) {
+        dismissGuide()
         draftAppearance = .null
         closeReader?()
         revealed = .null
