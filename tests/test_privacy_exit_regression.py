@@ -353,6 +353,7 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "workflow execute": "approved local workflow export",
     "workflow list": "local workflow ledger list",
     "workflow reject": "local workflow decision",
+    "workflow review": "read-only local workflow review view",
     "workflow show": "local workflow ledger detail",
 }
 

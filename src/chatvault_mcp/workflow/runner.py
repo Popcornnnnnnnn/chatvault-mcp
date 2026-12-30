@@ -24,6 +24,7 @@ from typing import Iterable, Iterator, Literal
 from pydantic import BaseModel, ConfigDict
 
 from chatvault_mcp.private_files import cross_process_file_lock, private_output, reject_path_symlinks
+from chatvault_mcp.workflow.adapters import AdapterError, ConflictError
 from chatvault_mcp.workflow.files import FileAdapter
 from chatvault_mcp.workflow.ledger import (
     AuditEvent,
@@ -35,7 +36,7 @@ from chatvault_mcp.workflow.ledger import (
 )
 from chatvault_mcp.workflow.model import ActionProposal, seal_proposal
 from chatvault_mcp.workflow.parser import ProposalBook, message_evidence
-from chatvault_mcp.workflow.policy import WorkflowPolicy
+from chatvault_mcp.workflow.policy import PolicyError, WorkflowPolicy
 from chatvault_mcp.workflow.sources import Event, Rules, digest
 
 
@@ -175,6 +176,96 @@ class Runner:
         view = record_projection(record)
         keys = ("proposal_id", "state", "reason", "adapter", "target", "summary")
         return {**{k: view[k] for k in keys}, "interrupted": record.idempotency_key == self.stored.executing}
+
+    def review(self, *, limit: int = 20) -> dict:
+        """Return a bounded, read-only review of pending previews and approvals."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise LedgerError("Review limit must be between 1 and 100.")
+        pending = [
+            record
+            for record in self.by_id.values()
+            if record.state in (ExecutionState.PREVIEW, ExecutionState.APPROVED)
+        ]
+        rows: dict[tuple[str, str], list[str]] = {}
+        for record in pending:
+            proposal = record.proposal
+            rows.setdefault((proposal.adapter, proposal.target), []).append(record.idempotency_key)
+        row_conflicts = [
+            {"adapter": adapter, "target": target, "proposal_ids": ids}
+            for (adapter, target), ids in rows.items()
+            if len(ids) > 1
+        ]
+        items = []
+        for record in pending[:limit]:
+            proposal = record.proposal
+            view = record_projection(record)
+            adapter = self.adapters[proposal.adapter]
+            is_compensation = proposal.evidence[0].kind == "operation"
+            conflicts: list[str] = []
+            freshness = "fresh"
+            try:
+                self.ledger.policy.validate_proposal(proposal)
+            except PolicyError:
+                conflicts.append("policy_invalid")
+                freshness = "invalid"
+            current = adapter.read(proposal.target)
+            if (
+                current.revision != proposal.preconditions.expected_revision
+                or current.fields != proposal.pre_state
+            ):
+                conflicts.append("stale")
+                freshness = "stale"
+            try:
+                adapter.check(proposal, recovering=self.stored.executing == record.idempotency_key)
+            except ConflictError as exc:
+                if "stale" in str(exc):
+                    if "stale" not in conflicts:
+                        conflicts.append("stale")
+                    if freshness == "fresh":
+                        freshness = "stale"
+                else:
+                    conflicts.append("export_conflict")
+                    freshness = "conflict"
+            except AdapterError:
+                conflicts.append("adapter_conflict")
+                freshness = "conflict"
+            same_row = [
+                key
+                for key in rows[proposal.adapter, proposal.target]
+                if key != record.idempotency_key
+            ]
+            if same_row:
+                conflicts.append("same_row")
+            output = adapter.path.name
+            items.append(
+                {
+                    **view,
+                    "kind": "compensation" if is_compensation else "ordinary",
+                    "compensation": is_compensation,
+                    "destination": {
+                        "adapter": proposal.adapter,
+                        "target": proposal.target,
+                        "output": output,
+                    },
+                    "output": output,
+                    "revision": proposal.preconditions.expected_revision + 1,
+                    "expected_revision": proposal.preconditions.expected_revision,
+                    "changes": view["diff"],
+                    "before": view["pre_state"],
+                    "after": view["post_state"],
+                    "fresh": freshness == "fresh" and "same_row" not in conflicts,
+                    "freshness": freshness,
+                    "conflicts": conflicts,
+                    "same_row_proposals": same_row,
+                }
+            )
+        return {
+            "limit": limit,
+            "total": len(pending),
+            "truncated": len(pending) > len(items),
+            "proposals": items,
+            "row_conflicts": row_conflicts,
+        }
 
     def show(self, key: str) -> dict:
         record = self.by_id.get(key)

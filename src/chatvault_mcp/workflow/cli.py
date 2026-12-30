@@ -105,6 +105,21 @@ def list_proposals(options):
 
 
 @workflow.command()
+@click.option(
+    "--limit",
+    type=click.IntRange(1, 100),
+    default=20,
+    show_default=True,
+    help="Maximum pending proposals to review.",
+)
+@click.pass_obj
+def review(options, limit):
+    """Review pending changes, freshness and conflicts without writing."""
+    with workspace(*options, write=False) as runner:
+        return runner.review(limit=limit)
+
+
+@workflow.command()
 @click.argument("proposal_id")
 @click.pass_obj
 def show(options, proposal_id):
