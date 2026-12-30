@@ -19,17 +19,17 @@
 
 | 系统 | 状态 | 说明 |
 | --- | --- | --- |
-| macOS | 主要支持 | 支持客户端 4.0 / 4.1 / 4.2 |
-| Windows | 测试中 | 已在 Windows 11 ARM64、客户端 4.2.2 上实测取钥和核心同步，其余功能主要用模拟数据测试 |
-| Linux | 测试中 | 已在 Ubuntu 24.04 arm64、客户端 4.1.13 上实测取钥和核心同步，其余功能主要用模拟数据测试 |
+| macOS | 支持 | 主要平台，支持客户端 4.0 / 4.1 / 4.2 |
+| Windows | 测试中 | 取钥和核心同步已实测（Windows 11 ARM64，4.2.2） |
+| Linux | 测试中 | 取钥和核心同步已实测（Ubuntu 24.04 arm64，4.1.13） |
 
-ChatVault 只读取这台电脑上已有的聊天记录。首次接入通常需要取得本机数据库密钥，能否取得取决于系统和客户端版本，见[平台与版本支持](#平台与版本支持)。取不到时，也可以导入聊天 ZIP 或使用自备密钥。
+Windows 和 Linux 上的其余功能主要用模拟数据测试。ChatVault 只读取这台电脑上已有的聊天记录。首次接入通常需要取得本机数据库密钥，能否取得取决于系统和客户端版本，见[平台与版本支持](#平台与版本支持)。取不到时，也可以导入聊天 ZIP 或使用自备密钥。
 
 ## 安装
 
 ### 让 AI 帮你装（推荐）
 
-在 **macOS** 上，把下面这句话发给 Claude Code、Codex、Cursor 或 Antigravity。Windows 和 Linux 仍在测试中，请先查看[平台与版本支持](#平台与版本支持)。
+在 **macOS** 上，把下面这句话发给 Claude Code、Codex、Cursor 或 Antigravity。Windows 和 Linux 用户请先看[上表](#我的电脑能用吗)。
 
 ```text
 请按 https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/skills/chatvault-mcp-setup/SKILL.md

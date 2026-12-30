@@ -18,17 +18,17 @@ For Desktop Chat 4.x. Search runs on your computer, with no telemetry and read-o
 
 | System | Status | Notes |
 | --- | --- | --- |
-| macOS | Primary platform | Client 4.0 / 4.1 / 4.2 |
-| Windows | In testing | Key access and core sync verified on Windows 11 ARM64 with client 4.2.2. Other features are mostly tested with synthetic data. |
-| Linux | In testing | Key access and core sync verified on Ubuntu 24.04 arm64 with client 4.1.13. Other features are mostly tested with synthetic data. |
+| macOS | Supported | Primary platform, client 4.0 / 4.1 / 4.2 |
+| Windows | In testing | Key access and core sync verified (Windows 11 ARM64, 4.2.2) |
+| Linux | In testing | Key access and core sync verified (Ubuntu 24.04 arm64, 4.1.13) |
 
-ChatVault only reads history already stored on this computer. First-time setup usually needs the local database key, and whether that works depends on your system and client version. See [platform and version support](#platform-and-version-support). If the key is unavailable, you can import a chat ZIP or supply your own key.
+Other Windows and Linux features are mostly tested with synthetic data. ChatVault only reads history already stored on this computer. First-time setup usually needs the local database key, and whether that works depends on your system and client version. See [platform and version support](#platform-and-version-support). If the key is unavailable, you can import a chat ZIP or supply your own key.
 
 ## Install
 
 ### Let your AI set it up (recommended)
 
-On **macOS**, paste this into Claude Code, Codex, Cursor or Antigravity. Windows and Linux are in testing. Check [platform and version support](#platform-and-version-support) first.
+On **macOS**, paste this into Claude Code, Codex, Cursor or Antigravity. On Windows or Linux, check [the table above](#will-it-work-on-my-computer) first.
 
 ```text
 Follow https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/skills/chatvault-mcp-setup/SKILL.md
