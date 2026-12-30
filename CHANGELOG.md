@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.0] - Pending release
+## [0.13.0] - 2026-12-30
 
 ### Added
 - [Call handoff](docs/TOOLS.md) (#60). Use `calls --transcripts --open ID --handoff` to review a saved call without opening the viewer.
