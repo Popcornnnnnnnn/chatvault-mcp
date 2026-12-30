@@ -42,6 +42,8 @@ test("only same-repository owner PRs use local macOS testing", () => {
 test("waits for a matching owner result", async () => {
   const claimed = Array(5).fill([status("pending")]);
   assert.equal(await run([[], new Error("502"), ...claimed, [status("success")]]), true);
+  const outage = Array(5).fill(new Error("502"));
+  assert.equal(await run([[status("pending")], ...outage, [status("success")]]), true);
   await assert.rejects(run([[status("failure")]]), /reported failure/);
   await assert.rejects(run([[status("error")]]), /reported error/);
   await assert.rejects(run([[status("pending")]]), /Timed out/);

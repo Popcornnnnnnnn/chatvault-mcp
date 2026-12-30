@@ -24,6 +24,7 @@ async function wait(github, context, tree, attempt, {
   if (!eligible(context, tree, "true")) throw new Error("Local macOS results are only accepted for owner PRs");
   const description = expected(context, tree, attempt);
   const start = now();
+  let claimed = false;
   for (;;) {
     let proof;
     try {
@@ -38,8 +39,9 @@ async function wait(github, context, tree, attempt, {
     const state = proof?.description === description ? proof.state : null;
     if (state === "success") return true;
     if (state === "failure" || state === "error") throw new Error(`Local macOS suites reported ${state}`);
+    claimed ||= state === "pending";
     const waited = now() - start;
-    if (!state && waited >= claimMs)
+    if (!claimed && waited >= claimMs)
       throw new Error("The local macOS worker did not start. Rerun, or unset the LOCAL_MACOS_CI variable and rerun all jobs to use a hosted runner.");
     if (waited >= resultMs) throw new Error("Timed out waiting for local macOS results");
     await sleep(intervalMs);

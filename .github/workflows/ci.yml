@@ -76,7 +76,7 @@ jobs:
       # Owner PRs go straight to the owner's local macOS VM. Unset LOCAL_MACOS_CI to use hosted runners.
       - name: Choose local macOS testing for owner PRs
         id: local
-        if: github.event_name == 'pull_request' && vars.LOCAL_MACOS_CI == 'true' && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
+        if: github.event_name == 'pull_request' && vars.LOCAL_MACOS_CI == 'true' && github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.user.id == 63286611 && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
         uses: actions/github-script@v9
         env:
           TREE: ${{ steps.diff.outputs.tree }}
@@ -132,6 +132,9 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       # The local worker reads the tree from this step name. Post-merge reuse reads it too.
+      - name: Require an owner PR for local macOS results
+        if: needs.changes.outputs.local-mac == 'true' && !(github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.user.id == 63286611)
+        run: exit 1
       - name: Await local macOS suites for tree ${{ needs.changes.outputs.tree }}
         if: needs.changes.outputs.local-mac == 'true'
         uses: actions/github-script@v9
