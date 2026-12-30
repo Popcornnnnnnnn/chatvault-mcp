@@ -1,0 +1,53 @@
+# Copyright (C) 2026 chatvault-mcp contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Exercise only function definitions with synthetic OCR. No native clicks or keys.
+param([string]$Adapter)
+$ErrorActionPreference = "Stop"
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Resolve-Path $Adapter).Path, [ref]$null, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$allowed = @("U", "Find-TransferLabel", "Assert-FileTransfer", "Open-FileTransfer",
+    "Get-OcrTextLower", "Test-AnyText", "Get-GroupNameGuess", "Handle-JoinSurface")
+foreach ($node in $ast.EndBlock.Statements) {
+    if ($node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $allowed -contains $node.Name) {
+        . ([scriptblock]::Create($node.Extent.Text))
+    }
+}
+function Write-DebugLog {}
+function Focus-Window {}
+function Assert-Foreground {}
+function Invoke-WindowOcr { return $script:ocr }
+function Set-PreviewReason { $script:attempts++; return $script:verified }
+function New-Line($text, $x, $y) { return @{Text=$text; X=$x; Y=$y; H=15} }
+function Expect-Stop($action, $expected) {
+    try { & $action } catch {
+        if ($_.Exception.Message -eq $expected) { return }
+        throw
+    }
+    throw "Expected stop: $expected"
+}
+$ocr = @{Rect=@(0,0,1000,800); Lines=@((New-Line "File Transfer test" 120 130))}
+Expect-Stop { Open-FileTransfer 1 1 } "Cannot locate File Transfer in sidebar"
+$ocr.Lines = @((New-Line "File Transfer" 120 130), (New-Line "File Transfer" 350 330))
+Expect-Stop { Assert-FileTransfer 1 } "Cannot confirm File Transfer header"
+$ocr.Lines += (New-Line "File Transfer" 350 30)
+Assert-FileTransfer 1
+$ocr.Lines += (New-Line "File Transfer" 140 240)
+Expect-Stop { Open-FileTransfer 1 1 } "Ambiguous File Transfer label"
+function Check-Preview($text, $kind, $status, $calls) {
+    $script:attempts = 0
+    $script:ocr = @{Text=$text; Lines=@((New-Line $text 50 50))}
+    $result = Handle-JoinSurface @{Kind=$kind; Hwnd=1} "Synthetic reason" $false
+    if ($result.Status -ne $status -or $result.Submitted -ne $false -or $script:attempts -ne $calls) {
+        throw "Wrong preview outcome for $kind / $text"
+    }
+}
+$verified = $true
+Check-Preview "System busy" "appex" "failed" 0
+Check-Preview "Enter a message" "appex" "unclear" 0
+Check-Preview "Apply to join" "main" "unclear" 0
+Check-Preview "Apply to join" "appex" "pending" 1
+$verified = $false
+Check-Preview "Apply to join" "weixin" "unclear" 1
+Write-Output "Preview checks passed"

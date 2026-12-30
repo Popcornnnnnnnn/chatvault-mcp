@@ -14,7 +14,7 @@ Add `auto_join_group` to `config.json` (see `config.example.json` for all fields
     "enabled": true,
     "monitor_groups": ["Demo source group"],
     "apply_reason": "Hi, I'd like to join the project discussion as {sender}.",
-    "auto_submit": true,
+    "auto_submit": false,
     "deduplicate": true,
     "adapter_cmd": "powershell -NoProfile -File C:\\path\\to\\group_join_adapter.ps1",
     "qr_decoder_cmd": ""
@@ -97,6 +97,7 @@ The repository ships `adapters/windows/group_join_adapter.ps1`, a Windows PowerS
   "auto_join_group": {
     "enabled": true,
     "monitor_groups": ["Demo source group"],
+    "auto_submit": false,
     "adapter_cmd": "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\path\\to\\adapters\\windows\\group_join_adapter.ps1"
   }
 }
@@ -109,9 +110,11 @@ It performs only official-client UI steps:
 3. Opens the image's context menu (**Open in new window**), then the viewer's **Extract QR code / 识别图中二维码** action.
 4. Reads the resulting WeChat join page/dialog with Windows OCR, fills the rendered `reason` into the request-message field, and, when `auto_submit` is true, clicks the join/apply button once and reads the confirmation.
 
-With `auto_submit: false` it fills the form and leaves the dialog open for a human to submit; the result is `pending` with `submitted: false`. Expired, full, already-member, pending-approval, busy and failure pages are mapped to the matching adapter statuses; when the outcome cannot be confirmed after a click it returns `unclear` rather than retrying. The adapter does not send the invite link to any external service, and staging uses only the local self-chat. Set `CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG=1` to write step diagnostics to stderr (stdout remains one JSON result).
+Set `auto_submit: false` explicitly in the rule. The workflow defaults to true when omitted. The Windows adapter requires a JSON boolean in the request. In preview mode it only fills a single, labeled, empty, writable Windows UI Automation field on a separate recognized join surface. A verified fill returns `pending` with `submitted: false`. If the form or field cannot be confirmed, expect `unclear` and review manually. This can include WeChat versions that do not expose an accessible edit control.
 
-Because every run sends one image to File Transfer and may leave a page open, use `group-join state` to inspect outcomes and close stray WeChat dialogs before retrying. The adapter closes only its own leftover image viewer / embedded WeChat web view at startup; it never closes the main WeChat window.
+Expired, full, already-member, pending-approval, busy and failure pages are mapped to the matching adapter statuses; when the outcome cannot be confirmed after a click it returns `unclear` rather than retrying. Set `CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG=1` to write step diagnostics to stderr (stdout remains one JSON result).
+
+Even a preview attempts to send the image to File Transfer. Keep that conversation visible in the sidebar, avoid other chats with the same name, and do not interact with the desktop during a run. OCR checks the sidebar and chat header but cannot authenticate a recipient. If recognition fails or focus changes, inspect the chat and any unsent draft before retrying. Use `group-join state` to inspect outcomes. The adapter closes only its own leftover image viewer / embedded WeChat web view at startup; it never closes the main WeChat window.
 
 ## Outcome and deduplication rules
 

@@ -71,6 +71,7 @@ public static class GroupJoinWin {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int n);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
@@ -492,32 +493,44 @@ function Close-StaleUi([uint32]$wxPid, [IntPtr]$mainHwnd) {
     }
 }
 
+function Assert-Foreground([IntPtr]$hwnd) {
+    if ($hwnd -eq [IntPtr]::Zero -or [GroupJoinWin]::GetForegroundWindow() -ne $hwnd) {
+        throw "Expected window lost focus"
+    }
+}
+
+function Find-TransferLabel($ocr, [bool]$header) {
+    $names = @("FileTransfer", (U "\u6587\u4ef6\u4f20\u8f93\u52a9\u624b"))
+    $found = $null
+    foreach ($line in $ocr.Lines) {
+        if ($names -notcontains (([string]$line.Text) -replace '\s', '')) { continue }
+        if ($header) {
+            if ($line.X -lt $ocr.Rect[2] * 0.28 -or $line.Y -gt $ocr.Rect[3] * 0.10) { continue }
+        } elseif ($line.X -ge $ocr.Rect[2] * 0.28) { continue }
+        if ($null -ne $found) { throw "Ambiguous File Transfer label" }
+        $found = $line
+    }
+    return $found
+}
+
+function Assert-FileTransfer([IntPtr]$mainHwnd) {
+    $ocr = Invoke-WindowOcr $mainHwnd
+    if ($null -eq (Find-TransferLabel $ocr $true)) { throw "Cannot confirm File Transfer header" }
+    Assert-Foreground $mainHwnd
+}
+
 function Open-FileTransfer([IntPtr]$mainHwnd, [uint32]$wxPid) {
     Focus-Window $mainHwnd
-    $rect = [GroupJoinWin]::RectOf($mainHwnd)
     $ocr = Invoke-WindowOcr $mainHwnd
-    $labelNeedles = @("File Transfer", (U "\u6587\u4ef6\u4f20\u8f93\u52a9\u624b"))
-    $line = $null
-    foreach ($candidate in $ocr.Lines) {
-        if ($candidate.X -gt ([double]$rect[2] * 0.28)) { continue }
-        foreach ($needle in $labelNeedles) {
-            if (([string]$candidate.Text).ToLowerInvariant().Contains(([string]$needle).ToLowerInvariant())) {
-                $line = $candidate; break
-            }
-        }
-        if ($line -ne $null) { break }
-    }
-    if ($line -ne $null) {
-        $pt = Get-LineScreenPoint $ocr $line
-        $x = $pt[0]; $y = $pt[1]
-    } else {
-        $x = [int]($rect[0] + 0.13 * $rect[2])
-        $y = [int]($rect[1] + 0.16 * $rect[3])
-    }
-    Write-DebugLog ("open File Transfer click=" + $x + "," + $y + " rect=" + ($rect -join ","))
-    [GroupJoinWin]::Click($x, $y)
+    $line = Find-TransferLabel $ocr $false
+    if ($null -eq $line) { throw "Cannot locate File Transfer in sidebar" }
+    $pt = Get-LineScreenPoint $ocr $line
+    Assert-Foreground $mainHwnd
+    [GroupJoinWin]::Click($pt[0], $pt[1])
     Start-Sleep -Milliseconds 900
+    Assert-FileTransfer $mainHwnd
 }
+
 function Send-StagingImage([IntPtr]$mainHwnd, [uint32]$wxPid, [string]$imagePath) {
     Open-FileTransfer $mainHwnd $wxPid
     $rect = [GroupJoinWin]::RectOf($mainHwnd)
@@ -526,8 +539,10 @@ function Send-StagingImage([IntPtr]$mainHwnd, [uint32]$wxPid, [string]$imagePath
     $y = [int]($rect[1] + 0.92 * $rect[3])
     [GroupJoinWin]::Click($x, $y)
     Start-Sleep -Milliseconds 350
+    Assert-FileTransfer $mainHwnd
     Send-Keys "^v"
     Start-Sleep -Milliseconds 1400
+    Assert-FileTransfer $mainHwnd
     Send-Keys "{ENTER}"
     Start-Sleep -Milliseconds 2200
     # Re-select File Transfer so the chat pane is rendered and scrolled to the new image.
@@ -579,8 +594,7 @@ function Open-ViewerFromImage([IntPtr]$mainHwnd, [uint32]$wxPid, [int[]]$qrPoint
         $pt = Get-LineScreenPoint $popOcr $line
         [GroupJoinWin]::Click($pt[0], $pt[1])
     } else {
-        $pr = $popOcr.Rect
-        [GroupJoinWin]::Click([int]($pr[0] + 0.40 * $pr[2]), [int]($pr[1] + 0.72 * $pr[3]))
+        throw "Required image menu action not recognized"
     }
     Start-Sleep -Milliseconds 1500
     $viewer = [GroupJoinWin]::FindViewerWindow($wxPid, $mainHwnd)
@@ -606,8 +620,7 @@ function Request-ExtractQr([uint32]$wxPid, [IntPtr]$viewer) {
         $pt = Get-LineScreenPoint $popOcr $line
         [GroupJoinWin]::Click($pt[0], $pt[1])
     } else {
-        $pr = $popOcr.Rect
-        [GroupJoinWin]::Click([int]($pr[0] + 0.40 * $pr[2]), [int]($pr[1] + 0.70 * $pr[3]))
+        throw "Required image menu action not recognized"
     }
 }
 
@@ -659,6 +672,28 @@ function Get-GroupNameGuess($ocr) {
     return $best
 }
 
+function Set-PreviewReason([IntPtr]$hwnd, [string]$reason) {
+    # Never click an OCR coordinate or simulate keystrokes in a preview.
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $condition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Edit)
+    $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($edits.Count -ne 1) { return $false }
+    $edit = $edits[0]
+    $info = $edit.Current
+    if ($info.IsOffscreen -or $info.IsPassword -or -not $info.IsEnabled) { return $false }
+    $names = @("Reason", "Enter a message", "Leave a message", "Apply message",
+               (U "\u7533\u8bf7\u7406\u7531"), (U "\u9a8c\u8bc1\u4fe1\u606f"), (U "\u7559\u8a00"))
+    if ($names -notcontains $info.Name.Trim()) { return $false }
+    $value = $null
+    if (-not $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$value)) { return $false }
+    if ($value.Current.IsReadOnly -or $value.Current.Value -ne "") { return $false }
+    Assert-Foreground $hwnd
+    $value.SetValue($reason)
+    return ($value.Current.Value -ceq $reason)
+}
+
 function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSubmit) {
     $hwnd = [IntPtr]$surface.Hwnd
     Focus-Window $hwnd
@@ -690,6 +725,17 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
     if (Test-AnyText $low $busy) { return @{ Status = "failed"; Submitted = $false; Group = $group; Message = "WeChat returned System busy (invalid, expired or unreachable group code)"; Retryable = $true } }
     if (Test-AnyText $low $failedWords) { return @{ Status = "failed"; Submitted = $false; Group = $group; Message = "WeChat join page reported a failure"; Retryable = $true } }
 
+    if (-not $autoSubmit) {
+        $actions = @("Apply to join", "Request to join", "Join group", "Join chat",
+                     (U "\u7533\u8bf7\u52a0\u5165"), (U "\u52a0\u5165\u7fa4\u804a"))
+        $confirmed = @($ocr.Lines | Where-Object { $actions -contains ([string]$_.Text).Trim() })
+        if ($surface.Kind -ne "main" -and $confirmed.Count -eq 1 -and
+            -not [string]::IsNullOrWhiteSpace($reason) -and (Set-PreviewReason $hwnd $reason)) {
+            return @{ Status = "pending"; Submitted = $false; Group = $group; Message = "join form ready; auto_submit=false"; Retryable = $false }
+        }
+        return @{ Status = "unclear"; Submitted = $false; Group = ""; Message = "join form or reason field not verified"; Retryable = $false }
+    }
+
     # Join form: optional reason input plus a join/apply button.
     $inputNeedles = @("enter a message", "message", "reason", "say something", "leave a message", "apply message", "input", "please enter", (U "\u7533\u8bf7\u7406\u7531"), (U "\u7559\u8a00"), (U "\u5907\u6ce8"), (U "\u9a8c\u8bc1\u4fe1\u606f"), (U "\u9a8c\u8bc1"), (U "\u8bf4\u4e00\u53e5"), (U "\u8bf7\u8f93\u5165"))
     $buttonNeedles = @("join group", "join chat", "apply to join", "send request", "request to join", "join now", "join", "apply", "send", "confirm", "done", "ok", (U "\u52a0\u5165\u7fa4\u804a"), (U "\u7533\u8bf7\u52a0\u5165"), (U "\u52a0\u5165"), (U "\u7533\u8bf7"), (U "\u53d1\u9001"), (U "\u786e\u5b9a"), (U "\u5b8c\u6210"))
@@ -716,10 +762,6 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
         Write-DebugLog "no reason input placeholder found"
     }
 
-    if (-not $autoSubmit) {
-        return @{ Status = "pending"; Submitted = $false; Group = $group; Message = "join form ready; auto_submit=false"; Retryable = $false }
-    }
-
     if ($inputLine -ne $null) {
         $ocr = Invoke-WindowOcr $hwnd
         $group = Get-GroupNameGuess $ocr
@@ -741,25 +783,6 @@ function Handle-JoinSurface([hashtable]$surface, [string]$reason, [bool]$autoSub
     }
     if ($buttonExact -ne $null) { $buttonLine = $buttonExact }
     if ($buttonLine -eq $null) {
-        # Last resort: press Tab/Enter only when the page clearly looks like a join form.
-        if (Test-AnyText $low @("join", (U "\u52a0\u5165"), (U "\u7533\u8bf7"))) {
-            Send-Keys "{TAB}"
-            Start-Sleep -Milliseconds 200
-            Send-Keys "{ENTER}"
-            $script:Submitted = $true
-            Start-Sleep -Milliseconds 2200
-            $after = Invoke-WindowOcr $hwnd
-            $afterLow = Get-OcrTextLower $after
-            $group2 = Get-GroupNameGuess $after
-            if ($group2) { $group = $group2 }
-            if (Test-AnyText $afterLow $already) { return @{ Status = "already_member"; Submitted = $true; Group = $group; Message = "already a member"; Retryable = $false } }
-            if (Test-AnyText $afterLow $joined) { return @{ Status = "joined"; Submitted = $true; Group = $group; Message = "joined group"; Retryable = $false } }
-            if (Test-AnyText $afterLow $pending) { return @{ Status = "pending"; Submitted = $true; Group = $group; Message = "join request submitted; waiting for approval"; Retryable = $false } }
-            if (Test-AnyText $afterLow $expired) { return @{ Status = "expired"; Submitted = $true; Group = $group; Message = "group QR code expired"; Retryable = $false } }
-            if (Test-AnyText $afterLow $full) { return @{ Status = "full"; Submitted = $true; Group = $group; Message = "group is full"; Retryable = $false } }
-            if (Test-AnyText $afterLow $failedWords) { return @{ Status = "failed"; Submitted = $true; Group = $group; Message = "WeChat reported a failure after submit"; Retryable = $false } }
-            return @{ Status = "unclear"; Submitted = $true; Group = $group; Message = "submitted; outcome not confirmed"; Retryable = $false }
-        }
         return @{ Status = "unclear"; Submitted = $false; Group = $group; Message = "join page opened but no join button was recognized"; Retryable = $false }
     }
 
@@ -790,6 +813,9 @@ try {
     if ([string]$req.schema -ne "wechat.core.group_join.request.v1") { Write-Result "failed" $false "" "Unsupported request schema" $true }
     if ([string]$req.action -ne "join_group") { Write-Result "failed" $false "" "Unsupported action" $true }
 
+    if ($req.auto_submit -isnot [bool]) { Write-Result "failed" $false "" "auto_submit must be a JSON boolean" $false }
+    $autoSubmit = $req.auto_submit
+
     $main = [GroupJoinWin]::FindWeixinMain()
     if ($main -eq [IntPtr]::Zero) {
         if ([GroupJoinWin]::HasLoginWindow()) { Write-Result "failed" $false "" "WeChat is not logged in" $true }
@@ -817,8 +843,6 @@ try {
     Write-DebugLog ("join surface kind=" + $surface.Kind + " hwnd=" + $surface.Hwnd)
     $reason = [string]$req.reason
     if ($null -eq $reason) { $reason = "" }
-    $autoSubmit = $true
-    if ($req.PSObject.Properties.Name -contains "auto_submit") { $autoSubmit = [bool]$req.auto_submit }
     $result = Handle-JoinSurface $surface $reason $autoSubmit
     Write-Result ([string]$result.Status) ([bool]$result.Submitted) ([string]$result.Group) ([string]$result.Message) ([bool]$result.Retryable)
 } catch {
