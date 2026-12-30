@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Iterable, Iterator, Literal
@@ -24,7 +25,8 @@ from typing import Iterable, Iterator, Literal
 from pydantic import BaseModel, ConfigDict
 
 from chatvault_mcp.private_files import cross_process_file_lock, private_output, reject_path_symlinks
-from chatvault_mcp.workflow.files import FileAdapter
+from chatvault_mcp.workflow.adapters import AdapterError, ConflictError
+from chatvault_mcp.workflow.files import FileAdapter, StaleProposal
 from chatvault_mcp.workflow.ledger import (
     AuditEvent,
     ExecutionLedger,
@@ -35,7 +37,7 @@ from chatvault_mcp.workflow.ledger import (
 )
 from chatvault_mcp.workflow.model import ActionProposal, seal_proposal
 from chatvault_mcp.workflow.parser import ProposalBook, message_evidence
-from chatvault_mcp.workflow.policy import WorkflowPolicy
+from chatvault_mcp.workflow.policy import PolicyError, WorkflowPolicy
 from chatvault_mcp.workflow.sources import Event, Rules, digest
 
 
@@ -175,6 +177,64 @@ class Runner:
         view = record_projection(record)
         keys = ("proposal_id", "state", "reason", "adapter", "target", "summary")
         return {**{k: view[k] for k in keys}, "interrupted": record.idempotency_key == self.stored.executing}
+
+    def review(self, *, limit: int = 20) -> dict:
+        """Return a bounded, read-only review of pending previews and approvals."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise LedgerError("Review limit must be between 1 and 100.")
+        pending = [
+            record
+            for record in self.by_id.values()
+            if record.state in (ExecutionState.PREVIEW, ExecutionState.APPROVED)
+        ]
+        counts = Counter((r.proposal.adapter, r.proposal.target) for r in pending)
+        # Count all contenders, but only expose IDs from the requested page.
+        rows: dict[tuple[str, str], list[str]] = {}
+        items = []
+        for record in pending[:limit]:
+            proposal = record.proposal
+            view = record_projection(record)
+            adapter = self.adapters[proposal.adapter]
+            interrupted = self.stored.executing == record.idempotency_key
+            conflicts: list[str] = []
+            if self.stored.executing is not None:
+                conflicts.append("interrupted" if interrupted else "recovery_pending")
+            try:
+                self.ledger.policy.validate_proposal(proposal)
+                adapter.check(proposal, recovering=interrupted)
+            except PolicyError:
+                conflicts.append("policy_invalid")
+            except StaleProposal:
+                conflicts.append("stale")
+            except ConflictError:
+                conflicts.append("export_conflict")
+            except AdapterError:
+                conflicts.append("adapter_conflict")
+            row = proposal.adapter, proposal.target
+            if counts[row] > 1:
+                conflicts.append("same_row")
+                rows.setdefault(row, []).append(record.idempotency_key)
+            items.append(
+                {
+                    **view,
+                    "kind": "compensation" if proposal.evidence[0].kind == "operation" else "ordinary",
+                    "output": adapter.path.name,
+                    "revision": proposal.preconditions.expected_revision + 1,
+                    "interrupted": interrupted,
+                    "fresh": not conflicts,
+                    "conflicts": conflicts,
+                }
+            )
+        return {
+            "limit": limit,
+            "total": len(pending),
+            "truncated": len(pending) > len(items),
+            "proposals": items,
+            "row_conflicts": [
+                {"adapter": a, "target": t, "total": counts[a, t], "proposal_ids": ids}
+                for (a, t), ids in rows.items()
+            ],
+        }
 
     def show(self, key: str) -> dict:
         record = self.by_id.get(key)

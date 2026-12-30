@@ -66,6 +66,9 @@ struct RulePage: View {
                     m.t("新建规则，先试算再启用。", "Create a rule, test a message, then review activation."))
             }
         }
+        .onChange(of: filtered.contains { $0.id == "launch" }) { visible in
+            if !visible && m.guideStep == .rule { m.dismissGuide() }
+        }
     }
 }
 
@@ -76,6 +79,7 @@ private struct RuleListRow: View {
     let active: Bool
     var body: some View {
         Button {
+            if m.guideStep == .rule && row.id != "launch" { m.dismissGuide() }
             m.focusedRule = row.id
         } label: {
             VStack(alignment: .leading, spacing: 11) {
@@ -250,6 +254,7 @@ private struct Trial: View {
     @State private var target = ""
     @State private var trigger = "text"
     @State private var response = Value.null
+    var guided: Bool { m.demo && m.guideStep == .rule && row.id == "launch" }
     var peers: [Value] {
         m.contacts.filter { item in
             item["joined"].bool && (row["peers"].items.isEmpty || row["peers"].strings.contains(item.id))
@@ -276,8 +281,8 @@ private struct Trial: View {
             HStack(spacing: 10) {
                 TextField(m.t("输入合成消息", "Type a sample message"), text: $text).textFieldStyle(.roundedBorder)
                     .controlSize(.large)
-                Button(m.t("试算本条", "Test rule")) { test(false) }.buttonStyle(ActionStyle()).disabled(!valid)
-                if m.demo {
+                Button(m.t("试算本条", "Test rule")) { test(false) }.buttonStyle(ActionStyle(primary: guided)).disabled(!valid)
+                if m.demo && !guided {
                     Button(m.t("本地演练", "Rehearse")) { test(true) }.buttonStyle(ActionStyle(primary: true)).disabled(
                         !valid)
                 }
@@ -291,6 +296,8 @@ private struct Trial: View {
                         separator: "  ·  ")
                 )
                 .captionStyle().lineLimit(3)
+            } else if guided {
+                Text(m.t("可修改示例消息再试。", "Edit the sample to try a different message.")).captionStyle()
             } else {
                 Text(
                     m.t(
@@ -299,6 +306,9 @@ private struct Trial: View {
                 ).captionStyle()
             }
         }.padding(.horizontal, 24).padding(.vertical, 16)
+            .onAppear {
+                if text.isEmpty && guided { text = m.guideSampleText }
+            }
             .onChange(of: text) { _ in response = .null }
             .onChange(of: target) { _ in response = .null }
             .onChange(of: trigger) { _ in response = .null }

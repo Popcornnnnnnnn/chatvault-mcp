@@ -31,6 +31,10 @@ struct DeskRoot: View {
                     VStack(spacing: 0) {
                         Toolbar()
                         DividerLine()
+                        if model.demo, let step = model.guideStep {
+                            GuideCard(step: step)
+                            DividerLine()
+                        }
                         page.id(model.selected + model.section.id + model.data["view_stamp"].string)
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -224,6 +228,9 @@ private struct Toolbar: View {
             Spacer()
             Chip(m.demo ? m.t("离线演示", "Offline demo") : m.t("本地副本", "Local copy"), "jade", icon: "lock.shield")
             HStack(spacing: 1) {
+                if m.demo {
+                    IconButton("sparkles", m.t("演示导览", "Demo guide")) { m.openGuide() }
+                }
                 if m.maintenanceOptions != .null {
                     IconButton(
                         m.startup["state"] == "warning" ? "exclamationmark.circle" : "info.circle",

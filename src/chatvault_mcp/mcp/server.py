@@ -4855,6 +4855,9 @@ def create_mcp_server(
         def _graph_resource(view: str, target: str = "") -> str:
             def _impl() -> dict:
                 try:
+                    # New local CLI views require explicit opt-in here.
+                    if view not in {"stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts"}:
+                        raise MemoryGraphError("Unknown graph view.")
                     result = LocalGraph(reader, policy_provider).query(view, target)
                 except MemoryGraphError:
                     raise

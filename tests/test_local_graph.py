@@ -92,6 +92,28 @@ def graph(tmp_path, monkeypatch):
         yield LocalGraph(reader, PolicyProvider())
 
 
+@pytest.fixture
+def context_graph(graph):
+    for shard in graph.reader.shards.discover_shards():
+        with closing(sqlite3.connect(shard)) as db, db:
+            for table in (DM_TABLE, GROUP_TABLE):
+                db.execute(f'DELETE FROM "{table}"')
+    return graph
+
+
+def _seed_context(graph):
+    with closing(sqlite3.connect(graph.reader.msg_dir / "message_0.db")) as db, db:
+        _insert(db, DM_TABLE, 10, 1101, 1, "I will deliver 500 units of SKU-42 by Friday.", ts=1000)
+        _insert(db, DM_TABLE, 11, 1102, 1, "We decided to launch Project Atlas on June 1.", ts=1100)
+        _insert(db, DM_TABLE, 12, 1103, 1, "I prefer email over Slack.", ts=1200)
+        _insert(db, DM_TABLE, 13, 1104, 3, "I will deliver 20 units of SKU-7 by Friday.", ts=1300)
+        _insert(db, DM_TABLE, 14, 1105, 1, "Actually, change qty from 500 to 300.", ts=2000)
+        _insert(db, DM_TABLE, 15, 1106, 1, "Update: launch date changed from June 1 to June 15.", ts=2100)
+        _insert(db, GROUP_TABLE, 20, 1201, 2, "I prefer tea over coffee.", ts=1150)
+        _insert(db, GROUP_TABLE, 21, 1202, 1, "We decided to adopt 方案 B.", ts=1250)
+        _insert(db, GROUP_TABLE, 22, 1203, 2, "I will ship 10 units of SKU-9 by Friday.", ts=1260)
+
+
 def test_snapshot_queries_incremental_and_rebuild(graph):
     with pytest.raises(MemoryGraphError, match="update"):
         graph.query("stats")
@@ -258,6 +280,8 @@ async def test_mcp_opt_in_read_only_live_policy(graph, monkeypatch):
     graph.update()
     assert (await read("stats"))["messages"] == 6
     assert (await read("topics/Bob"))["items"][0]["name"] == "Project Secret"
+    assert (await read("facts/Bob"))["items"][0]["actor"] == "bob"
+    assert (await read("context/Bob"))["schema"] == "wechat.core.error.v1"
     monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Bob")
     assert (await read("topics/Bob"))["schema"] == "wechat.core.error.v1"
     graph.update()
@@ -322,3 +346,148 @@ def test_unknown_database_and_symlink_are_never_overwritten(graph):
         graph.update()
     with pytest.raises(OSError):
         graph.query("stats")
+
+
+def _context(graph, target, **kwargs):
+    return graph.query("context", target, **kwargs)
+
+
+def test_context_card_groups_facts_and_time_boundaries(context_graph):
+    _seed_context(context_graph)
+    context_graph.update()
+    card = _context(context_graph, "Alice A")
+    assert card["target"] == {"id": "alice", "name": "Alice A", "kind": "person"}
+    assert set(card["groups"]) == {"commitments", "decisions", "preferences"}
+    assert [f["attributes"]["quantity"] for f in card["groups"]["commitments"]] == [300, 20]
+    assert "June 15" in card["groups"]["decisions"][0]["summary"]
+    assert "方案 B" in card["groups"]["decisions"][1]["summary"]
+    assert len(card["groups"]["preferences"]) == 1
+    assert card["groups"]["preferences"][0]["attributes"]["preferred"] == "email"
+    dumped = json.dumps(card)
+    assert "tea over coffee" not in dumped and "SKU-9" not in dumped and "bob" not in dumped.lower()
+
+    commitment = card["groups"]["commitments"][0]
+    assert commitment["id"]
+    assert commitment["session"] == DM
+    assert commitment["actor"] == "alice"
+    assert commitment["server_id"] == "1105"
+    assert commitment["local_id"] == "14"
+    assert commitment["valid_from"] == 2000 and commitment["valid_to"] is None
+    group_decision = card["groups"]["decisions"][1]
+    assert group_decision["session"] == ROOM
+    assert group_decision["actor"] == "alice"
+    self_commitment = card["groups"]["commitments"][1]
+    assert self_commitment["session"] == DM and self_commitment["actor"] == "self"
+
+    before = _context(context_graph, "Alice A", at=0)
+    assert before["target"]["id"] == "alice"
+    assert all(items == [] for items in before["groups"].values())
+    start = _context(context_graph, "Alice A", at=1000)
+    assert [f["attributes"]["quantity"] for f in start["groups"]["commitments"]] == [500]
+    assert start["groups"]["decisions"] == [] and start["groups"]["preferences"] == []
+    just_before = _context(context_graph, "Alice A", at=1999)
+    assert [f["attributes"]["quantity"] for f in just_before["groups"]["commitments"]] == [20, 500]
+    assert [f["attributes"]["date"] for f in just_before["groups"]["decisions"] if "date" in f["attributes"]] == ["June 1"]
+    assert all("June 15" not in f["summary"] for f in just_before["groups"]["decisions"])
+    corrected = _context(context_graph, "Alice A", at=2000)
+    assert [f["attributes"]["quantity"] for f in corrected["groups"]["commitments"]] == [300, 20]
+    assert [f["attributes"]["date"] for f in corrected["groups"]["decisions"] if "date" in f["attributes"]] == ["June 1"]
+    decision_cut = _context(context_graph, "Alice A", at=2100)
+    assert decision_cut["groups"]["decisions"][0]["attributes"]["date"] == "June 15"
+    assert "方案 B" in decision_cut["groups"]["decisions"][1]["summary"]
+    assert _context(context_graph, "Alice A", at=9999) == card
+
+
+def test_context_limits_and_empty_resolution(context_graph):
+    _seed_context(context_graph)
+    context_graph.update()
+    full = _context(context_graph, "Alice A")
+    assert [len(full["groups"][key]) for key in ("commitments", "decisions", "preferences")] == [2, 2, 1]
+    limited = _context(context_graph, "Alice A", limit=1)
+    assert [len(limited["groups"][key]) for key in ("commitments", "decisions", "preferences")] == [1, 1, 1]
+    assert limited["groups"]["commitments"][0]["attributes"]["quantity"] == 300
+    assert "June 15" in limited["groups"]["decisions"][0]["summary"]
+    assert limited == _context(context_graph, "Alice A", limit=1)
+    next_page = _context(context_graph, "Alice A", limit=1, offset=1)
+    assert next_page["groups"]["commitments"][0]["attributes"]["quantity"] == 20
+    assert next_page["groups"]["decisions"][0]["session"] == ROOM
+    assert next_page["groups"]["preferences"] == []
+
+    assert _context(context_graph, "missing") == {
+        "target": None,
+        "groups": {"commitments": [], "decisions": [], "preferences": []},
+    }
+    with pytest.raises(MemoryGraphError, match="contact"):
+        _context(context_graph, "Team")
+    with closing(sqlite3.connect(context_graph.reader.contact_db)) as db, db:
+        db.execute("UPDATE contact SET remark='Bob' WHERE username='self'")
+    context_graph.update()
+    with pytest.raises(MemoryGraphError, match="Ambiguous"):
+        _context(context_graph, "Bob")
+    assert _context(context_graph, "bob")["target"]["id"] == "bob"
+    exact = _context(context_graph, "self")
+    assert exact["target"] == {"id": "self", "name": "Bob", "kind": "person"}
+    assert [f["attributes"]["quantity"] for f in exact["groups"]["commitments"]] == [20]
+
+
+def test_context_privacy_exclusions(context_graph, monkeypatch):
+    _seed_context(context_graph)
+    context_graph.update()
+    baseline = _context(context_graph, "Alice A")
+    assert "tea over coffee" not in json.dumps(baseline) and "SKU-9" not in json.dumps(baseline)
+    assert any("tea over coffee" in f["summary"] for f in _context(context_graph, "Bob")["groups"]["preferences"])
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_TAGS", "internal")
+    with pytest.raises(MemoryGraphError, match="update"):
+        _context(context_graph, "Alice A")
+    context_graph.update()
+    without_bob = _context(context_graph, "Alice A")
+    dumped = json.dumps(without_bob)
+    assert without_bob["target"]["id"] == "alice"
+    assert "tea over coffee" not in dumped and "SKU-9" not in dumped and "bob" not in dumped.lower()
+    assert any("方案" in f["summary"] for f in without_bob["groups"]["decisions"])
+    assert _context(context_graph, "Bob") == {
+        "target": None,
+        "groups": {"commitments": [], "decisions": [], "preferences": []},
+    }
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_GROUPS", "Team")
+    context_graph.update()
+    without_group = _context(context_graph, "Alice A")
+    assert "方案" not in json.dumps(without_group, ensure_ascii=False)
+    assert all(
+        item["session"] != ROOM
+        for items in without_group["groups"].values() for item in items
+    )
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Alice A")
+    context_graph.update()
+    empty = _context(context_graph, "Alice A")
+    assert empty == {
+        "target": None,
+        "groups": {"commitments": [], "decisions": [], "preferences": []},
+    }
+    assert "Alice" not in json.dumps(empty)
+
+
+def test_cli_context_card_and_errors(context_graph):
+    _seed_context(context_graph)
+    context_graph.update()
+    runner = CliRunner()
+    base = ["graph", "context", "Alice A", "--db-dir", str(context_graph.reader.db_dir)]
+    result = runner.invoke(main, [*base, "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["schema"] == "wechat.graph.v1" and payload["view"] == "context"
+    assert payload["target"]["id"] == "alice"
+    assert [f["attributes"]["quantity"] for f in payload["groups"]["commitments"]] == [300, 20]
+    at_result = runner.invoke(main, [*base, "--at", "2000", "--json"])
+    assert at_result.exit_code == 0, at_result.output
+    assert [f["attributes"]["quantity"] for f in json.loads(at_result.output)["groups"]["commitments"]] == [300, 20]
+    early = runner.invoke(main, [*base, "--at", "0", "--json"])
+    assert early.exit_code == 0, early.output
+    assert all(items == [] for items in json.loads(early.output)["groups"].values())
+    assert runner.invoke(main, ["graph", "context", "--db-dir", str(context_graph.reader.db_dir)]).exit_code == 2
+    assert runner.invoke(main, [*base, "--history"]).exit_code == 2
+    missing = runner.invoke(main, ["graph", "context", "missing", "--db-dir", str(context_graph.reader.db_dir), "--json"])
+    assert missing.exit_code == 0, missing.output
+    assert json.loads(missing.output)["target"] is None

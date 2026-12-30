@@ -28,6 +28,6 @@ The builder runs the full offline kit checks, then starts the packaged launcher 
 
 This runs the real SwiftUI window offscreen in English and Chinese, checks startup, controls, locking and silent video playback, and deletes the temporary home, workspaces and screenshots. The launcher accepts no profile or program overrides.
 
-For a manual smoke test, open **ChatVault Demo.app** in Finder, select **demo-alpha** and inspect the sample inbox. Switch to **demo-bravo** with **⌘0**, then close the window and reopen the app to start fresh. Use synthetic input only.
+For a manual smoke test, open **ChatVault Demo.app** in Finder, select **demo-alpha** and follow or dismiss the local **Demo guide** (reopen it from the toolbar sparkle button), then inspect the sample inbox. Switch to **demo-bravo** with **⌘0**, then close the window and reopen the app to start fresh. Use synthetic input only.
 
 This is a local development build for the build Mac. The offscreen check does not verify Finder launch, Gatekeeper, VoiceOver or a live client. Developer ID signing, notarization, installation, Windows packaging and public distribution remain separate work.

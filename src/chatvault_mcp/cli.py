@@ -139,6 +139,10 @@ main.add_command(workflow)
     "--reconcile", type=Path, nargs=2, metavar="PERCEIVED EXISTING",
     help="Preview two JSONL files offline. Report matches, new rows, duplicates and conflicts by line number.",
 )
+@click.option(
+    "--poll-session", metavar="SESSION",
+    help="With --reconcile, read PERCEIVED as saved --show-text poll JSONL for one session label.",
+)
 @click.option("--check", is_flag=True, help="Check local setup and Screen Recording permission without capturing.")
 @click.option("--list-windows", is_flag=True, help="List visible WeChat window IDs and sizes without titles.")
 @click.option("--once", is_flag=True, help="Read the visible chat pane once (default).")
@@ -152,6 +156,7 @@ main.add_command(workflow)
 def vision(
     ctx: click.Context,
     reconcile: tuple[Path, Path] | None,
+    poll_session: str | None,
     check: bool,
     list_windows: bool,
     once: bool,
@@ -165,6 +170,7 @@ def vision(
     """Read visible WeChat bubbles on macOS 14+ or preview JSONL offline.
 
     --reconcile runs without screen, key or DB access and never imports messages.
+    Add --poll-session SESSION to read the first file as saved --show-text poll JSONL.
     Capture outputs one JSON object per poll. Text is omitted unless --show-text is set.
     Keep a single chat visible. Window tracking cannot detect chat switches.
     """
@@ -173,7 +179,9 @@ def vision(
     if reconcile is not None:
         if any((check, list_windows, once, watch, interval, max_polls, window_id, viewport, show_text)):
             raise click.UsageError("--reconcile cannot be combined with capture or diagnostic options.")
-        ctx.exit(run_preview(*reconcile))
+        ctx.exit(run_preview(*reconcile, poll_session=poll_session))
+    if poll_session is not None:
+        raise click.UsageError("--poll-session requires --reconcile.")
     if sum((check, list_windows, once, watch)) > 1:
         raise click.UsageError("Choose one of --check, --list-windows, --once or --watch.")
     if not watch and (max_polls is not None or interval is not None):
@@ -2963,6 +2971,7 @@ def _load_reader_context(
 @main.command("graph")
 @click.argument("action", metavar="ACTION", type=click.Choice([
     "update", "rebuild", "stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts",
+    "context",
 ]))
 @click.argument("target", required=False, default="")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), help="Path to config.json")
@@ -2983,20 +2992,23 @@ def graph_cmd(
     Run update after sync or rebuild to start over. Use stats, people and
     groups for an overview. Use members or neighbors with a TARGET.
     The interactions, topics and facts views optionally filter by TARGET.
+    Use context with a contact TARGET for a grouped fact card.
     """
     from chatvault_mcp.memory.graph import LocalGraph, MemoryGraphError
     from chatvault_mcp.privacy_scope import PolicyProvider, PrivacyMetadataError
 
     if history and action != "facts":
         raise click.UsageError("--history only applies to facts.")
-    if at is not None and action != "facts":
-        raise click.UsageError("--at only applies to facts.")
+    if at is not None and action not in ("facts", "context"):
+        raise click.UsageError("--at only applies to facts and context.")
     if at is not None and history:
         raise click.UsageError("--at and --history cannot be combined.")
     if target and action in ("update", "rebuild", "stats"):
         raise click.UsageError("This action does not take a target.")
     if action in ("neighbors", "members") and not target.strip():
         raise click.UsageError("Supply a person or group ID or display name.")
+    if action == "context" and not target.strip():
+        raise click.UsageError("Supply a contact ID or display name.")
     try:
         cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
         with reader:
@@ -3541,6 +3553,8 @@ def _call_runtime_dir(config_file: str | None) -> Path:
 @click.option("--done", "done_id", metavar="ID", help="Mark a local follow-up complete with --tasks")
 @click.option("--transcripts", is_flag=True, help="List saved assistant calls without accessing chat databases")
 @click.option("--open", "open_id", metavar="ID", help="Open a saved conversation with --transcripts")
+@click.option("--handoff", "--handoff-summary", "handoff", is_flag=True,
+              help="Print a read-only handoff summary with --transcripts --open ID")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--days", type=int, default=30, show_default=True, help="Look back this many days (ignored when --since is set)")
@@ -3557,6 +3571,7 @@ def calls_cmd(
     done_id: Optional[str],
     transcripts: bool,
     open_id: Optional[str],
+    handoff: bool,
     db_dir: Optional[str],
     config: Optional[str],
     days: int,
@@ -3584,7 +3599,7 @@ def calls_cmd(
     if done_id is not None and not tasks:
         raise click.UsageError("--done requires --tasks")
     if tasks:
-        if transcripts or open_id is not None:
+        if transcripts or open_id is not None or handoff:
             raise click.UsageError("Use --tasks separately from transcript options")
         from chatvault_mcp.voice.tasks import complete_followup, list_followups
 
@@ -3605,8 +3620,12 @@ def calls_cmd(
         except (OSError, ValueError):
             raise click.ClickException("Cannot access the local call task. Check the ID and storage permissions.") from None
         return
+    if handoff and not transcripts:
+        raise click.UsageError("--handoff requires --transcripts --open ID")
     if open_id is not None and not transcripts:
         raise click.UsageError("--open requires --transcripts")
+    if handoff and open_id is None:
+        raise click.UsageError("--handoff requires --open ID")
     if transcripts:
         from chatvault_mcp.voice.transcripts import list_saved, load_saved
 
@@ -3614,11 +3633,18 @@ def calls_cmd(
         try:
             if open_id is not None:
                 saved = load_saved(directory, open_id)
-                saved.open_view()
-                saved.close()
-                if as_json:
-                    click.echo(json.dumps({"id": saved.id, "engine": saved.engine,
-                                           "started": saved.started, "transcript": saved.turns}, ensure_ascii=False))
+                if handoff:
+                    from chatvault_mcp.voice.handoff import handoff_summary, render_handoff
+
+                    summary = handoff_summary(saved)
+                    click.echo(json.dumps(summary, ensure_ascii=False) if as_json else render_handoff(summary))
+                else:
+                    saved.open_view()
+                    saved.close()
+                    if as_json:
+                        click.echo(json.dumps({"id": saved.id, "engine": saved.engine,
+                                               "started": saved.started, "transcript": saved.turns},
+                                              ensure_ascii=False))
             else:
                 entries = list_saved(directory, min(limit, 1000))
                 if as_json:
@@ -7424,12 +7450,21 @@ def open_loops_cmd(
 @click.option("--rules", type=click.Path(path_type=Path), help="JSON triage settings.")
 @click.option("--state-file", type=click.Path(path_type=Path), help="Dedicated private SQLite history (default in memory).")
 @click.option("--stats", is_flag=True, help="Write disposition counts to stderr at EOF.")
+@click.option(
+    "--batch-digest",
+    is_flag=True,
+    help="Collapse digest-routed alerts per conversation over this input (in memory; no --state-file).",
+)
 @click.pass_context
-def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None, stats: bool) -> None:
+def triage_cmd(
+    ctx: click.Context, input_file: str, rules: Path | None, state_file: Path | None,
+    stats: bool, batch_digest: bool,
+) -> None:
     """Filter message or trigger archive JSONL into local, metadata-only alerts on stdout.
 
     Read INPUT_FILE or stdin (-). No notifications, network, model or account discovery.
-    Use the root --config option for privacy exclusions.
+    Use the root --config option for privacy exclusions. Batch digest collapses
+    digest-routed alerts by opaque conversation reference and keeps interrupts separate.
     """
     from collections import Counter
     import sqlite3
@@ -7439,7 +7474,10 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
     from chatvault_mcp.config import _extract_privacy_and_live_settings, _read_config_file_strict
     from chatvault_mcp.maintenance.common import MaintenanceError, document
     from chatvault_mcp.privacy import PrivacyPolicy
-    from chatvault_mcp.superagent.local import LocalTriage, Settings, alert_history
+    from chatvault_mcp.superagent.local import BatchDigest, DigestLimitError, LocalTriage, Settings, alert_history
+
+    if batch_digest and state_file is not None:
+        raise click.ClickException("Batch digest uses in-memory history; omit --state-file.")
 
     try:
         _, config = _read_config_file_strict(ctx.obj["config_file"])
@@ -7454,7 +7492,12 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
     except (WeChatConfigError, OSError, ValueError, MaintenanceError, RecursionError):
         raise click.ClickException("Invalid or unreadable triage rules or privacy configuration.") from None
 
+    digest = BatchDigest() if batch_digest else None
+
     def emit(alert: dict) -> None:
+        if digest is not None and alert["route"] == "digest":
+            digest.add(alert)
+            return
         click.echo(json.dumps({**alert, "input_line": number}, separators=(",", ":")))
 
     counts: Counter[str] = Counter()
@@ -7472,6 +7515,11 @@ def triage_cmd(ctx: click.Context, input_file: str, rules: Path | None, state_fi
                     counts[pipeline.process(document(line, limit), emit)] += 1
                 except (ValueError, MaintenanceError, RecursionError, OverflowError):
                     raise click.ClickException(f"Invalid triage input on line {number}.") from None
+        if digest is not None:
+            for entry in digest.entries():
+                click.echo(json.dumps(entry, separators=(",", ":")))
+    except DigestLimitError as exc:
+        raise click.ClickException(str(exc)) from None
     except (OSError, sqlite3.Error, ValueError):
         raise click.ClickException("Cannot read input, write alerts or access triage state.") from None
     if stats:

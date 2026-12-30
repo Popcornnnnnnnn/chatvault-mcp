@@ -242,7 +242,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
   - `chatvault-mcp crm [--dormant-days N] [--tag TAG] [--min-messages 0] [--sort-by recency|volume|dormant|shared_groups] [--between PAIR] [--limit 50] [--redact] [--db-dir DIR] [-c FILE] [--json]` — local contact relationship signals and pairwise comparison.
   - `chatvault-mcp open-loops [--days 14] [--limit 30] [--session ID] [--no-groups] [--db-dir DIR] [-c FILE] [--json]` — unanswered DMs, group `@mentions`, and open commitments.
   - `chatvault-mcp calls [--db-dir DIR] [-c FILE] [--days 30] [--since TS] [--until TS] [--missed/--all] [--session ID] [--limit 100] [--json]` — read-only local voice/video call records.
-  - `chatvault-mcp calls --transcripts [--open ID] [--limit 100] [-c FILE] [--json]` — list or open saved assistant calls.
+  - `chatvault-mcp calls --transcripts [--open ID] [--handoff] [--limit 100] [-c FILE] [--json]` — list or open saved assistant calls; `--handoff` prints a read-only handoff summary for the opened call.
   - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|silent|loopback] [--mic-device NAME] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices | --check-audio] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--view] [--save-transcript/--no-save-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
   - `chatvault-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c FILE] [--json]` — safely validate and import Desktop Chat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
   - `chatvault-mcp report daily|favorites|portrait|style` — generate offline HTML or JSON reports. All accept `--db-dir`, `-c`, `--session`, `--days`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden` and `--json`.
@@ -334,9 +334,13 @@ Add `--save-transcript` to append text and metadata on this Mac during the call.
 ```sh
 chatvault-mcp calls --transcripts --json
 chatvault-mcp calls --transcripts --open ID
+chatvault-mcp calls --transcripts --open ID --handoff
+chatvault-mcp calls --transcripts --open ID --handoff --json
 ```
 
 Replace `ID` with an ID from the list. The list includes metadata only. Adding `--json` to `--open ID` also prints both sides of the conversation.
+
+Adding `--handoff` (alias `--handoff-summary`) with `--transcripts --open ID` prints a read-only handoff summary instead of opening the viewer. It uses only the saved transcript loader and shows a short bounded caller request and the last assistant response with source turn references and the observed takeover/end state. Missing caller or assistant evidence is marked explicitly; it never infers a response, urgency or agreement. `--json` returns the same summary as structured data. When the last assistant response precedes the latest caller turn, the summary notes that no later response was recorded.
 
 **中文设置**　已在微信 Mac 版 4.2.2 真实通话中识别来电方语音。选择 `--route speaker` 后，回复由扬声器播放，经麦克风传给对方。安装一个 BlackHole 2ch 回环设备和 ffmpeg。本地引擎另需带模型的 whisper.cpp。暂停音乐等其他音频。外放模式使用内建麦克风，扬声器跟随系统默认输出。运行上面的命令后自行核对来电人并手动接听。外放时房间里的人能听到 AI，周围的声音也可能传给对方。微信不接受普通双向回环或聚合麦克风。默认静音模式 `--route silent` 需要另装尚未随包发布的驱动，响铃时可提前切换输入和输出，不会自动回退到扬声器。
 
@@ -344,7 +348,7 @@ Replace `ID` with an ID from the list. The list includes metadata only. Adding `
 
 默认引擎为 `local`。可选的 `--engine openai-live` 支持边听边说，默认音色为 `bailin`，时限 240 秒。请先按当地规定告知来电人并取得必要的同意。回环设备中的音频将传给 OpenAI，费用约每分钟 0.05 美元。即使设置了 `store:false`，滥用监测数据仍可能保留最多 30 天。GPT-Live 要求能监测到稳定的双向音频。音频活动无法核实来电身份。Ctrl+C 只能停止 AI，请手动挂断。静音模式通常等通话音频结束再恢复设备；点击实时窗口的「接管通话」会立即恢复。若监测中断，请挂断后重新启动助手恢复设置。
 
-加 `--view` 可在默认浏览器实时查看双方对话，右侧为 AI。实时窗口默认显示最新消息，上翻时保持阅读位置，点「回到最新」继续跟随对话。请勿分享本机临时网址。默认不保存逐字稿。加 `--save-transcript` 或设置 `CHATVAULT_SAVE_TRANSCRIPT=1` 后，文本和时间等信息只保存在本机，不保存音频。可用 `--no-save-transcript` 单次关闭。用 `chatvault-mcp calls --transcripts` 列出记录，加 `--open ID` 重看。GPT-Live 通话中点击「接管通话」会立即停止 AI：停止音频上传和播放，取消排队中的指示和当前回复，即使尚未挂断也恢复你的麦克风和扬声器。未开启 `steering` 也可使用；重复点击安全，没有通话时点击也不会出错。接管会在保存的逐字稿中记录本机 `takeover` 事件，重看时显示已手动接管，并在 `--json` 中以 `manual_takeover` 和 `taken_over: true` 报告。
+加 `--view` 可在默认浏览器实时查看双方对话，右侧为 AI。实时窗口默认显示最新消息，上翻时保持阅读位置，点「回到最新」继续跟随对话。请勿分享本机临时网址。默认不保存逐字稿。加 `--save-transcript` 或设置 `CHATVAULT_SAVE_TRANSCRIPT=1` 后，文本和时间等信息只保存在本机，不保存音频。可用 `--no-save-transcript` 单次关闭。用 `chatvault-mcp calls --transcripts` 列出记录，加 `--open ID` 重看。在 `--transcripts --open ID` 后加 `--handoff`（别名 `--handoff-summary`）可打印只读交接摘要，不打开浏览器：只读取已保存逐字稿，显示有长度上限的来电人请求、最后一条 AI 回复、来源轮次及实际观察到的接管/结束状态；缺少来电人或 AI 记录时会明确标注，不推断回复、紧急程度或同意，`--json` 输出相同结构。若最后一条 AI 回复早于最新来电人发言，会注明之后没有记录到回复。GPT-Live 通话中点击「接管通话」会立即停止 AI：停止音频上传和播放，取消排队中的指示和当前回复，即使尚未挂断也恢复你的麦克风和扬声器。未开启 `steering` 也可使用；重复点击安全，没有通话时点击也不会出错。接管会在保存的逐字稿中记录本机 `takeover` 事件，重看时显示已手动接管，并在 `--json` 中以 `manual_takeover` 和 `taken_over: true` 报告。
 
 ### Watch trigger delivery
 

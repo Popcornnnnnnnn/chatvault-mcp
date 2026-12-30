@@ -268,6 +268,11 @@ def test_resume_after_export_before_final_ledger_save(work, monkeypatch):
     output = work / "orders.jsonl"
     inode = output.stat().st_ino
     assert invoke("list")["proposals"][0]["interrupted"]
+    before = _files(work)
+    interrupted = invoke("review")["proposals"][0]
+    assert interrupted["interrupted"] and not interrupted["fresh"]
+    assert interrupted["conflicts"] == ["interrupted"]
+    assert _files(work) == before
     invoke("reject", key, *APPROVER, error="Interrupted")
     evaluate(EVENTS[1], error="Interrupted")
     assert invoke("execute", key)["state"] == "applied"
@@ -305,3 +310,146 @@ def test_decrypted_text_and_privacy_scope(work):
     assert len(invoke("list")["proposals"]) == 1
     Path("archive.json").write_text(json.dumps({"excluded_contacts": ["buyer_a"]}), encoding="utf-8")
     assert invoke(*args, "--until", "30")["proposals"] == []
+
+
+def _files(root: Path):
+    if not root.exists():
+        return {}
+    return {
+        str(path.relative_to(root)): (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_review_pending_changes_and_compensation_are_bounded_and_read_only(work):
+    assert invoke("review") == {
+        "limit": 20,
+        "total": 0,
+        "truncated": False,
+        "proposals": [],
+        "row_conflicts": [],
+    }
+    assert not work.exists()
+    evaluate(*EVENTS)
+    before = _files(work)
+    view = invoke("review")
+    assert _files(work) == before
+    assert view["limit"] == 20 and view["total"] == 2 and view["truncated"] is False
+    order, packing = view["proposals"]
+    assert order["proposal_id"] == "prop-480c51f79a65fe5e10f8c1a3"
+    assert order["state"] == "preview" and order["kind"] == "ordinary"
+    assert order["adapter"] == "orders" and order["target"] == "orders/ORD-1001"
+    assert order["output"] == "orders.jsonl"
+    assert order["revision"] == 2 and order["preconditions"]["expected_revision"] == 1
+    assert order["pre_state"]["quantity"] == 300 and order["post_state"]["quantity"] == 600
+    assert {change["field"]: (change["before"], change["after"]) for change in order["diff"]} == {
+        "color": ("蓝色", "黑色"),
+        "quantity": (300, 600),
+        "quote_status": ("quoted", "pending_requote"),
+        "quote_version": (3, 4),
+    }
+    assert len(order["evidence"]) == 2 and all(item["sha256"] for item in order["evidence"])
+    assert order["fresh"] is True and order["conflicts"] == []
+    assert packing["output"] == "packing.csv"
+    assert packing["revision"] == 2
+    assert packing["diff"] == [{"field": "quantity", "before": 40, "after": 80}]
+    assert packing["fresh"] is True and not view["row_conflicts"]
+    text = json.dumps(view, ensure_ascii=False)
+    for private in ("buyer_a", "sample-sales", "sample-warehouse", "planner_b", "还是昨天", "修正"):
+        assert private not in text
+
+    invoke("approve", order["proposal_id"], *APPROVER)
+    approved = invoke("review")["proposals"][0]
+    assert approved["state"] == "approved" and approved["approver"] == "ops_owner" and approved["fresh"] is True
+    invoke("execute", order["proposal_id"])
+    undo = invoke("compensate", order["proposal_id"])
+    before = _files(work)
+    reverse_view = invoke("review")
+    assert _files(work) == before
+    assert reverse_view["total"] == 2
+    undo_item = next(item for item in reverse_view["proposals"] if item["proposal_id"] == undo["proposal_id"])
+    assert undo_item["kind"] == "compensation"
+    assert all(undo_item[k] == order[k] for k in ("adapter", "target", "output"))
+    assert undo_item["revision"] == 3 and undo_item["preconditions"]["expected_revision"] == 2
+    assert {change["field"]: (change["before"], change["after"]) for change in undo_item["diff"]} == {
+        "color": ("黑色", "蓝色"),
+        "quantity": (600, 300),
+        "quote_status": ("pending_requote", "quoted"),
+        "quote_version": (4, 3),
+    }
+    assert undo_item["evidence"][0]["kind"] == "operation"
+    assert undo_item["evidence"][0]["ref_id"] == order["proposal_id"]
+    assert undo_item["fresh"] is True and undo_item["conflicts"] == []
+
+
+def test_review_flags_same_row_proposals_stale_revisions_and_export_conflicts(work):
+    key = evaluate(EVENTS[1])["proposals"][0]["proposal_id"]
+    invoke("approve", key, *APPROVER)
+    invoke("execute", key)
+    undo = invoke("compensate", key)["proposal_id"]
+    newer = evaluate(dict(EVENTS[1], message_id="m-next", text="数量改成700"))["proposals"][0]["proposal_id"]
+    before = _files(work)
+    view = invoke("review")
+    assert _files(work) == before
+    assert view["total"] == 2 and view["truncated"] is False
+    assert len(view["row_conflicts"]) == 1
+    conflict = view["row_conflicts"][0]
+    assert conflict["adapter"] == "orders" and conflict["target"] == "orders/ORD-1001"
+    assert set(conflict["proposal_ids"]) == {undo, newer}
+    limited = invoke("review", "--limit", "1")
+    assert limited["truncated"] and newer not in json.dumps(limited)
+    assert limited["row_conflicts"][0]["total"] == 2
+    assert limited["proposals"][0]["conflicts"] == ["same_row"]
+    assert _files(work) == before
+    for item in view["proposals"]:
+        assert item["fresh"] is False
+        assert "same_row" in item["conflicts"]
+        assert "stale" not in item["conflicts"]
+
+    invoke("approve", newer, *APPROVER)
+    invoke("execute", newer)
+    stale = invoke("review")
+    assert stale["total"] == 1 and not stale["row_conflicts"]
+    stale_item = stale["proposals"][0]
+    assert stale_item["proposal_id"] == undo
+    assert stale_item["fresh"] is False
+    assert "stale" in stale_item["conflicts"]
+
+    next_key = evaluate(dict(EVENTS[1], message_id="m-export", text="数量改成800"))["proposals"][0]["proposal_id"]
+    output = work / "orders.jsonl"
+    output.write_bytes(output.read_bytes() + b"external edit\n")
+    before = _files(work)
+    conflict_view = invoke("review")
+    assert _files(work) == before
+    item = next(i for i in conflict_view["proposals"] if i["proposal_id"] == next_key)
+    assert item["fresh"] is False
+    assert "export_conflict" in item["conflicts"]
+
+
+def test_review_limits_and_malformed_inputs_do_not_write(work):
+    evaluate(*EVENTS)
+    before = _files(work)
+    one = invoke("review", "--limit", "1")
+    assert one["limit"] == 1 and one["total"] == 2 and one["truncated"] is True
+    assert [item["target"] for item in one["proposals"]] == ["orders/ORD-1001"]
+    full = invoke("review", "--limit", "100")
+    assert full["limit"] == 100 and full["total"] == 2 and full["truncated"] is False
+    for value in ("0", "-1", "101", "two"):
+        result = CliRunner().invoke(main, [*ARGS, "review", "--limit", value])
+        assert result.exit_code != 0, (value, result.output)
+        assert _files(work) == before
+
+    ledger = work / "ledger.json"
+    corrupted = ledger.read_bytes()
+    ledger.write_bytes(b"{not json")
+    try:
+        result = CliRunner().invoke(main, [*ARGS, "review"])
+        assert result.exit_code == 1 and "Invalid" in result.output
+        assert ledger.read_bytes() == b"{not json"
+        data = json.loads(corrupted)
+        data["records"][0]["proposal"]["post_state"]["quantity"] = 999
+        ledger.write_text(json.dumps(data), encoding="utf-8")
+        assert CliRunner().invoke(main, [*ARGS, "review"]).exit_code == 1
+    finally:
+        ledger.write_bytes(corrupted)

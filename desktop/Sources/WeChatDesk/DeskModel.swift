@@ -60,6 +60,7 @@ final class DeskModel: ObservableObject {
     @Published var serviceTab = MaintenanceTab.about
     @Published var maintenanceState = Value.null
     @Published var cachePlan = Value.null
+    @Published var guideStep: GuideStep?
     var modal: Bool { panel != nil || reviewing != nil || servicePanel }
     @Published var busy = false
     @Published var locked = false
@@ -150,6 +151,7 @@ final class DeskModel: ObservableObject {
         error = ""
         note = ""
         focusedRule = ""
+        guideStep = nil
         updateMenu?("ChatVault MCP")
         refreshID = UUID()
     }
@@ -163,6 +165,7 @@ final class DeskModel: ObservableObject {
     }
 
     func switchSection(_ tab: SectionID) {
+        dismissGuide()
         draftAppearance = .null
         closeReader?()
         revealed = .null
@@ -234,6 +237,7 @@ final class DeskModel: ObservableObject {
             }
         }
         try await refresh()
+        guideStep = demo ? .overview : nil
     }
 
     func refresh() async throws {

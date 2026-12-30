@@ -308,6 +308,7 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "decrypt": "raw SQLCipher file decryptor",
     "demo": "demo sandbox management",
     "e2e-sync demo": "disposable synthetic delta exchange",
+    "e2e-sync diff": "read-only preview of snapshot push file counts",
     "e2e-sync init": "encrypted snapshot vault initialization",
     "e2e-sync pull": "restore authenticated files to a new directory",
     "e2e-sync push": "encrypt an explicit static export tree",
@@ -353,6 +354,7 @@ NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "workflow execute": "approved local workflow export",
     "workflow list": "local workflow ledger list",
     "workflow reject": "local workflow decision",
+    "workflow review": "read-only local workflow review view",
     "workflow show": "local workflow ledger detail",
 }
 

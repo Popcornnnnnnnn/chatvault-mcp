@@ -1826,6 +1826,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "group-join check",
         "group-join state",
         "e2e-sync demo",
+        "e2e-sync diff",
         "e2e-sync init",
         "e2e-sync pull",
         "e2e-sync push",
@@ -1873,6 +1874,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "workflow execute",
         "workflow list",
         "workflow reject",
+        "workflow review",
         "workflow show",
     }
 
