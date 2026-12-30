@@ -757,3 +757,16 @@ def test_windows_reference_adapter_is_bundled_and_ascii_safe():
     assert "wechat.core.group_join.result.v1" in text
     assert "image_path" in text
     assert "schema = \"wechat.core.group_join.result.v1\"" in text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell preview guards")
+def test_windows_preview_guards():
+    import subprocess
+
+    tests = Path(__file__).resolve().parent
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+         "-File", str(tests / "group_join_preview.ps1"),
+         str(tests.parent / "adapters/windows/group_join_adapter.ps1")],
+        check=True, timeout=30,
+    )
