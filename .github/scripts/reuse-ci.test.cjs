@@ -99,3 +99,14 @@ for (const [reason, change] of Object.entries({
     assert.equal(await previousRun(c.github, push, tree), null);
   });
 }
+
+test("a local macOS pass for the same tree counts as a full pass", async () => {
+  const { github, jobs } = candidate();
+  const step = { name: `Await local macOS suites for tree ${tree}`, conclusion: "success" };
+  jobs.find(j => j.name === "macos-suite").steps = [step];
+  assert.equal(await previousRun(github, push, tree), 123);
+  step.conclusion = "skipped";
+  assert.equal(await previousRun(github, push, tree), null);
+  Object.assign(step, { conclusion: "success", name: `Await local macOS suites for tree ${"b".repeat(40)}` });
+  assert.equal(await previousRun(github, push, tree), null);
+});

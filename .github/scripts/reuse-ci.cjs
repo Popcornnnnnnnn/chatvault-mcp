@@ -36,10 +36,13 @@ module.exports = async function previousRun(github, context, tree) {
     "test-macos (3.13)": [proof],
   });
   if (data.total_count !== required.length || data.jobs.length !== required.length) return null;
+  const passed = (job, expected) =>
+    job.steps?.some(step => step.name === expected && step.conclusion === "success");
   const verified = required.every(([name, steps]) => {
     const job = data.jobs.find(j => j.name === name);
-    return job?.conclusion === "success" && steps.every(expected =>
-      job.steps?.some(step => step.name === expected && step.conclusion === "success"));
+    if (job?.conclusion !== "success") return false;
+    if (name === "macos-suite" && passed(job, `Await local macOS suites for tree ${tree}`)) return true;
+    return steps.every(expected => passed(job, expected));
   });
   return verified ? run.id : null;
 };

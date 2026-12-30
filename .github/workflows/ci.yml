@@ -27,7 +27,8 @@ jobs:
       pull-requests: read
     outputs:
       tree: ${{ steps.diff.outputs.tree }}
-      offline-mac: ${{ steps.offline.outputs.result }}
+      offline-mac: ${{ steps.offline.outputs.result == 'true' || steps.local.outputs.result == 'true' }}
+      local-mac: ${{ steps.local.outputs.result }}
       skip-mac: ${{ steps.diff.outputs.skip-mac }}
       skip-windows-tests: ${{ steps.diff.outputs.skip-windows-tests }}
       skip-suites: ${{ steps.diff.outputs.docs-only == 'true' || (steps.reuse.outcome == 'success' && steps.reuse.outputs.result == 'true') }}
@@ -72,9 +73,21 @@ jobs:
             echo "skip-windows-tests=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Owner PRs go straight to the owner's local macOS VM. Unset LOCAL_MACOS_CI to use hosted runners.
+      - name: Choose local macOS testing for owner PRs
+        id: local
+        if: github.event_name == 'pull_request' && vars.LOCAL_MACOS_CI == 'true' && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
+        uses: actions/github-script@v9
+        env:
+          TREE: ${{ steps.diff.outputs.tree }}
+        with:
+          script: |
+            const local = require('./.github/scripts/local-macos.cjs')
+            return local.eligible(context, process.env.TREE, 'true')
+
       - name: Verify offline macOS results after two unassigned runners
         id: offline
-        if: github.event_name == 'pull_request' && github.run_attempt == '3' && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
+        if: steps.local.outputs.result != 'true' && github.event_name == 'pull_request' && github.run_attempt == '3' && steps.diff.outputs.skip-mac != 'true' && steps.diff.outputs.docs-only != 'true'
         uses: actions/github-script@v9
         env:
           TREE: ${{ steps.diff.outputs.tree }}
@@ -107,10 +120,29 @@ jobs:
     needs: changes
     if: needs.changes.outputs.skip-suites != 'true' && needs.changes.outputs.skip-mac != 'true'
     runs-on: ${{ needs.changes.outputs.offline-mac == 'true' && 'ubuntu-latest' || 'macos-15' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.local-mac == 'true' && 110 || 45 }}
+    permissions:
+      contents: read
+      statuses: read
     steps:
+      - name: Check out local macOS verifier
+        if: needs.changes.outputs.local-mac == 'true'
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # The local worker reads the tree from this step name. Post-merge reuse reads it too.
+      - name: Await local macOS suites for tree ${{ needs.changes.outputs.tree }}
+        if: needs.changes.outputs.local-mac == 'true'
+        uses: actions/github-script@v9
+        env:
+          TREE: ${{ needs.changes.outputs.tree }}
+        with:
+          script: |
+            const local = require('./.github/scripts/local-macos.cjs')
+            await local.wait(github, context, process.env.TREE, process.env.GITHUB_RUN_ATTEMPT)
       - name: Confirm verified offline Python 3.10 and 3.13 suites
-        if: needs.changes.outputs.offline-mac == 'true'
+        if: needs.changes.outputs.offline-mac == 'true' && needs.changes.outputs.local-mac != 'true'
         run: echo "Both macOS suites passed offline for this merge tree." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v6
         if: needs.changes.outputs.offline-mac != 'true'

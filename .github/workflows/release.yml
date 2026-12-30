@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: false
+      publish_registry:
+        description: "Publish server.json to the MCP Registry (the PyPI release must already exist)"
+        type: boolean
+        required: false
+        default: false
       publish_legacy:
         description: "Publish the deprecated popcornnn-wechat-mcp compatibility package to PyPI"
         type: boolean
@@ -201,3 +206,47 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: legacy-dist
+
+  publish-mcp-registry:
+    # The registry verifies ownership through the PyPI release, so that must exist first.
+    if: >-
+      !cancelled()
+      && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.publish-pypi.result == 'success')
+        || (github.event_name == 'workflow_dispatch' && inputs.publish_registry
+            && github.ref == 'refs/heads/main' && needs.build-and-verify.result == 'success')
+      )
+    needs: [build-and-verify, publish-pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install pinned mcp-publisher
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o publisher.tar.gz \
+            https://github.com/modelcontextprotocol/registry/releases/download/v1.8.62/mcp-publisher_linux_amd64.tar.gz
+          echo "5cde7ce9e8a4e5e0829d654ad51a93daf745346d359f3f14631ff8a6611e1420  publisher.tar.gz" | sha256sum -c -
+          tar xzf publisher.tar.gz mcp-publisher
+
+      - name: Wait for the PyPI release
+        run: |
+          version="$(jq -er '.packages[0].version' server.json)"
+          for _ in $(seq 1 40); do
+            if curl -fsS -o /dev/null "https://pypi.org/pypi/popcornnn-chatvault-mcp/${version}/json"; then exit 0; fi
+            sleep 15
+          done
+          echo "PyPI release ${version} is not available" >&2
+          exit 1
+
+      - name: Publish server.json
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish server.json

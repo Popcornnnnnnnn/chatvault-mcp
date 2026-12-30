@@ -46,6 +46,10 @@ pytest -q tests/test_sanitization.py
 python -m build
 ```
 
+### Where macOS tests run
+
+Pull requests opened by the repository owner from this repository run both macOS suites in the owner's disposable local macOS VM. CI accepts only an owner-posted result for that exact run attempt and merge tree. Pull requests from forks and other contributors keep using GitHub-hosted macOS runners. Clearing the `LOCAL_MACOS_CI` repository variable returns every pull request to hosted runners.
+
 ### When CI runs again after a merge
 
 Pull requests still run the platform tests, apart from the existing documentation-only exceptions. On the first push of a merged PR to `main`, CI can reuse the macOS, Windows and Linux test results if the PR came from this repository, its latest CI run passed all seven jobs within the last seven days, and the tested Git tree matches the merged files exactly. The `changes` job links to the run it reused. Lint, privacy checks, packaging and installation smoke tests still run.
