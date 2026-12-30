@@ -343,21 +343,67 @@ def _check_version(db: sqlite3.Connection) -> int:
     return version
 
 
+_CONTEXT_GROUPS = (("commitments", "commitment"), ("decisions", "decision"), ("preferences", "preference"))
+
+
+def _resolve_target(db: sqlite3.Connection, target: str) -> sqlite3.Row | None:
+    matches = db.execute(
+        "SELECT id,name,kind FROM entities WHERE id=? OR name=? COLLATE NOCASE ORDER BY id=? DESC LIMIT 2",
+        (target, target, target),
+    ).fetchall()
+    if not matches:
+        return None
+    row = matches[0]
+    if len(matches) > 1 and row["id"] != target:
+        raise MemoryGraphError("Ambiguous display name. Use an exact ID from 'graph people' or 'graph groups'.")
+    return row
+
+
+def _facts(
+    db: sqlite3.Connection, uid: str | None, limit: int, offset: int, history: bool, at: int | None,
+    *, kind: str | None = None,
+) -> list[dict]:
+    """Use the same evidence and validity rules for fact lists and contact cards."""
+    validity = _VALID_AT_SQL.format(at=":at") if at is not None else "(:history OR e.valid_to IS NULL)"
+    sql = f"""
+        SELECT e.id,n.kind,e.summary,e.attributes_json,e.valid_from,e.valid_to,e.superseded_by,
+               v.session_id AS session,v.sender_wxid AS actor,v.server_id,v.local_id
+        FROM graph_edges e JOIN graph_nodes n ON n.id=e.dst_id JOIN graph_evidence v ON e.id=v.edge_id
+        WHERE e.relation!='about' AND {validity}
+          AND (:uid IS NULL OR v.session_id=:uid OR v.sender_wxid=:uid)
+          AND (:kind IS NULL OR n.kind=:kind)
+        ORDER BY e.valid_from DESC,e.id,v.session_id,v.sender_wxid,v.server_id,v.local_id
+        LIMIT :limit OFFSET :offset
+    """
+    params = {"uid": uid, "kind": kind, "at": at, "history": history, "limit": limit, "offset": offset}
+    items = [dict(row) for row in db.execute(sql, params)]
+    for item in items:
+        item["attributes"] = json.loads(item.pop("attributes_json"))
+    return items
+
+
 def _lookup(
     db: sqlite3.Connection, view: str, target: str, limit: int, offset: int, history: bool, at: int | None,
 ) -> dict:
     """Resolve exact IDs or unique names. An unresolved filter must never broaden a query."""
-    uid = None
-    if target:
-        matches = db.execute(
-            "SELECT id FROM entities WHERE id=? OR name=? COLLATE NOCASE ORDER BY id=? DESC LIMIT 2",
-            (target, target, target),
-        ).fetchall()
-        if not matches:
-            return {"items": []}
-        uid = matches[0][0]
-        if len(matches) > 1 and uid != target:
-            raise MemoryGraphError("Ambiguous display name. Use an exact ID from 'graph people' or 'graph groups'.")
+    resolved = _resolve_target(db, target) if target else None
+    if view == "context":
+        if not target.strip():
+            raise MemoryGraphError("Specify a contact ID or display name.")
+        if resolved is None:
+            return {"target": None, "groups": {name: [] for name, _ in _CONTEXT_GROUPS}}
+        if resolved["kind"] != "person":
+            raise MemoryGraphError("Context requires a contact. Use a person ID or display name.")
+        return {
+            "target": dict(resolved),
+            "groups": {
+                name: _facts(db, resolved["id"], limit, offset, False, at, kind=kind)
+                for name, kind in _CONTEXT_GROUPS
+            },
+        }
+    if target and resolved is None:
+        return {"items": []}
+    uid = resolved["id"] if resolved is not None else None
     if view in ("people", "groups"):
         sql = """
             SELECT e.id,e.name,
@@ -393,28 +439,15 @@ def _lookup(
             GROUP BY kind,topic ORDER BY messages DESC,kind,name
         """
     elif view == "facts":
-        validity = _VALID_AT_SQL.format(at=":at") if at is not None else "(:history OR e.valid_to IS NULL)"
-        sql = f"""
-            SELECT e.id,n.kind,e.summary,e.attributes_json,e.valid_from,e.valid_to,e.superseded_by,
-                   v.session_id AS session,v.sender_wxid AS actor,v.server_id,v.local_id
-            FROM graph_edges e JOIN graph_nodes n ON n.id=e.dst_id JOIN graph_evidence v ON e.id=v.edge_id
-            WHERE e.relation!='about' AND {validity}
-              AND (:uid IS NULL OR v.session_id=:uid OR v.sender_wxid=:uid)
-            ORDER BY e.valid_from DESC,e.id
-        """
+        return {"items": _facts(db, uid, limit, offset, history, at)}
     else:
         raise MemoryGraphError("Unknown graph view.")
     params = {
         "uid": uid,
         "kind": "group" if view == "groups" else "person",
-        "history": history,
-        "at": at,
         "members": view == "members",
         "limit": limit,
         "offset": offset,
     }
     items = [dict(row) for row in db.execute(sql + " LIMIT :limit OFFSET :offset", params)]
-    if view == "facts":
-        for item in items:
-            item["attributes"] = json.loads(item.pop("attributes_json"))
     return {"items": items}
