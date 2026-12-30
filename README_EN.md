@@ -8,7 +8,7 @@
 
 **Ask Claude, Codex or Cursor to find a quote, summarise a group chat or list your follow-ups.**
 
-For Desktop Chat 4.x. Search runs on your computer, with no telemetry and read-only access by default. A cloud model may receive the results your AI looks up.
+For Desktop Chat 4.x. Search runs on your computer with no telemetry and leaves your original messages untouched. A cloud model may receive the results your AI looks up.
 
 ![Demo: an AI assistant answers questions with quotes, promises and group decisions from ChatVault's sample chats](https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/.github/readme/demo-en.gif)
 

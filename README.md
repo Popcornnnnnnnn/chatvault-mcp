@@ -9,7 +9,7 @@
 
 **让 Claude、Codex 或 Cursor 从你的聊天记录里找原话、整理群聊、列出待办。**
 
-适用于桌面聊天客户端 4.x。搜索在本机完成，没有遥测，默认只读。使用云端模型时，AI 查到的内容可能离开本机。
+适用于桌面聊天客户端 4.x。搜索在本机完成，没有遥测，不改动原始聊天记录。使用云端模型时，AI 查到的内容可能离开本机。
 
 ![演示：向 AI 提问，ChatVault 从演示聊天记录中找出原话、承诺和群聊结论](https://raw.githubusercontent.com/Popcornnnnnnnn/chatvault-mcp/main/.github/readme/demo-zh.gif)
 
