@@ -184,6 +184,8 @@ def load_saved(directory: Path, call_id: str) -> Conversation:
                 complete = False
                 break  # A crash can leave the final write incomplete.
             item = json.loads(line)
+            if not isinstance(item, dict):
+                raise ValueError("Invalid transcript record")
             complete = item.get("state") == "ended"
             if item.get("event") == "takeover" or item.get("state") == "taken_over":
                 call.taken_over = True

@@ -191,3 +191,17 @@ def test_handoff_safe_errors_do_not_leak_paths_or_tracebacks(tmp_path, monkeypat
         assert result.exit_code == 1, result.output
         assert "Cannot read call transcripts. Check the ID and runtime directory." in result.output
         assert str(tmp_path) not in result.output and "Traceback" not in result.output
+
+
+def test_handoff_uses_turn_order_and_rejects_non_object_rows(tmp_path, monkeypatch):
+    runner, directory, _ = _runner(tmp_path, monkeypatch)
+    call = _save(directory, turns=((2, "caller", "Latest\u202e request"), (0, "caller", "Earlier")))
+    args = ["calls", "--transcripts", "--open", call.id, "--handoff", "--json"]
+    result = runner.invoke(main, args)
+    assert result.exit_code == 0
+    assert json.loads(result.output)["caller_request"]["text"] == "Latest request"
+    with (directory / (call.id + ".jsonl")).open("ab") as stream:
+        stream.write(b"[]\n")
+    failed = runner.invoke(main, args)
+    assert failed.exit_code == 1 and "Cannot read call transcripts" in failed.output
+    assert "Latest" not in failed.output
