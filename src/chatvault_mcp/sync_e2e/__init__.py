@@ -64,6 +64,7 @@ from chatvault_mcp.sync_e2e.snapshot import (
     DirectoryTransport,
     SnapshotClient,
     SnapshotConflict,
+    SnapshotDiff,
     SnapshotStatus,
     SnapshotTransport,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "DirectoryTransport",
     "SnapshotClient",
     "SnapshotConflict",
+    "SnapshotDiff",
     "SnapshotStatus",
     "SnapshotTransport",
     "AuthenticationError",

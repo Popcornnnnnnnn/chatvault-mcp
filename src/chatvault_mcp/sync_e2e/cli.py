@@ -76,6 +76,13 @@ def push(source: Path) -> None:
 
 
 @e2e_sync.command()
+@click.argument("source", type=Path)
+def diff(source: Path) -> None:
+    """Preview counts of files that push would add, change or remove without writing."""
+    _run(SnapshotClient.diff, source)
+
+
+@e2e_sync.command()
 @click.argument("output", type=Path)
 def pull(output: Path) -> None:
     """Restore into a new OUTPUT directory under an existing parent."""
