@@ -25,7 +25,7 @@ Add `auto_join_group` to `config.json` (see `config.example.json` for all fields
 - `enabled` defaults to `false`; enabling requires `monitor_groups` and `adapter_cmd`.
 - `monitor_groups` is an allowlist of exact group display names or local `@chatroom` IDs. Missing or ambiguous names stop that cycle with an error instead of guessing another chat.
 - `apply_reason` supports `{source_group}`, `{source_session}`, `{sender}`, `{date}`, `{time}`, and `{qr_digest}`. Unknown fields, attribute/index access, and conversion flags are rejected at startup. The rendered message is trimmed to 200 characters.
-- `auto_submit` is passed to the adapter. `false` asks the adapter to fill the join form without submitting; `true` lets it submit once.
+- `auto_submit` is passed to the adapter and defaults to `false`. `false` asks the adapter to fill the join form without submitting; `true` lets it submit once. ChatVault 0.13.0 and earlier default to `true`, so set the value explicitly on those versions.
 - `deduplicate` (default `true`) uses a SHA-256 digest of the decoded invite link. Once a code has been submitted or reported with a terminal status it is not resubmitted.
 - `adapter_cmd` is parsed with `shlex` (no shell redirection) and receives one JSON object on stdin. `CHATVAULT_GROUP_JOIN_ADAPTER_CMD` overrides it.
 - `qr_decoder_cmd` optionally replaces the built-in OpenCV decoder. Install the optional extra with `pip install "popcornnn-chatvault-mcp[qr]"` for OpenCV, or use a decoder such as `python C:\path\to\decode_qr.py`. `CHATVAULT_GROUP_JOIN_QR_DECODER_CMD` overrides it.
@@ -110,7 +110,7 @@ It performs only official-client UI steps:
 3. Opens the image's context menu (**Open in new window**), then the viewer's **Extract QR code / 识别图中二维码** action.
 4. Reads the resulting WeChat join page/dialog with Windows OCR, fills the rendered `reason` into the request-message field, and, when `auto_submit` is true, clicks the join/apply button once and reads the confirmation.
 
-Set `auto_submit: false` explicitly in the rule. The workflow defaults to true when omitted. The Windows adapter requires a JSON boolean in the request. In preview mode it only fills a single, labeled, empty, writable Windows UI Automation field on a separate recognized join surface. A verified fill returns `pending` with `submitted: false`. If the form or field cannot be confirmed, expect `unclear` and review manually. This can include WeChat versions that do not expose an accessible edit control.
+The workflow uses preview mode when `auto_submit` is omitted. On ChatVault 0.13.0 and earlier, set `auto_submit: false` explicitly. The Windows adapter requires a JSON boolean in the request. In preview mode it only fills a single, labeled, empty, writable Windows UI Automation field on a separate recognized join surface. A verified fill returns `pending` with `submitted: false`. If the form or field cannot be confirmed, expect `unclear` and review manually. This can include WeChat versions that do not expose an accessible edit control.
 
 Expired, full, already-member, pending-approval, busy and failure pages are mapped to the matching adapter statuses; when the outcome cannot be confirmed after a click it returns `unclear` rather than retrying. Set `CHATVAULT_GROUP_JOIN_ADAPTER_DEBUG=1` to write step diagnostics to stderr (stdout remains one JSON result).
 

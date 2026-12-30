@@ -110,6 +110,23 @@ def test_config_is_disabled_by_default_and_validates_enabled(tmp_path):
     assert cfg.monitor_groups == ("A", "B")
 
 
+def test_omitted_auto_submit_requests_preview(tmp_path):
+    assert AutoJoinConfig().auto_submit is False
+    cfg = AutoJoinConfig.from_dict(
+        {"enabled": True, "monitor_groups": ["Demo source group"], "adapter_cmd": "adapter-placeholder"},
+        base_dir=tmp_path,
+    )
+    runner = _FakeRunner()
+    engine = GroupJoinEngine(
+        cfg,
+        state_path=tmp_path / "state.json",
+        event_log=tmp_path / "events.jsonl",
+        adapter_runner=runner,
+    )
+    engine.process_qr(QR, source_session="123@chatroom")
+    assert runner.calls[0]["auto_submit"] is False
+
+
 def test_config_rejects_bad_template_webhook_and_regex(tmp_path):
     with pytest.raises(GroupJoinConfigError, match="Unsupported apply_reason"):
         _config(tmp_path, apply_reason="Hello {unknown}")

@@ -290,7 +290,7 @@ class AutoJoinConfig:
     enabled: bool = False
     monitor_groups: Tuple[str, ...] = ()
     apply_reason: str = DEFAULT_APPLY_REASON
-    auto_submit: bool = True
+    auto_submit: bool = False
     deduplicate: bool = True
     adapter_cmd: str = ""
     qr_decoder_cmd: str = ""
@@ -387,7 +387,7 @@ class AutoJoinConfig:
             monitor_groups=_coerce_groups(data.get("monitor_groups")),
             apply_reason=str(data.get("apply_reason", DEFAULT_APPLY_REASON)),
             auto_submit=_coerce_bool(
-                data.get("auto_submit", True), name="auto_join_group.auto_submit"
+                data.get("auto_submit", False), name="auto_join_group.auto_submit"
             ),
             deduplicate=_coerce_bool(
                 data.get("deduplicate", True), name="auto_join_group.deduplicate"

@@ -561,7 +561,7 @@ The Windows status command reports task state only. Successful foreground sync d
 
 ## Opt-in group join from QR images
 
-Keep `auto_submit` explicitly set to `false` for preview. Omitting it permits submission when the workflow is enabled. The Windows reference adapter still sends the image to File Transfer during a preview.
+`auto_submit` defaults to `false` (preview). Set it to `true` to let the adapter submit. ChatVault 0.13.0 and earlier permit submission when it is omitted, so set `auto_submit: false` explicitly on those versions. The Windows reference adapter still sends the image to File Transfer during a preview.
 
 Enable `auto_join_group` in `config.json` to watch image messages in allowlisted source chats and call a local desktop adapter. It is off by default and does not change MCP tools. Run `chatvault-mcp group-join check` once or leave it running with `sync --watch`; both work only through the configured adapter. See [Group join from QR images](GROUP_JOIN.md) for configuration, the adapter JSON protocol, events, and the REST state endpoint.
 

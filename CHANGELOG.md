@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- [Group join](docs/GROUP_JOIN.md#configuration) (#156) now previews requests by default. When `auto_join_group.auto_submit` is omitted, the adapter receives `false`. Set it to `true` explicitly to keep automatic submission. Explicit values are unchanged.
+
 ## [0.13.0] - 2026-12-30
 
 ### Added
