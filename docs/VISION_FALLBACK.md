@@ -58,6 +58,20 @@ chatvault-mcp vision --once --show-text
 
 Use two local UTF-8 JSONL files from the same account. This mode needs no macOS helper, screen permission or configured archive. It never loads account data, saves state or imports messages. Protect both files as private transcripts. Archive contact filters do not apply.
 
+### Saved `--show-text` polls
+
+If you saved the stdout of one `--show-text` watch session, pass the saved poll JSONL directly and label its session with `--poll-session`:
+
+```sh
+chatvault-mcp vision --poll-session sample --reconcile polls.jsonl existing.jsonl
+```
+
+`polls.jsonl` contains one saved poll JSON object per line in the format emitted by capture, including `updated`, `unchanged` and `empty` polls. Each poll's `observed_at`, `sender`, `confidence` and `text` become observations for the supplied session label. Every message must include `text`, so redacted polls without `--show-text` are rejected. The file may contain polls from only one session. Use `--poll-session` only with `--reconcile`; it cannot be combined with capture or diagnostic options.
+
+### Prepared observations
+
+Without `--poll-session`, the default interface still reads one observation per line:
+
 ```sh
 chatvault-mcp vision --reconcile perceived.jsonl existing.jsonl
 ```
@@ -71,6 +85,8 @@ chatvault-mcp vision --reconcile perceived.jsonl existing.jsonl
 {"session":"sample","sender":"peer","text":"Room 3","observed_at":1004,"confidence":0.9}
 ```
 
+### Existing snapshot
+
 `existing.jsonl` contains one snapshot message per line. Use the same session labels in both files. Repeated identical rows count once. Reusing a `message_id` for different rows within one session invalidates the snapshot.
 
 ```jsonl
@@ -78,14 +94,14 @@ chatvault-mcp vision --reconcile perceived.jsonl existing.jsonl
 {"session":"sample","message_id":"m2","sender":"peer","text":"Room 8","timestamp":1004}
 ```
 
-Supply exactly the fields shown. Use nonblank strings, `peer` or `self` for sender, nonnegative Unix seconds for times and a number from 0 to 1 for confidence. Each file may be empty and must be a regular file without symlinks, at most 8 MiB and 10,000 lines. Invalid or unreadable input returns `invalid_perceived` or `invalid_existing` with exit code 1 and no partial results.
+Supply exactly the fields shown for prepared observations and the snapshot. Use nonblank strings, `peer` or `self` for sender, nonnegative Unix seconds for times and a number from 0 to 1 for confidence. Saved polls must use the emitted `schema_version: 1` envelope with `status`, `poll`, `observed_at`, `resynced` and `messages`, and each message must include nonblank `text`. Each file may be empty and must be a regular file without symlinks, at most 8 MiB and 10,000 lines. Saved polls may expand to at most 10,000 messages in total. Invalid, redacted or unreadable input returns `invalid_perceived` or `invalid_existing` with exit code 1 and no partial results.
 
-The single JSON object has `schema_version: 1`, `status: preview`, `counts` and `candidates` in perceived file order. Each candidate includes its one-based `perceived_line`, OCR `confidence` and `low_confidence` (below 0.75). Review flagged rows even when matched. Text, hashes and identifiers stay out of the output.
+The single JSON object has `schema_version: 1`, `status: preview`, `counts` and `candidates` in input file order. Each candidate includes OCR `confidence` and `low_confidence` (below 0.75), plus its one-based `perceived_line` in prepared mode. In saved-poll mode it instead includes the one-based source `poll_line` and one-based `poll_message` index within that poll's `messages` array. Review flagged rows even when matched. Text, hashes and identifiers stay out of the output.
 
 Within each session, observations are processed by time, breaking ties by input order. The example produces one of each status in this priority order.
 
 - `matched` links to the nearest unused `existing_line` with the same sender and normalized text within ±300 seconds.
-- `duplicate` points via `duplicate_of` to a prior matched or new perceived line with the same sender and normalized text within 300 seconds. Repeated short replies can be mistaken for duplicates.
+- `duplicate` points via `duplicate_of` to a prior matched or new observation with the same sender and normalized text within 300 seconds. In saved-poll mode `duplicate_of` is an object with `poll_line` and `poll_message`; otherwise it is the prior `perceived_line`. Repeated short replies can be mistaken for duplicates.
 - `conflict` points to the first `existing_line` with the same sender and exact timestamp but different text. Observation times can differ from send times, so this flags a possible discrepancy only.
 - `new` means none of the above applied.
 
