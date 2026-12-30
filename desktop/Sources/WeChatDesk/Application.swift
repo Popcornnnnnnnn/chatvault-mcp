@@ -123,7 +123,12 @@ final class DesktopApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
         window.contentMinSize = NSSize(width: 1000, height: 680)
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.contentView = NSHostingView(rootView: DeskRoot(model: model))
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1140, height: 775))
+        window.contentView = container
+        let host = NSHostingView(rootView: DeskRoot(model: model))
+        host.frame = container.bounds
+        host.autoresizingMask = [.width, .height]
+        container.addSubview(host)
         window.delegate = self
         self.window = window
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

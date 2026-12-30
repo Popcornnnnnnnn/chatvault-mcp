@@ -299,6 +299,9 @@ private struct Trial: View {
                 ).captionStyle()
             }
         }.padding(.horizontal, 24).padding(.vertical, 16)
+            .onAppear {
+                if text.isEmpty && m.demo && m.guideStep == .rule { text = m.guideSampleText }
+            }
             .onChange(of: text) { _ in response = .null }
             .onChange(of: target) { _ in response = .null }
             .onChange(of: trigger) { _ in response = .null }

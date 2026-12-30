@@ -48,12 +48,21 @@ enum Verification {
         var lockPresses = 0
         var inputs = 0
         var actions = 0
+        var guideFrames = [String]()
+        var guideChecks = 0
         func capture(_ name: String, compact: Bool = false) async throws {
             let result = try await Offscreen.capture(model, directory: directory, name: name, compact: compact)
             inputs += result.inputs
             actions += result.actions
             if result.lockPressed { lockPresses += 1 }
             frames.append(name)
+        }
+        func proof(_ name: String) async throws {
+            let result = try await Offscreen.capture(model, directory: directory, name: name, compact: false)
+            inputs += result.inputs
+            actions += result.actions
+            if result.lockPressed { lockPresses += 1 }
+            guideFrames.append(name)
         }
         let first = model.profiles[0]
         if model.profiles.count > 1 {
@@ -77,6 +86,31 @@ enum Verification {
             let lang = zh ? "zh" : "en"
             model.languageOverride = zh
             model.colorOverride = zh ? .light : .dark
+            model.dismissGuide()
+            model.switchSection(.rules)
+            model.openGuide()
+            try assertThat(
+                model.demo && model.guideStep == .overview && model.section == .rules, "guide_overview_failed")
+            try await proof(lang + "-guide-scope")
+            model.guideAdvance()
+            try assertThat(model.guideStep == .messages && model.section == .inbox, "guide_messages_failed")
+            try await proof(lang + "-guide-messages")
+            model.guideAdvance()
+            try assertThat(
+                model.guideStep == .rule && model.section == .rules && model.focusedRule == "launch",
+                "guide_rule_failed")
+            try await proof(lang + "-guide-rule")
+            model.guideAdvance()
+            try assertThat(model.guideStep == nil, "guide_finish_failed")
+            model.openGuide()
+            try assertThat(model.guideStep == .overview, "guide_reopen_failed")
+            model.guideAdvance()
+            model.guideBack()
+            try assertThat(
+                model.guideStep == .overview && model.section == .rules, "guide_back_failed")
+            model.dismissGuide()
+            try assertThat(model.guideStep == nil, "guide_dismiss_failed")
+            guideChecks += 1
             let menu = commands.build("ChatVault MCP")
             try assertThat(
                 model.startup["state"] != "blocked" && model.startup["state"] != .null
@@ -103,6 +137,7 @@ enum Verification {
                 if page == .rules {
                     try assertThat(model.locked && model.data == .null, "failed_accessibility_press")
                     try await model.choose(first.id)
+                    model.dismissGuide()
                     model.panel = .rule(model.selectedRow, model.recipe(model.selectedRow))
                     try await capture(lang + "-editor", compact: true)
                     model.panel = nil
@@ -155,6 +190,7 @@ enum Verification {
         let report: Value = [
             "profiles": .number(seen.count), "views": .strings(frames), "menu_checks": .number(shortcuts),
             "maintenance_views": .number(maintenanceChecks), "startup": startupState,
+            "onboarding_views": .strings(guideFrames), "onboarding_checks": .number(guideChecks),
             "native_text_inputs": .number(inputs), "native_actions": .number(actions),
             "lock_accessibility_presses": .number(lockPresses),
             "external_dispatch": false, "native_verified": false, "voiceover_tested": false,
@@ -173,8 +209,12 @@ private enum Offscreen {
         let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: model.theme == .dark ? .darkAqua : .aqua)
+        let container = NSView(frame: NSRect(origin: .zero, size: rect.size))
+        window.contentView = container
         let view = NSHostingView(rootView: DeskRoot(model: model))
-        window.contentView = view
+        view.frame = container.bounds
+        view.autoresizingMask = [.width, .height]
+        container.addSubview(view)
         defer {
             window.contentView = nil
             window.close()
