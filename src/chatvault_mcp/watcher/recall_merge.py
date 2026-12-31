@@ -46,6 +46,7 @@ _COMPACT_OPTIONAL_KEYS = (
     "duration_sec",
     "app_name",
     "location",
+    "mini_program",
 )
 
 

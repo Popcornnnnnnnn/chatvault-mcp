@@ -28,6 +28,11 @@ import xml.parsers.expat as expat
 from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 from chatvault_mcp.db.favorites import _strip_sensitive_url
+from chatvault_mcp.mini_program import (
+    extract_mini_program_info,
+    is_mini_program_appmsg,
+    sanitize_pagepath as _sanitize_pagepath,
+)
 
 logger = logging.getLogger("chatvault_mcp.db.emoticons")
 
@@ -337,10 +342,6 @@ def _extract_recorditem(
         return _parse_recordinfo_node(inner_root, depth=depth)
 
     return [], False
-
-
-def _sanitize_pagepath(path: str) -> str:
-    return (path or "").strip().partition("?")[0].partition("#")[0]
 
 
 def _classify_sysmsg(
@@ -691,22 +692,17 @@ def _classify_appmsg(root: ET.Element, msg_type: int, sender_prefix: str) -> Dic
             "metadata": meta,
         }
 
-    # 4. Mini program (type 33, 36, 44 or <weappinfo>)
-    weapp = _first_found((appmsg, "weappinfo"), (root, ".//weappinfo"))
-    if app_type in ("33", "36", "44") or weapp is not None:
-        app_name = (appmsg.findtext("sourcedisplayname") or "").strip() or _el_text(
-            weapp, "sourcedisplayname"
-        )
-        appid = _el_text(weapp, "appid")
-        username = _el_text(weapp, "username")
-        page_path = _sanitize_pagepath(_el_text(weapp, "pagepath"))
+    # 4. Mini program (types 33, 36, 40, 44 or <weappinfo>)
+    if is_mini_program_appmsg(root):
+        info = extract_mini_program_info(root)
+        app_name = info.get("app_name", "")
         meta = {
             "title": title,
             "description": desc,
             "app_name": app_name,
-            "appid": appid,
-            "username": username,
-            "page_path": page_path,
+            "appid": info.get("appid", ""),
+            "username": info.get("username", ""),
+            "page_path": info.get("pagepath", ""),
         }
         return {
             "kind": "mini_program",

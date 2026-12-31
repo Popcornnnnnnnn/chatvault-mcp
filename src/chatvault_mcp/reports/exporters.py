@@ -33,6 +33,11 @@ from chatvault_mcp.db.decompress import clean_content
 from chatvault_mcp.db.doc_parser import MAX_MESSAGE_XML_BYTES, safe_xml_fromstring
 from chatvault_mcp.db.media import _read_file_safe
 from chatvault_mcp.db.message_format import _safe_http_url, strip_group_sender_prefix
+from chatvault_mcp.mini_program import (
+    extract_mini_program_info,
+    is_mini_program_appmsg,
+    sanitize_pagepath,
+)
 from chatvault_mcp.privacy import PrivacyPolicy, map_card_text, redact_sensitive, redact_text
 from chatvault_mcp.privacy_scope import is_session_excluded
 from chatvault_mcp.private_files import (
@@ -271,6 +276,35 @@ def _xml_fallback_summary(
     return "", f"[XML message unavailable{suffix}]"
 
 
+def _format_mini_program_text(info: Mapping[str, Any]) -> str:
+    app_name = str(info.get("app_name") or "").strip()
+    title = str(info.get("title") or "").strip()
+    des = str(info.get("description") or "").strip()
+    prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
+    label = title or des or "小程序"
+    text = f"{prefix} {label}"
+    if title and des and des != title:
+        text += f" — {des}"
+    return text
+
+
+def _mini_program_detail_line(info: Mapping[str, Any]) -> str:
+    parts = []
+    for key, label in (("appid", "appid"), ("username", "username"), ("pagepath", "page")):
+        value = str(info.get(key) or "").strip()
+        if value:
+            parts.append(f"{label}: {value}")
+    return " · ".join(parts)
+
+
+def _mini_program_metadata(info: Mapping[str, Any]) -> Dict[str, str]:
+    return {
+        key: str(info[key]).strip()
+        for key in ("title", "description", "app_name", "appid", "username", "pagepath")
+        if info.get(key) and str(info[key]).strip()
+    }
+
+
 def _parse_rich_content(
     msg: Dict[str, Any],
     *,
@@ -322,6 +356,7 @@ def _extract_rich_content(
         "merged_title": "",
         "merged_items": [],
         "url": "",
+        "mini_program": None,
     }
 
     if isinstance(msg.get("reply_to"), dict):
@@ -345,6 +380,22 @@ def _extract_rich_content(
                 )
 
     if not xml_candidate.startswith("<"):
+        mp_raw = msg.get("mini_program")
+        if isinstance(mp_raw, Mapping) or str(msg.get("content_kind") or "").strip().lower() == "mini_program":
+            info = {str(k): str(v) for k, v in (mp_raw or {}).items() if v is not None}
+            if info.get("pagepath"):
+                info["pagepath"] = sanitize_pagepath(info["pagepath"])
+            if not info.get("app_name"):
+                info["app_name"] = str(msg.get("app_name") or "").strip()
+            if not info.get("title"):
+                info["title"] = str(msg.get("title") or "").strip()
+            meta = _mini_program_metadata(info)
+            if meta:
+                result["mini_program"] = meta
+                result["text"] = _format_mini_program_text(meta)
+            url = sanitize_clipping_url(msg.get("url") or "")
+            if url:
+                result["url"] = url
         return result
 
     raw_bytes = len(xml_candidate.encode("utf-8"))
@@ -384,7 +435,7 @@ def _extract_rich_content(
     app_type = (appmsg.findtext("type") or "").strip()
     title = (appmsg.findtext("title") or "").strip()
     des = (appmsg.findtext("des") or "").strip()
-    url = _safe_url(appmsg.findtext("url") or "")
+    url = sanitize_clipping_url(appmsg.findtext("url") or "")
     if url:
         result["url"] = url
 
@@ -435,6 +486,13 @@ def _extract_rich_content(
             body = (di.findtext("datadesc") or di.findtext("datatitle") or "").strip()
             if sp or body:
                 result["merged_items"].append({"speaker": sp, "time": tm, "content": body})
+        return result
+
+    if is_mini_program_appmsg(root):
+        meta = _mini_program_metadata(extract_mini_program_info(root))
+        result["text"] = _format_mini_program_text(meta) if meta else "[小程序]"
+        if meta:
+            result["mini_program"] = meta
         return result
 
     if title:
@@ -621,6 +679,11 @@ def export_obsidian_markdown(
                 if parsed["url"]:
                     out.write(f"  - Link: {parsed['url']}\n")
 
+                if parsed.get("mini_program"):
+                    mp_line = _mini_program_detail_line(parsed["mini_program"])
+                    if mp_line:
+                        out.write(f"  - Mini program: {mp_line}\n")
+
                 if parsed["reply_to"]:
                     rt = parsed["reply_to"]
                     ref_link = f"[[{_safe_wikilink_label(rt['speaker'])}]]"
@@ -785,6 +848,7 @@ def render_html_transcript(
         msg_id = _msg_id_label(msg, idx + 1)
         parsed = {
             "text": str(msg.get("content", "")), "reply_to": None, "merged_items": [], "url": "",
+            "mini_program": None,
         } if plain_text else _parse_rich_content(
             msg,
             redact=redact,
@@ -836,6 +900,12 @@ def render_html_transcript(
                 f'rel="noopener noreferrer">{_esc(parsed["url"])}</a></div>'
             )
 
+        mini_program_html = ""
+        if parsed.get("mini_program"):
+            mp_line = _mini_program_detail_line(parsed["mini_program"])
+            if mp_line:
+                mini_program_html = f"<div data-search-field>Mini program: {_esc(mp_line)}</div>"
+
         audio_rel = _lookup_audio_for_message(msg, resolved_audio_map)
         if redact and _redact_export_text(unquote(audio_rel)) != unquote(audio_rel):
             audio_rel = ""
@@ -871,7 +941,7 @@ def render_html_transcript(
             '<div class="bubble">'
             f"{quote_html}"
             f"<div data-search-field>{_esc(parsed['text'])}</div>"
-            f"{link_html}{merged_html}{audio_html}"
+            f"{link_html}{mini_program_html}{merged_html}{audio_html}"
             "</div>"
             "</div>"
         )
@@ -886,6 +956,8 @@ def render_html_transcript(
         }
         if is_recalled:
             record_item["recalled"] = True
+        if parsed.get("mini_program"):
+            record_item["mini_program"] = dict(parsed["mini_program"])
         safe_records.append(record_item)
         parsed = {}
 

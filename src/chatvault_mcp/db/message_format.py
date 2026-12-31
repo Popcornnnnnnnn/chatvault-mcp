@@ -26,8 +26,9 @@ import xml.parsers.expat as expat
 from chatvault_mcp.db.doc_parser import safe_xml_fromstring
 
 from chatvault_mcp.db.decompress import clean_content
-from chatvault_mcp.db.emoticons import _extract_recorditem, _sanitize_pagepath
+from chatvault_mcp.db.emoticons import _extract_recorditem
 from chatvault_mcp.db.favorites import _strip_sensitive_url
+from chatvault_mcp.mini_program import extract_mini_program_info, is_mini_program_appmsg
 from chatvault_mcp.privacy import (
     CardPreview, ForwardPreview, MiniProgramPreview, NoticePreview, QuotePreview,
     _is_forward, is_forward_message, is_regular_message_shard, mini_program_sources,
@@ -734,12 +735,9 @@ def _format_appmsg(
         return out
 
     # 4. Mini-program
-    if app_type in (33, 36):
-        weapp = appmsg.find("weappinfo")
-        app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
-        weapp_appid = _findtext_any(weapp, "appid") if weapp is not None else ""
-        weapp_pagepath = _sanitize_pagepath(_findtext_any(weapp, "pagepath") if weapp is not None else "")
-        weapp_username = _findtext_any(weapp, "username") if weapp is not None else ""
+    if is_mini_program_appmsg(root, sub_type):
+        info = extract_mini_program_info(root)
+        app_name = info.get("app_name", "")
         label = title or des or "小程序"
         prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
         out = {
@@ -752,14 +750,9 @@ def _format_appmsg(
         if app_name:
             out["app_name"] = app_name
         mp_meta: Dict[str, str] = {}
-        if app_name:
-            mp_meta["app_name"] = app_name
-        if weapp_appid:
-            mp_meta["appid"] = weapp_appid
-        if weapp_pagepath:
-            mp_meta["pagepath"] = weapp_pagepath
-        if weapp_username:
-            mp_meta["username"] = weapp_username
+        for key in ("app_name", "title", "description", "appid", "username", "pagepath"):
+            if info.get(key):
+                mp_meta[key] = info[key]
         if mp_meta:
             out["mini_program"] = mp_meta
         return out

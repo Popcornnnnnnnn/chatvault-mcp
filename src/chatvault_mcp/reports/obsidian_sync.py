@@ -32,6 +32,7 @@ from chatvault_mcp.db.message_format import (
     strip_group_sender_prefix,
 )
 from chatvault_mcp.db.reader import binding_message
+from chatvault_mcp.mini_program import MINI_PROGRAM_APP_TYPES
 from chatvault_mcp.privacy import PrivacyPolicy
 from chatvault_mcp.privacy_scope import PolicyProvider, SessionMetaIndex, filter_favorite, is_session_excluded
 from chatvault_mcp.private_files import (
@@ -42,6 +43,7 @@ from chatvault_mcp.private_files import (
     private_output,
 )
 from chatvault_mcp.reports.exporters import (
+    _mini_program_detail_line,
     _parse_rich_content,
     _read_export_media,
     _redact_export_text,
@@ -328,7 +330,10 @@ def extract_article_clipping(
     if appmsg is not None:
         app_type = _safe_int(appmsg.findtext("type"), _safe_int(msg.get("sub_type"), 0))
         if (
-            app_type in (6, 19, 33, 36, 57, 2000, 2001)
+            app_type in (6, 19, 57, 2000, 2001)
+            or str(app_type) in MINI_PROGRAM_APP_TYPES
+            or appmsg.find("weappinfo") is not None
+            or appmsg.find(".//weappinfo") is not None
             or appmsg.find("refermsg") is not None
             or appmsg.find(".//datalist/dataitem") is not None
         ):
@@ -800,6 +805,11 @@ def _render_incremental_messages(
             sanitized_url = _neutralize_managed_markers(url)
             if sanitized_url:
                 lines.append(f"  - Link: {sanitized_url}")
+
+            if parsed.get("mini_program"):
+                mp_line = _mini_program_detail_line(parsed["mini_program"])
+                if mp_line:
+                    lines.append(f"  - Mini program: {_neutralize_managed_markers(mp_line)}")
 
             if clippings:
                 clip = extract_article_clipping(msg, session_name=session_name, redact=redact)

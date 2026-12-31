@@ -29,6 +29,7 @@ import unicodedata
 from chatvault_mcp.db.open_loops import canonical_self_wxids, extract_at_userlist
 from chatvault_mcp.db.reader import HistoryReader, _fast_decompress
 from chatvault_mcp.db.shards import consistent_read, md5_table
+from chatvault_mcp.mini_program import MINI_PROGRAM_APP_TYPES
 from chatvault_mcp.privacy import PrivacyPolicy, redact_text
 from chatvault_mcp.privacy_scope import (
     PrivacyMetadataError,
@@ -91,6 +92,8 @@ _CO_ACTIVITY_BUCKET_SECONDS = 3600
 _LOCK_BATCH_SIZE = 16
 _SQL_BASE_TYPE = "(local_type & 4294967295)"
 _SQL_SUB_TYPE = "((local_type >> 32) & 4294967295)"
+_APPMSG_LINK_SUBTYPES = (4, 5, *(int(t) for t in sorted(MINI_PROGRAM_APP_TYPES)))
+_APPMSG_LINK_SUBTYPES_SQL = ", ".join(str(t) for t in _APPMSG_LINK_SUBTYPES)
 _SQL_TEXT_LINK = (
     "(local_type & 4294967295) = 1 "
     "AND typeof(message_content) = 'text' "
@@ -245,7 +248,7 @@ def _classify_appmsg_artifact(
         return None
     if sub_type == 6:
         return "files"
-    if sub_type in (4, 5, 33, 36):
+    if sub_type in _APPMSG_LINK_SUBTYPES:
         return "links"
     if sub_type in (2000, 2001):
         return "transfers"
@@ -269,7 +272,7 @@ def _classify_appmsg_artifact(
         return None
     if app_type == 6:
         return "files"
-    if app_type in (4, 5, 33, 36):
+    if app_type in (4, 5) or str(app_type) in MINI_PROGRAM_APP_TYPES:
         return "links"
     if app_type in (2000, 2001) or "<wcpayinfo" in low:
         return "transfers"
@@ -277,6 +280,8 @@ def _classify_appmsg_artifact(
     if app_type == 0:
         if "<appattach" in low:
             return "files"
+        if "<weappinfo" in low:
+            return "links"
         m_title = _APPMSG_TITLE_RE.search(text)
         if m_title and _FILE_EXT_RE.search(m_title.group(1)):
             return "files"
@@ -721,7 +726,7 @@ class RelationshipAnalyzer:
             file_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 6"
             transfer_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (2000, 2001)"
             link_cond = (
-                f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (4, 5, 33, 36)) "
+                f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN ({_APPMSG_LINK_SUBTYPES_SQL})) "
                 f"OR ({_SQL_TEXT_LINK})"
             )
             unknown_appmsg_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 0"
@@ -1146,7 +1151,7 @@ class RelationshipAnalyzer:
                     file_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 6"
                     transfer_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (2000, 2001)"
                     link_cond = (
-                        f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN (4, 5, 33, 36)) "
+                        f"({_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} IN ({_APPMSG_LINK_SUBTYPES_SQL})) "
                         f"OR ({_SQL_TEXT_LINK})"
                     )
                     unknown_appmsg_cond = f"{_SQL_BASE_TYPE} = 49 AND {_SQL_SUB_TYPE} = 0"
