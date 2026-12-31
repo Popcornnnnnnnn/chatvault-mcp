@@ -254,6 +254,7 @@ COVERED_SOCIAL_METHODS: Set[str] = {
 }
 
 COVERED_CLI_READ_COMMANDS: Set[str] = {
+    "archive export",
     "calls",
     "context",
     "crm",
@@ -283,6 +284,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
 
 NON_READ_CLI_COMMANDS: Dict[str, str] = {
     "api": "long-running HTTP server",
+    "archive verify": "verifies an already-exported archive directory without reading account databases",
     "call-assistant": "live virtual-audio call assistant",
     "companion client-config": "client config snippet generator",
     "companion desk": "desktop companion RPC admin",

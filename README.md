@@ -211,7 +211,7 @@ chatvault-mcp mcp --transport stdio --core-only                 # 启动 FastMCP
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301      # 同时启动 REST API (:8300) 与 FastMCP SSE (:8301)
 ```
 
-**换台电脑离线查阅**。用 `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review` 导出一个会话。把整个目录复制过去，运行 `chatvault-mcp archive verify review`，再打开 `review/index.html`。在附件清单里搜索合同名，按时间倒序看原件、仅预览、缺失或未知。合并转发内的图片若无法核对，会显示未知。附件内容未脱敏，归档不恢复文件，也不写回微信。[使用说明与限制](docs/MEDIA_JOBS.md#portable-offline-archive)
+**换台电脑离线查阅**。用 `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review` 导出一个会话。把整个目录复制过去，运行 `chatvault-mcp archive verify review`，再打开 `review/index.html`。在附件清单里搜索合同名，按时间倒序看原件、仅预览、缺失或未知。合并转发内的图片若无法核对，会显示未知。附件内容未脱敏，归档不恢复文件，也不写回原聊天客户端。[使用说明与限制](docs/MEDIA_JOBS.md#portable-offline-archive)
 
 ### 最简 MCP 客户端配置
 

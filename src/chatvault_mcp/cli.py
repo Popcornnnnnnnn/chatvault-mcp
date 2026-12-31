@@ -6406,8 +6406,12 @@ def _archive_result(operation, as_json: bool) -> None:
 
     from chatvault_mcp.companion.profile import ConnectionProblem
 
+    from chatvault_mcp.privacy_scope import PrivacyMetadataError
+
     try:
         result = operation()
+    except PrivacyMetadataError:
+        raise
     except ConnectionProblem as exc:
         result = {"verified": False, "errors": [exc.code]}
     except (WeChatConfigError, OSError, ValueError, sqlite3.Error, RuntimeError, OverflowError):

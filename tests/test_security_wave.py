@@ -1770,6 +1770,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
 
     # Every local-DB reading CLI subcommand MUST enforce PrivacyPolicy & fail closed on corrupt contact.db
     privacy_read_specs: dict[str, list[str]] = {
+        "archive export": [
+            "archive", "export", "--session", "wxid_alice",
+            "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/arch",
+        ],
         "calls": ["calls", "--db-dir", "{db}", "--config", "{cfg}", "--days", "0"],
         "context": ["context", "wxid_alice", "--around-time", "1700000500", "--db-dir", "{db}", "--config", "{cfg}"],
         "crm": ["crm", "--db-dir", "{db}", "--config", "{cfg}"],
@@ -1798,6 +1802,7 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
     # Explicit registry of non-privacy-read / server / admin / companion / outbound commands
     non_read_commands = {
         "api",
+        "archive verify",
         "call-assistant",
         "companion client-config",
         "companion desk",
