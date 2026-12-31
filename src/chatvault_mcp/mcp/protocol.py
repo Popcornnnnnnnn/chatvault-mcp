@@ -41,6 +41,12 @@ class ChatVaultMCP(FastMCP):
         self._mcp_server.version = __version__
         self.sync_handlers: dict[str, Callable[..., Any]] = {}
 
+        self.source_allowed: Callable[[], bool] = lambda: True
+
+    def _check_source(self) -> None:
+        if not self.source_allowed():
+            raise ValueError("Source access revoked or changed. Reconnect after local authorization.")
+
     def remove_tool(self, name: str) -> None:
         super().remove_tool(name)
         self.sync_handlers.pop(name, None)
@@ -50,6 +56,7 @@ class ChatVaultMCP(FastMCP):
 
     async def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> types.GetPromptResult:
         # FastMCP.get_prompt logs and returns the raw validation exception, including input values.
+        self._check_source()
         prompt = self._prompt_manager.get_prompt(name)
         if prompt is None:
             raise ValueError("Unknown prompt. Check prompts/list.")
@@ -63,6 +70,7 @@ class ChatVaultMCP(FastMCP):
         )
 
     async def read_resource(self, uri):
+        self._check_source()
         push = getattr(self, "_wechat_event_push", None)
         if push and push.privacy_active and str(uri).startswith("wechat-core://events/") and push.privacy_active():
             # A hide list may have been enabled after static resource registration.
@@ -71,6 +79,7 @@ class ChatVaultMCP(FastMCP):
         return await super().read_resource(uri)
 
     async def list_resources(self) -> list[types.Resource]:
+        self._check_source()
         resources = await super().list_resources()
         push = getattr(self, "_wechat_event_push", None)
         if push and push.privacy_active and push.privacy_active():
@@ -110,6 +119,11 @@ class ChatVaultMCP(FastMCP):
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if not self.source_allowed():
+            raise ToolError(json.dumps(safe_error(
+                "Source access revoked or changed.", error_type="PermissionError",
+                hint="Reconnect locally with chatvault-mcp setup --onboard.", retryable=False,
+            )))
         tool = self._tool_manager.get_tool(name)
         if tool is None:
             raise ToolError(json.dumps(safe_error("Unknown tool. Check tools/list.", error_type="ToolNotFound")))

@@ -57,6 +57,8 @@ chatvault-mcp setup --client cursor --demo --read-only --toolsets triage --print
 
 ## 4. Connect authorized data
 
+When available, have the owner run `chatvault-mcp setup --onboard` privately on the source device. Never select an account by activity order or collect credentials through the client. Keep system protections enabled. For a saved selection, check `chatvault-mcp setup --onboard --json` locally first. Respect cancellation and revocation. Explain any partial result. Use the same configuration throughout, including `chatvault-mcp setup --revoke` if the owner requests revocation.
+
 1. Confirm which account or export is in scope. Explain that the connected model can see query results. Offer `excluded_contacts`, `excluded_groups` and `excluded_tags` before connecting. A local read-only server can still refresh snapshots and sync state.
 2. For an existing setup, inspect `chatvault-mcp doctor --json` and `chatvault-mcp setup --json` locally. Share only the readiness state, missing prerequisite or sanitized error code. On macOS, explain any required Full Disk Access for the actual host and leave granting it to the owner.
 3. For an explicitly supplied export, use `chatvault-mcp import-zip --help` to confirm support. Importing writes a private local archive. Search that archive with `wechat_core_imported_search` when advertised. It is outside `triage`. An export does not enable live sync.

@@ -48,7 +48,7 @@ DOC_FILES = sorted(
 )
 
 # Runtime-derived Config dataclass fields that are not JSON keys in config.json
-_DERIVED_CONFIG_FIELDS = frozenset({"wechat_base_dir", "config_file"})
+_DERIVED_CONFIG_FIELDS = frozenset({"wechat_base_dir", "config_file", "source_grant_id"})
 
 # Client-side placeholder env var printed by `companion client-config --transport streamable-http`
 _ALLOWED_CLIENT_PLACEHOLDER_ENVS = frozenset({"CHATVAULT_MCP_HTTP_TOKEN"})

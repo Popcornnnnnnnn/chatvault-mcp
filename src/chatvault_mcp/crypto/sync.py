@@ -1691,7 +1691,9 @@ class SyncManager:
         force: bool,
     ) -> SyncResult:
         prev_cb = getattr(_KEY_MISMATCH_CALLBACK, "fn", None)
-        _KEY_MISMATCH_CALLBACK.fn = self._try_heal_mismatched_key
+        # A wizard grant covers only the selected file. Never consult another
+        # credential store or rewrite that file on a later mismatch.
+        _KEY_MISMATCH_CALLBACK.fn = None if getattr(self.config, "source_grant_id", None) else self._try_heal_mismatched_key
         try:
             return sync_database_file(
                 entry,

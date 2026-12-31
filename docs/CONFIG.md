@@ -35,6 +35,25 @@ chatvault-mcp setup --demo --read-only --toolsets triage --verify --json
 
 After the owner chooses to connect an authorized local archive, use a separate entry without `--demo`. Keep `--read-only --toolsets triage` for daily queries. Verify the selected server and archive, then check `db_available=true`. A demo reports `demo_mode=true`. Other servers can omit that field, so its absence alone cannot identify the archive. Real query results may be sent to the selected model. Read-only access still allows local snapshot refresh. See [client examples](#mcp-client-configurations) for other configurations.
 
+## Local source authorization
+
+Use `chatvault-mcp setup --json` to preview `onboarding.accounts`, `selected_account`, storage and access before choosing. Account labels are masked. Existing `db_dir` or unambiguous `wxid` selections are shown as saved. `setup --interactive` offers the source wizard before local client registration when accounts are present. `setup --verify --json` keeps the original smoke check fields and adds `verify.checks` with the four results described below.
+
+Run `chatvault-mcp setup --onboard` in a private terminal on the source device. Use the same `--config FILE` throughout if you keep separate accounts. The wizard never registers clients, starts a watcher, enables sending or needs a network connection.
+
+- **local** lists the discovered Desktop Chat 4.x accounts with masked suffixes. Choose the number for this run. The wizard verifies the configured or default owner-only `keys.json` against the selected message databases before offering to create a snapshot. Choose **authorize** to point to another authorized native file on this device, **retry** after granting file access to the terminal, or **local** to reselect. No credential is created from a login. Keep OS protections enabled. Never put keys in chat, logs, diagnostics, cloud folders or on another device.
+- **zip** imports a Desktop Chat 4.1.13+ merge-forward ZIP and its attachments into an isolated archive. Use the read-only `wechat_core_imported_search` tool outside the triage preset. This source has no live sync.
+- **demo** creates or reuses the synthetic sandbox without replacing a selection. Connect with `chatvault-mcp mcp --demo --read-only`.
+- **cancel** or EOF leaves the active configuration unchanged. No retry runs in the background. **current** checks the same saved source after restart. A missing directory never selects another account.
+
+Local snapshots and imported archives are readable private files under the app data directory (`sources/`). The selected configuration stores the absolute source and storage paths, a credential file reference and a generated `source_grant` record. Source environment overrides are rejected. Multiple discovered accounts require explicit selection. Use `setup --client` with the same configuration after authorization. Only share results with a trusted client.
+
+Run `chatvault-mcp setup --onboard --json` for a read-only `wechat.core.onboarding.v1` report. It contains no paths, credentials, account names or message content. `account_match` covers the selected message store. `text_readable` samples up to five text rows in each of 25 recent chats. `visible_dates` gives the visible UTC date bounds. `media_sample` checks local availability of one attachment, without downloading or decoding it. A ZIP or demo has no live account match.
+
+`ready` and `partial` exit successfully. Check individual results for missing media or incomplete data. `offline` means unavailable source storage, independent of internet connectivity. `no_records` means no visible messages. `read_failed` means a read could not be verified. `missing`, `wrong_account`, `permission_denied` and `unsupported` have distinct local recovery steps. `expired` means previously verified credentials disappeared or stopped matching. Reopen **current** and authorize again. Client settings and unrelated configuration are retained.
+
+Run `chatvault-mcp setup --revoke` against the selected config to deny the next request on its MCP and REST services, including already running instances. Reconnecting requires an explicit selection and client restart. Revocation retains local files and does not erase results already received or control separately configured readers. Never share the private configuration or snapshot directory.
+
 ## Visible chat without database access
 
 On macOS 14+, run `chatvault-mcp vision --check` to check Screen Recording permission, then `chatvault-mcp vision --once` for a redacted observation. See [visible chat OCR](VISION_FALLBACK.md) for window selection, privacy limits and incremental watching.

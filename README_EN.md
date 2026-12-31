@@ -165,8 +165,10 @@ If you also use the demo, select `chatvault` for your own conversations. ChatVau
 
 ```bash
 brew install Popcornnnnnnnn/tap/chatvault-mcp
-chatvault-mcp setup --interactive
+chatvault-mcp setup --onboard
 ```
+
+Run the wizard on the source device. Select one local account, a synthetic demo or a forwarded ZIP. The wizard verifies existing credentials before asking for a local file path. Keep system protections enabled and never paste or transfer keys. Use `chatvault-mcp setup --onboard --json` to check the account, text, dates and media. Use `chatvault-mcp setup --revoke` to revoke access. See [local source authorization](docs/CONFIG.md#local-source-authorization).
 
 `uv tool install popcornnn-chatvault-mcp` works too. Permissions, common commands and client configuration are in the collapsed section below.
 

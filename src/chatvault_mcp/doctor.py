@@ -1344,6 +1344,20 @@ def run_doctor(
                 )
                 config_invalid = True
 
+    if "source_grant" in json_cfg:
+        from chatvault_mcp.config import _source_grant
+
+        try:
+            _source_grant(json_cfg)
+        except WeChatConfigError:
+            return {
+                "schema": "wechat.core.doctor.v1", "version": __version__, "overall": "fail",
+                "counts": {"ok": 0, "warn": 0, "fail": 1, "info": 0},
+                "checks": [_make_check("source_grant", "Source access", "fail",
+                                       "Access revoked or selection changed.",
+                                       hint="Reconnect locally with chatvault-mcp setup --onboard.")],
+            }
+
     cfg: Optional[Config] = None
     if not config_invalid:
         try:
@@ -1417,7 +1431,7 @@ def run_doctor(
             wechat_base_dir = p.parent if p.name == "db_storage" else p
         else:
             accounts = discover_accounts()
-            if accounts:
+            if len(accounts) == 1:
                 wechat_base_dir = accounts[0].account_dir
 
     wechat_pid = find_wechat_pid() if sys.platform == "darwin" else None

@@ -4951,7 +4951,9 @@ class _SetupCommand(click.Command):
 @click.option("--replace", is_flag=True, help="Allow --write to replace another server or relax existing restrictions")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
 @click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
-@click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
+@click.option("--onboard", is_flag=True, help="Choose and authorize one local source. --json or --verify only checks it.")
+@click.option("--revoke", is_flag=True, help="Revoke access to the source selected by --onboard. Retains local files.")
+@click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal client configuration")
 @click.option("--outbound", "configure_outbound", is_flag=True, default=False, help="Configure localhost outbound send bridge in config.json")
 @click.option("--outbound-url", default="http://127.0.0.1:36060/send", show_default=True, help="Outbound bridge HTTP endpoint")
 @click.option(
@@ -4986,6 +4988,8 @@ def setup_cmd(
     replace: bool,
     config_path: Optional[str],
     do_verify: bool,
+    onboard: bool,
+    revoke: bool,
     interactive: bool,
     configure_outbound: bool,
     outbound_url: str,
@@ -5019,6 +5023,26 @@ def setup_cmd(
             raise click.BadParameter(str(exc), param_hint="'--toolsets'") from exc
 
     resolved_cfg = _resolve_config_path(ctx, config_file)
+
+    if onboard or revoke:
+        from chatvault_mcp.onboarding import run_onboarding, show_checks
+
+        if (revoke and (onboard or do_verify)) or any((
+            client, transport, http_url, demo, demo_dir, core_only is not None, toolsets, read_only is not None,
+            print_only, do_write, replace, config_path, interactive, configure_outbound,
+        )):
+            raise click.UsageError("Run --onboard or --revoke separately from client or outbound setup.")
+        result = run_onboarding(resolved_cfg, revoke=revoke, verify=do_verify, as_json=as_json)
+        if as_json:
+            click.echo(json.dumps(result, indent=2))
+        else:
+            show_checks(result)
+            if result["ok"]:
+                click.echo("Use chatvault-mcp mcp --demo" if result["source"] == "demo" else
+                           "Restart your client with the same config. To revoke access, run setup --revoke.")
+        if not (result["ok"] or result["status"] == "cancelled" or (revoke and result["status"] == "revoked")):
+            ctx.exit(1)
+        return
 
     if demo_dir and not demo:
         raise click.UsageError("`--demo-dir` requires `--demo`.")
@@ -5093,7 +5117,24 @@ def setup_cmd(
             "Confirm that it runs with --demo before connecting."
         )
 
+    source_result = None
     if interactive or do_verify or not (client or configure_outbound):
+        from chatvault_mcp.onboarding import run_onboarding, show_checks, source_overview, verification_checks
+
+        overview = source_overview(resolved_cfg, demo=demo)
+        if interactive and not demo and transport != "streamable-http" and (
+            overview["accounts"] or overview["state"] in ("offline", "revoked") or overview["source"] == "zip"
+        ):
+            source_result = run_onboarding(resolved_cfg, revoke=False, verify=False, as_json=False)
+            show_checks(source_result)
+            if not source_result["ok"]:
+                if source_result["status"] != "cancelled":
+                    ctx.exit(1)
+                return
+            demo = source_result["source"] == "demo"
+            client_options["demo"] = demo
+            if read_only is None:
+                client_options["read_only"] = True
         if demo:
             demo_check = verify_setup_query(demo=True, demo_dir=demo_dir)
             report = {
@@ -5109,8 +5150,19 @@ def setup_cmd(
                 "ready_for_query": demo_check["ok"],
             }
         else:
-            report = run_doctor(config_file=resolved_cfg)
+            if source_result or overview["state"] in ("selection_required", "wrong_account") or overview["source"] == "zip":
+                # Never probe credentials on an implicitly chosen account.
+                report = {
+                    "schema": "wechat.core.doctor.v1", "version": __version__,
+                    "overall": "ok" if source_result else "warn", "skipped": True,
+                    "counts": {"ok": 0, "warn": 0, "fail": 0, "info": 0}, "checks": [],
+                }
+            else:
+                report = run_doctor(config_file=resolved_cfg)
             rec = recommend_onboarding_path(report)
+            if overview["state"] in ("selection_required", "revoked"):
+                rec.update(key_strategy=overview["state"], key_reason="Select and authorize a local source.",
+                           key_commands=["chatvault-mcp setup --onboard"], ready_for_query=False)
 
     if interactive:
         by_id = {c.get("id"): c for c in report.get("checks", [])}
@@ -5119,7 +5171,9 @@ def setup_cmd(
         if demo:
             if transport != "streamable-http":
                 click.echo("Demo: synthetic data only. No desktop login or outbound setup required.")
-        else:
+        elif not source_result:
+            click.echo("Select a local account or ZIP with chatvault-mcp setup --onboard. "
+                       "Cancel to stop without retries. Restart keeps a saved source. Use setup --revoke to revoke.")
             click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
             click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
             click.echo(f"Outbound path  : {rec['outbound_strategy']} — {rec['outbound_reason']}")
@@ -5146,7 +5200,9 @@ def setup_cmd(
                 ctx.invoke(sync, force=False, refresh=False, db_dir=None, keys=None, output=None, config=resolved_cfg)
 
         click.echo("\nRead-only query verification...")
-        v_res = demo_check if demo else verify_setup_query(config_file=resolved_cfg)
+        v_res = source_result or (demo_check if demo else verify_setup_query(config_file=resolved_cfg))
+        if not source_result:
+            show_checks(verification_checks(resolved_cfg, v_res, overview, demo_dir))
         if v_res.get("ok"):
             click.secho(
                 f"    OK — source={v_res['source']}, sessions_found={v_res['sessions_found']}",
@@ -5242,12 +5298,27 @@ def setup_cmd(
         return
 
     if do_verify:
-        verify_res = demo_check if demo else verify_setup_query(config_file=resolved_cfg)
+        if overview["state"] in ("selection_required", "wrong_account", "revoked"):
+            verify_res = {"schema": "wechat.core.verify.v1", "source": "none", "ok": False,
+                          "sessions_found": 0, "sample_count": 0}
+        else:
+            verify_res = demo_check if demo else verify_setup_query(config_file=resolved_cfg)
+        checks = verification_checks(resolved_cfg, verify_res, overview, demo_dir)
+        if not checks["ok"] and (overview["selected_account"] or overview["state"] in (
+            "selection_required", "wrong_account", "revoked", "offline",
+        )):
+            verify_res.update(ok=False, sessions_found=0, sample_count=0, error=checks["hint"])
+            rec.update(ready_for_query=False, key_strategy=checks["status"], key_reason=checks["hint"],
+                       key_commands=["chatvault-mcp setup --onboard"])
+        verify_res["checks"] = checks
+        if not as_json:
+            show_checks(checks)
         payload = {
             "schema": "wechat.core.setup-verify.v1",
             "overall": report.get("overall", "warn"),
             "recommendation": rec,
             "verify": verify_res,
+            "onboarding": overview,
             "doctor": report,
         }
         if as_json:
@@ -5345,10 +5416,13 @@ def setup_cmd(
         steps.append("Connect the synthetic server with `chatvault-mcp setup --demo --interactive`.")
     else:
         steps = build_onboarding_steps(report)
+        if overview["state"] in ("selection_required", "revoked"):
+            steps = ["Choose a source with chatvault-mcp setup --onboard or try chatvault-mcp setup --demo."]
     payload = {
         "schema": "wechat.core.setup.v1",
         "overall": report.get("overall", "warn"),
         "steps": steps,
+        "onboarding": overview,
         "recommendation": rec,
         "clients": clients,
     }
@@ -5375,6 +5449,7 @@ def setup_cmd(
         click.echo("  chatvault-mcp setup --demo --verify")
         click.echo("  chatvault-mcp setup --client claude-desktop --demo --write")
         return
+    click.echo("  chatvault-mcp setup --onboard")
     click.echo("  chatvault-mcp setup --interactive")
     click.echo("  chatvault-mcp setup --verify")
     click.echo("  chatvault-mcp setup --outbound --outbound-mode ilink")

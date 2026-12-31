@@ -164,8 +164,10 @@
 
 ```bash
 brew install Popcornnnnnnnn/tap/chatvault-mcp
-chatvault-mcp setup --interactive
+chatvault-mcp setup --onboard
 ```
+
+首次接入请在来源设备的终端选择本机账号、合成示例或已有合并转发 ZIP。多账号需要明确选择。向导先在本机验证已有凭据，只接收本机授权文件路径。请勿粘贴或传输密钥，也无需降低系统保护。用 `chatvault-mcp setup --onboard --json` 查看匹配、文字、日期和媒体结果，用 `chatvault-mcp setup --revoke` 撤权。详见[接入与撤权](docs/CONFIG.md#local-source-authorization)。
 
 也可以用 `uv tool install popcornnn-chatvault-mcp`。权限设置、常用命令和客户端配置见下方折叠内容。
 

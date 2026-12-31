@@ -36,7 +36,7 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 
 from chatvault_mcp import __version__
-from chatvault_mcp.config import Config, WeChatConfigError, get_user_home, load_config, load_service_config
+from chatvault_mcp.config import Config, WeChatConfigError, get_user_home, load_config, load_service_config, source_access_allowed
 from chatvault_mcp.env import get_env
 from chatvault_mcp.crypto.sync import SyncManager
 from chatvault_mcp.db.dossier import DossierBuilder
@@ -327,6 +327,9 @@ def create_api_app(
                 detail="A valid REST API bearer token is required",
                 headers={"WWW-Authenticate": "Bearer"},
             )
+
+        if not source_access_allowed(config):
+            raise HTTPException(status_code=403, detail="Source access revoked or changed.")
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):

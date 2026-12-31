@@ -41,6 +41,7 @@ from chatvault_mcp.config import (
     Config,
     WeChatConfigError,
     load_service_config,
+    source_access_allowed,
     load_config,
     load_send_config_fallback,
     resolve_imported_archive_path,
@@ -311,6 +312,7 @@ def create_mcp_server(
         except Exception as e:
             logger.warning("Could not auto-load config for HistoryReader: %s", redact_sensitive(str(e)))
 
+    server.source_allowed = lambda: source_access_allowed(config)
     auto_sync_core: Optional[Callable[[], Any]] = None
     core_refresh_syncer: Optional[Callable[[], Any]] = None
     explicit_syncer: Optional[Callable[[], Any]] = None
@@ -4773,6 +4775,7 @@ def create_mcp_server(
 
     # Attach event push resource subscription
     def _event_head(group: str) -> dict:
+        server._check_source()
         policy = _get_privacy_policy()
         if policy.is_empty:
             if journal and hasattr(journal, "head"):
@@ -5146,6 +5149,10 @@ def create_mcp_server(
         arguments = arguments or {}
         if name not in active_tool_required:
             return safe_error(f"Unknown tool: {name}", error_type="ToolNotFound")
+
+        if not server.source_allowed():
+            return safe_error("Source access revoked or changed.", error_type="PermissionError",
+                              hint="Reconnect locally with chatvault-mcp setup --onboard.", retryable=False)
 
         # Validate required arguments
         required = active_tool_required[name]

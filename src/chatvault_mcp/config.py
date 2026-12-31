@@ -133,6 +133,7 @@ class Config:
     excluded_groups: List[str] = field(default_factory=list)
     excluded_tags: List[str] = field(default_factory=list)
     live_sqlcipher_enabled: bool = False
+    source_grant_id: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -995,6 +996,42 @@ def _extract_runtime_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _source_grant(data: dict[str, Any]) -> str | None:
+    if "source_grant" not in data:
+        return None
+    grant = data["source_grant"]
+    if (not isinstance(grant, dict) or grant.get("active") is not True
+            or grant.get("kind") not in ("local", "zip")
+            or not isinstance(grant.get("id"), str) or not grant["id"]
+            or not all(isinstance(data.get(k), str) and Path(data[k]).is_absolute()
+                       for k in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir", "imported_archive_path"))):
+        raise WeChatConfigError("Source access revoked or incomplete. Run chatvault-mcp setup --onboard.")
+    db = Path(data["db_dir"])
+    if grant["kind"] == "local":
+        if db.name != "db_storage" or db.parent.name != data.get("wxid"):
+            raise WeChatConfigError("Account selection changed. Run chatvault-mcp setup --onboard.")
+    elif data.get("wxid") != "" or data["decrypted_dir"] != data["db_dir"]:
+        raise WeChatConfigError("Imported archive must be isolated from live accounts.")
+    return grant["id"]
+
+
+def source_access_allowed(config: Config | None) -> bool:
+    """A running service must never follow a replacement grant, even for the same account."""
+    grant = getattr(config, "source_grant_id", None)
+    if grant is None:
+        return True
+    if not config.config_file or config.config_file.is_symlink():
+        return False
+    try:
+        _, data = _read_config_file_strict(config.config_file, require_explicit=True)
+        return _source_grant(data) == grant and all(
+            data.get(field) == str(getattr(config, field))
+            for field in ("db_dir", "keys_file", "decrypted_dir", "runtime_dir", "imported_archive_path", "wxid")
+        )
+    except (WeChatConfigError, OSError, ValueError, RuntimeError):
+        return False
+
+
 def load_send_config_fallback(
     config_file: Optional[Union[Path, str]] = None,
     *,
@@ -1006,6 +1043,8 @@ def load_send_config_fallback(
         config_file=config_file,
         require_explicit=require_explicit,
     )
+    if "source_grant" in json_cfg:
+        return resolve_config(target_config, json_cfg, allow_snapshot=True)
     runtime_settings = _extract_runtime_settings(json_cfg)
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
@@ -1126,6 +1165,24 @@ def resolve_config(
     resolved_db_dir: Optional[Path] = None
     resolved_wxid: str = ""
 
+    grant = _source_grant(json_cfg)
+    if grant:
+        from chatvault_mcp.private_files import _reject_path_symlinks
+
+        try:
+            for field in ("db_dir", "decrypted_dir", "keys_file", "runtime_dir", "imported_archive_path"):
+                _reject_path_symlinks(Path(json_cfg[field]))
+        except OSError:
+            raise WeChatConfigError("Unsafe source path. Run chatvault-mcp setup --onboard.") from None
+        if any(get_env(f"CHATVAULT_{field.upper()}") for field in (
+            "db_dir", "keys_file", "wxid", "decrypted_dir", "runtime_dir", "imported_archive_path",
+            "decoded_image_dir", "media_export_dir", "audio_export_dir", "recall_archive_path",
+        )) or any(value is not None and str(value) != json_cfg.get(field) for field, value in (
+            ("db_dir", db_dir), ("wxid", wxid), ("keys_file", keys_file),
+            ("decrypted_dir", decrypted_dir), ("runtime_dir", runtime_dir),
+        )):
+            raise WeChatConfigError("Remove source overrides before using a pinned onboarding configuration.")
+
     # 1. Direct param or Env var CHATVAULT_DB_DIR (or legacy WECHAT_DB_DIR) or config file
     # Precedence: explicit db_dir/CHATVAULT_DB_DIR > explicit wxid/CHATVAULT_WXID > file db_dir > file wxid > discovery
     explicit_db = db_dir or get_env("CHATVAULT_DB_DIR")
@@ -1151,7 +1208,10 @@ def resolve_config(
         target_wxid = wxid or get_env("CHATVAULT_WXID") or json_cfg.get("wxid")
         snapshot = allow_snapshot and bool(env_dec)
         accounts = [] if snapshot and not target_wxid else discover_accounts()
-        account = next((a for a in accounts if not target_wxid or a.wxid == target_wxid), None)
+        matches = [a for a in accounts if not target_wxid or a.wxid == target_wxid]
+        if len({a.db_storage_dir for a in matches}) > 1:
+            raise WeChatConfigError("Multiple WeChat accounts found. Choose one with chatvault-mcp setup --onboard.")
+        account = matches[0] if matches else None
         if account is not None:
             resolved_db_dir = account.db_storage_dir
             resolved_wxid = account.wxid
@@ -1205,6 +1265,7 @@ def resolve_config(
         runtime_dir=resolved_runtime,
         wxid=resolved_wxid,
         sqlcipher_bin=sqlcipher_bin,
+        source_grant_id=grant,
         config_file=target_config if target_config.is_file() else None,
         media_export_dir=resolved_media_export,
         audio_export_dir=resolved_audio_export,
