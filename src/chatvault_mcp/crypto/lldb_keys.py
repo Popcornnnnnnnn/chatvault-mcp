@@ -521,7 +521,7 @@ def _is_core_rel(rel):
     return (
         rel.startswith("message/")
         and len(parts) >= 2
-        and re.fullmatch(r"message_[0-9]+\\.db", parts[-1]) is not None
+        and re.fullmatch(r"(?:message|biz_message)_[0-9]+\\.db", parts[-1]) is not None
     )
 
 core_dbs = set()

@@ -339,6 +339,7 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
     staged = tmp_path / "work" / "keys.json"
     staged.parent.mkdir(mode=0o700)
     captured_cmds = []
+    captured_scripts = []
 
     def fake_run(cmd, **kwargs):
         captured_cmds.append(cmd)
@@ -347,6 +348,7 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
         assert len(scripts) == 1
         if sys.platform != "win32":
             assert (scripts[0].stat().st_mode & 0o777) == 0o600
+        captured_scripts.append(scripts[0].read_text(encoding="utf-8"))
         return MagicMock(returncode=0)
 
     with patch("chatvault_mcp.crypto.lldb_keys.subprocess.run", side_effect=fake_run):
@@ -354,6 +356,7 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
 
     assert len(captured_cmds) == 1
     assert "process detach" in captured_cmds[0]
+    assert "(?:message|biz_message)" in captured_scripts[0]
 
     # find_wechat_pid passes -u <uid> and timeout=5 (POSIX pgrep only)
     if sys.platform != "win32":

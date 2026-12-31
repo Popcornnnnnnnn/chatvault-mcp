@@ -194,11 +194,13 @@ def pytest_runtest_call(item):
 
 @pytest.fixture(autouse=True)
 def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent exported CHATVAULT_MCP_CORE_ONLY / CHATVAULT_MCP_DEMO from altering test defaults."""
+    """Prevent exported CHATVAULT_MCP_* / INCLUDE_BIZ flags from altering test defaults."""
     monkeypatch.delenv("CHATVAULT_MCP_CORE_ONLY", raising=False)
     monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
     monkeypatch.delenv("CHATVAULT_MCP_DEMO", raising=False)
     monkeypatch.delenv("WECHAT_MCP_DEMO", raising=False)
+    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", raising=False)
+    monkeypatch.delenv("WECHAT_INCLUDE_BIZ_MESSAGES", raising=False)
 
 
 @pytest.fixture(autouse=True)

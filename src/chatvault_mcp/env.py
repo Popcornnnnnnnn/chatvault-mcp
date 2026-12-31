@@ -114,6 +114,12 @@ def has_env_prefix(
     return False
 
 
-def include_biz_messages() -> bool:
-    """Service-account shards change global search, timeline and archive totals."""
-    return (get_env("CHATVAULT_INCLUDE_BIZ_MESSAGES") or "").strip().lower() in {"1", "true", "yes", "on"}
+_BIZ_MESSAGES_DISABLED = frozenset({"0", "false", "off", "no"})
+
+
+def include_biz_messages(*, env: Mapping[str, str] | None = None) -> bool:
+    """Include service-account shards by default; set 0/false/off to exclude them."""
+    raw = get_env("CHATVAULT_INCLUDE_BIZ_MESSAGES", env=env)
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in _BIZ_MESSAGES_DISABLED

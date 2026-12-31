@@ -46,6 +46,8 @@ Source — 2.14 to 2.18. Local evidence — [tool contracts](TOOLS.md), [reader]
 | READ07 | Chat export in TXT, JSONL and Markdown with optional media | Partial | P4 L | Parse each export, compare order, distinguish missing files and redact by policy |
 | READ08 | Shared message types, including cards, links, locations, apps, music, channels, quotes and forwarded bundles | Partial | P3 L | Each fixture retains type and identity, with safe fallback for unparsed content |
 
+**Service-account history.** `biz_message_*.db` shards are included by default in core sync, history, search, statistics, unread previews and timelines, with template cards and article pushes parsed and filtered by the hide list. Set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` to exclude them. Relationship analysis and the persistent personal chat index continue to omit service pushes.
+
 ## Messages
 
 Source — 2.14, 2.15 and 2.18. Local evidence — [sender](../src/chatvault_mcp/send.py), [transports](../src/chatvault_mcp/reply/transport.py) and [reply engine](../src/chatvault_mcp/reply/engine.py).
@@ -192,7 +194,7 @@ The left column uses public vocabulary and static names from the [2.18 release](
 | `jobs.get`, `jobs.cancel` | SYS10 | [Profile jobs](MEDIA_JOBS.md) persist progress, deadlines, cancellation and item receipts. Native `media_operation` remains unavailable |
 | `conversations.read`, `conversations.mark_read` | READ01–02, MSG09 | `sessions`, `resolve_session`, `unread`. No mark-read action |
 | `messages.query`, `messages.read`, `messages.count` | READ03, READ08 | `messages`, `context`, `timeline` with local counts. `import_zip` and `imported_search` cover a separate archive source |
-| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. `wechat_media_search` scopes chat text, attachment names and attributed favorites to one login. `wechat_social_search` adds typed people, groups and supported account categories |
+| `messages.search`, `search.global` | READ04–06 | `search`, `search_all`, `dossier` and local index. `wechat_media_search` scopes chat text, attachment names and attributed favorites to one login. `wechat_social_search` adds typed people, groups and supported account categories. Service-account shards (`biz_message_*.db`), including template cards and article pushes, are included by default; `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` excludes them |
 | `messages.export`, `messages.export_media` | READ07 | Private TXT, JSONL and Markdown jobs with optional cached media, plus existing CLI exports and `media_export` |
 | `messages.send_text`, `messages.reply` | MSG01–04 | `send_text` via configured adapter. `reply_quote` unavailable. No native mention guarantee |
 | `messages.send_image`, `messages.send_video`, `messages.send_file` | MSG03, MSG05–06 | No native attachment transport |

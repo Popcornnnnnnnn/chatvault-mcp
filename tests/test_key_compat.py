@@ -735,6 +735,31 @@ def test_check_core_db_rules_for_empty_message_shard_and_non_core(
     assert wal_payload["status"] == "fail"
     assert wal_payload["error_code"] == "core_db_keys_missing"
 
+    biz_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db", "session/session.db"),
+        plaintext=False,
+        name="biz_rules",
+    )
+    empty_biz = biz_dir / "message" / "biz_message_0.db"
+    empty_biz.parent.mkdir(parents=True, exist_ok=True)
+    generate_synthetic_encrypted_db(KEY_HEX, "", output_path=empty_biz)
+    install_fake_lldb(
+        monkeypatch,
+        {"contact/contact.db": KEY_HEX, "session/session.db": KEY_HEX},
+    )
+    empty_biz_payload = key_compat.run_check(method="lldb", wechat_app=app, db_dir=biz_dir)
+    assert empty_biz_payload["status"] == "pass"
+    assert empty_biz_payload["total_dbs"] == 3
+
+    non_empty_biz = biz_dir / "message" / "biz_message_1.db"
+    generate_synthetic_encrypted_db(KEY_HEX, "CREATE TABLE t(x INT);", output_path=non_empty_biz)
+    missing_biz = key_compat.run_check(method="lldb", wechat_app=app, db_dir=biz_dir)
+    assert missing_biz["status"] == "fail"
+    assert missing_biz["error_code"] == "core_db_keys_missing"
+    assert missing_biz["verified_dbs"] == 2
+    assert missing_biz["total_dbs"] == 4
+
 
 def test_find_entry_rejects_other_platform_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None

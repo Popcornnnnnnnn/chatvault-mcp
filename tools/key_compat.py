@@ -641,7 +641,7 @@ def _write_keys_file(keys_path: Path, mapping: Dict[str, bytes]) -> None:
 
 
 _CORE_DIRECT_DBS = ("contact/contact.db", "session/session.db")
-_CORE_MESSAGE_DB_RE = re.compile(r"^message_[0-9]+\.db$")
+_CORE_MESSAGE_DB_RE = re.compile(r"^(?:message|biz_message)_[0-9]+\.db$")
 
 
 def _is_core_db(rel_path: str) -> bool:
@@ -676,9 +676,10 @@ def _required_core_dbs(db_dir: Path, target_pages: Dict[str, bytes]) -> List[str
     """Core DBs present in targets whose Page 1 HMAC must verify for a pass.
 
     contact/contact.db and session/session.db are always required when present.
-    message/message_<N>.db shards are required when non-empty (>1 page or non-empty -wal);
-    single-page unopened shards are treated as empty and do not block a pass. Auxiliary
-    message libraries such as message_fts.db/message_resource.db are not core.
+    message/message_<N>.db and message/biz_message_<N>.db shards are required when
+    non-empty (>1 page or non-empty -wal); single-page unopened shards are treated
+    as empty and do not block a pass. Auxiliary message libraries such as
+    message_fts.db/message_resource.db are not core.
     """
     required: List[str] = []
     for rel in target_pages:

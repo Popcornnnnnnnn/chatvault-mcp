@@ -209,7 +209,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EMBED_PROVIDER` | `auto` | Embedding provider (`auto`, `ollama`, `openai`; `embed_provider`) |
 | `CHATVAULT_EMBED_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for local embedding calls (`embed_timeout_seconds`) |
 | `CHATVAULT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
-| `CHATVAULT_INCLUDE_BIZ_MESSAGES` | `0` (`false`) | Include service account messages in core sync, history, search, statistics, unread previews and the timeline. Set it for both the sync and reader processes |
+| `CHATVAULT_INCLUDE_BIZ_MESSAGES` | `1` (`true`) | Include service-account messages in core sync, history, search, statistics, unread previews and the timeline, including template cards and article pushes. Sync and reader processes both default to enabled; set `0`/`false`/`off` in both (or use the legacy `WECHAT_INCLUDE_BIZ_MESSAGES`) to exclude them, or `1`/`true`/`on` to enable explicitly |
 | `CHATVAULT_MCP_AUTO_SYNC` | `1` (`true`) | Automatically run core incremental sync (`sync_core_if_stale`) before MCP queries |
 | `CHATVAULT_MCP_AUTO_SYNC_INTERVAL` | `1.0` | Throttle interval (seconds) between MCP pre-query `sync_core_if_stale` checks |
 | `CHATVAULT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |

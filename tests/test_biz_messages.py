@@ -34,6 +34,7 @@ from chatvault_mcp.db.reader import HistoryReader
 from chatvault_mcp.db.relationships import RelationshipAnalyzer
 from chatvault_mcp.db.shards import ShardManager, md5_table
 from chatvault_mcp.db.timeline import TimelineReader
+from chatvault_mcp.env import include_biz_messages
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.mcp.spotlighting import apply_spotlighting
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
@@ -119,10 +120,33 @@ _MULTI_ARTICLE_XML = """<msg>
 
 
 @pytest.fixture(autouse=True)
-def enable_biz(monkeypatch, tmp_path):
+def isolate_biz_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "1")
+    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", raising=False)
+    monkeypatch.delenv("WECHAT_INCLUDE_BIZ_MESSAGES", raising=False)
     monkeypatch.setenv("CHATVAULT_MCP_AUTO_SYNC", "0")
+
+
+@pytest.mark.parametrize("value", [None, "", "1", "true", "TRUE", "on", "yes", "unexpected"])
+def test_include_biz_messages_defaults_enabled(value):
+    env = {} if value is None else {"CHATVAULT_INCLUDE_BIZ_MESSAGES": value}
+    assert include_biz_messages(env=env) is True
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "off", " no "])
+def test_include_biz_messages_explicit_off(value):
+    assert include_biz_messages(env={"CHATVAULT_INCLUDE_BIZ_MESSAGES": value}) is False
+
+
+def test_include_biz_messages_legacy_alias_and_primary_override():
+    assert include_biz_messages(env={"WECHAT_INCLUDE_BIZ_MESSAGES": "0"}) is False
+    assert include_biz_messages(env={"WECHAT_INCLUDE_BIZ_MESSAGES": "1"}) is True
+    assert include_biz_messages(
+        env={"CHATVAULT_INCLUDE_BIZ_MESSAGES": "on", "WECHAT_INCLUDE_BIZ_MESSAGES": "0"}
+    ) is True
+    assert include_biz_messages(
+        env={"CHATVAULT_INCLUDE_BIZ_MESSAGES": "off", "WECHAT_INCLUDE_BIZ_MESSAGES": "1"}
+    ) is False
 
 
 def _build_biz_env(tmp_path: Path) -> Path:
@@ -148,7 +172,7 @@ def _build_biz_env(tmp_path: Path) -> Path:
             "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INTEGER, unread_count INTEGER, summary TEXT, last_timestamp INTEGER, last_msg_sender TEXT);"
         )
         db.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'hi', 1733300200, 'wxid_alice');")
-        db.execute("INSERT INTO SessionTable VALUES('gh_pay_demo', 0, 0, 'Payment Receipt', 1733300000, 'gh_pay_demo');")
+        db.execute("INSERT INTO SessionTable VALUES('gh_pay_demo', 0, 1, 'Payment Receipt', 1733300000, 'gh_pay_demo');")
         db.commit()
 
     t_alice = md5_table("wxid_alice")
@@ -271,7 +295,7 @@ def test_format_mmreader_template_and_multi_article():
     assert "Event Preview #3" in arts["text"]
 
 
-def test_sync_classifies_biz_message_as_core_message(tmp_path: Path):
+def test_sync_classifies_biz_message_as_core_message(tmp_path: Path, monkeypatch):
     db_dir = tmp_path / "db_storage"
     msg_dir = db_dir / "message"
     msg_dir.mkdir(parents=True)
@@ -301,19 +325,128 @@ def test_sync_classifies_biz_message_as_core_message(tmp_path: Path):
     assert "message/biz_message_0.db" in core_entries
     assert "message/media_0.db" not in core_entries
 
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "0")
+    off_entries = DatabaseCatalog(db_dir).scan()
+    assert off_entries["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
+    assert "message/biz_message_0.db" not in mgr._scan_core_entries()
 
-def test_biz_opt_in_and_relationships(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "on")
+    on_entries = DatabaseCatalog(db_dir).scan()
+    assert on_entries["message/biz_message_0.db"].category == DatabaseCategory.CORE_MESSAGE
+    assert "message/biz_message_0.db" in mgr._scan_core_entries()
+
+
+def test_biz_default_enabled_for_reader_and_watcher(tmp_path, monkeypatch):
+    from chatvault_mcp.watcher.base import PollingWatcher
+
     root = _build_biz_env(tmp_path)
-    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES")
     with HistoryReader(root) as reader:
-        assert reader.get_stats()["messages"] == 1
-        assert reader.search_messages("Demo Print Shop") == []
-        assert "biz_0" not in reader.sender.snapshot_name2id()
-        assert DatabaseCatalog(root).scan()["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
-    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "1")
+        assert [p.name for p in reader.shards.discover_shards()] == [
+            "message_0.db",
+            "biz_message_0.db",
+        ]
+        assert "biz_0" in reader.shards.attached_labels()
+    with PollingWatcher(root, auto_rescan=True) as watch:
+        assert (root / "message/biz_message_0.db").resolve() in watch.watches
+        assert watch._is_db_name("biz_message_0.db-wal")
+
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "false")
+    with HistoryReader(root) as reader:
+        assert [p.name for p in reader.shards.discover_shards()] == ["message_0.db"]
+        assert "biz_0" not in reader.shards.attached_labels()
+    with PollingWatcher(root, auto_rescan=True) as watch:
+        assert (root / "message/biz_message_0.db").resolve() not in watch.watches
+        assert not watch._is_db_name("biz_message_0.db-wal")
+
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "true")
+    with HistoryReader(root) as reader:
+        assert [p.name for p in reader.shards.discover_shards()] == [
+            "message_0.db",
+            "biz_message_0.db",
+        ]
+    with PollingWatcher(root, auto_rescan=True) as watch:
+        assert watch._is_db_name("biz_message_0.db")
+
+
+def test_biz_default_on_explicit_off_and_on_override(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
     with HistoryReader(root) as reader:
         assert reader.get_stats()["messages"] == 3
+        assert reader.search_messages("Demo Print Shop")[0]["session"] == "gh_pay_demo"
+        assert "biz_0" in reader.sender.snapshot_name2id()
+        assert DatabaseCatalog(root).scan()["message/biz_message_0.db"].category == DatabaseCategory.CORE_MESSAGE
         assert RelationshipAnalyzer(reader)._snapshot_shard_inventory()[1] == {md5_table("wxid_alice")}
+
+    for value in ("0", "false", "off"):
+        monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", value)
+        with HistoryReader(root) as reader:
+            assert reader.get_stats()["messages"] == 1
+            assert reader.search_messages("Demo Print Shop") == []
+            assert "biz_0" not in reader.sender.snapshot_name2id()
+            assert DatabaseCatalog(root).scan()["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
+            assert RelationshipAnalyzer(reader)._snapshot_shard_inventory()[1] == {md5_table("wxid_alice")}
+
+    for value in ("1", "true", "on"):
+        monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", value)
+        with HistoryReader(root) as reader:
+            assert reader.get_stats()["messages"] == 3
+            assert reader.search_messages("Demo Print Shop")[0]["session"] == "gh_pay_demo"
+            assert "biz_0" in reader.sender.snapshot_name2id()
+
+
+def test_biz_default_paths_unread_preview_stats_timeline_and_interfaces(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
+    with HistoryReader(root) as reader, authenticated_api_client(
+        create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    ) as client:
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        assert mcp.call_tool_sync("wechat_core_stats", {})["messages"] == 3
+        assert client.get("/api/stats").json()["messages"] == 3
+
+        unread = mcp.call_tool_sync("wechat_core_unread", {"preview_messages": 1, "compact": True})
+        pay_session = next(s for s in unread["unread_sessions"] if s["username"] == "gh_pay_demo")
+        assert pay_session["recent_messages"][0]["shard"] == "biz_0"
+        assert pay_session["recent_messages"][0]["content_kind"] == "template_card"
+        api_unread = client.get("/api/unread", params={"preview_messages": 1}).json()
+        api_session = next(s for s in api_unread["sessions"] if s["username"] == "gh_pay_demo")
+        assert api_session["recent_messages"][0]["shard"] == "biz_0"
+
+        timeline = TimelineReader(reader).query_timeline(session="gh_pay_demo")
+        assert [m["shard"] for m in timeline["messages"]] == ["biz_0"]
+
+    cli = CliRunner().invoke(
+        main, ["timeline", "--db-dir", str(root), "--query", "Demo Print Shop", "--json"]
+    )
+    assert cli.exit_code == 0, cli.output
+    payload = json.loads(cli.output)
+    assert [m["shard"] for m in payload["messages"]] == ["biz_0"]
+
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "off")
+    with HistoryReader(root) as reader, authenticated_api_client(
+        create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    ) as client:
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        assert mcp.call_tool_sync("wechat_core_stats", {})["messages"] == 1
+        assert client.get("/api/stats").json()["messages"] == 1
+        unread = mcp.call_tool_sync("wechat_core_unread", {"preview_messages": 1, "compact": True})
+        assert all(
+            m.get("shard") != "biz_0"
+            for session in unread["unread_sessions"]
+            for m in session.get("recent_messages", [])
+        )
+        api_unread = client.get("/api/unread", params={"preview_messages": 1}).json()
+        assert all(
+            m.get("shard") != "biz_0"
+            for session in api_unread["sessions"]
+            for m in session.get("recent_messages", [])
+        )
+        assert TimelineReader(reader).query_timeline(session="gh_pay_demo")["count"] == 0
+
+    cli = CliRunner().invoke(
+        main, ["timeline", "--db-dir", str(root), "--query", "Demo Print Shop", "--json"]
+    )
+    assert cli.exit_code == 0, cli.output
+    assert json.loads(cli.output)["count"] == 0
 
 
 def test_biz_backfill_and_cache(tmp_path):
@@ -484,8 +617,7 @@ def test_legacy_biz_layout_does_not_break_other_shards(tmp_path):
 def test_regular_shares_keep_legacy_visibility_and_compact_fields(tmp_path, monkeypatch, number):
     from chatvault_mcp.privacy_scope import filter_index_hit
 
-    monkeypatch.delenv("CHATVAULT_INCLUDE_BIZ_MESSAGES")
-    monkeypatch.delenv("WECHAT_INCLUDE_BIZ_MESSAGES", raising=False)
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "0")
     monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Weekly,Merchant")
     root = _build_biz_env(tmp_path)
     path = root / "message/message_0.db"

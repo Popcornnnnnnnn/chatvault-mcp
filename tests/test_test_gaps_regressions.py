@@ -357,8 +357,10 @@ def test_reader_r11_iter_media_messages_includes_video_type_43(tmp_path: Path) -
 # ---------------------------------------------------------------------------
 
 
-def test_sync_s1_catalog_classifies_biz_message_as_media(tmp_path: Path) -> None:
-    """Kill S1: message/biz_message_0.db must be classified as DatabaseCategory.MEDIA."""
+def test_sync_s1_catalog_classifies_biz_message_by_default_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill S1: biz_message shards are core by default and media only when explicitly disabled."""
     db_dir = tmp_path / "db_storage"
     msg_dir = db_dir / "message"
     msg_dir.mkdir(parents=True)
@@ -368,8 +370,16 @@ def test_sync_s1_catalog_classifies_biz_message_as_media(tmp_path: Path) -> None
     entries = DatabaseCatalog(db_dir).scan()
     assert entries["message/message_0.db"].category == DatabaseCategory.CORE_MESSAGE
     assert entries["message/media_0.db"].category == DatabaseCategory.MEDIA
-    assert entries["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
+    assert entries["message/biz_message_0.db"].category == DatabaseCategory.CORE_MESSAGE
     assert entries["message/message_fts.db"].category == DatabaseCategory.AUXILIARY
+
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "0")
+    disabled = DatabaseCatalog(db_dir).scan()
+    assert disabled["message/biz_message_0.db"].category == DatabaseCategory.MEDIA
+
+    monkeypatch.setenv("CHATVAULT_INCLUDE_BIZ_MESSAGES", "1")
+    enabled = DatabaseCatalog(db_dir).scan()
+    assert enabled["message/biz_message_0.db"].category == DatabaseCategory.CORE_MESSAGE
 
 
 def test_sync_s3_parse_wal_stops_on_frame_salt_mismatch(tmp_path: Path) -> None:

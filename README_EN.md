@@ -80,7 +80,7 @@ Once you've connected your own chats, try asking:
 | **Timeline** | See every chat in one chronological view |
 | **Recalled messages** (opt-in) | With the watcher running beforehand, recalled messages are kept locally and shown in their original place in reads and exports |
 | **Message cards** | Read transfers, red packets, mini programs, links, group announcements, pats and merged forwards |
-| **Service accounts** (opt-in) | Read and search template cards such as payment and delivery notices, and article pushes |
+| **Service accounts** | Read and search template cards such as payment and delivery notices, and article pushes by default; set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` to disable |
 | **ZIP import** | Import merged-forward ZIP files exported by the client and search them without a database key |
 
 ### Images, voice and files
