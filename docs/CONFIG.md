@@ -37,22 +37,26 @@ After the owner chooses to connect an authorized local archive, use a separate e
 
 ## Local source authorization
 
-Use `chatvault-mcp setup --json` to preview `onboarding.accounts`, `selected_account`, storage and access before choosing. Account labels are masked. Existing `db_dir` or unambiguous `wxid` selections are shown as saved. `setup --interactive` offers the source wizard before local client registration when accounts are present. `setup --verify --json` keeps the original smoke check fields and adds `verify.checks` with the four results described below.
+Use `chatvault-mcp setup --json` to preview `onboarding.accounts`, `onboarding.selected_account`, storage and access before choosing. Account labels are masked. Existing `db_dir` or unambiguous `wxid` selections are shown as saved.
+
+`chatvault-mcp setup --interactive` guides MCP client configuration. For local stdio setup without `--demo`, it first offers the source wizard when it finds accounts, a ZIP source, or an offline or revoked selection. For a read-only local query check, run `chatvault-mcp setup --verify --json` separately. It includes the four results below under `verify.checks` and also supports existing configurations without a source grant.
 
 Run `chatvault-mcp setup --onboard` in a private terminal on the source device. Use the same `--config FILE` throughout if you keep separate accounts. The wizard never registers clients, starts a watcher, enables sending or needs a network connection.
 
-- **local** lists the discovered Desktop Chat 4.x accounts with masked suffixes. Choose the number for this run. The wizard verifies the configured or default owner-only `keys.json` against the selected message databases before offering to create a snapshot. Choose **authorize** to point to another authorized native file on this device, **retry** after granting file access to the terminal, or **local** to reselect. No credential is created from a login. Keep OS protections enabled. Never put keys in chat, logs, diagnostics, cloud folders or on another device.
-- **zip** imports a Desktop Chat 4.1.13+ merge-forward ZIP and its attachments into an isolated archive. Use the read-only `wechat_core_imported_search` tool outside the triage preset. This source has no live sync.
+- **local** lists Desktop Chat 4.x accounts with masked suffixes. Select an account by number. The wizard checks the configured or default owner-only `keys.json` against that account's message databases. Confirm snapshot creation to save the selection across restarts. If the check fails, choose **authorize** to supply the path to another authorized local `keys.json`, **retry** after granting file access to the terminal, or **local** to reselect. No credential is created from a login. Keep OS protections enabled. Never put keys in chat, logs, diagnostics, cloud folders or on another device.
+- **zip** imports a Desktop Chat 4.1.13+ merge-forward ZIP and its attachments into an isolated archive. Use `--read-only --toolsets search` for `wechat_core_imported_search`. The triage preset omits this tool. This source has no live sync.
 - **demo** creates or reuses the synthetic sandbox without replacing a selection. Connect with `chatvault-mcp mcp --demo --read-only`.
 - **cancel** or EOF leaves the active configuration unchanged. No retry runs in the background. **current** checks the same saved source after restart. A missing directory never selects another account.
 
 Local snapshots and imported archives are readable private files under the app data directory (`sources/`). The selected configuration stores the absolute source and storage paths, a credential file reference and a generated `source_grant` record. Source environment overrides are rejected. Multiple discovered accounts require explicit selection. Use `setup --client` with the same configuration after authorization. Only share results with a trusted client.
 
-Run `chatvault-mcp setup --onboard --json` for a read-only `wechat.core.onboarding.v1` report. It contains no paths, credentials, account names or message content. `account_match` covers the selected message store. `text_readable` samples up to five text rows in each of 25 recent chats. `visible_dates` gives the visible UTC date bounds. `media_sample` checks local availability of one attachment, without downloading or decoding it. A ZIP or demo has no live account match.
+Adding `--json` or `--verify` to `chatvault-mcp setup --onboard` checks the saved local or ZIP grant without opening the wizard. With no grant the status is `unconfigured`. To check an existing demo, use `chatvault-mcp setup --demo --verify`.
+
+The `wechat.core.onboarding.v1` JSON report contains no paths, credentials, account names or message content. `account_match` covers the selected message store. For snapshots, `text_readable` samples up to five text rows per chat across up to 25 recent chats. For ZIPs it checks visible imported rows. `visible_dates` gives the visible UTC date bounds. `media_sample` checks local availability of one attachment without downloading it. A ZIP or demo has no live account match.
 
 `ready` and `partial` exit successfully. Check individual results for missing media or incomplete data. `offline` means unavailable source storage, independent of internet connectivity. `no_records` means no visible messages. `read_failed` means a read could not be verified. `missing`, `wrong_account`, `permission_denied` and `unsupported` have distinct local recovery steps. `expired` means previously verified credentials disappeared or stopped matching. Reopen **current** and authorize again. Client settings and unrelated configuration are retained.
 
-Run `chatvault-mcp setup --revoke` against the selected config to deny the next request on its MCP and REST services, including already running instances. Reconnecting requires an explicit selection and client restart. Revocation retains local files and does not erase results already received or control separately configured readers. Never share the private configuration or snapshot directory.
+Run `chatvault-mcp setup --revoke` separately with the same config to disable its `source_grant`. Running MCP and REST services using that grant deny subsequent access, even after a new grant replaces it. To reconnect, authorize the account again or reimport the ZIP, then restart the services using that config. Revocation retains local files and does not erase results already received or control separately configured readers. Never share the private configuration or snapshot directory.
 
 ## Visible chat without database access
 
@@ -228,7 +232,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EMBED_PROVIDER` | `auto` | Embedding provider (`auto`, `ollama`, `openai`; `embed_provider`) |
 | `CHATVAULT_EMBED_TIMEOUT_SECONDS` | `15.0` | Timeout in seconds for local embedding calls (`embed_timeout_seconds`) |
 | `CHATVAULT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
-| `CHATVAULT_INCLUDE_BIZ_MESSAGES` | `1` (`true`) | Include service-account messages in core sync, history, search, statistics, unread previews and the timeline, including template cards and article pushes. Sync and reader processes both default to enabled; set `0`/`false`/`off` in both (or use the legacy `WECHAT_INCLUDE_BIZ_MESSAGES`) to exclude them, or `1`/`true`/`on` to enable explicitly |
+| `CHATVAULT_INCLUDE_BIZ_MESSAGES` | `1` (`true`) | Include service-account messages in core sync, history, search, statistics, unread previews and the timeline. Set `0`, `false`, `off` or `no` in both sync and reader processes to opt out (legacy alias `WECHAT_INCLUDE_BIZ_MESSAGES`). With this setting, sync classifies `biz_message_*.db` as media, so a sync that includes media can still copy those databases. |
 | `CHATVAULT_MCP_AUTO_SYNC` | `1` (`true`) | Automatically run core incremental sync (`sync_core_if_stale`) before MCP queries |
 | `CHATVAULT_MCP_AUTO_SYNC_INTERVAL` | `1.0` | Throttle interval (seconds) between MCP pre-query `sync_core_if_stale` checks |
 | `CHATVAULT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |
@@ -236,7 +240,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 
 ## Portable archive inputs
 
-[`archive export`](MEDIA_JOBS.md#portable-offline-archive) reads the configured `decrypted_dir` snapshot and the corresponding cache beside `db_dir` (`db_storage`). It uses the configured privacy exclusions and explicit image settings, without account discovery, sync or key search. To select another snapshot, specify both `--db-dir PATH_TO_DECRYPTED` and `--media-root PATH_CONTAINING_MSG`. A snapshot override drops the configured media root. Either override drops the configured image keys. Without an explicit media root it checks only inside that snapshot. Keep inputs from the same account. `archive verify` needs only the copied directory.
+[`archive export`](MEDIA_JOBS.md#portable-offline-archive) reads the configured `decrypted_dir` snapshot and the corresponding cache beside `db_dir` (`db_storage`). It uses the configured privacy exclusions and explicit image settings, without account discovery, sync or key search. To select another snapshot, use `--db-dir PATH_TO_DECRYPTED`. This resets the media root to that snapshot. If the matching cache is elsewhere, add `--media-root PATH_CONTAINING_MSG`. Either override drops the configured image keys. Keep inputs from the same account. `archive verify` needs only the copied directory. Both commands require POSIX.
 
 ## REST authentication and private files
 

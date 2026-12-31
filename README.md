@@ -47,7 +47,7 @@ brew install Popcornnnnnnnn/tap/chatvault-mcp
 chatvault-mcp setup --onboard
 ```
 
-首次接入请在来源设备的终端选择本机账号、合成示例或已有合并转发 ZIP。多账号需要明确选择。向导先在本机验证已有凭据，只接收本机授权文件路径。请勿粘贴或传输密钥，也无需降低系统保护。用 `chatvault-mcp setup --onboard --json` 查看匹配、文字、日期和媒体结果，用 `chatvault-mcp setup --revoke` 撤权。详见[接入与撤权](docs/CONFIG.md#local-source-authorization)。
+在来源设备上选择一个本机账号、合并转发 ZIP 或合成示例。选择账号后，向导先验证已有凭据，必要时只需提供本机已授权的 `keys.json` 路径。请勿粘贴或传输密钥，也无需降低系统保护。用 `chatvault-mcp setup --onboard --json` 只读检查已授权的账号或 ZIP，用 `chatvault-mcp setup --revoke` 撤销该授权并保留本地文件。示例不会替换已选来源，用 `chatvault-mcp setup --demo --verify` 单独检查。详见[接入与撤权](docs/CONFIG.md#local-source-authorization)。
 
 也可以用 `uv tool install popcornnn-chatvault-mcp`。权限设置、常用命令和客户端配置见下方折叠内容。
 
@@ -75,7 +75,8 @@ Skill 给 Agent 提供操作说明。插件还会注册 MCP 服务，默认开�
 
 ```bash
 chatvault-mcp doctor                                            # 检查权限、数据可用性与桥接状态
-chatvault-mcp setup --interactive                               # 交互式向导 + --verify + 可选 iLink 桥接
+chatvault-mcp setup --interactive                               # 引导配置 MCP 客户端，可先选择来源，也可选配外发桥接
+chatvault-mcp setup --verify                                    # 只读检查本地查询、账号匹配、文字、日期和媒体样本
 chatvault-mcp setup --client claude-desktop --read-only --toolsets triage --print  # 预览 10 个只读工具的配置，核对后可把 --print 换成 --write 写入 JSON 客户端
 chatvault-mcp sync --watch --core-only                          # kqueue 持续增量同步核心库
 chatvault-mcp recall --interval 2.0                             # 双信号防撤回实时监听与本地归档
@@ -96,7 +97,7 @@ chatvault-mcp mcp --transport stdio --core-only                 # 启动 FastMCP
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301      # 同时启动 REST API (:8300) 与 FastMCP SSE (:8301)
 ```
 
-**换台电脑离线查阅**。用 `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review` 导出一个会话。把整个目录复制过去，运行 `chatvault-mcp archive verify review`，再打开 `review/index.html`。在附件清单里搜索合同名，按时间倒序看原件、仅预览、缺失或未知。合并转发内的图片若无法核对，会显示未知。附件内容未脱敏，归档不恢复文件，也不写回原聊天客户端。[使用说明与限制](docs/MEDIA_JOBS.md#portable-offline-archive)
+**换台电脑离线查阅**。导出和校验仅支持 POSIX 系统（如 macOS、Linux）。用 `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review` 从可读取的本地快照导出一个会话。复制整个目录并保留私有权限，运行 `chatvault-mcp archive verify review`，再用浏览器打开 `review/index.html`。用浏览器查找合同名，按时间倒序查看原件、仅预览、缺失或未知。校验通过仍可能缺附件，合并转发内部的附件归为未知。归档未加密，附件未脱敏，不恢复文件，也不写回聊天客户端。[使用说明与限制](docs/MEDIA_JOBS.md#portable-offline-archive)
 
 ### 最简 MCP 客户端配置
 
@@ -176,8 +177,8 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 | **未读整理** | 汇总未读会话，附最近几条消息预览 |
 | **时间线** | 把所有会话按时间排在一起，回顾某一天发生了什么 |
 | **防撤回**（需开启） | 提前运行监听后，撤回的消息会保存在本地，并按原位置显示在查询和导出结果里 |
-| **卡片消息详情** | 读取转账、红包、小程序、链接、群公告、拍一拍和合并转发里的内容（小程序仅读取卡片消息与元数据，不启动或打开小程序） |
-| **服务号消息** | 默认读取和搜索付款通知、物流提醒等模板卡片，以及图文推送；设置 `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` 可关闭 |
+| **卡片消息详情** | 读取转账、红包、链接、群公告、拍一拍和合并转发。可搜索和导出小程序卡片元数据（子类型 33、36、40、44），不会启动或打开小程序 |
+| **服务号消息** | 默认读取和搜索付款通知、物流提醒等模板卡片，以及图文推送。在同步和读取进程中都设置 `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` 可关闭 |
 | **导入聊天压缩包** | 导入客户端导出的合并转发 ZIP，不需要数据库密钥也能搜索 |
 
 </details>

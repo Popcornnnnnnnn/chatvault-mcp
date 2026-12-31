@@ -6,7 +6,7 @@ Export an authorized local snapshot and inspect each result before saving files.
 
 ## Portable offline archive
 
-Use this standalone CLI with an authorized decrypted snapshot. It requires no Companion, client, network or registration. The separate `import-zip` command reads client-generated ZIPs and cannot restore this directory to a client.
+Both `archive export` and `archive verify` require a POSIX system such as macOS or Linux. Export reads an authorized decrypted snapshot. Verification needs only the copied directory and the CLI. Neither command requires Companion, a chat client, a network connection or registration. The separate `import-zip` command reads client-generated ZIPs and cannot restore this directory to a client.
 
 ```sh
 chatvault-mcp archive export -c snapshot.json --session wxid_alice \
@@ -27,7 +27,9 @@ Open **review/index.html** in a browser offline. The static page needs no instal
 
 Use an exact session ID. Both bounds are optional and inclusive. Dates without a zone use local time, with date-only values at midnight. With no bounds the whole visible snapshot session is selected, excluding separate recall archives. Narrow the range if it exceeds 5,000 messages, 16 MiB of manifest or 128 MiB of copied files. Individual reads are capped at 50 MiB. See [input selection](CONFIG.md#portable-archive-inputs).
 
-Use a fresh directory under an existing parent on a POSIX filesystem. The directory is 0700 and files are 0600. Text is filtered and redacted but **copied bytes are unredacted and the archive is unencrypted**. Protect it in transit. Verification checks `manifest.json`, regenerates the expected page, and compares file hashes. It rejects unsafe links, extra entries and changed files with nonzero exit status. A successful check validates the copy, including any documented gaps. It cannot authenticate a maliciously replaced bundle. Open only trusted copies. No downloads, recovery or write-back occur.
+Choose a new directory under an existing parent. Export creates the directory with mode `0700` and files with mode `0600`. On the receiving machine, the user running verification must own the directory and files, with no group or other access. Text is filtered and redacted but **copied bytes are unredacted and the archive is unencrypted**. Protect it in transit.
+
+Verification checks `manifest.json`, regenerates the expected page, and compares file hashes. It rejects unsafe links, extra entries and changed files with nonzero exit status. A successful check validates the copy, including any documented gaps. It cannot authenticate a maliciously replaced bundle. Open only trusted copies. No downloads, recovery or write-back occur.
 
 ## Try a local export
 
