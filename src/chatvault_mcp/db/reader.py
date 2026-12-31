@@ -356,6 +356,18 @@ def _apply_compact_formatting(
     return fmt
 
 
+def _compact_mini_program_text(fmt: Mapping[str, Any]) -> str:
+    """Searchable mini-program fields omitted from the short card summary."""
+    mp = fmt.get("mini_program")
+    if not isinstance(mp, Mapping):
+        return ""
+    return " ".join(
+        str(mp.get(key) or "")
+        for key in ("title", "description", "app_name", "appid", "username", "pagepath")
+        if mp.get(key)
+    )
+
+
 class HistoryReader:
     """Unified query engine for WeChat decrypted databases.
 
@@ -2053,11 +2065,26 @@ class HistoryReader:
                             fmt = _apply_compact_formatting(
                                 hit, content, base_type, sub_type, sender_wxid
                             )
+                            quoted_c = str(fmt.get("quoted", {}).get("content") or "")
+                            extra = _compact_mini_program_text(fmt)
+                            compact_text = str(hit["content"])
                             if fmt["is_compact_summary"]:
-                                quoted_c = str(fmt.get("quoted", {}).get("content") or "")
-                                if query_lower not in hit["content"].lower() and query_lower not in quoted_c.lower():
+                                if (
+                                    query_lower not in compact_text.lower()
+                                    and query_lower not in quoted_c.lower()
+                                    and query_lower not in extra.lower()
+                                ):
                                     continue
-                            hit["snippet"] = extract_match_snippet(content if base_type == 1 else hit["content"], query)
+                            snippet_source = compact_text
+                            if (
+                                extra
+                                and query_lower not in compact_text.lower()
+                                and query_lower not in quoted_c.lower()
+                            ):
+                                snippet_source = extra
+                            hit["snippet"] = extract_match_snippet(
+                                content if base_type == 1 else snippet_source, query
+                            )
                         if base_type == 49:
                             self.enrich_payment(hit, resolved_session or tname)
 

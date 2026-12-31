@@ -440,7 +440,9 @@ def test_mmreader_mini_program_precedes_template_nodes():
     assert fmt["mini_program"] == {
         "app_name": "Demo Mini",
         "appid": "wx_demo_appid",
+        "description": "Mini program notice",
         "pagepath": "pages/mini/detail",
+        "title": "Card Title",
         "username": "gh_demo_app@app",
     }
     assert fmt["text"] == "[小程序:Demo Mini] Card Title"

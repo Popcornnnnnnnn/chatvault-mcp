@@ -564,8 +564,12 @@ class RecallArchive:
         fmt = format_message_for_agent(raw_content, msg_type, sender_wxid=sender_wxid)
         out = dict(rec)
         out["content"] = fmt["text"]
-        if "quoted" in fmt:
-            out["quoted"] = fmt["quoted"]
+        for key in (
+            "quoted", "title", "url", "file_name", "file_size",
+            "duration_sec", "app_name", "location", "mini_program",
+        ):
+            if key in fmt:
+                out[key] = fmt[key]
         out["media_path"] = cls._sanitize_media_path(out.get("media_path"))
         return out
 

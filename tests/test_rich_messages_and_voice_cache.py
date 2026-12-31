@@ -428,7 +428,7 @@ def test_secondary_transfer_id_and_recompaction_keep_checked_parties(db_root):
         assert PrivacyPolicy(excluded_contacts=("wxid_bob",)).filter_message(msg) is None
 
 
-@pytest.mark.parametrize("subtype", [33, 36])
+@pytest.mark.parametrize("subtype", [33, 36, 40, 44])
 @pytest.mark.parametrize("compact", [False, True])
 def test_mini_program_checks_source_ids_not_share_text(subtype, compact):
     from chatvault_mcp.db.reader import _apply_compact_formatting
@@ -449,7 +449,12 @@ def test_mini_program_checks_source_ids_not_share_text(subtype, compact):
     msg = raw.copy()
     if compact:
         _apply_compact_formatting(msg, xml, 49, subtype, "other")
-        assert msg["mini_program"] == {"username": "mini@app", "pagepath": "pages/map"}
+        assert msg["mini_program"] == {
+            "title": "林间小路",
+            "description": "林",
+            "username": "mini@app",
+            "pagepath": "pages/map",
+        }
         assert all(value not in str(msg) for value in ("source_id", "origin_id", "secret", "unrelated"))
     for exclude, visible in (("hidden_id", True), ("other", False), ("林", False),
                              ("source_id", False), ("origin_id", False), ("mini@app", False)):
