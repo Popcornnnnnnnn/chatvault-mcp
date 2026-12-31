@@ -60,6 +60,7 @@ ROOT_DIRS = (
     "tests/",
     "skills/",
     "tools/",
+    "scripts/",
     "docs/",
 )
 GATES = {"native_client": "unverified", "system_install": "not_authorized", "distribution": "not_authorized"}

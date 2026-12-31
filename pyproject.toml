@@ -94,6 +94,7 @@ include = [
     "/tests",
     "/tools/*.py",
     "/tools/*.swift",
+    "/scripts/*.swift",
     "/uv.lock",
     "/skills",
     "/.agents/skills/verify-chatvault-mcp",
