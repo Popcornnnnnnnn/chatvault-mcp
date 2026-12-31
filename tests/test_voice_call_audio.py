@@ -190,6 +190,31 @@ def test_energy_vad_drops_short_click_below_min_speech():
     assert not vad._in_speech
 
 
+@pytest.mark.parametrize("field", ["enabled", "auto_answer", "allow_any"])
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, "", "yes", 1.0, [], {}])
+def test_screening_switches_require_json_booleans(field, value):
+    raw = {"enabled": True, "auto_answer": True, "allow_any": True}
+    raw[field] = value
+    with pytest.raises(ValueError, match=rf"{field} must be a JSON boolean"):
+        ScreeningPolicy.from_mapping(raw)
+    with pytest.raises(ValueError, match=rf"{field} must be a JSON boolean"):
+        ScreeningPolicy(**raw)
+
+
+@pytest.mark.parametrize("field, reason", [
+    ("enabled", "disabled"),
+    ("auto_answer", "auto_answer_disabled"),
+    ("allow_any", "not_allowlisted"),
+])
+def test_screening_false_and_missing_switches_prevent_auto_answer(field, reason):
+    raw = {"enabled": True, "auto_answer": True, "allow_any": True}
+    del raw[field]
+    policy = ScreeningPolicy.from_mapping(raw)
+    assert policy == ScreeningPolicy.from_mapping({**raw, field: False})
+    decision = decide_incoming_call(policy=policy, caller_keys=["stranger"])
+    assert decision.action == "notify" and decision.reason == reason
+
+
 def test_allow_any_policy_is_explicit_and_still_honors_block_and_human_lists():
     policy = ScreeningPolicy(enabled=True, auto_answer=True, allow_any=True, disclosure="hello")
     decision = decide_incoming_call(policy=policy, caller_keys=["wxid_unknown"])
@@ -199,7 +224,7 @@ def test_allow_any_policy_is_explicit_and_still_honors_block_and_human_lists():
     human = ScreeningPolicy(enabled=True, auto_answer=True, allow_any=True, human_only=["Boss"], disclosure="hello")
     assert decide_incoming_call(policy=human, caller_keys=["Boss"]).reason == "human_only"
     parsed = ScreeningPolicy.from_mapping({"enabled": True, "auto_answer": True, "allow_any": True})
-    assert parsed.allow_any is True
+    assert decide_incoming_call(policy=parsed, caller_keys=["stranger"]).action == "auto_answer"
 
 
 def test_scripted_brain_is_one_turn_with_urgency_and_summary():
@@ -1395,6 +1420,18 @@ def _live_cli(*args):
     return CliRunner().invoke(main, [
         "call-assistant", "--engine", "openai-live", "--caller", "test", "--json", *args,
     ])
+
+
+def test_live_rejects_string_false_before_audio_or_network(route, monkeypatch, tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"enabled": True, "auto_answer": True, "allow_any": "false"}))
+    monkeypatch.setattr(audio, "recover_audio_route", lambda *a: pytest.fail("Unexpected recovery"))
+    monkeypatch.setattr(audio, "select_call_devices", lambda *a: pytest.fail("Unexpected device selection"))
+    monkeypatch.setattr(live, "_client", lambda: pytest.fail("Unexpected Live connection"))
+    result = _live_cli("--policy", str(policy))
+    assert result.exit_code == 1
+    assert "Invalid policy file: allow_any must be a JSON boolean" in result.output
+    assert not route.events
 
 
 def test_live_requires_policy_dependency_and_key_before_routing(route, monkeypatch, tmp_path):

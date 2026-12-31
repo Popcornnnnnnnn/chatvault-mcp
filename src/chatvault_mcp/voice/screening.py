@@ -64,6 +64,9 @@ class ScreeningPolicy:
     max_call_seconds: int = 120
 
     def __post_init__(self) -> None:
+        for name in ("enabled", "auto_answer", "allow_any"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a JSON boolean")
         object.__setattr__(self, "disclosure", _clean_text(self.disclosure))
         object.__setattr__(self, "allowlist", _entries(self.allowlist))
         object.__setattr__(self, "blocklist", _entries(self.blocklist))
@@ -75,12 +78,12 @@ class ScreeningPolicy:
         if not isinstance(raw, Mapping):
             raise TypeError("ScreeningPolicy source must be a mapping")
         return cls(
-            enabled=bool(raw.get("enabled", False)),
-            auto_answer=bool(raw.get("auto_answer", False)),
+            enabled=raw.get("enabled", False),
+            auto_answer=raw.get("auto_answer", False),
             disclosure=str(raw.get("disclosure", DEFAULT_DISCLOSURE)),
             allowlist=_entries(raw.get("allowlist")),
             blocklist=_entries(raw.get("blocklist")),
-            allow_any=bool(raw.get("allow_any", False)),
+            allow_any=raw.get("allow_any", False),
             human_only=_entries(raw.get("human_only") or raw.get("vip") or ()),
             max_call_seconds=int(raw.get("max_call_seconds", 120)),
         )

@@ -3899,11 +3899,6 @@ def call_assistant_cmd(
             click.echo("This checks device configuration only. Verify two-way audio on a test call.")
         return
 
-    try:
-        recover_audio_route(DEFAULT_AUDIO_STATE_PATH)
-    except AudioDeviceError as exc:
-        raise click.ClickException(str(exc)) from exc
-
     caller_keys = tuple(part.strip() for part in (caller or "").split(",") if part.strip())
     raw_policy = {}
     if policy:
@@ -3920,6 +3915,11 @@ def call_assistant_cmd(
             disclosure=DEFAULT_DISCLOSURE,
             max_call_seconds=120,
         )
+    try:
+        recover_audio_route(DEFAULT_AUDIO_STATE_PATH)
+    except AudioDeviceError as exc:
+        raise click.ClickException(str(exc)) from exc
+
     from chatvault_mcp.voice.agent import AgentOptions
 
     live = engine == "openai-live"
