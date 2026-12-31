@@ -1668,11 +1668,17 @@ def test_live_error_event_does_not_end_the_call(live_call):
 
 
 @pytest.mark.parametrize("scenario", ["connect_hangup", "startup_hangup", "hangup"])
-def test_live_caller_ends_during_connect_startup_and_playback(live_call, scenario, monkeypatch):
+def test_live_caller_ends_during_connect_startup_and_playback(live_call, route, scenario, monkeypatch):
+    # Advance route stabilization and mic dropout grace by one second per probe.
+    def probe():
+        route.clock += 1
+        return route.process
+
+    monkeypatch.setattr(audio.time, "monotonic", lambda: route.clock)
+    monkeypatch.setattr(macos_audio, "wechat_audio", probe)
     live_call.scenario = scenario
-    if scenario == "startup_hangup":
-        monkeypatch.setattr(live, "_CLOSE_TIMEOUT", 2.0)
-    result, payload = live_call.invoke()
+    monkeypatch.setattr(live, "_CLOSE_TIMEOUT", 2.0)
+    result, payload = live_call.invoke(max_seconds=5)
     assert result.exit_code == 0 and payload["outcome"]["reason"] == "ended_by_caller"
     if scenario == "connect_hangup":
         assert not live_call.connections

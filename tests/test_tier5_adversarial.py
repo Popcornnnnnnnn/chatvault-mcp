@@ -702,22 +702,14 @@ def test_config_missing_and_corrupted_config_files(tmp_path: Path, monkeypatch: 
     assert cfg3.db_dir == acc_dir.resolve()
 
 
-def test_config_invalid_env_types_and_discovery_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test handling of invalid environment numeric variables and nonexistent account wxid."""
-    monkeypatch.delenv("WECHAT_DB_DIR", raising=False)
-    monkeypatch.delenv("WECHAT_CONFIG_FILE", raising=False)
-
-    # Empty roots -> discover_accounts() returns empty list
-    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [tmp_path / "empty_root"])
-
+def test_config_invalid_env_types_and_discovery_fallback(isolated_account_root: Path) -> None:
+    """Distinguish an empty search root from an unknown account in a populated root."""
     with pytest.raises(WeChatConfigError) as exc_info:
         load_config()
     assert "No WeChat accounts found" in str(exc_info.value)
 
     # Create one account, but request a different nonexistent wxid
-    valid_acc = tmp_path / "search_root" / "wxid_real" / "db_storage"
-    valid_acc.mkdir(parents=True)
-    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [tmp_path / "search_root"])
+    (isolated_account_root / "wxid_real" / "db_storage").mkdir(parents=True)
 
     with pytest.raises(WeChatConfigError) as exc_wxid:
         load_config(wxid="wxid_unknown_ghost")

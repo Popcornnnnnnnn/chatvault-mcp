@@ -223,6 +223,21 @@ def _sync_windows_home_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
+def isolated_account_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Exercise account discovery without a saved config or environment overrides."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    for prefix in ("CHATVAULT", "WECHAT"):
+        for setting in ("CONFIG_FILE", "DB_DIR", "WXID", "DECRYPTED_DIR"):
+            monkeypatch.delenv(f"{prefix}_{setting}", raising=False)
+
+    root = tmp_path / "search_root"
+    root.mkdir()
+    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [root])
+    return root
+
+
+@pytest.fixture
 def synthetic_wechat_environment() -> Generator[Path, None, None]:
     """Yields root path of a decrypted synthetic multi-shard WeChat directory."""
     with tempfile.TemporaryDirectory() as td:

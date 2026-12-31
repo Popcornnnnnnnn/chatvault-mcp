@@ -396,14 +396,9 @@ def test_load_config_nonexistent_wxid_raises_error(tmp_path: Path, monkeypatch):
         load_config(wxid="wxid_missing")
 
 
-def test_load_config_no_accounts_raises_error(tmp_path: Path, monkeypatch):
+@pytest.mark.usefixtures("isolated_account_root")
+def test_load_config_no_accounts_raises_error():
     """When no accounts exist and no db_dir is passed, raises WeChatConfigError."""
-    empty_root = tmp_path / "empty_roots"
-    empty_root.mkdir()
-
-    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: [empty_root])
-    monkeypatch.delenv("WECHAT_DB_DIR", raising=False)
-
     with pytest.raises(WeChatConfigError, match="No WeChat accounts found"):
         load_config()
 
