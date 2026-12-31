@@ -35,6 +35,7 @@ import pytest
 from chatvault_mcp.api.server import create_api_app
 from chatvault_mcp.cli import main
 from chatvault_mcp.config import WeChatConfigError, load_config, load_service_config
+from chatvault_mcp.crypto.sync import SyncSummary
 from chatvault_mcp.demo import create_demo_workspace
 from chatvault_mcp.doctor import run_doctor
 from chatvault_mcp.mcp.server import create_mcp_server
@@ -85,6 +86,28 @@ def status(config, code=0):
     assert report["schema"] == "wechat.core.onboarding.v1"
     assert str(config.parent) not in json.dumps(report)
     return report
+
+
+def test_same_account_name_in_two_roots_requires_explicit_selection(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    first, _ = account(tmp_path)
+    second, keys = account(tmp_path / "other")
+    roots = [tmp_path / "other/accounts", tmp_path / "accounts"]
+    monkeypatch.setattr("chatvault_mcp.config.get_search_roots", lambda: roots)
+    config.write_text(json.dumps({"wxid": first.parent.name, "keys_file": str(keys)}))
+    before = config.read_bytes()
+    with pytest.raises(WeChatConfigError, match="Multiple"):
+        load_service_config(config)
+    overview = json.loads(invoke(config, flags=("--json",)))["onboarding"]
+    assert overview["state"] == "selection_required" and overview["selected_account"] is None
+    labels = [item["label"] for item in overview["accounts"]]
+    assert len(set(labels)) == 2 and first.parent.name not in str(labels) and str(tmp_path) not in str(labels)
+    assert "cancelled" in invoke(config, "local\n3\n0\n")
+    assert config.read_bytes() == before
+    invoke(config, "local\n2\ny\n")
+    os.utime(first / "message", (2000000000, 2000000000))
+    assert load_service_config(config).db_dir == second.resolve()
+    assert status(config)["account_match"] == "matched"
 
 
 def test_explicit_selection_wrong_account_offline_restart(tmp_path, monkeypatch, caplog):
@@ -238,6 +261,52 @@ async def test_export_revoke_across_stdio_process(tmp_path):
         denied = await client.call_tool("wechat_core_imported_search", {"query": "unique"})
         assert denied.isError and "revoked" in denied.content[0].text
         assert "unique marker" not in denied.content[0].text
+
+
+def test_revoked_zip_requires_reimport_and_fresh_service(tmp_path):
+    config = tmp_path / "config.json"
+    archive = tmp_path / "archive.zip"
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("chat.txt", "2026-09-01 12:00:00 Ada: original marker\n")
+    invoke(config, f"zip\n{archive}\n")
+    old = load_service_config(config)
+    running = create_mcp_server(old, read_only=True)
+    invoke(config, flags=("--revoke",))
+    revoked = config.read_bytes()
+    assert "Reimport" in invoke(config, "current\ncancel\n")
+    assert config.read_bytes() == revoked and status(config, 1)["status"] == "revoked"
+    with pytest.raises(WeChatConfigError, match="revoked"):
+        load_service_config(config)
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("chat.txt", "2026-09-02 12:00:00 Ada: replacement marker\n")
+    invoke(config, f"current\nzip\n{archive}\n")
+    fresh = load_service_config(config)
+    assert fresh.source_grant_id != old.source_grant_id
+    assert fresh.imported_archive_path != old.imported_archive_path and old.imported_archive_path.is_file()
+    tool = "wechat_core_imported_search"
+    denied = running.call_tool_sync(tool, {"query": "marker"})
+    assert denied["code"] == "PermissionError" and "revoked" in denied["message"] and "count" not in denied
+    restarted = create_mcp_server(fresh, read_only=True)
+    assert restarted.call_tool_sync(tool, {"query": "replacement"})["count"] == 1
+    assert restarted.call_tool_sync(tool, {"query": "original"})["count"] == 0
+
+
+def test_failed_local_switch_keeps_previous_grant_and_removes_partial_snapshot(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    first, keys = account(tmp_path)
+    _, other_keys = account(tmp_path, "test_beta")
+    config.write_text(json.dumps({"keys_file": str(keys)}))
+    invoke(config, "local\n1\ny\n")
+    before = config.read_bytes()
+    sources = load_service_config(config).decrypted_dir.parents[1]
+    original = set(sources.iterdir())
+    monkeypatch.setattr("chatvault_mcp.onboarding.SyncManager.sync_all",
+                        lambda *a, **kw: SyncSummary(total=1, failed=1))
+    output = invoke(config, f"local\n2\nauthorize\n{other_keys}\ny\n", code=1)
+    assert "read_failed" in output and str(other_keys) not in output
+    assert config.read_bytes() == before and set(sources.iterdir()) == original
+    assert load_service_config(config).db_dir == first.resolve()
+    assert status(config)["ok"]
 
 
 def test_failed_import_and_concurrent_revocation_leave_no_new_source(tmp_path, monkeypatch):

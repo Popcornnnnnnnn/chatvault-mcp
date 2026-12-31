@@ -6,21 +6,25 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import stat
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
 from chatvault_mcp.cli import main
 from chatvault_mcp.demo import _make_demo_png
+from chatvault_mcp.reports import archive
 from chatvault_mcp.update import should_check_updates
-from tests.fixtures.wechat_generator import SyntheticWeChatFixture
+from tests.fixtures.wechat_generator import SyntheticWeChatFixture, md5_table
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="Requires POSIX ownership checks")
 ROOM = "archive_test@chatroom"
 CONTRACT = b"Final contract, revision 2\n"
 PHOTO = _make_demo_png(8, 8)
+OTHER_PHOTO = _make_demo_png(9, 8)
 
 
 def _md5(data):
@@ -32,13 +36,19 @@ def _document(name, data):
             f"<md5>{_md5(data)}</md5></appattach></appmsg></msg>")
 
 
-@pytest.fixture
-def source(tmp_path, monkeypatch):
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
         if key.startswith(("CHATVAULT_", "WECHAT_")):
             monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def source(tmp_path):
+    if os.name != "posix":
+        pytest.skip("Requires POSIX ownership checks")
     base = tmp_path / "source"
     db = base / "snapshot"
     seed = SyntheticWeChatFixture(db)
@@ -86,6 +96,48 @@ def _export(source, output="bundle", **options):
 
 def _verify(*args):
     return CliRunner().invoke(main, ["archive", "verify", *args])
+
+
+def test_windows_refuses_export_and_verify_without_owner_checks(tmp_path, monkeypatch):
+    # Patch only the archive module. Changing os.name globally breaks pathlib on POSIX.
+    monkeypatch.setattr(archive, "os", SimpleNamespace(name="nt"))
+    (tmp_path / "config.json").write_text("{}")
+    for result in (_export(tmp_path), _verify("bundle", "--json")):
+        assert result.exit_code == 1
+        assert json.loads(result.output) == {"verified": False, "errors": ["owner_only_filesystem_required"]}
+    assert not Path("bundle").exists()
+    human = _verify("bundle")
+    assert human.exit_code == 1
+    assert "Windows" in human.output and "POSIX" in human.output and "owner-only" in human.output
+
+
+@pytest.mark.parametrize(("data", "declared", "status", "reason"), [
+    (PHOTO, len(PHOTO), "original", "matched_hd"),
+    (PHOTO, len(PHOTO) + 1, "preview_only", "local_image"),
+    (OTHER_PHOTO, len(OTHER_PHOTO), "preview_only", "local_image"),
+    (None, len(PHOTO), "missing", "indexed_path_absent"),
+    (b"broken", len(PHOTO), "unknown", "unverified"),
+], ids=["matched", "wrong-length", "wrong-digest", "absent", "unreadable"])
+def test_indexed_hd_image_evidence(source, data, declared, status, reason):
+    images = source / "msg/attach/2026-01/pictures/Img"
+    (images / "photo_t.dat").unlink()
+    if data is not None:
+        (images / "photo_h.dat").write_bytes(data)
+    with closing(sqlite3.connect(source / "snapshot/hardlink/hardlink.db")) as db, db:
+        db.execute("UPDATE image_hardlink_info_v4 SET file_name='photo_h.dat', file_size=?", (len(data or PHOTO),))
+    with closing(sqlite3.connect(source / "snapshot/message/message_0.db")) as db, db:
+        db.execute(f'UPDATE "{md5_table(ROOM)}" SET message_content=? WHERE server_id=1004',
+                   (f'<msg><img md5="{_md5(PHOTO)}" hdlength="{declared}" /></msg>',))
+    result = _export(source, since="104", until="104")
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    item, = report["attachments"]
+    assert (item["status"], item["reason"]) == (status, reason)
+    if status in ("original", "preview_only"):
+        assert (Path("bundle") / item["file"]["name"]).read_bytes() == data
+    else:
+        assert item["file"] is None and not list(Path("bundle").glob("asset-*"))
+    assert json.loads(_verify("bundle", "--json").output) == report
 
 
 def test_moved_offline_archive(source, tmp_path, monkeypatch):
@@ -153,6 +205,46 @@ def test_verification_rejects_unsafe_or_changed_files(source, attack):
     assert other.read_bytes() == CONTRACT and "outside.txt" not in result.output
 
 
+@pytest.mark.parametrize("damage", ["truncated", "duplicate_field", "wrong_message", "false_original", "unverified_copy"])
+def test_invalid_manifest_fails_without_disclosing_inventory(source, damage):
+    assert _export(source, since="104", until="104").exit_code == 0
+    root = Path("bundle")
+    manifest = root / "manifest.json"
+    raw = manifest.read_bytes()
+    if damage == "truncated":
+        raw = raw[:-1]
+    elif damage == "duplicate_field":
+        raw = b'{"session":"private-marker",' + raw[1:]
+    elif damage == "wrong_message":
+        raw = raw.replace(b"asset-00001.", b"asset-00002.")
+    else:
+        # Rebuild the page to isolate contradictions in the manifest from a stale HTML digest.
+        if damage == "false_original":
+            raw = raw.replace(b'"preview_only"', b'"original"')
+        else:
+            raw = raw.replace(b'"preview_only"', b'"unknown"').replace(b'"local_image"', b'"unverified"')
+        (root / "index.html").write_bytes(archive._index(archive.Manifest.model_validate_json(raw), raw))
+    manifest.write_bytes(raw)
+    result = _verify("bundle", "--json")
+    assert result.exit_code == 1
+    report = json.loads(result.output)
+    assert report == {"verified": False, "errors": ["invalid_manifest"]}
+    assert "private-marker" not in result.output
+
+
+def test_verify_rejects_unsafe_directory_without_changing_permissions(source):
+    assert _export(source, "parent").exit_code == 0
+    root = Path("parent")
+    Path("alias").symlink_to(root, target_is_directory=True)
+    for path in ("alias", "parent/../parent"):
+        result = _verify(path, "--json")
+        assert result.exit_code == 1 and not json.loads(result.output)["verified"]
+    root.chmod(0o755)
+    result = _verify("parent", "--json")
+    assert result.exit_code == 1 and json.loads(result.output)["errors"] == ["private_directory_required"]
+    assert stat.S_IMODE(root.stat().st_mode) == 0o755
+
+
 def test_visibility_range_and_safe_destination(source):
     config = source / "config.json"
     settings = json.loads(config.read_text())
@@ -188,9 +280,6 @@ def test_missing_cache_root_is_not_evidence_of_deletion(source):
 
 
 def test_corrupt_hd_falls_back_to_readable_thumbnail(source):
-    import sqlite3
-    from contextlib import closing
-
     (source / "msg/attach/2026-01/pictures/Img/photo_h.dat").write_bytes(b"bad")
     with closing(sqlite3.connect(source / "snapshot/hardlink/hardlink.db")) as db, db:
         db.execute("INSERT INTO image_hardlink_info_v4 VALUES (?, 'photo_h.dat', 3, 1, 2, 2)", (_md5(PHOTO),))
@@ -209,11 +298,6 @@ def test_snapshot_override_never_reuses_another_cache(source):
 
 
 def test_unverified_format_preserves_bytes_without_launchable_name(source):
-    import sqlite3
-    from contextlib import closing
-
-    from tests.fixtures.wechat_generator import md5_table
-
     with closing(sqlite3.connect(source / "snapshot/message/message_0.db")) as db, db:
         db.execute(f'UPDATE "{md5_table(ROOM)}" SET message_content=? WHERE server_id=1003',
                    (_document("../../unsafe.pdf", CONTRACT),))

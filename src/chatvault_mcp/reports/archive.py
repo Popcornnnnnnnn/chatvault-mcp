@@ -15,7 +15,7 @@ from html import escape
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from chatvault_mcp.companion.profile import ConnectionProblem, StrictRecord, checked_directory, private_bytes
 from chatvault_mcp.config import Config
@@ -35,6 +35,10 @@ from chatvault_mcp.reports.exporters import _redact_export_text
 _MAX_MANIFEST = 16 * 1024 * 1024
 _MAX_ROWS = 5000
 _STATES = ("original", "preview_only", "missing", "unknown")
+_STATUS_BY_REASON = {
+    "matched_file": "original", "matched_hd": "original",
+    "local_image": "preview_only", "indexed_path_absent": "missing",
+}
 _OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
 
 
@@ -295,7 +299,10 @@ def export_archive(
 def verify_archive(path: Path) -> dict:
     root = checked_directory(_directory(path))
     raw = private_bytes(root / "manifest.json", _MAX_MANIFEST)
-    manifest = Manifest.model_validate_json(raw)
+    try:
+        manifest = Manifest.model_validate_json(raw)
+    except ValidationError:
+        raise ConnectionProblem("invalid_manifest") from None
     if manifest.model_dump_json().encode() != raw:
         raise ConnectionProblem("invalid_manifest")
     inventory = _inventory(manifest)
@@ -304,13 +311,15 @@ def verify_archive(path: Path) -> dict:
     total = 0
     for item in inventory:
         file = item["file"]
+        status = _STATUS_BY_REASON.get(item["reason"], "unknown")
+        requires_copy = status in ("original", "preview_only") or item["reason"] == "unsupported_format"
+        if item["status"] != status or bool(file) != requires_copy:
+            raise ConnectionProblem("invalid_manifest")
         if not file:
-            if item["status"] in ("original", "preview_only"):
-                raise ConnectionProblem("invalid_manifest")
             continue
         name = file["name"]
         total += file["size"]
-        if not name.startswith(f'asset-{item["message"]:05d}.') or total > MAX_JOB_BYTES or item["status"] == "missing":
+        if not name.startswith(f'asset-{item["message"]:05d}.') or total > MAX_JOB_BYTES:
             raise ConnectionProblem("invalid_manifest")
         expected.add(name)
         try:

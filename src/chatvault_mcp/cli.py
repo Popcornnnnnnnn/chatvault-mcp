@@ -6500,6 +6500,9 @@ def _archive_result(operation, as_json: bool) -> None:
             label = "".join(c if c.isprintable() else " " for c in item["title"])
             name = item["file"]["name"] if item["file"] else "-"
             click.echo(f'{item["time"]} {item["kind"]} {item["status"]} ({item["reason"]}) {name} {label}')
+    elif "owner_only_filesystem_required" in result["errors"]:
+        click.echo("Archive export and verify require POSIX owner-only permissions "
+                   "(0700 directories, 0600 files). Windows is unsupported.", err=True)
     else:
         click.echo("Archive failed: " + ", ".join(result["errors"]), err=True)
     if not result["verified"]:
