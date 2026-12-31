@@ -7,13 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- [Local source authorization](docs/CONFIG.md#local-source-authorization) (#170). Use `setup --onboard` to authorize one local account or forwarded ZIP, or try an isolated demo. `setup --interactive` guides client configuration and `setup --verify` checks local query readiness. `setup --revoke` blocks subsequent access through the saved grant, including on running MCP and REST services, while retaining local files.
+- [Portable offline archives](docs/MEDIA_JOBS.md#portable-offline-archive) (#169). On POSIX, `archive export` saves one session with an HTML transcript, manifest and local attachments. `archive verify` checks the copy offline. Attachment states are `original`, `preview_only`, `missing` and `unknown`. Archives are unencrypted and copied attachments are unredacted. No recovery or write-back occurs.
+
 ### Changed
 - [Group join](docs/GROUP_JOIN.md#configuration) (#156) now previews requests by default. When `auto_join_group.auto_submit` is omitted, the adapter receives `false`. Set it to `true` explicitly to keep automatic submission. Explicit values are unchanged.
 - Service-account messages (`biz_message_*.db`), including template cards and article pushes, are included by default in core sync, history, search, statistics, unread previews and timelines. Set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` (or `false`/`off`) in both the sync and reader processes to exclude them; `1`/`true`/`on` enables them explicitly. Relationship analysis and the persistent personal chat index continue to omit service pushes.
 
 ### Fixed
-- Service-account `mmreader` cards now parse article entries and mini-program metadata before falling back to template cards, even when `template_header`/`template_detail` are present. Combined cards keep `article_list`/`articles`, while `weappinfo` cards keep `mini_program` and `app_name`.
-- **Mini-program cards:** Type-49 cards with common subtypes 33, 36, 40 and 44 now expose sanitized `title`, `description`, `app_name`, `appid`, `username` and query-stripped `pagepath` metadata, stay searchable in compact and timeline queries, honor hide-list source checks, and render safe details in Obsidian and HTML exports. Mini-program detection takes precedence over embedded `mmreader` template headers/details, including empty templates. Reading cards never launches or opens a mini program.
+- Service-account `mmreader` cards now parse article entries and mini-program metadata before falling back to template cards, even when `template_header`/`template_detail` are present. Combined article cards keep `article_list`/`articles`. Mini-program cards keep available metadata, including `app_name`.
+- **Mini-program cards:** Type-49 cards with common subtypes 33, 36, 40 and 44 now expose sanitized `title`, `description`, `app_name`, `appid`, `username` and `pagepath` metadata with query strings and fragments removed, stay searchable in compact and timeline queries, honor hide-list source checks, and render safe details in Obsidian and HTML exports. Mini-program detection takes precedence over embedded `mmreader` template headers/details, including empty templates. Reading cards never launches or opens a mini program.
 
 ## [0.13.0] - 2026-12-30
 

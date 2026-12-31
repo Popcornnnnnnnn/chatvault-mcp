@@ -46,7 +46,7 @@ brew install Popcornnnnnnnn/tap/chatvault-mcp
 chatvault-mcp setup --onboard
 ```
 
-Run the wizard on the source device. Select one local account, a synthetic demo or a forwarded ZIP. The wizard verifies existing credentials before asking for a local file path. Keep system protections enabled and never paste or transfer keys. Use `chatvault-mcp setup --onboard --json` to check the account, text, dates and media. Use `chatvault-mcp setup --revoke` to revoke access. See [local source authorization](docs/CONFIG.md#local-source-authorization).
+On the source device, select one local account, a forwarded ZIP or the synthetic demo. For a local account, the wizard checks existing credentials first. If needed, supply only the path to an authorized local `keys.json`. Keep system protections enabled and never paste or transfer keys. Use `chatvault-mcp setup --onboard --json` to check the saved account or ZIP without changing it. Use `chatvault-mcp setup --revoke` to revoke that grant while keeping local files. The demo leaves your selection intact. Check it separately with `chatvault-mcp setup --demo --verify`. See [local source authorization](docs/CONFIG.md#local-source-authorization).
 
 `uv tool install popcornnn-chatvault-mcp` works too. Permissions, common commands and client configuration are in the collapsed section below.
 
@@ -74,7 +74,8 @@ Skills provide instructions. The plugin also registers an MCP server with 40 cor
 
 ```bash
 chatvault-mcp doctor                                           # check permissions, data availability and bridge health
-chatvault-mcp setup --interactive                              # guided onboarding + --verify + optional iLink bridge
+chatvault-mcp setup --interactive                              # guided MCP client setup, with optional source selection and outbound bridge
+chatvault-mcp setup --verify                                   # read-only local query, account match, text, dates and media sample
 chatvault-mcp setup --client claude-desktop --read-only --toolsets triage --print  # preview a read-only entry with 10 tools. Replace --print with --write to update a JSON client after review
 chatvault-mcp sync --watch --core-only                         # continuous kqueue incremental sync
 chatvault-mcp recall --interval 2.0                            # dual-signal anti-recall monitor and local archive
@@ -95,7 +96,7 @@ chatvault-mcp mcp --transport stdio --core-only                # FastMCP stdio s
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301     # REST API (:8300) + FastMCP SSE (:8301)
 ```
 
-**Read on another computer.** Run `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review`, copy the whole directory, run `chatvault-mcp archive verify review` and open `review/index.html`. Search for a contract name in the newest-first attachment list. It distinguishes originals, previews, missing entries and unknowns, including unchecked images inside merged forwards. Attachment bytes remain private and unredacted. No recovery or write-back. See [portable archives](docs/MEDIA_JOBS.md#portable-offline-archive).
+**Read on another computer.** Export and verification require a POSIX system such as macOS or Linux. Run `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review` on a readable local snapshot. Copy the whole directory with private permissions intact, run `chatvault-mcp archive verify review` and open `review/index.html` in a browser. Use the browser’s Find command to locate a contract in the newest-first attachment list. Verification can pass with missing or unknown attachments, including unchecked items inside merged forwards. Original files and previews are labeled separately. The archive is unencrypted and attachments are unredacted. No recovery or write-back. See [portable archives](docs/MEDIA_JOBS.md#portable-offline-archive).
 
 ### Minimal MCP client config
 
@@ -177,8 +178,8 @@ Once you've connected your own chats, try asking:
 | **Unread triage** | Summarise unread chats with a preview of recent messages |
 | **Timeline** | See every chat in one chronological view |
 | **Recalled messages** (opt-in) | With the watcher running beforehand, recalled messages are kept locally and shown in their original place in reads and exports |
-| **Message cards** | Read transfers, red packets, mini programs (card messages and metadata only; never launches or opens the mini program), links, group announcements, pats and merged forwards |
-| **Service accounts** | Read and search template cards such as payment and delivery notices, and article pushes by default; set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` to disable |
+| **Message cards** | Read transfers, red packets, links, group announcements, pats and merged forwards. Search and export mini-program card metadata (subtypes 33, 36, 40 and 44). ChatVault never launches or opens the mini program |
+| **Service accounts** | Read and search template cards such as payment and delivery notices, and article pushes by default. Set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` in both sync and reader processes to disable |
 | **ZIP import** | Import merged-forward ZIP files exported by the client and search them without a database key |
 
 </details>

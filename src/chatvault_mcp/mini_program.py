@@ -50,11 +50,16 @@ def is_mini_program_appmsg(root: ET.Element, subtype: Any = 0) -> bool:
     if app is None:
         return False
     app_type = (app.findtext("type") or "").strip()
-    if app_type and app_type != "0":
-        return app_type in MINI_PROGRAM_APP_TYPES
-    sub = str(subtype).strip() if subtype not in (None, 0, "") else ""
-    if sub and sub != "0":
-        return sub in MINI_PROGRAM_APP_TYPES
+    if app_type in ("", "0"):
+        app_type = str(subtype or "").strip()
+    if app_type in MINI_PROGRAM_APP_TYPES:
+        return True
+    if app_type in ("", "0", "5") and app.find("mmreader") is not None:
+        # Link envelopes may carry fallback articles. Ignore empty placeholders
+        # and mini-program links nested inside individual articles.
+        return bool(_text(app.find("weappinfo"), "appid", "username", "pagepath"))
+    if app_type not in ("", "0"):
+        return False
     return _find_weappinfo(root, app) is not None
 
 
