@@ -16,6 +16,7 @@ from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.mcp.metadata import tool_annotation_for
 from chatvault_mcp.messaging.model import Confirmation, Intent, Key, Target
 from chatvault_mcp.messaging.sandbox import ActionSandbox, envelope
+from chatvault_mcp.voice.control import CallControl, CallError, Seconds
 
 
 async def _call(method: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict:
@@ -52,3 +53,30 @@ def install_sandbox(server: FastMCP, sandbox: ActionSandbox) -> None:
     async def wechat_sandbox_reconcile(target: Target, idempotency_key: Key) -> dict:
         """Read independent fixture evidence for an uncertain action. Never replay any action."""
         return await _call(sandbox.get, target, idempotency_key, reconcile=True)
+
+
+def create_call_server(control: CallControl) -> FastMCP:
+    """Separate stdio catalog. An MCP client cannot approve its own preview."""
+    server = FastMCP("chatvault-call-sandbox")
+
+    async def invoke(method, *args) -> dict:
+        try:
+            return await asyncio.to_thread(method, *args)
+        except CallError as exc:
+            raise ValueError(str(exc)) from None
+        except (OSError, ValueError):
+            raise ValueError("Call receipt unavailable") from None
+
+    @server.tool(annotations=tool_annotation_for("wechat_sandbox_call_preview"))
+    async def wechat_sandbox_call_preview(
+        attempt_key: Key, target: str, hangup_after: Seconds | None = None
+    ) -> dict[str, Any]:
+        """Preview a synthetic call. Review the target and authorize the timeout separately in the CLI."""
+        return await invoke(control.preview, attempt_key, target, hangup_after)
+
+    @server.tool(annotations=tool_annotation_for("wechat_sandbox_call_status"))
+    async def wechat_sandbox_call_status(attempt_key: Key) -> dict[str, Any]:
+        """Read the synthetic receipt without advancing or repeating a call."""
+        return await invoke(control.status, attempt_key)
+
+    return server

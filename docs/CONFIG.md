@@ -420,6 +420,16 @@ Run `chatvault-mcp companion window-status --app "$desk"` with the absolute path
 - **Whisper model auto-discovery:** When `CHATVAULT_WHISPER_MODEL` / `whisper_model_path` is unset, `chatvault-mcp index --voice` scans `~/.local/share/chatvault-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `CHATVAULT_TRANSCRIBE_CMD` / `transcribe_cmd`.
 - **Chat history FTS5 indexing (`--chats`):** Opt in via `chatvault-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
 
+## Outbound voice call sandbox
+
+Pass `--sandbox DIR` on every `call-control` invocation. Use the same private directory for the CLI and the optional stdio server so they share durable attempt receipts. Start the server with this command.
+
+```bash
+chatvault-mcp call-control --sandbox DIR mcp
+```
+
+This server supports [preview and status](TOOLS.md#outbound-voice-call-sandbox) only. Approval stays in the CLI. No configuration file or environment variable enables call control. The simulation uses no account, native UI, audio, network or real call adapter. The standard MCP server and inbound call assistant are unchanged.
+
 ## Silent call routing
 
 > GPT-Live, silent routing with a separate feed and live transcripts require 0.10.0. Check your version with `chatvault-mcp --version` and [verify audio devices](SILENT_AUDIO.md#macos-silent-audio-check) before setting up a call.

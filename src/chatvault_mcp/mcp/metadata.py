@@ -173,6 +173,9 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "wechat_media_job_get": READ_ONLY_LOCAL,
     "wechat_media_job_cancel": LOCAL_STATE_IDEMPOTENT,
     "wechat_media_job_read": READ_ONLY_LOCAL,
+    # Separate call-control sandbox (sandbox.py)
+    "wechat_sandbox_call_preview": LOCAL_STATE_IDEMPOTENT,
+    "wechat_sandbox_call_status": READ_ONLY_LOCAL,
     # 5 Sandbox action tools (sandbox.py)
     "wechat_sandbox_state": READ_ONLY_LOCAL,
     "wechat_sandbox_preview": LOCAL_STATE_IDEMPOTENT,

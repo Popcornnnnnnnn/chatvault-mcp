@@ -275,6 +275,29 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
   - `chatvault-mcp recall [-i 2.0] [-a DIR] [--db-dir DIR] [-s ID] [--once] [-c FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
 
+### Outbound voice call sandbox
+
+`call-control` simulates a voice call offline. Choose a [private sandbox directory](CONFIG.md#outbound-voice-call-sandbox) for `DIR` and use it throughout. Preview the target and optional hang-up time first.
+
+```bash
+chatvault-mcp call-control --sandbox DIR preview --key demo-1 --target demo-alice --hangup-after 10
+```
+
+Use an exact ID or a unique exact name. The fixed directory contains Alice (`demo-alice`) and two contacts named Sam (`demo-sam-1` and `demo-sam-2`). For Sam, specify the ID.
+
+Review the `queued` JSON receipt and replace `ID` below with its `preview_id`. Only the CLI can approve. For a timed hang-up, authorize exactly the requested number of connected seconds (1–3600). Omit both time options to let only the peer end the call.
+
+```bash
+chatvault-mcp call-control --sandbox DIR approve --key demo-1 --preview-id ID --authorize-hangup-after 10
+chatvault-mcp call-control --sandbox DIR status --key demo-1
+```
+
+Approval runs the simulation synchronously in virtual time. This example records `queued → dialing → connected → hangup → ended` with result `timeout`. The simulated peer ends the call at 60 connected seconds (`peer_ended`) if the timer is absent, later or tied. Both `external_dispatch` and `native_verified` are always `false`.
+
+An attempt key accepts 1–128 ASCII letters, digits or characters from `_.:-`. Each key binds one immutable request per sandbox. Repeating the same preview or approval never redials. If the adapter fails or cannot confirm the outcome, the result is `unknown`. An interruption can leave the last recorded state at `dialing`, `connected` or `hangup`. Check `status` with the original key. Keep the receipts and never retry an uncertain attempt with a new key.
+
+The separate stdio FastMCP server exposes only `wechat_sandbox_call_preview(attempt_key, target, hangup_after=None)` and the read-only `wechat_sandbox_call_status(attempt_key)`.
+
 ### Call assistant on macOS
 
 > GPT-Live, silent routing with a separate feed and the transcript viewer require 0.10.0. Check [release notes](../CHANGELOG.md) and `chatvault-mcp call-assistant --help` for your installation.

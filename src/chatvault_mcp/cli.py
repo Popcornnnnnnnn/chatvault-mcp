@@ -3722,6 +3722,66 @@ def calls_cmd(
         )
 
 
+@main.group("call-control")
+@click.option("--sandbox", required=True, type=click.Path(file_okay=False, path_type=Path),
+              help="Private directory for synthetic call attempts only.")
+@click.pass_context
+def call_control(ctx: click.Context, sandbox: Path) -> None:
+    """Simulate outbound voice calls offline with explicit approval. JSON output."""
+    from chatvault_mcp.voice.control import CallControl
+
+    ctx.obj = CallControl(sandbox=sandbox)
+
+
+def _call_receipt(method, **kwargs) -> None:
+    from chatvault_mcp.voice.control import CallError
+
+    try:
+        result = method(**kwargs)
+    except CallError as exc:
+        raise click.ClickException(str(exc)) from None
+    except (OSError, ValueError):
+        raise click.ClickException("Call receipt unavailable. Inspect the original attempt key.") from None
+    click.echo(json.dumps(result))
+
+
+@call_control.command("preview")
+@click.option("--key", "attempt_key", required=True)
+@click.option("--target", required=True, help="Exact synthetic contact ID or unique name.")
+@click.option("--hangup-after", type=click.IntRange(1, 3600), help="Request a timeout in connected seconds.")
+@click.pass_obj
+def call_preview(control, **kwargs) -> None:
+    """Queue a verified synthetic target without dialing."""
+    _call_receipt(control.preview, **kwargs)
+
+
+@call_control.command("approve")
+@click.option("--key", "attempt_key", required=True)
+@click.option("--preview-id", required=True)
+@click.option("--authorize-hangup-after", type=click.IntRange(1, 3600), help="Confirm the exact previewed timeout.")
+@click.pass_obj
+def call_approve(control, **kwargs) -> None:
+    """Approve one preview and run the simulation in virtual time."""
+    _call_receipt(control.approve, **kwargs)
+
+
+@call_control.command("status")
+@click.option("--key", "attempt_key", required=True)
+@click.pass_obj
+def call_status(control, attempt_key: str) -> None:
+    """Read a synthetic attempt without advancing it."""
+    _call_receipt(control.status, attempt_key=attempt_key)
+
+
+@call_control.command("mcp")
+@click.pass_obj
+def call_mcp(control) -> None:
+    """Serve only synthetic preview and status tools over stdio."""
+    from chatvault_mcp.mcp.sandbox import create_call_server
+
+    create_call_server(control).run(transport="stdio")
+
+
 @main.command("call-assistant")
 @click.option("--agent", "agent_file", type=click.Path(dir_okay=False, path_type=Path),
               help="Owner JSON for optional public facts, live directions and local follow-ups (GPT-Live only)")
