@@ -145,7 +145,7 @@ def status(profile: Path, companion: Path | None) -> dict:
 @click.option("--media-tools", is_flag=True, help="Include private media jobs and message tools over stdio")
 @click.option("--action-sandbox", is_flag=True, help="Include synthetic stdio actions and message tools")
 @click.option("--social-tools", is_flag=True, help="Include scoped directory, groups, Moments and notes over stdio")
-@click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
+@click.option("--social-sandbox", is_flag=True, help="Enable social actions (command adapter can change WeChat)")
 @click.option("--desktop-tools", is_flag=True, help="Include read-only desktop projections over stdio")
 @_local
 def client_config(
@@ -358,7 +358,7 @@ def media_job(profile: Path, companion: Path | None, operation: str) -> dict:
 @profile_option
 @executable_option
 @click.argument("operation")
-@click.option("--sandbox", is_flag=True, help="Allow synthetic preview, simulate and operation_get in a demo")
+@click.option("--sandbox", is_flag=True, help="Enable demo actions (command adapter can change WeChat)")
 @click.option("--instance", help="Exact instance for the interactive picker")
 @click.option("--generation", type=click.IntRange(min=1), help="Exact login generation for the picker")
 @click.option("--language", type=click.Choice(["zh", "en"]), help="Picker language, defaults to the locale")
@@ -383,7 +383,8 @@ def social(
     provide requests, group_code and assets. Use pick for interactive selection.
     Add --sandbox for preview, simulate or operation_get on an initialized demo.
     For verified Moments likes, comments, replies and posts, set
-    request.moments_adapter to synthetic. For post_publish, review the
+    request.moments_adapter to synthetic for rehearsals. With command,
+    simulate runs an external helper that can change WeChat. Review the
     author, text and audience before approval. See docs/SOCIAL.md.
     """
     from contextlib import closing
@@ -402,7 +403,7 @@ def social(
     if not companion:
         raise click.UsageError("Specify --companion and the selected profile.")
     if operation in ACTIONS and not sandbox:
-        raise click.UsageError("Synthetic actions require --sandbox and a demo initialized with --with-social.")
+        raise click.UsageError("Social actions require --sandbox and a demo initialized with --with-social.")
     if operation != "pick" and any((instance, generation, language, query, kind, limit)):
         raise click.UsageError("Picker options only apply to pick. Supply one JSON object on stdin.")
     bound = Profile(profile)

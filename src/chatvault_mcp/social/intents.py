@@ -2,7 +2,7 @@
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 3 or later.
 
-"""Strict, disjoint requests for synthetic-only changes."""
+"""Strict, disjoint requests for reviewed social changes."""
 
 from __future__ import annotations
 
@@ -188,7 +188,7 @@ class Request(StrictRecord):
     login: Login
     idempotency_key: Key
     change: Proposal
-    moments_adapter: Literal["synthetic"] | None = None
+    moments_adapter: Literal["synthetic", "command"] | None = None
 
     @model_validator(mode="after")
     def moments_only(self):

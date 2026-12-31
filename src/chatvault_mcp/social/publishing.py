@@ -2,7 +2,7 @@
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 3 or later.
 
-"""Synthetic-only personal post interactions, exact audience planning and note revisions."""
+"""Personal post interactions, exact audience planning and note revisions."""
 
 from __future__ import annotations
 
@@ -46,9 +46,9 @@ def _friends(view: Visible) -> set[str]:
     return eligible
 
 
-def _publication(post: Post) -> dict:
+def _publication(post: Post, adapter: str) -> dict:
     return {
-        "adapter": "synthetic",
+        "adapter": adapter,
         "action": "publish",
         "post_id": post.id,
         "revision": post.revision,
@@ -61,7 +61,7 @@ def _publication(post: Post) -> dict:
 def verify_publication(view: Visible, effect: dict) -> None:
     """The stored post digest alone cannot prove the scoped reader still sees the audience."""
     post = visible_post(view, effect["post_id"])
-    require(post.author == view.actor and _publication(post) == effect, "publication_unverified")
+    require(post.author == view.actor and _publication(post, effect["adapter"]) == effect, "publication_unverified")
     current = details(view, post, check_media=False)
     require(
         current["audience_observed"]
@@ -72,6 +72,12 @@ def verify_publication(view: Visible, effect: dict) -> None:
     )
     if post.audience == "friends":
         require(sorted(_friends(view)) == post.recipients, "incomplete_audience")
+
+
+def _summary(plan: Plan, description: str) -> str:
+    if plan.request.moments_adapter == "command":
+        return f"{description} via an external command that can change WeChat."
+    return f"{description} in the synthetic fixture."
 
 
 def _publish(plan: Plan) -> None:
@@ -123,21 +129,22 @@ def _publish(plan: Plan) -> None:
     if plan.request.moments_adapter:
         plan.watch("contacts", plan.actor)
         account = view.scope.access.profile.tag(view.scope.account)
-        plan.publication = _publication(post)
+        plan.publication = _publication(post, plan.request.moments_adapter)
         plan.facts.update(
             author=post.author,
             account=account,
             post_text=post.text,
             audience_observed=post.audience is not None,
-            summary=(
+            summary=_summary(
+                plan,
                 f"Publish as {post.author} (account {account}) to {post.audience} "
-                f"({len(post.recipients)} other recipients) in the synthetic fixture."
+                f"({len(post.recipients)} other recipients)",
             ),
             expected=plan.publication,
         )
 
 
-def _synthetic_interaction(plan: Plan, post: Post) -> None:
+def _interaction(plan: Plan, post: Post) -> None:
     """Project the local adapter effect on the private plan. Only Actions can commit it."""
     cmd = plan.change
     if cmd.kind == "post_like":
@@ -182,7 +189,7 @@ def _synthetic_interaction(plan: Plan, post: Post) -> None:
             target = f"comment {cmd.parent} by {plan.destination} on {target}"
         verb = {"like": "Like", "unlike": "Unlike", "comment": "Comment on", "reply": "Reply to"}[action]
         plan.facts.update(
-            summary=f"{verb} {target} as {plan.actor} in the synthetic fixture.", expected=plan.interaction
+            summary=_summary(plan, f"{verb} {target} as {plan.actor}"), expected=plan.interaction
         )
 
 
@@ -204,7 +211,7 @@ def _post(plan: Plan) -> None:
         require(post.author == plan.actor, "not_owner")
         plan.remove("posts", post.id)
     else:
-        _synthetic_interaction(plan, post)
+        _interaction(plan, post)
 
 
 def _note(plan: Plan) -> None:

@@ -2,7 +2,7 @@
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 3 or later.
 
-"""Single-use confirmation and readback for synthetic social changes. No outbound dependency."""
+"""Single-use confirmation and readback for reviewed social changes."""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ import json
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 
 from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.media_jobs.model import Login
 from chatvault_mcp.messaging.model import Key, digest
+from chatvault_mcp.social.command import configured_command, dispatch
 from chatvault_mcp.social.intents import Approval, Request
 from chatvault_mcp.social.plan import Plan, observe
 from chatvault_mcp.social.scope import Access, require
@@ -26,8 +28,21 @@ def _confirmation(row: sqlite3.Row) -> str:
     return digest("social-review.v1", row["id"], row["scope"], row["fingerprint"], row["plan"])
 
 
+def _command_effect(outcomes: dict) -> bool:
+    effect = outcomes.get("interaction") or outcomes.get("publication") or {}
+    return isinstance(effect, dict) and effect.get("adapter") == "command"
+
+
 def _receipt(row: sqlite3.Row) -> dict:
-    proof = json.loads(row["outcomes"]) if row["verified"] is not None else {}
+    outcomes = json.loads(row["outcomes"]) if row["outcomes"] else {}
+    proof = outcomes if row["verified"] is not None else {}
+    command = {}
+    if row["reason"] == "command_unknown" or _command_effect(outcomes):
+        command = {
+            "adapter": "command",
+            "external_dispatch": True if row["state"] == "dispatched" else None,
+            "native_verified": proof.get("native_verified") is True,
+        }
     expired = row["state"] == "previewed" and not _within_window(row)
     return {
         "operation_id": row["id"],
@@ -42,6 +57,7 @@ def _receipt(row: sqlite3.Row) -> dict:
         and row["reason"] in ("fixture_unchanged", "other_changes_verified"),
         "verified_at": row["verified"],
         "result_id": proof.get("result_id"),
+        **command,
         **({"interaction": proof["interaction"]} if "interaction" in proof else {}),
         **({"publication": proof["publication"]} if "publication" in proof else {}),
         "items": proof.get("items", []),
@@ -70,7 +86,7 @@ def _fixture_stamp(db: sqlite3.Connection) -> str:
 
 
 def _rollback_proof(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
-    """No client I/O is possible here. Prove that a reserved worker did not commit locally."""
+    """Only a fixture-only reservation can be disproved by local evidence."""
     if row["reason"] != "reserved" or row["outcomes"] is not None or time.time() < row["created"] + TTL:
         return None
     current = _fixture_stamp(db)
@@ -86,7 +102,7 @@ def _rollback_proof(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
               UNION
               SELECT op.committed_fixture FROM operations op JOIN chain ON op.prior_fixture=chain.stamp
               WHERE op.scope=? AND op.id!=? AND op.pending_subject IS NOT ?
-                AND op.state IN ('simulated','partial') AND op.verified IS NOT NULL
+                AND op.state IN ('simulated','partial','dispatched') AND op.verified IS NOT NULL
                 AND op.outcomes IS NOT NULL AND op.committed_fixture IS NOT NULL
            ) SELECT 1 FROM chain WHERE stamp=? LIMIT 1""",
         (row["reserved_fixture"], row["scope"], row["id"], row["pending_subject"], current),
@@ -94,7 +110,7 @@ def _rollback_proof(db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
     return "other_changes_verified" if proof else None
 
 
-def _prepare(plan: Plan) -> None:
+def _prepare(plan: Plan) -> list[str] | None:
     from chatvault_mcp.social.groups import group_change
     from chatvault_mcp.social.people import people_change
     from chatvault_mcp.social.publishing import content_change
@@ -106,6 +122,12 @@ def _prepare(plan: Plan) -> None:
     else:
         people_change(plan)
     require(plan.records, "empty_change")
+    if plan.request.moments_adapter == "command":
+        argv = configured_command()
+        scope = plan.before.scope
+        plan.facts.update(account=scope.access.profile.tag(scope.account), command_fingerprint=digest(argv))
+        return argv
+    return None
 
 
 class Actions:
@@ -185,15 +207,18 @@ class Actions:
                     "SELECT 1 FROM operations WHERE state='unknown' AND pending_subject=?", (pending,)
                 ).fetchone()
                 require(not other, "pending_submission")
+            # A crash after a UI click can leave the fixture untouched. Never infer rollback for this claim.
+            reason = "command_unknown" if request.moments_adapter == "command" else "reserved"
             db.execute(
-                """UPDATE operations SET state='unknown',reason='reserved',applied=?,pending_subject=?,
+                """UPDATE operations SET state='unknown',reason=?,applied=?,pending_subject=?,
                    reserved_fixture=? WHERE id=?""",
-                (time.time(), pending, _fixture_stamp(db), row["id"]),
+                (reason, time.time(), pending, _fixture_stamp(db), row["id"]),
             )
             scope.validate()
             return True, _lookup(db, key)
 
-    def _apply(self, request: Request, claim: sqlite3.Row) -> None:
+    @contextmanager
+    def _validated_claim(self, request: Request, claim: sqlite3.Row):
         with self.access.open(request.login, media=request.media, write=True) as scope:
             require(scope.identity == claim["scope"], "scope_changed")
             with self.store.open(request.login, write=True) as db:
@@ -201,19 +226,37 @@ class Actions:
                 require(
                     current
                     and current["id"] == claim["id"]
-                    and current["reason"] == "reserved"
+                    and current["reason"] == claim["reason"]
+                    and current["reason"] in ("reserved", "command_unknown")
                     and current["state"] == "unknown"
                     and current["outcomes"] is None,
                     "claim_lost",
                 )
                 _fresh(current)
                 plan = Plan(scope.load(db), request, current["id"], int(current["created"]))
-                _prepare(plan)
+                argv = _prepare(plan)
                 fingerprint, binding, expected = plan.hashes()
                 require(
                     (fingerprint, binding, expected) == (claim["plan"], claim["approval"], claim["expected"]),
                     "stale_preview",
                 )
+                if argv:
+                    scope.validate()
+                    _fresh(current)
+                yield db, scope, plan, argv
+
+    def _apply(self, request: Request, claim: sqlite3.Row) -> None:
+        started = False
+        try:
+            with self._validated_claim(request, claim) as (db, scope, plan, argv):
+                evidence = plan.evidence()
+                if argv:
+                    started = True
+                    verified = dispatch(argv, plan)
+                    if verified is None:
+                        return
+                    # Keep the acknowledgement separate from the previewed fixture digest.
+                    evidence["native_verified"] = verified
                 # A fully skipped batch still needs item evidence but must not invalidate a snapshot.
                 prior = committed = None
                 if plan.data != plan.before.data:
@@ -223,12 +266,16 @@ class Actions:
                 db.execute(
                     """UPDATE operations SET reason='awaiting_readback',outcomes=?,
                        prior_fixture=?,committed_fixture=? WHERE id=?""",
-                    (json.dumps(plan.evidence(), separators=(",", ":")), prior, committed, claim["id"]),
+                    (json.dumps(evidence, separators=(",", ":")), prior, committed, claim["id"]),
                 )
-                _fresh(current)
+                _fresh(claim)
                 if request.change.kind == "friend_accept":
                     require(time.time() < plan.facts["expires"], "request_expired")
                 scope.validate()
+        except ConnectionProblem:
+            # Scope or storage can change while the helper runs or during transaction cleanup.
+            if not started:
+                raise
 
     def _verify(self, scope, db, row) -> None:
         if row["outcomes"] is None:
@@ -237,6 +284,11 @@ class Actions:
                 db.execute("UPDATE operations SET state='rejected',reason=? WHERE id=?", (reason, row["id"]))
             return
         evidence = json.loads(row["outcomes"])
+        native = evidence.pop("native_verified", None)
+        command = _command_effect(evidence)
+        if command != isinstance(native, bool):
+            db.execute("UPDATE operations SET reason='evidence_mismatch' WHERE id=?", (row["id"],))
+            return
         view = scope.load(db)
         try:
             actual = observe(view, evidence)
@@ -255,7 +307,7 @@ class Actions:
             db.execute("UPDATE operations SET reason='evidence_unavailable' WHERE id=?", (row["id"],))
             return
         results = [i["changed"] for i in evidence["items"]]
-        state, reason = "simulated", "readback_verified"
+        state, reason = ("dispatched" if command else "simulated"), "readback_verified"
         if results and not all(results):
             state = "partial" if any(results) else "rejected"
             reason = "item_outcomes"
@@ -296,5 +348,10 @@ class Actions:
             return _receipt(row)
         try:
             return self.get(request.login, request.idempotency_key, reconcile=True)
+        except ConnectionProblem:
+            if request.moments_adapter != "command":
+                raise
+            # A revoked scope can prevent readback even after an external action.
+            return _receipt(row)
         except (sqlite3.Error, OSError, ValueError, LookupError):
             return _receipt(row)

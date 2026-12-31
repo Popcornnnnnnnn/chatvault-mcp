@@ -36,12 +36,13 @@ DEMO = {
 }
 ACTIONS = {
     "preview": (
-        "Plan a synthetic change for review. Set request.moments_adapter to synthetic for post_like or "
+        "Preview without dispatch. Set request.moments_adapter to synthetic for post_like or "
         "post_comment with the exact post ID and revision, or post_publish with text, an explicit audience "
-        "(self, friends or selected) and optional demo image IDs in assets. Review the author and recipients."
+        "(self, friends or selected) and optional demo image IDs in assets. Review the author and recipients. "
+        "The command adapter can act on WeChat after approval."
     ),
-    "simulate": "Apply an explicitly confirmed preview once to the private fixture only. No external delivery.",
-    "operation_get": "Read one synthetic receipt by key. Reconcile checks stored evidence and never replays.",
+    "simulate": "Apply once with approval. Moments adapter command runs an external helper that can change WeChat.",
+    "operation_get": "Read one receipt by key. Reconcile checks stored evidence and never replays.",
 }
 
 
@@ -80,9 +81,9 @@ def envelope(access: Access, result: dict) -> dict:
         "schema": "wechat.social.v1",
         "source": "synthetic" if access.synthetic else "local_snapshot",
         "synthetic": access.synthetic,
-        "native_verified": False,
+        "native_verified": result.get("native_verified", False),
         "live": False,
         "network_used": False,
-        "external_dispatch": False,
+        "external_dispatch": result.get("external_dispatch", False),
         "delivery": "not_applicable",
     }

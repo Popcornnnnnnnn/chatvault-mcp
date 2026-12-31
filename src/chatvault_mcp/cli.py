@@ -1245,7 +1245,7 @@ _MCP_READ_ONLY_HELP = (
 @click.option("--media-tools", is_flag=True, help="Enable scoped private media jobs for an initialized stdio profile")
 @click.option("--action-sandbox", is_flag=True, help="Simulate actions in an explicit synthetic stdio profile only")
 @click.option("--social-tools", is_flag=True, help="Read an authorized directory, groups, Moments and notes over stdio")
-@click.option("--social-sandbox", is_flag=True, help="Include social tools and synthetic rehearsals over stdio")
+@click.option("--social-sandbox", is_flag=True, help="Enable social actions (command adapter can change WeChat)")
 @click.option("--desktop-tools", is_flag=True, help="Include read-only desktop tools for an initialized stdio profile")
 @click.option("--companion", type=click.Path(dir_okay=False, path_type=Path), help="Absolute path to a trusted Swift Companion")
 @click.option(
