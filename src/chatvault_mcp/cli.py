@@ -6021,6 +6021,86 @@ def import_zip_cmd(
     )
 
 
+@main.command("group-digest")
+@click.option("--group", "groups", required=True, multiple=True, metavar="ID", help="Exact @chatroom ID. Repeat for each group.")
+@click.option("--date", "local_date", metavar="YYYY-MM-DD", help="Local calendar day to export.")
+@click.option("--yesterday", is_flag=True, help="Previous calendar day in the selected time zone.")
+@click.option("--timezone", default="Asia/Shanghai", show_default=True, metavar="NAME", help="IANA time zone.")
+@click.option("--status-file", type=click.Path(dir_okay=False, path_type=Path), help="Sync status (default daemon path).")
+@click.option("--db-dir", type=click.Path(file_okay=False, path_type=Path), help="Decrypted snapshot directory.")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Snapshot and privacy configuration.")
+@click.option("--include-hidden", is_flag=True, help="Include hide-listed groups and senders (CLI-only).")
+@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), help="Write JSON atomically (0600) instead of stdout.")
+@click.pass_context
+def group_digest_cmd(ctx, groups, local_date, yesterday, timezone, status_file, db_dir, config, include_hidden, output):
+    """Export one day of group text and sync coverage as JSON without syncing."""
+    import sqlite3
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from chatvault_mcp.config import source_access_allowed
+    from chatvault_mcp.daemon import DEFAULT_DAEMON_LABEL, _resolve_status_file
+    from chatvault_mcp.db.reader import HistoryReader
+    from chatvault_mcp.privacy_scope import PolicyProvider
+    from chatvault_mcp.reports.group_digest import build_group_digest
+
+    if any(not re.fullmatch(r"[\w.-]+@chatroom", group) for group in groups):
+        raise click.BadParameter("Expected an exact group ID ending in @chatroom.", param_hint="--group")
+    if len(set(groups)) != len(groups):
+        raise click.BadParameter("Duplicate group ID.", param_hint="--group")
+    if (local_date is None) != yesterday:
+        raise click.UsageError("Specify exactly one of --date or --yesterday.")
+    try:
+        zone = ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise click.BadParameter("Expected a valid IANA time zone.", param_hint="--timezone") from exc
+    try:
+        if yesterday:
+            day = datetime.datetime.now(zone).date() - datetime.timedelta(days=1)
+        else:
+            day = datetime.date.fromisoformat(local_date)
+            if day.isoformat() != local_date or day == datetime.date.max:
+                raise ValueError
+        start = datetime.datetime.combine(day, datetime.time.min, zone)
+    except (ValueError, OverflowError) as exc:
+        raise click.BadParameter("Expected a valid YYYY-MM-DD with a following day.", param_hint="--date") from exc
+
+    path = _resolve_config_path(ctx, config)
+    try:
+        cfg = load_send_config_fallback(path, require_explicit=path is not None)
+        snapshot = db_dir.expanduser().resolve() if db_dir else cfg.decrypted_dir
+        if cfg.source_grant_id and snapshot != cfg.decrypted_dir:
+            raise click.ClickException("--db-dir does not match the authorized snapshot.")
+        if not snapshot.is_dir():
+            raise click.ClickException("Decrypted snapshot unavailable. Check --db-dir or --config.")
+        status = _resolve_status_file(status_file, DEFAULT_DAEMON_LABEL)
+        if output:
+            output = output.expanduser()
+            target = output.resolve()
+            inputs = (status, cfg.config_file, cfg.keys_file)
+            replaces_input = any(
+                source and (target == source.resolve() or (target.exists() and source.exists() and target.samefile(source)))
+                for source in inputs
+            )
+            is_database = target.name.lower().endswith((".db", ".db-wal", ".db-shm", ".db-journal"))
+            in_client = cfg.db_dir.name == "db_storage" and target.is_relative_to(cfg.db_dir)
+            if replaces_input or in_client or (is_database and target.is_relative_to(snapshot)):
+                raise click.ClickException("--output must not replace an input file.")
+        with HistoryReader(snapshot, standalone=True) as reader:
+            payload = build_group_digest(
+                reader, PolicyProvider(cfg, config_path=path), groups, start, status, include_hidden=include_hidden,
+            )
+        if not source_access_allowed(cfg):
+            raise click.ClickException("Source authorization changed during the digest. Check --config.")
+    except (WeChatConfigError, OSError, ValueError, sqlite3.Error) as exc:
+        raise click.ClickException(_safe_cli_error(exc)) from exc
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if output:
+        _write_private_text(output, text + "\n")
+    else:
+        click.echo(text)
+
+
 @main.group("report")
 def report_group() -> None:
     """Generate zero-dependency interactive HTML or JSON reports with PrivacyPolicy enforcement."""

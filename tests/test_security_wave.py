@@ -1785,6 +1785,10 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         "favorites": ["favorites", "--db-dir", "{db}", "--config", "{cfg}", "--json"],
         "find": ["find", "urgent", "--db-dir", "{db}", "--config", "{cfg}"],
         "graph": ["graph", "update", "--db-dir", "{db}", "--config", "{cfg}"],
+        "group-digest": [
+            "group-digest", "--group", "example@chatroom", "--yesterday",
+            "--db-dir", "{db}", "--config", "{cfg}", "--status-file", "{out}/sync.status",
+        ],
         "open-loops": ["open-loops", "--db-dir", "{db}", "--config", "{cfg}"],
         "report daily": ["report", "daily", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/daily.html"],
         "report favorites": ["report", "favorites", "--db-dir", "{db}", "--config", "{cfg}", "-o", "{out}/favs.html"],

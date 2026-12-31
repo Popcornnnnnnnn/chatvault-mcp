@@ -275,6 +275,25 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
   - `chatvault-mcp recall [-i 2.0] [-a DIR] [--db-dir DIR] [-s ID] [--once] [-c FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `chatvault-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)
 
+### Daily group digest
+
+Use `group-digest` to read one calendar day from an [authorized local snapshot](CONFIG.md#group-digest-inputs). For the previous day in Beijing time, replace the sample ID with an exact group ID.
+
+```sh
+chatvault-mcp group-digest --group example@chatroom --yesterday
+```
+
+`chatvault-mcp group-digest --group ID [--group ID...] (--date YYYY-MM-DD | --yesterday) [--timezone NAME] [--status-file FILE] [--output FILE] [-c CONFIG] [--db-dir DIR] [--include-hidden]`
+
+Repeat `--group` for each distinct `@chatroom` ID. Display names and duplicate IDs are rejected. Choose either `--date` or `--yesterday`. The interval `[since, until)` runs from local midnight up to the next midnight in the selected IANA time zone (default `Asia/Shanghai`).
+
+The CLI writes JSON (`chatvault.group-digest.v1`) to stdout or, with `--output FILE`, atomically to a private file (mode `0600`). It reads plain text only from the listed groups. It skips DMs, media, files, stickers, cards and merged forwards. It never starts a sync or changes the chat client.
+
+- Each group has a `text_message_count` and chronological `messages`. A group with `found=true` and zero messages has no visible text in that interval. A hidden group or one without a message table returns `found=false`.
+- Privacy exclusions apply to groups and senders. Contact or tag exclusions also suppress messages whose sender cannot be verified. Use `--include-hidden` only when authorized to override the hide-list for this run.
+- Check `last_sync` and `missing_ranges` before treating a day as quiet. Missing, unusable or failed sync status marks the whole day as unverified. If the reported successful sync time `T` precedes `until`, the range `[max(since, T), until)` is flagged as `after_last_successful_sync`. A successful sync at or after `until` leaves no flagged range.
+- The status file describes the latest sync across databases. Even an empty `missing_ranges` cannot prove every group message arrived. A failed snapshot read is an error. Check the command's exit status before consuming the output.
+
 ### Outbound voice call sandbox
 
 `call-control` simulates a voice call offline by default. Leave `CHATVAULT_CALL_ADAPTER_CMD` unset for these examples. Choose a [private sandbox directory](CONFIG.md#outbound-voice-call-sandbox) for `DIR` and use it throughout. Preview the target and optional hang-up time first.

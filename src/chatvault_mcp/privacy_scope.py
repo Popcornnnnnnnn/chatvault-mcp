@@ -26,7 +26,7 @@ import sqlite3
 import threading
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
-from chatvault_mcp.db.shards import consistent_read, md5_table
+from chatvault_mcp.db.shards import consistent_read, md5_table, read_uri
 from chatvault_mcp.privacy import ForwardSummary, PrivacyPolicy
 
 logger = logging.getLogger("chatvault_mcp.privacy_scope")
@@ -237,7 +237,9 @@ def _merge_meta_entry(
     return out
 
 
-def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[str, set[Tuple[str, str]]]]:
+def _load_contact_metadata(
+    contact_db: Any, *, standalone: bool = False,
+) -> Tuple[Dict[str, List[str]], Dict[str, set[Tuple[str, str]]]]:
     """Load contact tags and room aliases from contact.db, failing closed on symlink or SQLite read error."""
     if not isinstance(contact_db, Path):
         return {}, {}
@@ -251,7 +253,7 @@ def _load_contact_metadata(contact_db: Any) -> Tuple[Dict[str, List[str]], Dict[
     try:
         with contextlib.closing(
             sqlite3.connect(
-                f"{contact_db.resolve().as_uri()}?mode=ro",
+                read_uri(contact_db, standalone=standalone),
                 uri=True,
                 timeout=15.0,
             )
@@ -479,7 +481,9 @@ class SessionMetaIndex:
                         contact_cache[uname] = _merge_meta_entry(existing, row)
 
         contact_db = getattr(reader, "contact_db", None)
-        tags_by_user, group_aliases = _load_contact_metadata(contact_db)
+        tags_by_user, group_aliases = _load_contact_metadata(
+            contact_db, standalone=getattr(reader, "standalone", False),
+        )
 
         chats_by_user: Dict[str, Mapping[str, Any]] = {}
         if include_chats:

@@ -67,6 +67,22 @@ class SnapshotUnstable(sqlite3.OperationalError):
     """The databases were replaced during every attempt to read them."""
 
 
+def read_uri(path: Path, *, standalone: bool = False) -> str:
+    """Avoid SQLite creating sidecars when reading a closed, atomically published snapshot."""
+    path = path.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    if not standalone:
+        return uri
+    # immutable=1 ignores journals, so never use it on an uncheckpointed database.
+    for suffix in ("-wal", "-journal"):
+        try:
+            if Path(str(path) + suffix).stat().st_size:
+                raise SnapshotUnstable("Snapshot has a pending SQLite journal. Retry after sync completes.")
+        except FileNotFoundError:
+            pass
+    return uri + "&immutable=1"
+
+
 def consistent_read(method):
     """Run a multi-step read through its reader's ``read_consistently``."""
 
@@ -108,7 +124,8 @@ class ShardManager:
     seamless querying across annual shards while eliminating connection leaks.
     """
 
-    def __init__(self, message_dir: Path | str):
+    def __init__(self, message_dir: Path | str, *, standalone: bool = False):
+        self.standalone = standalone
         self.message_dir = Path(message_dir)
         self._lock = threading.RLock()
         self._pins = 0
@@ -160,7 +177,7 @@ class ShardManager:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(
-                f"{shard_path.resolve().as_uri()}?mode=ro",
+                read_uri(shard_path, standalone=self.standalone),
                 uri=True,
                 check_same_thread=False,
             )
@@ -237,9 +254,8 @@ class ShardManager:
         self._created_views = set()
         self._overflow_tables = None
         main_shard = shards[0]
-        # Open in read-only URI mode to prevent journal/wal creation on main shard
         conn = sqlite3.connect(
-            f"{main_shard.resolve().as_uri()}?mode=ro",
+            read_uri(main_shard, standalone=self.standalone),
             uri=True,
             check_same_thread=False,
         )
@@ -254,7 +270,7 @@ class ShardManager:
             try:
                 conn.execute(
                     f"ATTACH DATABASE ? AS {schema_name};",
-                    (f"{shard_path.resolve().as_uri()}?mode=ro",),
+                    (read_uri(shard_path, standalone=self.standalone),),
                 )
                 schemas.append(schema_name)
                 self._shard_labels[schema_name] = _shard_label(shard_path, idx)

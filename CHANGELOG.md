@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- [Daily group digest](docs/TOOLS.md#daily-group-digest) (#181). Use `group-digest` to read one local calendar day for selected group IDs as JSON. The result includes the latest sync status and flags intervals with uncertain coverage.
 - [Local source authorization](docs/CONFIG.md#local-source-authorization) (#170). Use `setup --onboard` to authorize one local account or forwarded ZIP, or try an isolated demo. `setup --interactive` guides client configuration and `setup --verify` checks local query readiness. `setup --revoke` blocks subsequent access through the saved grant, including on running MCP and REST services, while retaining local files.
 - [Portable offline archives](docs/MEDIA_JOBS.md#portable-offline-archive) (#169). On POSIX, `archive export` saves one session with an HTML transcript, manifest and local attachments. `archive verify` checks the copy offline. Attachment states are `original`, `preview_only`, `missing` and `unknown`. Archives are unencrypted and copied attachments are unredacted. No recovery or write-back occurs.
 

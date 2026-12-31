@@ -24,7 +24,7 @@ import sqlite3
 import threading
 from typing import Dict, List, Optional, Tuple
 
-from chatvault_mcp.db.shards import _shard_label, discover_message_shards, md5_table
+from chatvault_mcp.db.shards import SnapshotUnstable, _shard_label, discover_message_shards, md5_table, read_uri
 
 logger = logging.getLogger("chatvault_mcp.db.sender")
 
@@ -46,7 +46,8 @@ class SenderResolver:
     Resolves sender username and friendly display names cleanly without cross-shard collisions.
     """
 
-    def __init__(self, db_root: Path | str):
+    def __init__(self, db_root: Path | str, *, standalone: bool = False):
+        self.standalone = standalone
         self.db_root = Path(db_root)
         self.contact_db = self.db_root / "contact" / "contact.db"
         self.msg_dir = self.db_root / "message"
@@ -118,7 +119,7 @@ class SenderResolver:
         try:
             with contextlib.closing(
                 sqlite3.connect(
-                    f"{self.contact_db.resolve().as_uri()}?mode=ro",
+                    read_uri(self.contact_db, standalone=self.standalone),
                     uri=True,
                     timeout=15.0,
                 )
@@ -134,6 +135,8 @@ class SenderResolver:
                             "remark": r["remark"] or "",
                             "alias": r["alias"] or "",
                         }
+        except SnapshotUnstable:
+            raise
         except Exception as e:
             logger.debug("Failed to load contact.db: %s", e)
         return contacts
@@ -147,7 +150,7 @@ class SenderResolver:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"{shard_file.resolve().as_uri()}?mode=ro",
+                        read_uri(shard_file, standalone=self.standalone),
                         uri=True,
                         timeout=15.0,
                     )
@@ -166,6 +169,8 @@ class SenderResolver:
                             table = md5_table(uname)
                             if table in tables:
                                 biz_sessions[table] = uname
+            except SnapshotUnstable:
+                raise
             except sqlite3.OperationalError:
                 pass  # Shard might not have Name2Id table
             except Exception as e:

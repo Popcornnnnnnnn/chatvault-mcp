@@ -51,7 +51,7 @@ from chatvault_mcp.db.message_format import (
 from chatvault_mcp.db.packed import extract_voice_transcript, voice_column
 from chatvault_mcp.db.sender import SenderResolver
 from chatvault_mcp.db.shadow_search import Coverage, ShadowSearch
-from chatvault_mcp.db.shards import ShardManager, SnapshotUnstable, consistent_read, md5_table
+from chatvault_mcp.db.shards import ShardManager, SnapshotUnstable, consistent_read, md5_table, read_uri
 from chatvault_mcp.privacy import PaymentInfo, redact_sensitive, strip_invisible_controls
 
 logger = logging.getLogger("chatvault_mcp.db.reader")
@@ -254,6 +254,7 @@ def _ordered_rows(
     size: int,
     earlier: bool = False,
     message_type: int | None = None,
+    window: tuple[int, int] | None = None,
 ) -> Iterator[Tuple[Any, str]]:
     db, table, forced, shard = source
     where, params = "", ()
@@ -264,6 +265,9 @@ def _ordered_rows(
     if message_type is not None:
         where += (" AND " if where else "WHERE ") + "(local_type & 4294967295) = ?"
         params += (message_type,)
+    if window is not None:
+        where += (" AND " if where else "WHERE ") + "create_time >= ? AND create_time < ?"
+        params += window
     order = _message_order(earlier, attached=forced is None)
     packed_col = voice_column(db, table)
     rows = db.execute(
@@ -379,7 +383,9 @@ class HistoryReader:
         self,
         db_dir: Union[str, Path],
         syncer: Optional[Callable[[], Any]] = None,
+        *, standalone: bool = False,
     ):
+        self.standalone = standalone
         self.db_dir = Path(db_dir)
         self.syncer = syncer
         self.msg_dir = self.db_dir / "message"
@@ -387,8 +393,8 @@ class HistoryReader:
         self.contact_db = self.db_dir / "contact" / "contact.db"
         self.general_db = self.db_dir / "general" / "general.db"
         self.session_db = self.db_dir / "session" / "session.db"
-        self.shards = ShardManager(self.msg_dir)
-        self.sender = SenderResolver(self.db_dir)
+        self.shards = ShardManager(self.msg_dir, standalone=standalone)
+        self.sender = SenderResolver(self.db_dir, standalone=standalone)
         self._lock = threading.RLock()
         self._table_to_session: Dict[str, Dict[str, Any]] = {}
         self._active_table_order: List[str] = []
@@ -535,7 +541,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
+                            read_uri(self.session_db, standalone=self.standalone), uri=True
                         )
                     ) as db:
                         cur = db.execute(
@@ -601,7 +607,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
+                            read_uri(self.contact_db, standalone=self.standalone), uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM contact;").fetchone()
@@ -615,7 +621,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
+                            read_uri(self.session_db, standalone=self.standalone), uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM SessionTable;").fetchone()
@@ -762,7 +768,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
+                            read_uri(self.session_db, standalone=self.standalone), uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -892,7 +898,7 @@ class HistoryReader:
             where_sql, params = self._session_where_sql(
                 is_group=is_group, unread_only=unread_only, since_time=since_time
             )
-            uri = f"{self.session_db.resolve().as_uri()}?mode=ro"
+            uri = read_uri(self.session_db, standalone=self.standalone)
             try:
                 with contextlib.closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
                     db.row_factory = sqlite3.Row
@@ -1021,7 +1027,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
+                            read_uri(self.session_db, standalone=self.standalone), uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -1664,12 +1670,20 @@ class HistoryReader:
                 message["source"] = decompress_content(row[7])
                 yield message
 
-    def iter_transcript(self, session: str) -> Iterator[dict]:
-        """Stream one chronological pass. The caller must check source revisions before publishing results."""
+    def iter_transcript(
+        self, session: str, *, message_type: int | None = None, window: tuple[int, int] | None = None,
+    ) -> Iterator[dict]:
+        """Stream chronologically, filtering type and [since, until) before decoding.
+
+        The caller must check source revisions before publishing results.
+        """
         self.sender.reload_if_changed()
         with self.shards.pinned():
             sources = self._transcript_sources(session)
-            streams = (_ordered_rows(source, None, -1) for source in sources)
+            streams = (
+                _ordered_rows(source, None, -1, message_type=message_type, window=window)
+                for source in sources
+            )
             merged = heapq.merge(*streams, key=_message_key)
             while batch := list(itertools.islice(merged, 128)):
                 messages, _ = self._rows_to_messages(batch, session=session)
@@ -2153,7 +2167,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
+                        read_uri(self.contact_db, standalone=self.standalone), uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row
@@ -2224,7 +2238,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
+                        read_uri(self.contact_db, standalone=self.standalone), uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row

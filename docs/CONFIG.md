@@ -240,6 +240,14 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |
 | `CHATVAULT_MCP_DISABLE_KEYCHAIN` | `0` (`false`) | Disable macOS Keychain lookups/writes for saved account passphrase (uses `CHATVAULT_PASSPHRASE_FILE` / `passphrase.key` instead) |
 
+## Group digest inputs
+
+The [daily group digest](TOOLS.md#daily-group-digest) reads the configured `decrypted_dir` and applies the configuration's privacy exclusions. Use `-c CONFIG` to select the account configuration or `--db-dir DIR` to point to an authorized decrypted snapshot. A pinned configuration requires the same snapshot. Use a finished snapshot. If SQLite still has pending journal data, retry after sync completes.
+
+Match `--status-file FILE` to the job that produced that snapshot. The default daemon writes `~/.local/share/chatvault-mcp/scheduled-sync.status`. Custom daemon labels default to `scheduled-sync.<label>.status` in the same directory. Foreground `sync` writes a status file only when given `--status-file`. These aggregate files contain no account ID, so a status file from another account can make stale data appear current.
+
+The digest preserves the daemon's timestamp, state, exit code and available counts in `last_sync`. Missing or unreadable status yields `null`. Even an `ok` status can include skipped databases, busy sources or reused snapshots. These leave the whole day unverified (`sync_incomplete`).
+
 ## Portable archive inputs
 
 [`archive export`](MEDIA_JOBS.md#portable-offline-archive) reads the configured `decrypted_dir` snapshot and the corresponding cache beside `db_dir` (`db_storage`). It uses the configured privacy exclusions and explicit image settings, without account discovery, sync or key search. To select another snapshot, use `--db-dir PATH_TO_DECRYPTED`. This resets the media root to that snapshot. If the matching cache is elsewhere, add `--media-root PATH_CONTAINING_MSG`. Either override drops the configured image keys. Keep inputs from the same account. `archive verify` needs only the copied directory. Both commands require POSIX.

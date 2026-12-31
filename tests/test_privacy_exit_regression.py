@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -267,6 +268,7 @@ COVERED_CLI_READ_COMMANDS: Set[str] = {
     "favorites",
     "find",
     "graph",
+    "group-digest",
     "index",
     "info",
     "open-loops",
@@ -1005,6 +1007,11 @@ def test_cli_read_and_report_clean_exits(corpus: PrivacyCorpus, tmp_path: Path):
         ("calls", ["calls", "--days", "30", "--config", cfg, "--json"], ()),
         ("crm", ["crm", "--config", cfg, "--json"], ()),
         ("doctor", ["doctor", "--config", cfg, "--json"], ()),
+        ("group-digest", [
+            "group-digest", "--config", cfg, "--group", VISIBLE_GROUP,
+            "--date", datetime.fromtimestamp(corpus.base_ts + 300, timezone.utc).date().isoformat(),
+            "--timezone", "UTC", "--status-file", str(tmp_path / "sync.status"),
+        ], ()),
         ("info", ["info", "--config", cfg], ()),
         ("open-loops", ["open-loops", "--days", "30", "--config", cfg, "--json"], ()),
         ("resolve_hid", ["resolve", CANARY_TOKENS["nick_user"], "--config", cfg, "--json"], (CANARY_TOKENS["nick_user"],)),
