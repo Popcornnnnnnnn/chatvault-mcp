@@ -1025,9 +1025,23 @@ class PrivacyPolicy:
         out = dict(msg)
         content = out.get("content")
         source = content.source if isinstance(content, (ForwardPreview, CardPreview, QuotePreview)) else content
+        mini_program_candidate = isinstance(content, MiniProgramPreview) or (
+            out.get("type") in (49, "49", None)
+            and isinstance(content, str)
+            and not isinstance(content, (ForwardPreview, QuotePreview))
+            and (
+                str(out.get("sub_type")) in _MINI_PROGRAM_SUBTYPES
+                or out.get("sub_type") in (None, 0, "0") and _MINI_PROGRAM_RE.search(source)
+            )
+        )
         # A restored message inherits the revoke row's label, not its source.
         shard = None if msg.get("restored_from_recall") else msg.get("shard")
-        if not is_regular_message_shard(shard) and isinstance(source, str) and "<mmreader" in source.lower():
+        if (
+            not is_regular_message_shard(shard)
+            and isinstance(source, str)
+            and "<mmreader" in source.lower()
+            and not mini_program_candidate
+        ):
             if self._card_hidden(source, meta_lookup, name_index, sid):
                 return None
         elif "template_fields" in msg or "articles" in msg:
@@ -1184,10 +1198,7 @@ class PrivacyPolicy:
         source_ids = None
         if isinstance(content, MiniProgramPreview):
             source_ids = content.source_ids
-        elif out.get("type") in (49, "49", None) and isinstance(content, str) and (
-            str(out.get("sub_type")) in _MINI_PROGRAM_SUBTYPES
-            or out.get("sub_type") in (None, 0, "0") and _MINI_PROGRAM_RE.search(source)
-        ):
+        elif mini_program_candidate:
             try:
                 source_ids = mini_program_sources(_parse_envelope(source), out.get("sub_type"))
             except (ParseError, ExpatError, ValueError, RecursionError):

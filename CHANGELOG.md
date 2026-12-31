@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [Group join](docs/GROUP_JOIN.md#configuration) (#156) now previews requests by default. When `auto_join_group.auto_submit` is omitted, the adapter receives `false`. Set it to `true` explicitly to keep automatic submission. Explicit values are unchanged.
 
 ### Fixed
-- **Mini-program cards:** Type-49 cards with common subtypes 33, 36, 40 and 44 now expose sanitized `title`, `description`, `app_name`, `appid`, `username` and query-stripped `pagepath` metadata, stay searchable in compact and timeline queries, honor hide-list source checks, and render safe details in Obsidian and HTML exports. Reading cards never launches or opens a mini program.
+- **Mini-program cards:** Type-49 cards with common subtypes 33, 36, 40 and 44 now expose sanitized `title`, `description`, `app_name`, `appid`, `username` and query-stripped `pagepath` metadata, stay searchable in compact and timeline queries, honor hide-list source checks, and render safe details in Obsidian and HTML exports. Mini-program detection takes precedence over embedded `mmreader` template headers/details, including empty templates. Reading cards never launches or opens a mini program.
 
 ## [0.13.0] - 2026-12-30
 

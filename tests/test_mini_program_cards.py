@@ -58,6 +58,9 @@ def _mini_xml(
     pagepath: str = "pages/order/index?id=42&token=SECRET_PAGE",
     source_username: str = "",
     url: str = "",
+    sourcetype: str = "",
+    mmreader: str = "",
+    weappiconurl: str = "",
     include_type: bool = True,
 ) -> str:
     parts: list[str] = []
@@ -69,6 +72,8 @@ def _mini_xml(
         parts.append(f"<des>{escape(des)}</des>")
     if app_name:
         parts.append(f"<sourcedisplayname>{escape(app_name)}</sourcedisplayname>")
+    if sourcetype:
+        parts.append(f"<sourcetype>{escape(sourcetype)}</sourcetype>")
     if source_username:
         parts.append(f"<sourceusername>{escape(source_username)}</sourceusername>")
     if url:
@@ -78,12 +83,17 @@ def _mini_xml(
         weapp.append(f"<appid>{escape(appid)}</appid>")
     if username:
         weapp.append(f"<username>{escape(username)}</username>")
+    if weappiconurl:
+        weapp.append("<type>1</type>")
+        weapp.append(f"<weappiconurl>{escape(weappiconurl)}</weappiconurl>")
     if pagepath:
         weapp.append(f"<pagepath>{escape(pagepath)}</pagepath>")
     if app_name:
         weapp.append(f"<sourcedisplayname>{escape(app_name)}</sourcedisplayname>")
     if weapp:
         parts.append("<weappinfo>" + "".join(weapp) + "</weappinfo>")
+    if mmreader:
+        parts.append(mmreader)
     return f"<msg><appmsg>{''.join(parts)}</appmsg></msg>"
 
 
@@ -98,16 +108,20 @@ def _card(
     pagepath: str,
     source_username: str = "",
     url: str = "",
+    mmreader: str = "",
+    app_name: str = "ShopApp",
 ) -> tuple[int, int, int, int, int, int, int, str, str, int]:
     xml = _mini_xml(
         subtype,
         title=title,
         des=des,
+        app_name=app_name,
         appid=appid,
         username=username,
         pagepath=pagepath,
         source_username=source_username,
         url=url,
+        mmreader=mmreader,
     )
     return (server_id - 100, server_id, (subtype << 32) | 49, server_id - 100, 1, 1733300000 + server_id,
             2, "", xml, 0)
@@ -167,6 +181,12 @@ def _build_db(tmp_path: Path) -> Path:
             username="gh_visible@app", pagepath="pages/tag?token=tagquery",
             source_username="hidden_tag@app",
         ),
+        _card(
+            33, 107, title="Flight Status Real", des="Real shape description", appid="wx_real",
+            username="gh_real@app", pagepath="pages/real?token=SECRET_REAL",
+            mmreader="<mmreader><template_header></template_header><template_detail></template_detail></mmreader>",
+            app_name="RealApp",
+        ),
     ]
     with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db, db:
         db.execute("CREATE TABLE TimeStamp(timestamp INT);")
@@ -222,6 +242,137 @@ def test_format_and_classify_mini_program_subtypes(subtype):
     assert rich["metadata"]["username"] == "gh_shop@app"
     assert rich["metadata"]["page_path"] == "pages/order/index"
     assert "SECRET_PAGE" not in str(rich)
+
+
+@pytest.mark.parametrize("subtype", [33, 36, 40, 44])
+def test_mmreader_template_does_not_override_mini_program(subtype):
+    empty_template = "<mmreader><template_header></template_header><template_detail></template_detail></mmreader>"
+    populated_template = (
+        "<mmreader><template_header><title>Receipt</title><display_name>Service</display_name>"
+        "</template_header><template_detail><text_content>Template body</text_content>"
+        "</template_detail></mmreader>"
+    )
+    for template in (empty_template, populated_template):
+        xml = _mini_xml(
+            subtype,
+            title="Flight Status Real",
+            des="Real shape description",
+            app_name="RealApp",
+            appid="wx_real",
+            username="gh_real@app",
+            pagepath="pages/flight?token=SECRET_PAGE",
+            sourcetype="1",
+            weappiconurl="https://mmbiz.qpic.cn/mmbiz_png/icon.png?wx_fmt=png&token=ICON_SECRET",
+            mmreader=template,
+        )
+        fmt = format_message_for_agent(xml, 49, subtype)
+        assert fmt["kind"] == "mini_program"
+        assert fmt["title"] == "Flight Status Real"
+        assert fmt["app_name"] == "RealApp"
+        assert fmt["text"] == "[小程序:RealApp] Flight Status Real"
+        assert fmt["mini_program"] == {
+            "app_name": "RealApp",
+            "title": "Flight Status Real",
+            "description": "Real shape description",
+            "appid": "wx_real",
+            "username": "gh_real@app",
+            "pagepath": "pages/flight",
+        }
+        assert "template_fields" not in fmt and "Template body" not in str(fmt)
+        assert "SECRET_PAGE" not in str(fmt) and "ICON_SECRET" not in str(fmt)
+
+        rich = parse_rich_message(49, xml)
+        assert rich["kind"] == "mini_program"
+        assert rich["metadata"]["appid"] == "wx_real"
+        assert "SECRET_PAGE" not in str(rich)
+
+    parsed = _parse_rich_content({"type": 49, "sub_type": subtype, "content": xml})
+    assert parsed["text"] == "[小程序:RealApp] Flight Status Real — Real shape description"
+    assert parsed["mini_program"]["username"] == "gh_real@app"
+    assert "template_fields" not in parsed
+    assert "ICON_SECRET" not in json.dumps(parsed, ensure_ascii=False)
+
+
+def test_empty_mmreader_template_without_mini_program_falls_through():
+    xml = (
+        "<msg><appmsg><title>Plain Link</title><des>Description</des><type>5</type>"
+        "<url>https://example.com/x</url><mmreader><template_header/><template_detail/>"
+        "</mmreader></appmsg></msg>"
+    )
+    fmt = format_message_for_agent(xml, 49, 5)
+    assert fmt["kind"] == "link"
+    assert "template_fields" not in fmt
+    assert fmt["text"].startswith("[链接] Plain Link")
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["Flight Status Real", "RealApp", "gh_real@app", "wx_real", "pages/real"],
+)
+def test_real_shape_mini_program_is_searchable_in_compact_mode(tmp_path, query):
+    db_root = _build_db(tmp_path)
+    with HistoryReader(db_root) as reader:
+        hits = reader.search_messages(query, compact=True)
+        hit = next(h for h in hits if h.get("server_id") == 107)
+        assert hit["content_kind"] == "mini_program"
+        assert hit["content"] == "[小程序:RealApp] Flight Status Real"
+        assert hit["mini_program"] == {
+            "app_name": "RealApp",
+            "title": "Flight Status Real",
+            "description": "Real shape description",
+            "appid": "wx_real",
+            "username": "gh_real@app",
+            "pagepath": "pages/real",
+        }
+        assert "template_fields" not in hit
+        assert query.lower() in (hit.get("snippet") or "").lower()
+        serialized = json.dumps(hit, ensure_ascii=False, default=str)
+        assert "SECRET_REAL" not in serialized and "token=" not in serialized
+
+
+def test_real_shape_mini_program_privacy_handles_mmreader_and_hidden_sources(tmp_path):
+    db_root = _build_db(tmp_path)
+    xml = _mini_xml(
+        33,
+        title="Flight Status Real",
+        des="Real shape description",
+        app_name="RealApp",
+        appid="wx_real",
+        username="gh_real@app",
+        pagepath="pages/flight?token=SECRET_PAGE",
+        sourcetype="1",
+        mmreader="<mmreader><template_header></template_header><template_detail></template_detail></mmreader>",
+    )
+    meta = {
+        "wxid_alice": {"username": "wxid_alice", "nick_name": "Alice", "is_contact": True},
+        "hidden_id": {"username": "hidden_id", "nick_name": "Flight", "is_contact": True},
+    }
+    raw = {
+        "type": 49,
+        "sub_type": 33,
+        "content": xml,
+        "session": "wxid_alice",
+        "sender_wxid": "wxid_alice",
+        "shard": "biz_0",
+    }
+    compact = dict(raw)
+    _apply_compact_formatting(compact, xml, 49, 33, "wxid_alice")
+
+    share_name_only = PrivacyPolicy(excluded_contacts=("hidden_id",))
+    kept_raw = share_name_only.filter_message(raw, meta)
+    assert kept_raw is not None and kept_raw["content"] == xml
+    kept_compact = share_name_only.filter_message(compact, meta)
+    assert kept_compact is not None
+    assert kept_compact["mini_program"]["appid"] == "wx_real"
+
+    hidden_source = PrivacyPolicy(excluded_contacts=("gh_real@app",))
+    assert hidden_source.filter_message(raw, meta) is None
+    assert hidden_source.filter_message(compact, meta) is None
+
+    timeline = TimelineReader(HistoryReader(db_root))
+    assert [m["server_id"] for m in timeline.query_timeline(
+        session="wxid_alice", query="gh_real@app"
+    )["messages"]] == [107]
 
 
 @pytest.mark.parametrize("compact", [False, True])
@@ -303,6 +454,11 @@ def test_timeline_search_and_privacy_for_mini_programs(tmp_path):
             ("wx_app_40", 103),
             ("gh_shop_40@app", 103),
             ("pages/card40", 103),
+            ("Flight Status Real", 107),
+            ("RealApp", 107),
+            ("gh_real@app", 107),
+            ("wx_real", 107),
+            ("pages/real", 107),
         ):
             hits = timeline.query_timeline(session="wxid_alice", query=query)["messages"]
             assert server_id in [m.get("server_id") for m in hits]
@@ -338,25 +494,37 @@ def test_mini_program_search_and_read_across_mcp_cli_rest(tmp_path):
         create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
     ) as client:
         server = create_mcp_server(config=cfg, reader=reader, core_only=True, read_only=True)
-        for query in ("Description 40", "wx_app_40", "gh_shop_40@app", "pages/card40"):
+        for query, server_id in (
+            ("Description 40", 103),
+            ("wx_app_40", 103),
+            ("gh_shop_40@app", 103),
+            ("pages/card40", 103),
+            ("Flight Status Real", 107),
+            ("RealApp", 107),
+            ("gh_real@app", 107),
+            ("wx_real", 107),
+            ("pages/real", 107),
+        ):
+            expected_page = "pages/real" if server_id == 107 else "pages/card40"
             resp = client.get("/api/search", params={"q": query, "compact": "true"})
             assert resp.status_code == 200
             body = resp.json()
-            assert [m["server_id"] for m in body] == [103]
-            assert body[0]["mini_program"]["pagepath"] == "pages/card40"
-            assert "secret40" not in resp.text
+            assert [m["server_id"] for m in body] == [server_id]
+            assert body[0]["mini_program"]["pagepath"] == expected_page
+            assert "secret40" not in resp.text and "SECRET_REAL" not in resp.text
 
             mcp_res = server.call_tool_sync("wechat_core_search_all", {"query": query, "compact": True})
-            assert [m["server_id"] for m in mcp_res["results"] if m.get("server_id")] == [103]
-            assert "secret40" not in json.dumps(mcp_res, ensure_ascii=False, default=str)
+            assert [m["server_id"] for m in mcp_res["results"] if m.get("server_id")] == [server_id]
+            serialized_mcp = json.dumps(mcp_res, ensure_ascii=False, default=str)
+            assert "secret40" not in serialized_mcp and "SECRET_REAL" not in serialized_mcp
 
             cli_res = CliRunner().invoke(
                 cli_main, ["find", query, "--json", "--compact", "-c", str(config)]
             )
             assert cli_res.exit_code == 0, cli_res.output
             payload = json.loads(cli_res.output)
-            assert [m["server_id"] for m in payload["chats"]] == [103]
-            assert "secret40" not in cli_res.output
+            assert [m["server_id"] for m in payload["chats"]] == [server_id]
+            assert "secret40" not in cli_res.output and "SECRET_REAL" not in cli_res.output
 
         assert client.get("/api/search", params={"q": "Hidden Description", "compact": "true"}).json() == []
         hidden_mcp = server.call_tool_sync("wechat_core_search_all", {"query": "Hidden Description", "compact": True})

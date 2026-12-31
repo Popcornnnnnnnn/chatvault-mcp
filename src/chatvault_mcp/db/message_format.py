@@ -400,6 +400,8 @@ def _format_mmreader_template(
         template_fields["actions"] = actions
     if text_content and not lines_list and not topline_dict:
         template_fields["text_content"] = text_content
+    if not template_fields:
+        return None
 
     parts: list[str] = []
     label = f"[模板消息] {card_title}" if card_title else "[模板消息]"
@@ -519,7 +521,30 @@ def _format_appmsg(
     des = _findtext_any(appmsg, "des")
     refermsg = appmsg.find("refermsg")
 
-    # 0. Service account / WeChat Pay mmreader template cards & multi-article pushes
+    # 0. Mini-program cards take precedence over any embedded mmreader template skeleton.
+    if refermsg is None and not _is_forward(root) and is_mini_program_appmsg(root, sub_type):
+        info = extract_mini_program_info(root)
+        app_name = info.get("app_name", "")
+        label = title or des or "小程序"
+        prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
+        out = {
+            "text": _truncate_text(f"{prefix} {label}", max_chars),
+            "kind": "mini_program",
+            "is_compact_summary": True,
+        }
+        if title:
+            out["title"] = title
+        if app_name:
+            out["app_name"] = app_name
+        mp_meta: Dict[str, str] = {}
+        for key in ("app_name", "title", "description", "appid", "username", "pagepath"):
+            if info.get(key):
+                mp_meta[key] = info[key]
+        if mp_meta:
+            out["mini_program"] = mp_meta
+        return out
+
+    # 1. Service account / WeChat Pay mmreader template cards & multi-article pushes
     mmreader = None if is_regular_message_shard(shard) else appmsg.find("mmreader")
     if mmreader is not None and refermsg is None and app_type not in (19, 57, 62) and not _is_forward(root):
         tpl = _format_mmreader_template(appmsg, mmreader, title, des)
@@ -732,29 +757,6 @@ def _format_appmsg(
             out["title"] = title
         if safe_url:
             out["url"] = safe_url
-        return out
-
-    # 4. Mini-program
-    if is_mini_program_appmsg(root, sub_type):
-        info = extract_mini_program_info(root)
-        app_name = info.get("app_name", "")
-        label = title or des or "小程序"
-        prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
-        out = {
-            "text": _truncate_text(f"{prefix} {label}", max_chars),
-            "kind": "mini_program",
-            "is_compact_summary": True,
-        }
-        if title:
-            out["title"] = title
-        if app_name:
-            out["app_name"] = app_name
-        mp_meta: Dict[str, str] = {}
-        for key in ("app_name", "title", "description", "appid", "username", "pagepath"):
-            if info.get(key):
-                mp_meta[key] = info[key]
-        if mp_meta:
-            out["mini_program"] = mp_meta
         return out
 
     # 5. Merged forward chat history
