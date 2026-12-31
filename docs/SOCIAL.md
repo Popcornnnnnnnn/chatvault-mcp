@@ -137,6 +137,39 @@ For a reply, check `preview.details.reply_to` and keep the exact parent author's
 
 Readback checks the full post and the visible actor's effect. For comments and replies, `interaction.comment_id` equals `result_id` and `interaction.parent` is null or the reviewed parent ID. The receipt omits the body. A verified receipt records the result at verification time. Use `post` for current state. For `unknown`, reconcile the original key as described under [Recovery](#recovery). No verified `interaction` is returned until the evidence matches. Both `native_verified` and `external_dispatch` remain false.
 
+## Rehearse a Moments post
+
+Use the same demo, `social_demo` function and sandbox flags as above. For MCP use `wechat_social_preview`, `wechat_social_simulate`, `wechat_social_operation_get` and `wechat_social_post`. Set `moments_adapter` to `"synthetic"` for a publication summary and a verified `publication` receipt. Omitting it keeps the existing `post_publish` rehearsal format.
+
+Start with synthetic text and an explicit audience. This example targets one demo friend.
+
+```sh
+request='{"login":{"instance":"demo-alpha","generation":1},"idempotency_key":"publish-1","moments_adapter":"synthetic","change":{"kind":"post_publish","text":"Demo post","audience":"selected","people":["wxid_alice"]}}'
+printf '{"request":%s}\n' "$request" | social_demo preview --sandbox
+```
+
+Check `preview.login`, the author and account tag in `preview.details`, the exact `post_text`, `audience`, recipients, mentions and any assets. Compare the account tag with `timeline.account`. The post ID in `preview.confirm.subject` is only a proposal. The timeline has not changed.
+
+- `self` means only the author. An empty `affected` list here is intentional.
+- `friends` requires a resolvable fixture directory and known eligibility. `selected` requires exact people or labels. Review every ID in `preview.confirm.affected`.
+- Missing or unknown audience values are invalid. A read with `audience_observed=false` means visibility is unknown. Never infer a private or friends audience from it. A publish preview requires a known audience, and the writer rechecks identities and visibility before applying it.
+- Optionally add `"assets":["photo","photo-2"]` to the change before preview. The adapter accepts up to nine distinct demo image IDs. It rejects videos, files and paths.
+
+Only after review, copy the **entire** `preview.confirm` object into `approval`, then add `approved=true` and the returned `confirmation`. Replace both placeholders below. Keep the request unchanged and approve within 120 seconds.
+
+```sh
+printf '{"request":%s,"approval":{"approved":true,"subject":"PROPOSED_POST_ID","affected":["wxid_alice"],"destination":null,"retain_history":false,"confirmation":"REVIEWED_VALUE"}}\n' "$request" | social_demo simulate --sandbox
+printf '%s\n' '{"login":{"instance":"demo-alpha","generation":1},"idempotency_key":"publish-1","reconcile":true}' | social_demo operation_get --sandbox
+```
+
+With `state=simulated` and `fixture_verified=true`, `publication` matches `preview.details.expected`. It reports the adapter, action, post ID, revision, audience and recipient and media counts. Use the returned `result_id` for current content.
+
+```sh
+printf '%s\n' '{"login":{"instance":"demo-alpha","generation":1},"post_id":"RESULT_ID"}' | social_demo post
+```
+
+Verification checks the stored post, watched identities, labels, asset bytes and the visible audience. If evidence is missing or differs, the operation stays `unknown` without a verified publication. Reconcile the same key as described under [Recovery](#recovery). Replaying the original approval cannot create a second post. Both `external_dispatch` and `native_verified` stay false.
+
 ## Change kinds
 
 Every existing object requires its exact `subject` ID and positive `revision`. Read both from the current view. New tags, notes and posts get a proposed ID at preview time. Set `change.kind` to one value below. Extra fields, duplicate selections and substitutions are refused.
@@ -176,7 +209,7 @@ Creating or renaming a label requires a complete view of label names to check un
 
 Group management requires a verified owner or administrator. Personal preferences and leaving have separate rules. A fresh role check occurs when the change is applied. Membership and label batches report one outcome per selected identity. A mixed result is `partial`. If every entry is skipped the result is `rejected`, with no change to the fixture.
 
-For a post choose `self`, `friends` or `selected`. Only `selected` accepts `people` or `labels`, and at least one is required. The preview expands the union to visible, eligible friends. The actor is never an eligible friend. Use `self` for a private post. An incomplete label, unknown permission, missing recipient or changed selection prevents the operation. Mentions must be inside that exact audience. Supply up to nine distinct image IDs or a single video ID. The bundled demo provides nine generated images so the full selection and ordering can be rehearsed. No client upload occurs.
+For a post choose `self`, `friends` or `selected`. Only `selected` accepts `people` or `labels`, and at least one is required. The preview expands the union to visible, eligible friends. The actor is never an eligible friend. Use `self` for a private post. An incomplete label, unknown permission, missing recipient or changed selection prevents the operation. Mentions must be inside that exact audience. Supply up to nine distinct image IDs. The original rehearsal without `moments_adapter` also accepts a single video ID. The bundled demo provides nine generated images so the full selection and ordering can be rehearsed. No client upload occurs.
 
 ## Snapshot coverage and export
 

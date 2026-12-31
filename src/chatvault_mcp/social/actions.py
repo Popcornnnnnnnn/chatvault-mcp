@@ -43,6 +43,7 @@ def _receipt(row: sqlite3.Row) -> dict:
         "verified_at": row["verified"],
         "result_id": proof.get("result_id"),
         **({"interaction": proof["interaction"]} if "interaction" in proof else {}),
+        **({"publication": proof["publication"]} if "publication" in proof else {}),
         "items": proof.get("items", []),
         "history_preserved": bool(proof.get("history")),
     }
@@ -246,6 +247,10 @@ class Actions:
                 from chatvault_mcp.social.publishing import verify_interaction
 
                 verify_interaction(view, evidence["interaction"])
+            if "publication" in evidence:
+                from chatvault_mcp.social.publishing import verify_publication
+
+                verify_publication(view, evidence["publication"])
         except ConnectionProblem:
             db.execute("UPDATE operations SET reason='evidence_unavailable' WHERE id=?", (row["id"],))
             return

@@ -191,9 +191,9 @@ class Request(StrictRecord):
     moments_adapter: Literal["synthetic"] | None = None
 
     @model_validator(mode="after")
-    def interaction_only(self):
-        if self.moments_adapter is not None and not isinstance(self.change, (Like, CommentOnPost)):
-            raise ValueError("The Moments adapter only accepts post_like and post_comment")
+    def moments_only(self):
+        if self.moments_adapter is not None and not isinstance(self.change, (Like, CommentOnPost, Publish)):
+            raise ValueError("The Moments adapter only accepts post_like, post_comment and post_publish")
         return self
 
     @property

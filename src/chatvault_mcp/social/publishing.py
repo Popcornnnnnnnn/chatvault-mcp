@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from chatvault_mcp.companion.profile import ConnectionProblem
 from chatvault_mcp.privacy import redact_sensitive
-from chatvault_mcp.social.feed import comments, describe_assets, read_asset, visible_note, visible_post
+from chatvault_mcp.social.feed import comments, describe_assets, details, read_asset, visible_note, visible_post
 from chatvault_mcp.social.people import destination, submission
 from chatvault_mcp.social.plan import Plan
 from chatvault_mcp.social.records import Comment, Favorite, Post
@@ -26,9 +26,58 @@ def _assets(plan: Plan):
     return selected
 
 
+def _friends(view: Visible) -> set[str]:
+    # Missing or unclassified contacts cannot silently narrow an all-friends review.
+    require(
+        view.scope.view.rooms <= view.data.contacts.keys()
+        and not view.data.ambiguous
+        and "directory_unavailable" not in view.data.gaps,
+        "incomplete_audience",
+    )
+    eligible = set()
+    for person in view.data.contacts.values():
+        require(person.kind != "unknown", "incomplete_audience")
+        if person.kind != "person" or person.id == view.actor or person.friend is False:
+            continue
+        restrictions = (person.blocked, person.chat_only, person.hide_my_moments)
+        require(person.friend is True and None not in restrictions, "incomplete_audience")
+        if not any(restrictions):
+            eligible.add(person.id)
+    return eligible
+
+
+def _publication(post: Post) -> dict:
+    return {
+        "adapter": "synthetic",
+        "action": "publish",
+        "post_id": post.id,
+        "revision": post.revision,
+        "audience": post.audience,
+        "recipient_count": len(post.recipients),
+        "media_count": len(post.media),
+    }
+
+
+def verify_publication(view: Visible, effect: dict) -> None:
+    """The stored post digest alone cannot prove the scoped reader still sees the audience."""
+    post = visible_post(view, effect["post_id"])
+    require(post.author == view.actor and _publication(post) == effect, "publication_unverified")
+    current = details(view, post, check_media=False)
+    require(
+        current["audience_observed"]
+        and current["recipients"] == post.recipients
+        and current["labels"] == post.labels
+        and current["mentions"] == post.mentions,
+        "incomplete_audience",
+    )
+    if post.audience == "friends":
+        require(sorted(_friends(view)) == post.recipients, "incomplete_audience")
+
+
 def _publish(plan: Plan) -> None:
     cmd = plan.change
     view = plan.before
+    require(plan.new_id not in view.data.posts, "post_id_conflict")
     selection = set(cmd.people)
     labels = []
     for key in cmd.labels:
@@ -37,13 +86,7 @@ def _publish(plan: Plan) -> None:
         labels.append({"id": key, "name": tag.name, "revision": tag.revision})
         selection.update(tag.members)
     if cmd.audience == "friends":
-        for person in view.data.contacts.values():
-            if person.kind != "person" or person.id == plan.actor or person.friend is False:
-                continue
-            restrictions = (person.blocked, person.chat_only, person.hide_my_moments)
-            require(person.friend is True and None not in restrictions, "incomplete_audience")
-            if not any(restrictions):
-                selection.add(person.id)
+        selection.update(_friends(view))
     if cmd.audience != "self":
         require(selection and selection <= view.allowed, "incomplete_audience")
         require(plan.actor not in selection, "self_not_recipient")
@@ -53,9 +96,8 @@ def _publish(plan: Plan) -> None:
         plan.watch("contacts", person_id)
     require(set(cmd.mentions) <= selection, "mention_outside_audience")
     assets = _assets(plan)
-    require(
-        all(a.kind == "image" for a in assets) or (len(assets) == 1 and assets[0].kind == "video"), "invalid_media_set"
-    )
+    legacy_video = not plan.request.moments_adapter and len(assets) == 1 and assets[0].kind == "video"
+    require(legacy_video or all(a.kind == "image" for a in assets), "invalid_media_set")
     plan.affected = sorted(selection)
     plan.facts.update(
         labels=labels,
@@ -78,6 +120,21 @@ def _publish(plan: Plan) -> None:
     )
     plan.put("posts", post)
     plan.result_id = post.id
+    if plan.request.moments_adapter:
+        plan.watch("contacts", plan.actor)
+        account = view.scope.access.profile.tag(view.scope.account)
+        plan.publication = _publication(post)
+        plan.facts.update(
+            author=post.author,
+            account=account,
+            post_text=post.text,
+            audience_observed=post.audience is not None,
+            summary=(
+                f"Publish as {post.author} (account {account}) to {post.audience} "
+                f"({len(post.recipients)} other recipients) in the synthetic fixture."
+            ),
+            expected=plan.publication,
+        )
 
 
 def _synthetic_interaction(plan: Plan, post: Post) -> None:
