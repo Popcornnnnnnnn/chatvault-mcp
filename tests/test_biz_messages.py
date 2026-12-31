@@ -38,7 +38,8 @@ from chatvault_mcp.env import include_biz_messages
 from chatvault_mcp.mcp.server import create_mcp_server
 from chatvault_mcp.mcp.spotlighting import apply_spotlighting
 from chatvault_mcp.privacy import PrivacyPolicy, redact_message
-from chatvault_mcp.privacy_scope import scoped_history_stats
+from chatvault_mcp.privacy_scope import SessionMetaIndex, scoped_history_stats
+from chatvault_mcp.reports.exporters import export_obsidian_markdown
 from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 
 
@@ -392,6 +393,25 @@ def test_format_mmreader_template_and_multi_article():
     assert "Event Preview #3" in arts["text"]
 
 
+@pytest.mark.parametrize("inner", [
+    "",
+    "<template_header/><template_detail/>",
+    "<template_header><title> </title></template_header><template_detail><text_content/></template_detail>"
+    "<category><item><title/></item></category>",
+])
+def test_empty_service_card_falls_back_to_sanitized_link(inner):
+    xml = (
+        "<msg><appmsg><type>5</type><title>Read more</title>"
+        "<url>https://example.org/read?id=7&amp;pass_ticket=SECRET#fragment</url>"
+        f"<mmreader>{inner}</mmreader></appmsg></msg>"
+    )
+    fmt = format_message_for_agent(xml, 49, 5, shard="biz_0")
+    assert fmt["kind"] == "link"
+    assert fmt["url"] == "https://example.org/read?id=7"
+    assert "template_fields" not in fmt and "articles" not in fmt
+    assert "SECRET" not in str(fmt)
+
+
 def test_mmreader_article_entries_precede_template_nodes():
     multi = format_message_for_agent(_COMBINED_TEMPLATE_ARTICLE_XML, 49, 5, shard="biz_0")
     assert multi["kind"] == "article_list"
@@ -521,6 +541,35 @@ def test_biz_missing_session_row_and_contact_display_fallback(tmp_path):
         assert (hit["sender_wxid"], hit["sender"]) == ("gh_news_demo", "gh_news_demo")
         msg = reader.get_messages("gh_news_demo")["messages"][0]
         assert (msg["sender_wxid"], msg["sender"]) == ("gh_news_demo", "gh_news_demo")
+
+
+def test_multi_article_push_without_session_or_display_name(tmp_path):
+    root = _build_biz_env(tmp_path)
+    account = "gh_news_demo"  # Only contact and Name2Id rows, no SessionTable entry.
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("UPDATE contact SET remark=NULL, nick_name=NULL, alias=NULL WHERE username=?", (account,))
+    with HistoryReader(root) as reader:
+        (hit,) = reader.search_messages("Event Preview #3", compact=True)
+        assert (hit["session"], hit["chat_name"], hit["sender_wxid"], hit["sender"]) == (account,) * 4
+        assert hit["content_kind"] == "article_list"
+        assert [a["title"] for a in hit["articles"]] == [
+            "Weekly Digest #1", "Deep Dive Article #2", "Event Preview #3",
+        ]
+        assert hit["articles"][2]["url"] == "https://example.org/events?id=7"
+        assert "Event Preview #3" in hit["snippet"]
+        for key in ("pass_ticket", "chksm", "token=", "SECRET", "DROP", "LEAK"):
+            assert key not in json.dumps(hit)
+
+        meta = SessionMetaIndex.build(reader).meta_map
+        for excluded, visible in (("unrelated", True), ("Editor A", False)):
+            policy = PrivacyPolicy(excluded_contacts=(excluded,))
+            assert (policy.filter_message(hit, meta) is not None) == visible
+            result = export_obsidian_markdown(
+                account, [hit], tmp_path / "vault", privacy_policy=policy, session_meta_map=meta,
+            )
+            text = Path(result["path"]).read_text(encoding="utf-8")
+            assert ("Event Preview #3" in text) == visible
+            assert "LEAK" not in text
 
 
 def test_sync_classifies_biz_message_as_core_message(tmp_path: Path, monkeypatch):

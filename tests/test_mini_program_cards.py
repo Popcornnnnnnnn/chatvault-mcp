@@ -293,6 +293,73 @@ def test_mmreader_template_does_not_override_mini_program(subtype):
     assert "ICON_SECRET" not in json.dumps(parsed, ensure_ascii=False)
 
 
+_ARTICLE_READER = (
+    "<mmreader><category>"
+    "<item><title>Fallback story</title><url>https://example.org/a?token=SECRET_ARTICLE</url></item>"
+    "<item><title>Another story</title></item>"
+    "</category></mmreader>"
+)
+
+
+@pytest.mark.parametrize("subtype,include_type", [(33, True), (5, True), (5, False)])
+def test_weappinfo_precedes_article_list_in_service_cards(subtype, include_type):
+    xml = _mini_xml(
+        subtype, include_type=include_type, mmreader=_ARTICLE_READER,
+        pagepath="pages/order?token=SECRET_PAGE#fragment",
+        url="https://example.org/open?keep=1&authkey=SECRET_URL",
+    )
+    fmt = format_message_for_agent(xml, 49, subtype, shard="biz_0")
+    assert fmt["kind"] == "mini_program"
+    assert "articles" not in fmt and "template_fields" not in fmt
+    assert fmt["mini_program"]["pagepath"] == "pages/order"
+    rich = parse_rich_message(49, xml)
+    assert rich["kind"] == "mini_program"
+    assert rich["metadata"]["page_path"] == "pages/order"
+    parsed = _parse_rich_content({"type": 49, "sub_type": subtype, "content": xml})
+    assert parsed["mini_program"] == fmt["mini_program"]
+    assert parsed["url"] == "https://example.org/open?keep=1"
+    serialized = json.dumps([fmt, rich, parsed])
+    assert "Fallback story" not in serialized and "SECRET" not in serialized
+
+
+@pytest.mark.parametrize("type_node", ["<type>5</type>", ""])
+def test_empty_weappinfo_preserves_article_list_and_hide_list(type_node):
+    xml = f"<msg><appmsg>{type_node}<weappinfo/>{_ARTICLE_READER}</appmsg></msg>"
+    fmt = format_message_for_agent(xml, 49, 0, shard="biz_0")
+    assert fmt["kind"] == "article_list"
+    assert len(fmt["articles"]) == 2
+    for content in (xml, fmt["text"]):
+        msg = {"type": 49, "content": content, "sub_type": 0}
+        assert PrivacyPolicy(excluded_contacts=("unrelated",)).filter_message(msg) is not None
+        assert PrivacyPolicy(excluded_contacts=("Another story",)).filter_message(msg) is None
+
+
+def test_mixed_link_card_compact_search_and_hidden_source(tmp_path):
+    root = _build_db(tmp_path)
+    xml = _mini_xml(
+        5, title="Pickup notice", app_name="ParcelApp", appid="wx_parcel",
+        username="gh_parcel@app", pagepath="pages/pickup?token=SECRET_PICKUP", mmreader=_ARTICLE_READER,
+    )
+    with contextlib.closing(sqlite3.connect(root / "message/message_0.db")) as db, db:
+        db.execute(
+            f'UPDATE "{md5_table("wxid_alice")}" SET local_type=?, message_content=? WHERE server_id=107',
+            ((5 << 32) | 49, xml),
+        )
+    hidden = PrivacyPolicy(excluded_contacts=("gh_parcel@app",))
+    with HistoryReader(root) as reader:
+        for query in ("Pickup notice", "ParcelApp", "wx_parcel", "gh_parcel@app", "pages/pickup"):
+            (hit,) = reader.search_messages(query, compact=True)
+            assert hit["server_id"] == 107 and hit["content_kind"] == "mini_program"
+            assert query in hit["snippet"]
+            assert hit["mini_program"]["pagepath"] == "pages/pickup"
+            assert "SECRET" not in json.dumps(hit)
+            assert hidden.filter_message(hit) is None
+        assert not reader.search_messages("Fallback story", compact=True)
+        assert not reader.search_messages("SECRET_PICKUP", compact=True)
+        (raw,) = reader.search_messages("Pickup notice", compact=False)
+        assert hidden.filter_message(raw) is None
+
+
 def test_empty_mmreader_template_without_mini_program_falls_through():
     xml = (
         "<msg><appmsg><title>Plain Link</title><des>Description</des><type>5</type>"
@@ -474,9 +541,10 @@ def test_common_subtypes_compact_search_visibility(tmp_path):
                 assert card["secret"] not in serialized and "token=" not in serialized
 
 
-def test_combined_mmreader_mini_program_exports_cleanly(tmp_path):
+@pytest.mark.parametrize("subtype", [33, 5])
+def test_combined_mmreader_mini_program_exports_cleanly(tmp_path, subtype):
     xml = _mini_xml(
-        33,
+        subtype,
         title="Flight Status Real",
         des="Real shape description",
         app_name="RealApp",
@@ -486,7 +554,7 @@ def test_combined_mmreader_mini_program_exports_cleanly(tmp_path):
         url="https://example.com/mini?token=SECRET_URL&keep=1",
         sourcetype="1",
         weappiconurl="https://mmbiz.qpic.cn/mmbiz_png/icon.png?token=ICON_SECRET",
-        mmreader=(
+        mmreader=_ARTICLE_READER if subtype == 5 else (
             "<mmreader><template_header><title>Template Only</title>"
             "<display_name>Service</display_name></template_header>"
             "<template_detail><text_content>Template body</text_content></template_detail></mmreader>"
@@ -500,7 +568,7 @@ def test_combined_mmreader_mini_program_exports_cleanly(tmp_path):
         "sender": "Alice",
         "sender_wxid": "wxid_alice",
         "type": 49,
-        "sub_type": 33,
+        "sub_type": subtype,
         "content": xml,
     }
     expected_text = "[小程序:RealApp] Flight Status Real — Real shape description"
@@ -510,14 +578,14 @@ def test_combined_mmreader_mini_program_exports_cleanly(tmp_path):
     md_text = Path(md_result["path"]).read_text(encoding="utf-8")
     assert expected_text in md_text and expected_details in md_text
     assert "Template Only" not in md_text and "Template body" not in md_text
-    for secret in ("SECRET_PAGE", "SECRET_URL", "ICON_SECRET", "token="):
+    for secret in ("SECRET_PAGE", "SECRET_URL", "ICON_SECRET", "token=", "Fallback story"):
         assert secret not in md_text
 
     html_path = export_offline_html_transcript("Alice", [msg], tmp_path / "chat.html")
     html_text = html_path.read_text(encoding="utf-8")
     assert expected_text in html_text and expected_details in html_text
     assert "Template Only" not in html_text and "Template body" not in html_text
-    for secret in ("SECRET_PAGE", "SECRET_URL", "ICON_SECRET"):
+    for secret in ("SECRET_PAGE", "SECRET_URL", "ICON_SECRET", "SECRET_ARTICLE", "Fallback story"):
         assert secret not in html_text
 
     hidden = export_obsidian_markdown(

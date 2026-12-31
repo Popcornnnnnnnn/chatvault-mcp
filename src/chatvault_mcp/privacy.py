@@ -1025,22 +1025,31 @@ class PrivacyPolicy:
         out = dict(msg)
         content = out.get("content")
         source = content.source if isinstance(content, (ForwardPreview, CardPreview, QuotePreview)) else content
-        mini_program_candidate = isinstance(content, MiniProgramPreview) or (
+        # Only confirmed mini programs use source IDs instead of a whole-card check.
+        source_ids = None
+        if isinstance(content, MiniProgramPreview):
+            source_ids = content.source_ids
+        elif (
             out.get("type") in (49, "49", None)
             and isinstance(content, str)
             and not isinstance(content, (ForwardPreview, QuotePreview))
             and (
                 str(out.get("sub_type")) in _MINI_PROGRAM_SUBTYPES
                 or out.get("sub_type") in (None, 0, "0") and _MINI_PROGRAM_RE.search(source)
+                or out.get("sub_type") in (5, "5") and "<mmreader" in source and "<weappinfo" in source
             )
-        )
+        ):
+            try:
+                source_ids = mini_program_sources(_parse_envelope(source), out.get("sub_type"))
+            except (ParseError, ExpatError, ValueError, RecursionError):
+                return None
         # A restored message inherits the revoke row's label, not its source.
         shard = None if msg.get("restored_from_recall") else msg.get("shard")
         if (
             not is_regular_message_shard(shard)
             and isinstance(source, str)
             and "<mmreader" in source.lower()
-            and not mini_program_candidate
+            and source_ids is None
         ):
             if self._card_hidden(source, meta_lookup, name_index, sid):
                 return None
@@ -1193,21 +1202,12 @@ class PrivacyPolicy:
                     if "snippet" in sanitized and isinstance(sanitized.get("snippet"), str):
                         sanitized["snippet"] = "撤回了一条消息"
                     return sanitized
-        # Judge the original XML, so a compact card gives the same answer as the raw message.
-        source = content.source if isinstance(content, (CardPreview, NoticePreview)) else str(content or "")
-        source_ids = None
-        if isinstance(content, MiniProgramPreview):
-            source_ids = content.source_ids
-        elif mini_program_candidate:
-            try:
-                source_ids = mini_program_sources(_parse_envelope(source), out.get("sub_type"))
-            except (ParseError, ExpatError, ValueError, RecursionError):
-                return None
         if source_ids is not None:
             if any(self._is_person_excluded(uid, "", meta_lookup, name_index, sid) for uid in source_ids):
                 return None
             return out
 
+        source = content.source if isinstance(content, (CardPreview, NoticePreview)) else str(content or "")
         is_notice = (
             isinstance(content, NoticePreview) or str(out.get("sub_type")) in ("62", "87", "2000", "2001")
             or str(out.get("type")) != "1" and _NOTICE_APP_RE.search(source)
