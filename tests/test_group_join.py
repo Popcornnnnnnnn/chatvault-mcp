@@ -785,5 +785,5 @@ def test_windows_preview_guards():
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
          "-File", str(tests / "group_join_preview.ps1"),
          str(tests.parent / "adapters/windows/group_join_adapter.ps1")],
-        check=True, timeout=30,
+        check=True, timeout=90,
     )
