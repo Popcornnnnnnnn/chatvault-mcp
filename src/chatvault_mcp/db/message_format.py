@@ -518,54 +518,49 @@ def _format_appmsg(
     des = _findtext_any(appmsg, "des")
     refermsg = appmsg.find("refermsg")
 
-    # 0. Service account / WeChat Pay mmreader template cards & multi-article pushes
+    # 0. Service account / WeChat Pay mmreader cards: article lists and mini programs
+    # take precedence over template_header/template_detail, which are only a fallback.
     mmreader = None if is_regular_message_shard(shard) else appmsg.find("mmreader")
     if mmreader is not None and refermsg is None and app_type not in (19, 57, 62) and not _is_forward(root):
-        tpl = _format_mmreader_template(appmsg, mmreader, title, des)
-        if tpl is not None:
-            return tpl
         articles = _extract_mmreader_articles(mmreader)
-        if len(articles) >= 2:
-            entries_text = []
-            for idx, art in enumerate(articles, start=1):
-                t = art.get("title") or art.get("url") or "文章"
-                u = art.get("url")
-                entries_text.append(f"{idx}. {t} ({u})" if u else f"{idx}. {t}")
-            full_text = f"[图文 x{len(articles)}] " + " | ".join(entries_text)
+        if articles:
+            first = articles[0]
+            fallback_url = _safe_http_url(_findtext_any(appmsg, "url", "lowurl"))
+            if len(articles) > 1:
+                entries_text = []
+                for idx, art in enumerate(articles, start=1):
+                    t = art.get("title") or art.get("url") or "文章"
+                    u = art.get("url")
+                    entries_text.append(f"{idx}. {t} ({u})" if u else f"{idx}. {t}")
+                summary_text = f"[图文 x{len(articles)}] " + " | ".join(entries_text)
+            else:
+                art_title = first.get("title") or title or des or first.get("url") or "文章"
+                art_url = first.get("url") or fallback_url
+                art_des = first.get("digest") or des
+                parts = [f"[图文] {art_title}"]
+                if art_des and art_des != art_title:
+                    parts.append(f" — {_truncate_text(' '.join(art_des.split()), 120)}")
+                if art_url:
+                    parts.append(f" ({art_url})")
+                summary_text = _truncate_text("".join(parts), max_chars)
             out: Dict[str, Any] = {
-                "text": full_text,
+                "text": summary_text,
                 "kind": "article_list",
                 "is_compact_summary": True,
                 "articles": articles,
             }
-            first_title = articles[0].get("title") or title
-            first_url = articles[0].get("url")
+            first_title = first.get("title") or title
+            first_url = first.get("url") or (fallback_url if len(articles) == 1 else "")
             if first_title:
                 out["title"] = first_title
             if first_url:
                 out["url"] = first_url
             return out
-        if len(articles) == 1 and app_type in (4, 5):
-            art = articles[0]
-            art_title = art.get("title") or title or des or art.get("url") or "链接"
-            art_url = art.get("url") or _safe_http_url(_findtext_any(appmsg, "url", "lowurl"))
-            art_des = art.get("digest") or des
-            parts = [f"[链接] {art_title}"]
-            if art_des and art_des != art_title:
-                parts.append(f" — {_truncate_text(' '.join(art_des.split()), 120)}")
-            if art_url:
-                parts.append(f" ({art_url})")
-            out = {
-                "text": _truncate_text("".join(parts), max_chars),
-                "kind": "link",
-                "is_compact_summary": True,
-                "articles": articles,
-            }
-            if art_title:
-                out["title"] = art_title
-            if art_url:
-                out["url"] = art_url
-            return out
+        has_weappinfo = appmsg.find("weappinfo") is not None
+        if app_type not in (33, 36) and not has_weappinfo:
+            tpl = _format_mmreader_template(appmsg, mmreader, title, des)
+            if tpl is not None:
+                return tpl
 
     # 1. Quoted reply (never expose raw fromusr/chatusr wxid when displayname is absent)
     if app_type == 57 or refermsg is not None:
@@ -734,7 +729,7 @@ def _format_appmsg(
         return out
 
     # 4. Mini-program
-    if app_type in (33, 36):
+    if app_type in (33, 36) or appmsg.find("weappinfo") is not None:
         weapp = appmsg.find("weappinfo")
         app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
         weapp_appid = _findtext_any(weapp, "appid") if weapp is not None else ""

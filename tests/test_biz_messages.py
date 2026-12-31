@@ -119,6 +119,103 @@ _MULTI_ARTICLE_XML = """<msg>
 </msg>"""
 
 
+_COMBINED_TEMPLATE_ARTICLE_XML = """<msg>
+<appmsg appid="" sdkver="0">
+  <title>Weekly Digest #1</title>
+  <des>Top stories</des>
+  <type>5</type>
+  <mmreader>
+    <template_header>
+      <title>Weekly Digest #1</title>
+      <display_name>Tech Weekly</display_name>
+      <first_data>Top stories</first_data>
+      <pub_time>1733300100</pub_time>
+    </template_header>
+    <template_detail>
+      <line_content>
+        <topline>
+          <key><word>Issue</word></key>
+          <value><word>#1</word></value>
+        </topline>
+        <lines>
+          <line>
+            <key><word>Merchant</word></key>
+            <value><word>Demo Print Shop</word></value>
+          </line>
+        </lines>
+      </line_content>
+    </template_detail>
+    <category type="20" count="2">
+      <item>
+        <title>Combined Story Alpha</title>
+        <url>https://mp.weixin.qq.com/s?__biz=MzA1&amp;mid=200&amp;idx=1&amp;sn=abc&amp;chksm=DROP&amp;pass_ticket=SECRET</url>
+        <digest>Alpha summary</digest>
+        <author>Editor A</author>
+        <pub_time>1733300100</pub_time>
+      </item>
+      <item>
+        <title>Combined Story Beta</title>
+        <url>https://example.org/beta?token=LEAK</url>
+        <digest>Beta summary</digest>
+      </item>
+    </category>
+  </mmreader>
+</appmsg>
+</msg>"""
+
+
+_COMBINED_SINGLE_ARTICLE_XML = """<msg>
+<appmsg appid="" sdkver="0">
+  <title>Single Story</title>
+  <des>Single summary</des>
+  <type>5</type>
+  <mmreader>
+    <template_header>
+      <title>Single Story</title>
+      <display_name>Tech Weekly</display_name>
+      <first_data>One story</first_data>
+    </template_header>
+    <template_detail>
+      <text_content>Read the single story</text_content>
+    </template_detail>
+    <category type="20" count="1">
+      <item>
+        <title>Single Combined Story</title>
+        <url>https://mp.weixin.qq.com/s?__biz=MzA1&amp;mid=201&amp;idx=1&amp;sn=single&amp;chksm=DROP2&amp;pass_ticket=SECRET</url>
+        <digest>Single digest</digest>
+        <author>Editor B</author>
+      </item>
+    </category>
+  </mmreader>
+</appmsg>
+</msg>"""
+
+
+_COMBINED_MINI_PROGRAM_XML = """<msg>
+<appmsg appid="" sdkver="0">
+  <title>Card Title</title>
+  <des>Mini program notice</des>
+  <type>33</type>
+  <weappinfo>
+    <appid>wx_demo_appid</appid>
+    <username>gh_demo_app@app</username>
+    <sourcedisplayname>Demo Mini</sourcedisplayname>
+    <pagepath>pages/mini/detail?token=LEAK</pagepath>
+  </weappinfo>
+  <mmreader>
+    <template_header>
+      <title>Card Title</title>
+      <display_name>Pay Service</display_name>
+      <first_data>Open mini program</first_data>
+    </template_header>
+    <template_detail>
+      <text_content>Open Demo Mini</text_content>
+    </template_detail>
+  </mmreader>
+</appmsg>
+</msg>"""
+
+
 @pytest.fixture(autouse=True)
 def isolate_biz_env(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -293,6 +390,135 @@ def test_format_mmreader_template_and_multi_article():
     assert "token=LEAK" not in arts["articles"][2]["url"]
     assert "Deep Dive Article #2" in arts["text"]
     assert "Event Preview #3" in arts["text"]
+
+
+def test_mmreader_article_entries_precede_template_nodes():
+    multi = format_message_for_agent(_COMBINED_TEMPLATE_ARTICLE_XML, 49, 5, shard="biz_0")
+    assert multi["kind"] == "article_list"
+    assert "template_fields" not in multi
+    assert [a["title"] for a in multi["articles"]] == [
+        "Combined Story Alpha",
+        "Combined Story Beta",
+    ]
+    assert multi["title"] == "Combined Story Alpha"
+    assert multi["url"] == multi["articles"][0]["url"]
+    assert "__biz=MzA1" in multi["articles"][0]["url"]
+    assert "chksm" not in multi["articles"][0]["url"]
+    assert "pass_ticket" not in multi["articles"][0]["url"]
+    assert "token=LEAK" not in multi["articles"][1]["url"]
+    assert "[图文 x2]" in multi["text"]
+    assert "Combined Story Alpha" in multi["text"]
+    assert "Combined Story Beta" in multi["text"]
+
+    single = format_message_for_agent(_COMBINED_SINGLE_ARTICLE_XML, 49, 5, shard="biz_0")
+    assert single["kind"] == "article_list"
+    assert "template_fields" not in single
+    assert len(single["articles"]) == 1
+    assert single["articles"][0]["title"] == "Single Combined Story"
+    assert single["articles"][0]["digest"] == "Single digest"
+    assert single["title"] == "Single Combined Story"
+    assert single["url"] == single["articles"][0]["url"]
+    assert "pass_ticket" not in single["url"]
+    assert "chksm" not in single["url"]
+    assert "[图文] Single Combined Story" in single["text"]
+    assert "Single digest" in single["text"]
+
+    empty_category = _PAY_TEMPLATE_XML.replace(
+        "<mmreader>", '<mmreader><category type="20" count="0" />', 1
+    )
+    tpl = format_message_for_agent(empty_category, 49, 5, shard="biz_0")
+    assert tpl["kind"] == "template_card"
+    assert tpl["template_fields"]["fields"]["Amount"] == "¥18.50"
+
+
+def test_mmreader_mini_program_precedes_template_nodes():
+    fmt = format_message_for_agent(_COMBINED_MINI_PROGRAM_XML, 49, 33, shard="biz_0")
+    assert fmt["kind"] == "mini_program"
+    assert "template_fields" not in fmt
+    assert fmt["title"] == "Card Title"
+    assert fmt["app_name"] == "Demo Mini"
+    assert fmt["mini_program"] == {
+        "app_name": "Demo Mini",
+        "appid": "wx_demo_appid",
+        "pagepath": "pages/mini/detail",
+        "username": "gh_demo_app@app",
+    }
+    assert fmt["text"] == "[小程序:Demo Mini] Card Title"
+    assert "LEAK" not in str(fmt)
+
+
+def test_combined_article_card_reader_and_hide_list(tmp_path, monkeypatch):
+    root = _build_biz_env(tmp_path)
+    with contextlib.closing(sqlite3.connect(root / "message/biz_message_0.db")) as db, db:
+        db.execute(
+            f'INSERT INTO "{md5_table("gh_news_demo")}" VALUES(?, ?, ?, ?, 2, ?, 2, "", ?, NULL, 0, 0);',
+            (2, 3002, (5 << 32) | 49, 2, 1733300200, _COMBINED_TEMPLATE_ARTICLE_XML),
+        )
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "unrelated")
+    with HistoryReader(root) as reader:
+        msg = next(
+            m
+            for m in reader.get_messages("gh_news_demo", compact=True)["messages"]
+            if m["server_id"] == 3002
+        )
+        assert msg["content_kind"] == "article_list"
+        assert "template_fields" not in msg
+        assert [a["title"] for a in msg["articles"]] == [
+            "Combined Story Alpha",
+            "Combined Story Beta",
+        ]
+        hit = reader.search_messages("Combined Story Alpha", compact=True)[0]
+        assert hit["content_kind"] == "article_list"
+        assert len(hit["articles"]) == 2
+        timeline = TimelineReader(reader, PrivacyPolicy.from_env_and_config()).query_timeline(
+            query="Combined Story Alpha"
+        )
+        assert timeline["count"] == 1
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        visible = mcp.call_tool_sync(
+            "wechat_core_search_all", {"query": "Combined Story Alpha", "compact": True}
+        )
+        assert visible["matches"] == 1
+
+    monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Demo Print Shop")
+    with HistoryReader(root) as reader:
+        policy = PrivacyPolicy.from_env_and_config()
+        assert TimelineReader(reader, policy).query_timeline(query="Combined Story Alpha")["count"] == 0
+        mcp = create_mcp_server(reader=reader, read_only=True, core_only=True)
+        hidden = mcp.call_tool_sync(
+            "wechat_core_search_all", {"query": "Combined Story Alpha", "compact": True}
+        )
+        assert hidden["matches"] == 0
+
+
+def test_biz_missing_session_row_and_contact_display_fallback(tmp_path):
+    root = _build_biz_env(tmp_path)
+    # gh_news_demo has a biz message table but no SessionTable row.
+    with HistoryReader(root) as reader:
+        info = reader.resolve_table_info(md5_table("gh_news_demo"))
+        assert (info["session"], info["chat_name"]) == ("gh_news_demo", "Tech Weekly")
+        hit = reader.search_messages("Deep Dive", compact=True)[0]
+        assert (hit["session"], hit["chat_name"]) == ("gh_news_demo", "Tech Weekly")
+
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("UPDATE contact SET remark='', nick_name='', alias='' WHERE username='gh_news_demo'")
+    with HistoryReader(root) as reader:
+        info = reader.resolve_table_info(md5_table("gh_news_demo"))
+        assert (info["session"], info["chat_name"]) == ("gh_news_demo", "gh_news_demo")
+        hit = reader.search_messages("Deep Dive", compact=True)[0]
+        assert (hit["session"], hit["chat_name"]) == ("gh_news_demo", "gh_news_demo")
+        assert (hit["sender_wxid"], hit["sender"]) == ("gh_news_demo", "gh_news_demo")
+
+    with contextlib.closing(sqlite3.connect(root / "contact/contact.db")) as db, db:
+        db.execute("DELETE FROM contact WHERE username='gh_news_demo'")
+    with HistoryReader(root) as reader:
+        info = reader.resolve_table_info(md5_table("gh_news_demo"))
+        assert (info["session"], info["chat_name"]) == ("gh_news_demo", "gh_news_demo")
+        hit = reader.search_messages("Deep Dive", compact=True)[0]
+        assert (hit["session"], hit["chat_name"]) == ("gh_news_demo", "gh_news_demo")
+        assert (hit["sender_wxid"], hit["sender"]) == ("gh_news_demo", "gh_news_demo")
+        msg = reader.get_messages("gh_news_demo")["messages"][0]
+        assert (msg["sender_wxid"], msg["sender"]) == ("gh_news_demo", "gh_news_demo")
 
 
 def test_sync_classifies_biz_message_as_core_message(tmp_path: Path, monkeypatch):

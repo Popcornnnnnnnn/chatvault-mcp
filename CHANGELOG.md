@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [Group join](docs/GROUP_JOIN.md#configuration) (#156) now previews requests by default. When `auto_join_group.auto_submit` is omitted, the adapter receives `false`. Set it to `true` explicitly to keep automatic submission. Explicit values are unchanged.
 - Service-account messages (`biz_message_*.db`), including template cards and article pushes, are included by default in core sync, history, search, statistics, unread previews and timelines. Set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` (or `false`/`off`) in both the sync and reader processes to exclude them; `1`/`true`/`on` enables them explicitly. Relationship analysis and the persistent personal chat index continue to omit service pushes.
 
+### Fixed
+- Service-account `mmreader` cards now parse article entries and mini-program metadata before falling back to template cards, even when `template_header`/`template_detail` are present. Combined cards keep `article_list`/`articles`, while `weappinfo` cards keep `mini_program` and `app_name`.
+
 ## [0.13.0] - 2026-12-30
 
 ### Added
