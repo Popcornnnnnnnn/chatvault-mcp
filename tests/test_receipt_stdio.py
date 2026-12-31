@@ -22,14 +22,22 @@ from tests.test_operation_receipts import ACTOR, PEER, history, profile
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply", ["submitted", "unknown", "dropped"])
+@pytest.mark.parametrize("reply", ["submitted", "unknown", "dropped", "staged", "conflict"])
 async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_path, reply):
     cfg = profile(tmp_path)
     requests = []
+    probes = []
+    stage = reply == "staged"
 
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            probes.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"send_mode":"send","supports_stage":true}')
 
         def do_POST(self):
             requests.append(
@@ -40,6 +48,8 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
                 self.close_connection = True
                 return
             body = {"status": "ok", "state": reply, "operation_id": "fixture-1"}
+            if reply == "conflict":
+                body.update(state="sent", body="synthetic", text="mismatch", server_id="701")
             if reply == "submitted":
                 body["server_id"] = "701"
             raw = json.dumps(body).encode()
@@ -58,17 +68,17 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
         async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
             await session.initialize()
             sent = await call(session, "send_text", target=PEER, body="synthetic")
-            expected = "submitted" if reply == "submitted" else "unknown"
+            expected = reply if reply in ("staged", "submitted") else "unknown"
             assert sent["status"] == expected
             assert sent["deduplicated"] is restart
             receipt = await call(session, "operation_get")
             assert receipt["status"] == expected
             assert receipt["operation_id"] == sent["operation_id"]
-            if reply != "dropped":
+            if reply not in ("dropped", "conflict"):
                 assert receipt["receipt"]["adapter_operation_id"] == "fixture-1"
             assert receipt["attempts"] == 1 and not receipt["state_confirmed_from_local_proof"]
             assert isinstance(receipt["dispatch_at"], (int, float))
-            if restart:
+            if restart and not stage:
                 observed = await call(session, "reconcile", confirm=True)
                 assert observed["delivery"] == "unknown"
                 assert observed["state_confirmed_from_local_proof"] is (reply == "submitted")
@@ -93,6 +103,7 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
                         "runtime_dir": str(cfg.runtime_dir),
                         "keys_file": str(cfg.keys_file),
                         "send_allowed_targets": [PEER],
+                        "send_outbound_mode": "stage" if stage else "send",
                         "send_api_url": f"http://127.0.0.1:{adapter.server_port}/send",
                     }
                 )
@@ -121,9 +132,10 @@ async def test_restart_preserves_receipt_and_reconciliation_is_read_only(tmp_pat
             reader.shards.close()
             second, second_dispatch_at = await asyncio.wait_for(run(params, True), timeout=30)
             assert first == second and second_dispatch_at == dispatch_at and len(requests) == 1
+            assert probes == ["/status"]
             path, operation, data = requests[0]
             assert (path, operation) == ("/send", first)
-            assert json.loads(data) == {"target": PEER, "text": "synthetic", "draft_only": False, "is_group": False}
+            assert json.loads(data) == {"target": PEER, "text": "synthetic", "draft_only": stage, "is_group": False}
         finally:
             adapter.shutdown()
             thread.join(timeout=5)

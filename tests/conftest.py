@@ -192,6 +192,14 @@ def pytest_runtest_call(item):
         raise
 
 
+@pytest.fixture
+def bridge_status(monkeypatch):
+    """Pair synthetic send transports with a read-only capability declaration."""
+    status = {"reachable": True, "send_mode": "send", "supports_stage": True}
+    monkeypatch.setattr("chatvault_mcp.bridge_client.fetch_bridge_status", lambda *a, **kw: status)
+    return status
+
+
 @pytest.fixture(autouse=True)
 def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent exported CHATVAULT_MCP_* / INCLUDE_BIZ flags from altering test defaults."""

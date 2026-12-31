@@ -39,7 +39,7 @@ from chatvault_mcp.reply.dispatch import dispatch
 from chatvault_mcp.reply.ledger import OutboundLedger
 from chatvault_mcp.reply.receipts import account_scope, operation_view
 from chatvault_mcp.reply.models import DeliveryState, OutboundRequest
-from chatvault_mcp.reply.transport import HttpSendTransport
+from chatvault_mcp.reply.transport import HttpSendTransport, echo_conflict
 from chatvault_mcp.send_policy import (
     SendSafetyPolicy,
     is_group_target,
@@ -102,6 +102,7 @@ class SendAdapterConfig:
     timeout: float = 15.0
     allowed_targets: Tuple[str, ...] = ()
     blocked_targets: Tuple[str, ...] = ()
+    outbound_mode: str | None = None
 
     @property
     def send_scope(self) -> str:
@@ -182,6 +183,7 @@ class SendAdapterConfig:
             timeout=resolved_timeout,
             allowed_targets=resolved_allowed,
             blocked_targets=resolved_blocked,
+            outbound_mode=config.send_outbound_mode if config else None,
         )
 
 
@@ -257,6 +259,15 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
     raise RuntimeError(reason or f"Unexpected outbound claim status: {status}")
 
 
+def resolve_draft_only(config: Config | None, draft_only: bool | None) -> bool:
+    """Apply the configured ceiling before policy, approval and request identity checks."""
+    if config and config.send_outbound_mode == "stage":
+        if draft_only is False:
+            raise ValueError("Outbound mode is stage. Real sends are disabled.")
+        return True
+    return bool(draft_only)
+
+
 def send_text(
     target: str,
     body: str,
@@ -272,7 +283,7 @@ def send_text(
     blocked_targets: Optional[Sequence[str]] = None,
     policy: Optional[SendSafetyPolicy] = None,
     bypass_approval: bool = False,
-    draft_only: bool = False,
+    draft_only: bool | None = None,
     display_name: Optional[str] = None,
     source_msg_id: Optional[int] = None,
     source_server_id: Optional[str] = None,
@@ -317,6 +328,7 @@ def send_text(
             "Outbound send adapter is not configured. Set WECHAT_SEND_API or config.send_api_url."
         )
 
+    draft_only = resolve_draft_only(config, draft_only)
     resolved_policy = policy or SendSafetyPolicy.from_env_and_config(
         config,
         allowed_targets=allowed_targets,
@@ -336,6 +348,7 @@ def send_text(
         token=adapter.token,
         timeout=adapter.timeout,
         allowed_targets=transport_allowed,
+        require_bridge_status=adapter.outbound_mode is not None,
         blocked_targets=resolved_policy.blocked_targets,
     )
 
@@ -485,6 +498,7 @@ def approve_and_send(
         token=token,
         policy=policy,
         bypass_approval=True,
+        draft_only=bool(parsed_meta.get("draft_only")),
         display_name=parsed_meta.get("display_name"),
         source_msg_id=row.get("source_msg_id"),
         source_server_id=row.get("source_server_id"),
@@ -501,7 +515,7 @@ def resolve_approval(
     import sqlite3
 
     from chatvault_mcp.bridge_client import (
-        BridgeClientError, derive_bridge_base_url, resolve_bridge_approval, validate_send_timeout,
+        BridgeClientError, bridge_send_modes, derive_bridge_base_url, resolve_bridge_approval, validate_send_timeout,
     )
     from chatvault_mcp.reply.receipts import bridge_scope, classify_http, external_id
 
@@ -512,9 +526,17 @@ def resolve_approval(
     validate_send_timeout(adapter.timeout)
     if profile is not None and ledger is None:
         raise ValueError("Profile decisions require a linked local hold")
+    allowed_modes = set()
+    if approve:
+        allowed_modes = bridge_send_modes(adapter.api_url or "", token=adapter.token, timeout=adapter.timeout)
+        if adapter.outbound_mode == "stage":
+            allowed_modes.discard("send")
     claim = ledger.claim_bridge_approval(
         approval, account_id=account_id, approve=approve, endpoint_scope=bridge_scope(adapter.api_url or ""), profile=profile,
+        allowed_modes=allowed_modes,
     ) if ledger else None
+    if not claim and approve and "send" not in allowed_modes:
+        raise ValueError("Cannot verify real send capability for an unlinked approval")
     response: dict[str, Any] = {}
     error = ""
     state = "unknown"
@@ -534,10 +556,13 @@ def resolve_approval(
             or str(response.get("approval_id", approval)) != approval
         ):
             raise ValueError("Mismatched bridge approval ID")
-        if claim and any(
-            source.get(k, claim[k]) != claim[k] for source in (response, echoed) for k in ("target", "body")
-        ):
-            raise ValueError("Mismatched bridge approval request")
+        if claim:
+            request = OutboundRequest(
+                claim["idempotency_key"], claim["target"], claim["body"],
+                metadata=json.loads(claim["metadata"] or "{}"), operation_id=claim["operation_id"],
+            )
+            if echo_conflict(request, response):
+                raise ValueError("Mismatched bridge approval request")
         raw = str(response.get("state") or "").strip().lower()
         # An echoed ID identifies this decision. It is not a request for a new approval.
         decision = {"status": "ok", **response}

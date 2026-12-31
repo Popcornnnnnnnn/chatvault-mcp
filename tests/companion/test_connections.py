@@ -737,6 +737,7 @@ def test_owner_change_log_is_bounded_and_contains_no_chat_text(profile):
 
 
 @pytest.mark.parametrize("mode", ["missing", "revoked", "after_claim", "unchanged", "unlinked", "rejected"])
+@pytest.mark.usefixtures("bridge_status")
 def test_linked_bridge_hold_never_bypasses_profile_revocation(profile, monkeypatch, mode):
     from chatvault_mcp.reply import HttpSendTransport
     from chatvault_mcp.send import SendAdapterConfig, resolve_approval

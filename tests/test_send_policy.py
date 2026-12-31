@@ -112,6 +112,7 @@ def test_policy_helpers_and_unrestricted_and_config_roundtrip(tmp_path: Path, mo
         json.dumps(
             {
                 "db_dir": str(db_dir),
+                "send_outbound_mode": "stage",
                 "send_require_allowlist": False,
                 "send_allow_groups": True,
                 "send_max_per_minute": 5,
@@ -125,6 +126,7 @@ def test_policy_helpers_and_unrestricted_and_config_roundtrip(tmp_path: Path, mo
     monkeypatch.setenv("WECHAT_REPLY_JITTER_MIN_SECONDS", "1.5")
     monkeypatch.setenv("WECHAT_REPLY_JITTER_MAX_SECONDS", "4.5")
     cfg = load_config(config_file=cfg_file)
+    assert cfg.send_outbound_mode == cfg.to_dict()["send_outbound_mode"] == "stage"
     assert cfg.send_require_allowlist is False
     assert cfg.send_allow_groups is True
     assert cfg.send_max_per_minute == 5

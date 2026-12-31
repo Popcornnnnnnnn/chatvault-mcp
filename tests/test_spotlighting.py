@@ -675,6 +675,7 @@ def test_toxic_flow_guard_unit_cross_session_exemptions_short_phrases_and_ttl() 
     assert "Confidential" not in repr_state
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_mcp_read_to_send_exfiltration_downgrade_exemptions_and_human_approval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

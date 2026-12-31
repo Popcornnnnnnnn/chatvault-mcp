@@ -470,6 +470,7 @@ async def test_remaining_three_tools_emit_wire_progress_and_keep_sync_compat(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("bridge_status")
 async def test_send_text_elicitation_accept_edit_decline_cancel_over_client_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -742,6 +743,7 @@ async def test_send_text_hard_policy_invariants_block_before_elicitation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("bridge_status")
 async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -941,6 +943,7 @@ async def test_send_text_elicitation_approval_mode_and_no_capability_fallback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("bridge_status")
 async def test_send_text_elicitation_full_body_account_oversize_and_security_regressions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

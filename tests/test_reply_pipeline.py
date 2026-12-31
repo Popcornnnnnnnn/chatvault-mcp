@@ -390,6 +390,7 @@ def test_command_transport_rejects_empty_or_stateless_output():
     assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.UNKNOWN
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path, monkeypatch):
     """ReplyEngine._deliver_one persists STAGED and scopes bridge_approval_required to HttpSendTransport."""
     led = OutboundLedger(tmp_path / "q.sqlite")

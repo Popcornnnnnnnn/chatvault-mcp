@@ -244,6 +244,7 @@ def fetch_bridge_status(
             method="GET",
             token=token,
             timeout=timeout,
+            include_http_status=True,
         )
     except BridgeClientError as exc:
         return {
@@ -252,18 +253,24 @@ def fetch_bridge_status(
             "error": str(exc),
         }
 
-    if not isinstance(data, dict):
+    if (
+        not isinstance(data, dict)
+        or data.pop("http_status", None) != 200
+        or data.get("success", True) is not True
+        or data.get("error")
+        or data.get("status") in ("error", "failed")
+    ):
         return {
             "reachable": False,
             "base_url": base_url,
-            "error": "Unexpected non-object /status payload from bridge",
+            "error": "Unexpected /status response from bridge",
         }
 
     return {
         "reachable": True,
         "base_url": base_url,
         "transport": str(data.get("transport") or "unknown"),
-        "send_mode": str(data.get("send_mode") or "send"),
+        "send_mode": data.get("send_mode") if data.get("send_mode") in ("stage", "send") else "unknown",
         "paused": bool(data.get("paused", False)),
         "paused_reason": data.get("paused_reason"),
         "consecutive_failures": int(data.get("consecutive_failures") or 0),
@@ -271,9 +278,25 @@ def fetch_bridge_status(
         "ilink_pending": int(data.get("ilink_pending") or 0),
         "ilink_authenticated": bool(data.get("ilink_authenticated", False)),
         "ilink_poller_running": bool(data.get("ilink_poller_running", False)),
-        "supports_stage": bool(data.get("supports_stage", False)),
+        "supports_stage": data.get("supports_stage") is True,
         "raw": redact_data(data),
     }
+
+
+def bridge_send_modes(send_api_url: str, *, token: str | None, timeout: float) -> set[str]:
+    """Only a positive, current bridge declaration authorizes a write."""
+    try:
+        status = fetch_bridge_status(send_api_url, token=token, timeout=timeout)
+    except (TypeError, ValueError, OverflowError):
+        # Malformed status counters must not turn a preflight into a possible delivery.
+        return set()
+    mode = status.get("send_mode")
+    if status.get("reachable") is not True or status.get("paused") or mode not in ("stage", "send"):
+        return set()
+    modes = {"send"} if mode == "send" else set()
+    if status.get("supports_stage") is True:
+        modes.add("stage")
+    return modes
 
 
 def list_bridge_approvals(

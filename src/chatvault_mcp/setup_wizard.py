@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from chatvault_mcp.bridge_client import _validate_http_url, validate_outbound_url
 from chatvault_mcp.config import (
+    OUTBOUND_MODES,
     WeChatConfigError,
     get_user_home,
     load_config,
@@ -39,7 +40,6 @@ from chatvault_mcp.private_files import _reject_path_symlinks, cross_process_fil
 from chatvault_mcp.privacy import redact_sensitive
 
 _VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
-OUTBOUND_MODES = ("ilink", "stage", "send")
 APPROVAL_MODES = ("non_allowlist", "all", "off")
 
 SUPPORTED_CLIENTS = (

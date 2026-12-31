@@ -44,6 +44,43 @@ class _FakeResponse:
         return self._body
 
 
+def test_persisted_stage_bounds_send_and_ledger(tmp_path, monkeypatch, bridge_status):
+    from chatvault_mcp.config import load_send_config_fallback
+    from chatvault_mcp.setup_wizard import write_outbound_config
+
+    path = tmp_path / "config.json"
+    write_outbound_config(api_url="http://127.0.0.1:1/send", mode="stage", config_path=path)
+    cfg = load_send_config_fallback(path)
+    ledger = OutboundLedger(tmp_path / "q")
+    calls = []
+
+    def post(request, timeout):
+        calls.append(json.loads(request.data))
+        return _FakeResponse(b'{"status":"ok","state":"staged"}')
+
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", post)
+    result = send_mod.send_text("filehelper", "draft", "k", config=cfg, ledger=ledger)
+    assert result["status"] == "staged" and calls[0]["draft_only"] is True
+    assert json.loads(ledger.get("k")["metadata"])["draft_only"] is True
+    assert send_mod.send_text("filehelper", "draft", "k", draft_only=True, config=cfg, ledger=ledger)["deduplicated"]
+    with pytest.raises(ValueError, match="stage"):
+        send_mod.send_text("filehelper", "send", "other", draft_only=False, config=cfg, ledger=ledger)
+    with pytest.raises(send_mod.SendTargetBlockedError):
+        send_mod.send_text("wxid_other", "draft", "blocked", config=cfg, ledger=ledger)
+    assert len(calls) == 1 and ledger.get("other") is None and ledger.quota_usage()["minute"] == 0
+
+    # A configured bridge may expose a OneBot-compatible URL. A URL override cannot
+    # turn a stage-only bridge into a real sender.
+    bridge_status["send_mode"] = "stage"
+    assert send_mod.send_text("filehelper", "stage only", "draft2", config=cfg, ledger=ledger)["status"] == "staged"
+    cfg.send_outbound_mode = "send"
+    refused = send_mod.send_text(
+        "filehelper", "send", "real", config=cfg, ledger=ledger,
+        api_url="http://127.0.0.1:1/send_private_msg", draft_only=False,
+    )
+    assert refused["status"] == "failed" and len(calls) == 2
+
+
 def test_send_text_requires_configured_adapter(tmp_path, monkeypatch):
     monkeypatch.delenv("WECHAT_SEND_API", raising=False)
     monkeypatch.delenv("ONEBOT_SEND_API", raising=False)
@@ -236,6 +273,7 @@ def test_send_text_concurrent_retry_of_failed_key_claims_atomically(tmp_path, mo
     assert statuses == [("ok", False), ("pending", True)]
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
     """Bridge /send payload & fail-closed draft_only verification in HttpSendTransport."""
     seen: list[dict] = []
@@ -313,6 +351,7 @@ def test_http_send_transport_bridge_schema_and_fail_closed_staging(monkeypatch):
     }
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkeypatch):
     """Staging drafts persists STAGED state, dedupes drafts, blocks non-draft key reuse, and preserves quotas."""
     from chatvault_mcp.send_policy import SendSafetyPolicy
@@ -431,6 +470,7 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
         send_mod.send_text("filehelper", "<msg/>", "stage_bad2", draft_only=True, policy=policy)
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_mcp_and_cli_stage_draft_workflow(tmp_path, monkeypatch):
     """Verify wechat_core_send_text(draft_only=True), wechat_core_health queue staged count, and CLI send --stage."""
     from click.testing import CliRunner
@@ -453,6 +493,7 @@ def test_mcp_and_cli_stage_draft_workflow(tmp_path, monkeypatch):
     monkeypatch.setenv("WECHAT_SEND_LEDGER", str(ledger_path))
 
     def fake_staged(request, timeout):
+        assert json.loads(request.data)["draft_only"] is True
         return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":true}')
 
     monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", fake_staged)
@@ -509,6 +550,15 @@ def test_mcp_and_cli_stage_draft_workflow(tmp_path, monkeypatch):
     assert cli_json["status"] == "staged"
     assert cli_json["draft_only"] is True
 
+    cfg.send_outbound_mode = "stage"
+    implicit = CliRunner().invoke(main, ["send", "-t", "filehelper", "-b", "implicit", "-k", "cli_s2"])
+    assert implicit.exit_code == 0 and json.loads(implicit.output)["status"] == "staged"
+    denied = server.call_tool_sync(
+        "wechat_core_send_text",
+        {"target": "filehelper", "body": "explicit", "idempotency_key": "mcp_s2", "draft_only": False},
+    )
+    assert denied["error_type"] == "ValueError"
+
     # Failed row with sensitive detail is redacted in wechat_core_operation_get
     ledger = OutboundLedger(ledger_path)
     ledger.enqueue(OutboundRequest("op_err1", "filehelper", "err test"))
@@ -523,6 +573,7 @@ def test_mcp_and_cli_stage_draft_workflow(tmp_path, monkeypatch):
     assert "/Users/mock" not in (err_op["last_error"] or "")
 
 
+@pytest.mark.usefixtures("bridge_status")
 def test_bridge_202_approval_required_and_is_group_forwarding(tmp_path, monkeypatch):
     """Bridge HTTP 202 approval_required persists awaiting_approval without retry/double-send."""
     from chatvault_mcp.send_policy import SendSafetyPolicy

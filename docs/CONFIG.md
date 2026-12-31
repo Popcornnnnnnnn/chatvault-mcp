@@ -129,6 +129,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "image_aes_key": null,
   "image_xor_key": null,
   "send_api_url": null,
+  "send_outbound_mode": null,
   "send_api_token": null,
   "send_allowed_targets": [],
   "send_blocked_targets": [],

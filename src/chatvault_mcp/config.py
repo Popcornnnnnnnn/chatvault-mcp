@@ -48,6 +48,7 @@ class WeChatConfigError(Exception):
 
 
 ConfigurationError = WeChatConfigError
+OUTBOUND_MODES = ("ilink", "stage", "send")
 
 
 @dataclass
@@ -134,6 +135,7 @@ class Config:
     excluded_tags: List[str] = field(default_factory=list)
     live_sqlcipher_enabled: bool = False
     source_grant_id: str | None = None
+    send_outbound_mode: str | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -172,6 +174,7 @@ class Config:
             "embed_provider": self.embed_provider,
             "embed_timeout_seconds": self.embed_timeout_seconds,
             "send_api_url": self.send_api_url,
+            "send_outbound_mode": self.send_outbound_mode,
             "send_api_token_configured": bool(self.send_api_token),
             "send_allowed_targets": list(self.send_allowed_targets),
             "send_blocked_targets": list(self.send_blocked_targets),
@@ -619,6 +622,12 @@ def _extract_privacy_and_live_settings(
 
 def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Parse outbound send adapter and safety policy settings from env + config JSON."""
+    mode = json_cfg.get("send_outbound_mode")
+    if mode is not None:
+        if not isinstance(mode, str) or mode.strip().lower() not in OUTBOUND_MODES:
+            raise WeChatConfigError("Invalid send_outbound_mode: expected ilink, stage or send")
+        mode = mode.strip().lower()
+
     send_api_url = (
         get_env("CHATVAULT_SEND_API")
         or os.environ.get("ONEBOT_SEND_API")
@@ -827,6 +836,7 @@ def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "send_api_url": send_api_url,
+        "send_outbound_mode": mode,
         "send_api_token": send_api_token,
         "send_allowed_targets": send_allowed_targets,
         "send_blocked_targets": send_blocked_targets,

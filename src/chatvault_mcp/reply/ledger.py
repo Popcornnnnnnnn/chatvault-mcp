@@ -1565,6 +1565,7 @@ class OutboundLedger:
         account_id: str = "",
         approve: bool = True,
         endpoint_scope: str = "",
+        allowed_modes: set[str] | None = None,
         profile: Profile | None = None,
     ) -> dict[str, Any] | None:
         """Fence a linked approval before the bridge may act. Remote-only approvals have no local row."""
@@ -1592,6 +1593,9 @@ class OutboundLedger:
                 raise ValueError("Bridge approval belongs to another account")
             if row["state"] != "awaiting_approval":
                 raise ValueError("Approval has already been attempted. Inspect its receipt before taking action.")
+            mode = "stage" if metadata.get("draft_only") else "send"
+            if approve and allowed_modes is not None and mode not in allowed_modes:
+                raise ValueError(f"Bridge approval requires verified {mode} capability")
             if approve and (profile is not None or "connection_stamp" in metadata):
                 if profile is None:
                     raise ValueError("The original connection profile is required")

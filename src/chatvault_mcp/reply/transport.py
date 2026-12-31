@@ -23,6 +23,7 @@ import urllib.request
 
 from chatvault_mcp.bridge_client import (
     _build_safe_opener,
+    bridge_send_modes,
     read_adapter_response,
     response_object,
     validate_outbound_url,
@@ -37,15 +38,24 @@ def _open_send(request: urllib.request.Request, timeout: float):
     return _build_safe_opener().open(request, timeout=timeout)
 
 
-def _echo_conflict(req: OutboundRequest, data: dict[str, object]) -> SendResult | None:
-    if any(data.get(field, req.target) != req.target for field in ("target", "user_id")):
-        return SendResult(DeliveryState.UNKNOWN, "Mismatched target", "target_mismatch")
-    if data.get("body", req.body) != req.body:
-        return SendResult(DeliveryState.UNKNOWN, "Mismatched message", "body_mismatch")
-    if "idempotency_key" in data:
-        echo = data["idempotency_key"]
-        if not echo or echo not in (req.idempotency_key, req.operation_id):
-            return SendResult(DeliveryState.UNKNOWN, "Mismatched operation", "key_mismatch")
+def echo_conflict(req: OutboundRequest, data: dict[str, object]) -> SendResult | None:
+    """Check every declared alias, including a hold before it can be approved."""
+    approval = data.get("approval", {})
+    if not isinstance(approval, dict) or (
+        "approval_id" in data and "id" in approval and str(approval["id"]) != str(data["approval_id"])
+    ):
+        return SendResult(DeliveryState.UNKNOWN, "Mismatched approval", "approval_mismatch")
+    for source in (data, approval):
+        if any(source.get(field, req.target) != req.target for field in ("target", "user_id")):
+            return SendResult(DeliveryState.UNKNOWN, "Mismatched target", "target_mismatch")
+        if any(source.get(field, req.body) != req.body for field in ("body", "text")):
+            return SendResult(DeliveryState.UNKNOWN, "Mismatched message", "body_mismatch")
+        if req.metadata.get("draft_only") and source.get("draft_only", True) is not True:
+            return SendResult(DeliveryState.UNKNOWN, "Mismatched draft mode", "draft_mismatch")
+        if "idempotency_key" in source:
+            echo = source["idempotency_key"]
+            if not echo or echo not in (req.idempotency_key, req.operation_id):
+                return SendResult(DeliveryState.UNKNOWN, "Mismatched operation", "key_mismatch")
     return None
 
 
@@ -115,7 +125,7 @@ class CommandTransport:
             return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
         if not isinstance(data, dict):
             return SendResult(DeliveryState.UNKNOWN, "Invalid command response", "invalid_response")
-        conflict = _echo_conflict(req, data)
+        conflict = echo_conflict(req, data)
         if conflict:
             return conflict
         result = classify_command(data, draft=bool(req.metadata.get("draft_only")))
@@ -138,10 +148,12 @@ class HttpSendTransport:
         blocked_targets: Sequence[str] = (),
         *,
         supports_quote: bool = False,
+        require_bridge_status: bool = False,
     ):
         validate_outbound_url(api_url)
         self.api_url = api_url.strip()
         self.supports_quote = supports_quote
+        self.require_bridge_status = require_bridge_status
         self.token = token or None
         self.timeout = validate_send_timeout(timeout)
         self.allowed_targets = frozenset(t.strip() for t in allowed_targets if t and t.strip())
@@ -172,6 +184,14 @@ class HttpSendTransport:
                 "quote_unavailable",
                 "before_dispatch",
             )
+        # A configured bridge can also expose the legacy OneBot wire format.
+        if use_bridge_schema or self.require_bridge_status:
+            mode = "stage" if draft_only else "send"
+            if mode not in bridge_send_modes(self.api_url, token=self.token, timeout=self.timeout):
+                return SendResult(
+                    DeliveryState.FAILED, f"Bridge did not confirm {mode} capability",
+                    "capability_unavailable", "before_dispatch",
+                )
         if use_bridge_schema:
             payload: dict[str, object] = {
                 "target": req.target,
@@ -227,4 +247,4 @@ class HttpSendTransport:
             return SendResult(DeliveryState.UNKNOWN, "Invalid JSON response", "invalid_response")
         if not isinstance(data, dict):
             return SendResult(DeliveryState.UNKNOWN, "Unexpected response payload", "invalid_response")
-        return _echo_conflict(req, data) or classify_http(data, http_status, draft=draft_only)
+        return echo_conflict(req, data) or classify_http(data, http_status, draft=draft_only)

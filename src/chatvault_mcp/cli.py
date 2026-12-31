@@ -1576,7 +1576,7 @@ def mcp(
 @click.option("--api-url", default=None, help="Optional HTTP send adapter URL (overrides CHATVAULT_SEND_API)")
 @click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
 @click.option("--allow-target", "allowed_targets", multiple=True, help="Restrict outbound sending to listed target(s)")
-@click.option("--stage", "--draft-only", "draft_only", is_flag=True, default=False, help="Stage draft in WeChat composer via adapter without clicking Send")
+@click.option("--stage", "--draft-only", "draft_only", is_flag=True, default=None, help="Stage draft in WeChat composer via adapter without clicking Send")
 @click.option("--display-name", default=None, help="Optional UI display name hint for send-bridge header verification")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
@@ -1588,7 +1588,7 @@ def send(
     api_url: str | None,
     ledger: str | None,
     allowed_targets: tuple[str, ...],
-    draft_only: bool,
+    draft_only: bool | None,
     display_name: str | None,
     config: str | None,
 ) -> None:

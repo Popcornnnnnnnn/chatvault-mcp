@@ -65,7 +65,7 @@ class Response:
 
 
 @pytest.fixture
-def adapter(monkeypatch):
+def adapter(monkeypatch, bridge_status):
     call = Mock(side_effect=AssertionError("unscripted adapter call"))
     monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", call)
     return call
@@ -137,6 +137,10 @@ def test_adapter_states_are_explicit(payload, http_status, expected):
         (Response({"status": "ok", "state": "staged"}, 202), "unknown"),
         (Response({"status": "ok", "user_id": "another"}), "unknown"),
         (Response({"status": "ok", "body": "different body"}), "unknown"),
+        (Response({"status": "ok", "text": "different body"}), "unknown"),
+        (Response({"status": "ok", "body": "receipt body", "text": "different body"}), "unknown"),
+        (Response({"status": "ok", "text": "receipt body", "body": None}), "unknown"),
+        (Response({"status": "failed", "text": None}), "unknown"),
         (Response({"status": "ok", "padding": "x" * 1_048_576}), "unknown"),
         (Response({"status": "approval_required"}, 202), "unknown"),
         (Response({"status": "ok", "retcode": 1001}), "unknown"),
@@ -363,7 +367,7 @@ def test_mcp_reconcile_requires_independent_account_bound_proof(tmp_path, adapte
                 "state": "submitted",
                 "server_id": 701,
                 "operation_id": "remote-1",
-                "text": "do not echo",
+                "text": "receipt body",
                 "detail": "do not echo",
             }
         )
@@ -371,7 +375,7 @@ def test_mcp_reconcile_requires_independent_account_bound_proof(tmp_path, adapte
     args = {"idempotency_key": "op"}
     initial = server.call_tool_sync("wechat_core_send_text", {**args, "target": PEER, "body": "receipt body"})
     assert initial["status"] == "submitted"
-    assert "do not echo" not in json.dumps(initial)
+    assert "do not echo" not in json.dumps(initial) and "receipt body" not in json.dumps(initial)
     before = server.call_tool_sync("wechat_core_operation_get", args)
     assert before["status"] == "submitted"
     assert before["receipt"]["adapter_operation_id"] == "remote-1"
@@ -486,6 +490,11 @@ def test_approval_uses_same_claim_and_never_reopens_unknown(tmp_path, adapter):
     policy = SendSafetyPolicy(approval_mode="all")
     held = send_text(PEER, "approve", "k", ledger=ledger, api_url=URL, policy=policy)
     assert held["status"] == "awaiting_approval" and held["attempts"] == 0
+    cfg = replace(profile(tmp_path, actor=""), send_outbound_mode="stage")
+    with pytest.raises(ValueError, match="stage"):
+        approve_and_send("k", config=cfg, ledger=ledger, policy=policy)
+    assert ledger.get("k")["state"] == "awaiting_approval"
+    adapter.assert_not_called()
     adapter.side_effect = [TimeoutError()]
     approved = approve_and_send("k", ledger=ledger, api_url=URL, policy=policy)
     assert approved["status"] == "unknown" and approved["operation_id"] == held["operation_id"]
@@ -713,6 +722,40 @@ def test_account_mismatch_cannot_review_or_approve_a_queued_request(tmp_path, ad
     adapter.assert_not_called()
 
 
+@pytest.mark.parametrize("echo", [
+    {"approval": {"text": "other"}},
+    {"approval": {"id": "other"}},
+    {"draft_only": False},
+    {"approval": {"draft_only": False}},
+])
+def test_contradictory_draft_receipt_never_becomes_an_approval(tmp_path, adapter, echo):
+    ledger = OutboundLedger(tmp_path / "q")
+    adapter.side_effect = [Response({"status": "approval_required", "approval_id": "hold", **echo}, 202)]
+    assert submit(ledger, draft_only=True)["status"] == "unknown"
+    assert submit(ledger, draft_only=True)["deduplicated"]
+    assert not ledger.list_approvals()
+    adapter.assert_called_once()
+
+
+def test_bridge_approval_rechecks_mode_without_consuming_hold(tmp_path, adapter, bridge_status, monkeypatch):
+    from chatvault_mcp.send import SendAdapterConfig, resolve_approval
+
+    ledger = OutboundLedger(tmp_path / "q")
+    adapter.side_effect = [Response({"status": "approval_required", "approval_id": "hold"}, 202)]
+    assert submit(ledger)["status"] == "awaiting_approval"
+    decision = Mock(return_value={"status": "ok", "state": "rejected"})
+    monkeypatch.setattr("chatvault_mcp.bridge_client.resolve_bridge_approval", decision)
+    for configured, reported in (("stage", "send"), ("send", "stage"), ("send", "unknown")):
+        bridge_status["send_mode"] = reported
+        config = SendAdapterConfig(api_url=URL, outbound_mode=configured)
+        with pytest.raises(ValueError, match="capability"):
+            resolve_approval(config, "hold", approve=True, ledger=ledger)
+        assert ledger.get("op")["state"] == "awaiting_approval" and ledger.get("op")["attempts"] == 1
+    decision.assert_not_called()
+    assert resolve_approval(config, "hold", approve=False, ledger=ledger)["bridge"]["state"] == "rejected"
+    decision.assert_called_once()
+
+
 def test_approval_changes_of_endpoint_or_account_are_blocked_before_dispatch(tmp_path, adapter, monkeypatch):
     from chatvault_mcp.send import SendAdapterConfig, resolve_approval
 
@@ -777,6 +820,7 @@ def test_uncertain_draft_and_noisy_helper_do_not_reopen(tmp_path, adapter, monke
         {"state": "failed", "approval_id": "hold"},
         {"state": "failed", "delivery": "accepted"},
         {"state": "sent", "body": "different body"},
+        {"state": "sent", "body": "test", "text": "different body"},
         {"state": "failed", "reason": "timeout"},
         {"state": "failed", "delivery": "unknown"},
         {"state": "failed", "phase": " AFTER_DISPATCH "},
@@ -1032,6 +1076,7 @@ def test_response_combinations_never_invent_success_or_retry_ambiguous_effects()
 
 
 @pytest.mark.parametrize(("decision", "state"), [("a", "submitted"), ("r", "rejected")])
+@pytest.mark.usefixtures("bridge_status")
 def test_manual_bridge_review_without_local_ledger(tmp_path, monkeypatch, decision, state):
     cfg = profile(tmp_path)
     monkeypatch.setattr("chatvault_mcp.cli._load_cli_config_strict", lambda *_a, **_kw: (cfg, None))
@@ -1053,6 +1098,8 @@ def test_manual_bridge_review_without_local_ledger(tmp_path, monkeypatch, decisi
     [
         ({"state": "sent", "approval_id": "a1", "http_status": 200}, 202, True, "submitted"),
         ({"state": "sent", "target": "other"}, 200, True, "unknown"),
+        ({"state": "sent", "text": "other"}, 200, True, "unknown"),
+        ({"state": "sent", "approval": {"body": "receipt body", "text": "other"}}, 200, True, "unknown"),
         (b'{"state":"unknown","state":"sent"}', 200, True, "unknown"),
         (b'{"state":"sent","detail":"\xff"}', 200, True, "unknown"),
         ({"state": "rejected"}, 202, False, "unknown"),

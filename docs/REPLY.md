@@ -163,6 +163,7 @@ Requirements / caveats:
   window is resized.
 - The desktop chat client's login panel is Secure-Input protected, so log in manually; `wxsend` drives
   the logged-in window only.
+- **Bridge capability checks**. Setting `send_outbound_mode` to `stage` restricts CLI, MCP and Python sends to drafts. ChatVault checks loopback `GET /status` before a bridge write, including when a configured bridge uses a OneBot-compatible URL. A real send requires `send_mode="send"`. Drafts require `supports_stage=true` and a known mode (`stage` or `send`). An unavailable or incompatible bridge receives no POST. Standalone OneBot sends without a configured bridge mode keep their existing protocol.
 - **Draft-only staging (`draft_only=True` / `chatvault-mcp send --stage`):** When pairing with `wechat-send-bridge` (`POST /send`), passing `draft_only=True` in `wechat_core_send_text` or `--stage` in `chatvault-mcp send` pastes the draft into the desktop chat composer without pressing Send, fails closed unless the adapter confirms `state="staged"` (or `draft_only=true` when `state` is omitted), records `state="staged"` in `chatvault-mcp`'s local `OutboundLedger` without consuming local send-rate/daily quotas (note: `wechat-send-bridge`'s own `SendGuard` still tracks staged requests in its guard/dedupe windows), handles bridge HTTP `202` `approval_required` responses with valid IDs as `awaiting_approval` without triggering retries, and blocks reusing the same `idempotency_key` across draft and non-draft sends.
 
 ## Safety & Outbound Guardrails

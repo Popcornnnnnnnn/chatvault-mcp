@@ -608,6 +608,38 @@ def test_ilink_error_closes_response_and_omits_private_data(monkeypatch):
     client.open.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("status", "draft"),
+    [
+        ({"send_mode": "stage", "supports_stage": True}, False),
+        ({}, False),
+        ({"send_mode": "send", "http_status": 202}, False),
+        ({"send_mode": "send", "status": "error"}, False),
+        ({"send_mode": "send", "paused": True}, False),
+        ({"send_mode": "unknown", "supports_stage": True}, True),
+        ({"send_mode": "send", "supports_stage": "false"}, True),
+        ({"send_mode": "send", "supports_stage": False}, True),
+        (BridgeClientError("unreachable"), False),
+    ],
+)
+def test_unverified_bridge_capability_never_posts(tmp_path, monkeypatch, status, draft):
+    from chatvault_mcp.send import send_text
+
+    if isinstance(status, dict):
+        status = {"http_status": 200, **status}
+    probe = Mock(side_effect=[status])
+    write = Mock()
+    monkeypatch.setattr("chatvault_mcp.bridge_client._request_loopback_json", probe)
+    monkeypatch.setattr("chatvault_mcp.reply.transport._open_send", write)
+    result = send_text(
+        "filehelper", "sample", "key", api_url="http://127.0.0.1:1/send",
+        ledger_path=tmp_path / "q", draft_only=draft,
+    )
+    write.assert_not_called()
+    assert result["status"] == "failed" and result["receipt"]["phase"] == "before_dispatch"
+    assert probe.call_args.args[1] == "/status" and probe.call_args.kwargs["method"] == "GET"
+
+
 @pytest.mark.parametrize("redirect", [False, True])
 def test_send_holds_truncated_and_redirected_receipts(tmp_path, redirect):
     from chatvault_mcp.send import send_text
@@ -619,8 +651,10 @@ def test_send_holds_truncated_and_redirected_receipts(tmp_path, redirect):
             pass
 
         def do_GET(self):
-            calls.append("GET")
-            self.send_error(404)
+            calls.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"send_mode":"send"}')
 
         def do_POST(self):
             calls.append("POST")
@@ -644,7 +678,7 @@ def test_send_holds_truncated_and_redirected_receipts(tmp_path, redirect):
             for _ in range(2):
                 result = send_text("filehelper", "sample", "key", api_url=url, ledger_path=tmp_path / "q")
                 assert result["state"] == "unknown"
-            assert calls == ["POST"]
+            assert calls == ["/status", "POST"]
         finally:
             server.shutdown()
             thread.join(timeout=5)
