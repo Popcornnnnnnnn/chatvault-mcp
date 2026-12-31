@@ -278,6 +278,8 @@ def _shadow_diagnostic_hint(code: str) -> str:
         "permission_denied": "macOS debugging restrictions blocked LLDB attach. Keep SIP and protections enabled, then use a supplied key or `chatvault-mcp import-zip <archive.zip>`; `chatvault-mcp keys --discover-external` can help locate one.",
         "timeout": "The shadow client did not finish before the timeout. Retry while the client is idle, or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
         "debugger_failed": "LLDB or the shadow client exited before capture. Retry, try `chatvault-mcp keys --method vm` if permissions allow, or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
+        "client_exited": "The shadow client exited before capture. Quit desktop WeChat completely and retry `chatvault-mcp keys --shadow-bootstrap`, or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
+        "desktop_wechat_running": "Desktop WeChat was running and the shadow copy exited before capture. Quit desktop WeChat completely, confirm it is no longer running, and retry `chatvault-mcp keys --shadow-bootstrap`; or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
         "invalid_wechat_bundle": "The client app bundle could not be read. Check `--wechat-app`, or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
         "missing_bundled_wechat_dylib": "The client bundle lacks its bundled dylib. Repair or update the client, or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",
         "unsupported_wxld_layout": "This client bundle layout is not supported by shadow bootstrap. Try `chatvault-mcp keys --method vm` or use a supplied key or `chatvault-mcp import-zip <archive.zip>`.",

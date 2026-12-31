@@ -77,8 +77,11 @@ python tools/key_compat.py check --method vm --wechat-version <版本> --wechat-
 | 平台 / 系统版本 | 微信版本 (build) | 方法 | 状态 | checked_at | chatvault | verified/total | 说明 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | macOS 27.3.1 | 4.2.1 (270692) | `shadow` | unverified | - | - | - | #46：未出现登录窗口。等待报告者提供新版提示中方括号内的诊断码和当前微信版本。 |
+| macOS 27.2.1 | 4.2.1 (270627) | `shadow` | unverified | - | - | - | #167：运行 shadow-bootstrap 时桌面微信仍在运行；WeChat 4.x 单实例限制使 shadow 副本立即退出（状态 255），旧版报 `no_output`。已改为 `desktop_wechat_running`；待完全退出桌面微信后复测确认。 |
 
 [#46](https://github.com/Popcornnnnnnnn/chatvault-mcp/issues/46) 报告者使用的是 v0.7.0。旧版警告不足以确认是系统权限问题。新版改进了诊断提示，故障原因仍待确认。
+
+`shadow` 会临时启动一份客户端副本；WeChat 4.x 默认只允许一个实例，运行前需要完全退出桌面微信（并确认进程已结束），否则副本可能在捕获前立即退出。`--shadow-bootstrap --pid PID` 是附加到正在运行的桌面进程，不受此限制。
 
 诊断码只用于排查。将此行改为 `pass` 需要在相同 macOS 版本、微信版本和 build 上取得经授权的 `shadow` 真机验证结果，满足上文的 Page 1 HMAC 判定条件，并记录验证日期、ChatVault 版本和脱敏计数。
 

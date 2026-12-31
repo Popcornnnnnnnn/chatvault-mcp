@@ -1687,3 +1687,34 @@ def test_shadow_failure_reports_only_a_safe_category(tmp_path, monkeypatch, capl
     assert "com.apple" not in payload["diagnostic_hint"]
     assert "private-marker-123" not in caplog.text + plain.output + structured.output
     assert not target.exists()
+
+
+def test_shadow_client_exit_reports_desktop_wechat_hint(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    db_dir = tmp_path / "account" / "db_storage"
+    _write_passphrase_shard(
+        db_dir / "message/message_0.db", b"x" * 32, b"s" * 16, "CREATE TABLE t(x);"
+    )
+    target = tmp_path / "unused.json"
+    args = [
+        "keys",
+        "--shadow-bootstrap",
+        "--pid",
+        "1234",
+        "--db-dir",
+        str(db_dir),
+        "--output",
+        str(target),
+    ]
+    failure = SimpleNamespace(
+        returncode=0,
+        stdout="Process 42 exited with status = 255 (0x000000ff)",
+        stderr="",
+    )
+    with patch("chatvault_mcp.crypto.passphrase_keys.subprocess.run", return_value=failure):
+        result = CliRunner().invoke(main, [*args, "--json"])
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["diagnostic_code"] == "client_exited"
+    assert "Quit desktop WeChat" in payload["diagnostic_hint"]

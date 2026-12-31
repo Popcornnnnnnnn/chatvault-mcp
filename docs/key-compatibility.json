@@ -170,6 +170,24 @@
           "notes": "#46：未出现登录窗口。等待报告者提供新版提示中方括号内的诊断码和当前微信版本。"
         }
       }
+    },
+    {
+      "platform": "macos",
+      "platform_version": "27.2.1",
+      "wechat_version": "4.2.1",
+      "wechat_build": "270627",
+      "methods": {
+        "shadow": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "#167：运行 shadow-bootstrap 时桌面微信仍在运行；WeChat 4.x 单实例限制使 shadow 副本立即退出（状态 255），旧版报 `no_output`。已改为 `desktop_wechat_running`；待完全退出桌面微信后复测确认。"
+        }
+      }
     }
   ]
 }

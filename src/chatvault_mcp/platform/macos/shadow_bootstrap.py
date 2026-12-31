@@ -295,8 +295,9 @@ def inspect_shadow_bootstrap_risks(
     if live_pid is not None:
         warnings.append(
             f"Desktop WeChat is currently running (pid {live_pid}). "
-            "Logging into a shadow copy on the same account may sign out the active desktop session; "
-            "consider `--import`, `--discover-external`, saved passphrase, or `--method vm` (with SIP off) first."
+            "WeChat 4.x allows one instance and the shadow copy exits immediately until desktop WeChat is fully quit; "
+            "quit it before `--shadow-bootstrap`, or use `--import`, `--discover-external`, a saved passphrase, or `--method vm` (with SIP off) first. "
+            "Logging into a shadow copy on the same account may sign out the active desktop session."
         )
 
     return warnings
@@ -745,6 +746,7 @@ class ShadowWeChatBootstrap:
                     "quit",
                 ]
 
+            live_pid = find_wechat_pid() if pid is None else None
             try:
                 proc = subprocess.run(
                     lldb_cmd,
@@ -760,6 +762,8 @@ class ShadowWeChatBootstrap:
                     restricted_msg="Shadow debugger reported a permission error",
                     exit_prefix="Shadow LLDB capture exited with code %s",
                 )
+                if diagnostic == "client_exited" and live_pid is not None:
+                    diagnostic = "desktop_wechat_running"
             except subprocess.TimeoutExpired:
                 diagnostic = "timeout"
                 logger.warning("Shadow LLDB capture timed out after %ds", timeout_seconds)

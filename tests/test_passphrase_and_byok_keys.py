@@ -900,6 +900,61 @@ def test_prepare_shadow_app_called_process_error_redacts_stderr_and_cleans_dest(
     assert not dest_app.exists()
 
 
+def test_inspect_shadow_bootstrap_risks_tells_user_to_quit_desktop_wechat(tmp_path: Path):
+    app = _make_synthetic_wechat_app(tmp_path / "WeChat.app")
+    with patch(
+        "chatvault_mcp.crypto.passphrase_keys.find_wechat_pid",
+        return_value=4321,
+    ):
+        warnings = inspect_shadow_bootstrap_risks(app)
+    assert any("fully quit" in warning and "4321" in warning for warning in warnings)
+
+
+def test_shadow_capture_reports_early_client_exit_and_running_desktop_client(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+):
+    _account_dir, db_dir, _passphrase, _expected_keys, _salts = synthetic_passphrase_storage
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+    shadow_app = _make_synthetic_wechat_app(work_root / "shadow-app" / "WeChat.app")
+    shadow_home = work_root / "shadow-home"
+    shadow_home.mkdir(parents=True)
+    target_dbs = _collect_real_db_pages(db_dir)
+    proc = SimpleNamespace(
+        returncode=0,
+        stdout="Process 42 exited with status = 255 (0x000000ff)\n",
+        stderr="",
+    )
+    with (
+        patch(
+            "chatvault_mcp.platform.macos.shadow_bootstrap.find_wechat_pid",
+            return_value=4242,
+        ),
+        patch("chatvault_mcp.crypto.passphrase_keys.subprocess.run", return_value=proc),
+    ):
+        running_res = bootstrap._capture_shadow_lldb(
+            shadow_app, shadow_home, db_dir, target_dbs, 5, pid=None
+        )
+    assert running_res == {
+        "passphrase": None,
+        "keys": {},
+        "diagnostic_code": "desktop_wechat_running",
+    }
+
+    with (
+        patch(
+            "chatvault_mcp.platform.macos.shadow_bootstrap.find_wechat_pid",
+            return_value=None,
+        ),
+        patch("chatvault_mcp.crypto.passphrase_keys.subprocess.run", return_value=proc),
+    ):
+        exited_res = bootstrap._capture_shadow_lldb(
+            shadow_app, shadow_home, db_dir, target_dbs, 5, pid=None
+        )
+    assert exited_res["diagnostic_code"] == "client_exited"
+
+
 def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
     synthetic_passphrase_storage,
     tmp_path: Path,
@@ -1396,7 +1451,7 @@ def test_shadow_lldb_cmd_includes_signal_handle_and_run_until(synthetic_passphra
             timeout_seconds=12,
             pid=None,
         )
-    cmd = seen_cmds[0]
+    cmd = next(c for c in seen_cmds if c and c[0] == "lldb")
     assert "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false" in cmd
     assert "process launch --stop-at-entry" in cmd
     assert any(c.startswith("script ") and "run_until(12.0, kill_on_exit=True)" in c for c in cmd)
