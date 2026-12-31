@@ -3724,13 +3724,24 @@ def calls_cmd(
 
 @main.group("call-control")
 @click.option("--sandbox", required=True, type=click.Path(file_okay=False, path_type=Path),
-              help="Private directory for synthetic call attempts only.")
+              help="Private directory for durable call attempts.")
+@click.option("--adapter-cmd", metavar="COMMAND", envvar="CHATVAULT_CALL_ADAPTER_CMD", show_envvar=True,
+              help="Trusted local call helper for CLI operations. Approval can place a real call.")
 @click.pass_context
-def call_control(ctx: click.Context, sandbox: Path) -> None:
-    """Simulate outbound voice calls offline with explicit approval. JSON output."""
+def call_control(ctx: click.Context, sandbox: Path, adapter_cmd: str | None) -> None:
+    """Preview and approve outbound voice calls. Offline simulation by default. JSON output."""
+    from chatvault_mcp.voice.command import CommandAdapter
     from chatvault_mcp.voice.control import CallControl
 
-    ctx.obj = CallControl(sandbox=sandbox)
+    if ctx.invoked_subcommand == "mcp":
+        if ctx.get_parameter_source("adapter_cmd") == click.core.ParameterSource.COMMANDLINE:
+            raise click.UsageError("The call-control MCP server supports simulation only.")
+        adapter_cmd = None
+    try:
+        adapter = CommandAdapter(adapter_cmd) if adapter_cmd is not None else None
+    except (OSError, ValueError):
+        raise click.UsageError("Invalid call adapter command.") from None
+    ctx.obj = CallControl(sandbox=sandbox, adapter=adapter)
 
 
 def _call_receipt(method, **kwargs) -> None:
@@ -3747,11 +3758,11 @@ def _call_receipt(method, **kwargs) -> None:
 
 @call_control.command("preview")
 @click.option("--key", "attempt_key", required=True)
-@click.option("--target", required=True, help="Exact synthetic contact ID or unique name.")
+@click.option("--target", required=True, help="Exact contact ID or unique name.")
 @click.option("--hangup-after", type=click.IntRange(1, 3600), help="Request a timeout in connected seconds.")
 @click.pass_obj
 def call_preview(control, **kwargs) -> None:
-    """Queue a verified synthetic target without dialing."""
+    """Queue a verified target without dialing."""
     _call_receipt(control.preview, **kwargs)
 
 
@@ -3761,7 +3772,7 @@ def call_preview(control, **kwargs) -> None:
 @click.option("--authorize-hangup-after", type=click.IntRange(1, 3600), help="Confirm the exact previewed timeout.")
 @click.pass_obj
 def call_approve(control, **kwargs) -> None:
-    """Approve one preview and run the simulation in virtual time."""
+    """Approve one preview and run the call synchronously."""
     _call_receipt(control.approve, **kwargs)
 
 
@@ -3769,7 +3780,7 @@ def call_approve(control, **kwargs) -> None:
 @click.option("--key", "attempt_key", required=True)
 @click.pass_obj
 def call_status(control, attempt_key: str) -> None:
-    """Read a synthetic attempt without advancing it."""
+    """Read a saved attempt without invoking the adapter."""
     _call_receipt(control.status, attempt_key=attempt_key)
 
 

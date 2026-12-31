@@ -428,7 +428,15 @@ Pass `--sandbox DIR` on every `call-control` invocation. Use the same private di
 chatvault-mcp call-control --sandbox DIR mcp
 ```
 
-This server supports [preview and status](TOOLS.md#outbound-voice-call-sandbox) only. Approval stays in the CLI. No configuration file or environment variable enables call control. The simulation uses no account, native UI, audio, network or real call adapter. The standard MCP server and inbound call assistant are unchanged.
+This server supports synthetic [preview and status](TOOLS.md#outbound-voice-call-sandbox) only. It ignores `CHATVAULT_CALL_ADAPTER_CMD` and rejects explicit `--adapter-cmd`. Approval stays in the CLI. The standard MCP server and inbound call assistant are unchanged.
+
+### External outbound call helper
+
+The CLI defaults to offline simulation. To use a trusted local WeChat UI helper, pass `--adapter-cmd COMMAND` on the `call-control` group before `preview`, `approve` or `status`. The option takes precedence over `CHATVAULT_CALL_ADAPTER_CMD`. Scope the variable to the intended commands and unset it for simulations. **Approval with a helper can place a real call.** ChatVault does not ship a native UI helper.
+
+Use a separate private directory for each account and helper. Use absolute paths and keep the helper, working directory, account, arguments and environment stable. ChatVault splits the command with `shlex.split` and starts it directly without a shell. Quote paths with spaces inside the command string. Keep secrets out of arguments. The private receipt binds the parsed arguments, executable path and working directory by digest, which does not verify executable contents or the logged-in account.
+
+See the [CLI example and JSON protocol](TOOLS.md#external-call-helper-protocol). The helper runs with your privileges and must verify the account and call identity itself. Use only a helper you trust to perform read-only lookups and to refuse uncertain operations.
 
 ## Silent call routing
 

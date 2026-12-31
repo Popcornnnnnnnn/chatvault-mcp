@@ -2,7 +2,7 @@
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License, version 3 or later.
 
-"""Synthetic outbound calls. No audio, account, client or send transport."""
+"""Approval and durable claims for synthetic or explicitly configured outbound calls."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ import hashlib
 from pathlib import Path
 import re
 import secrets
+import time
 from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from chatvault_mcp.messaging.model import digest
 from chatvault_mcp.private_files import cross_process_file_lock, open_private_input, private_output
+from chatvault_mcp.voice.command import CommandAdapter, CommandCall
 
+PREVIEW_TTL = 300
 Seconds = Annotated[int, Field(strict=True, ge=1, le=3600)]
 State = Literal["queued", "dialing", "connected", "hangup", "ended", "unknown"]
 
@@ -37,7 +40,8 @@ class ConnectedCall(Protocol):
 
 
 class CallAdapter(Protocol):
-    synthetic: Literal[True]
+    @property
+    def synthetic(self) -> bool: ...
 
     def matches(self, target: str) -> list[tuple[str, str]]: ...
     def dial(self, target_id: str, attempt_key: str) -> ConnectedCall: ...
@@ -83,10 +87,23 @@ class _Plan(BaseModel):
     hangup_after: Seconds | None
 
 
+class _External(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    command_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expires_at: int
+    native_verified: bool = False
+
+    def check_expiry(self) -> None:
+        if not 0 < self.expires_at - time.time() <= PREVIEW_TTL:
+            raise CallError("Call preview expired or clock changed")
+
+
 class _Receipt(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     plan: _Plan
+    external: _External | None = None
     nonce: str = Field(pattern=r"^[a-f0-9]{32}$")
     events: list[State] = Field(min_length=1)
     connected_seconds: int = 0
@@ -94,36 +111,29 @@ class _Receipt(BaseModel):
 
     @property
     def preview_id(self) -> str:
+        if self.external:
+            return digest("wechat.call.v1", self.nonce, self.plan.model_dump(),
+                          self.external.command_hash, self.external.expires_at)
         return digest("wechat.sandbox.call.v1", self.nonce, self.plan.model_dump())
 
     def view(self) -> dict:
         return {
-            "schema": "wechat.sandbox.call.v1",
-            "simulation": True,
-            "native_verified": False,
-            "external_dispatch": False,
+            "schema": "wechat.call.v1" if self.external else "wechat.sandbox.call.v1",
+            "simulation": self.external is None,
+            "native_verified": self.external.native_verified if self.external else False,
+            "external_dispatch": self.external is not None,
+            **({"expires_at": self.external.expires_at} if self.external else {}),
             "state": self.events[-1],
             "preview_id": self.preview_id,
             "hangup_authorized": self.plan.hangup_after is not None and "dialing" in self.events,
             **self.plan.model_dump(),
-            **self.model_dump(exclude={"nonce", "plan"}),
+            **self.model_dump(exclude={"nonce", "plan", "external"}),
         }
 
 
 def _save(path: Path, receipt: _Receipt) -> None:
     with private_output(path, mode="w", replace=receipt.events != ["queued"]) as output:
-        output.write(receipt.model_dump_json())
-
-
-def _load(path: Path, key: str) -> _Receipt:
-    with open_private_input(path, require_owner=True, mode="rb") as source:
-        data = source.read(8193)
-    if len(data) > 8192:
-        raise CallError("Oversized receipt")
-    receipt = _Receipt.model_validate_json(data)
-    if receipt.plan.attempt_key != key:
-        raise CallError("Attempt key mismatch")
-    return receipt
+        output.write(receipt.model_dump_json(exclude={"external"} if receipt.external is None else set()))
 
 
 class CallControl:
@@ -132,8 +142,24 @@ class CallControl:
     def __init__(self, *, sandbox: Path, adapter: CallAdapter | None = None):
         self.directory = sandbox / "call-attempts"
         self.adapter = adapter if adapter is not None else SyntheticAdapter()
-        if self.adapter.synthetic is not True:
+        if isinstance(self.adapter, CommandAdapter):
+            self.command_hash = self.adapter.fingerprint
+        elif self.adapter.synthetic is True:
+            self.command_hash = None
+        else:
             raise CallError("Synthetic adapter required")
+
+    def _load(self, path: Path, key: str) -> _Receipt:
+        with open_private_input(path, require_owner=True, mode="rb") as source:
+            data = source.read(8193)
+        if len(data) > 8192:
+            raise CallError("Oversized receipt")
+        receipt = _Receipt.model_validate_json(data)
+        if receipt.plan.attempt_key != key:
+            raise CallError("Attempt key mismatch")
+        if (receipt.external.command_hash if receipt.external else None) != self.command_hash:
+            raise CallError("Call adapter does not match preview")
+        return receipt
 
     def _path(self, key: str) -> Path:
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
@@ -141,13 +167,19 @@ class CallControl:
         return self.directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
 
     def _verify(self, target: str) -> tuple[str, str]:
-        matches = self.adapter.matches(target)
+        def lookup(value: str) -> list[tuple[str, str]]:
+            try:
+                return self.adapter.matches(value)
+            except ValueError:
+                raise CallError("Call target lookup failed") from None
+
+        matches = lookup(target)
         if not matches:
             raise CallError("Unknown target")
         if len(matches) != 1:
             raise CallError("Ambiguous target")
         target_id, name = matches[0]
-        if not target_id or target not in (target_id, name) or self.adapter.matches(target_id) != matches:
+        if not target_id or target not in (target_id, name) or lookup(target_id) != matches:
             raise CallError("Unverified target identity")
         return target_id, name
 
@@ -159,9 +191,13 @@ class CallControl:
         )
         with cross_process_file_lock(path):
             try:
-                existing = _load(path, attempt_key)
+                existing = self._load(path, attempt_key)
             except FileNotFoundError:
                 receipt = _Receipt(plan=plan, nonce=secrets.token_hex(16), events=["queued"])
+                if self.command_hash:
+                    receipt.external = _External(
+                        command_hash=self.command_hash, expires_at=int(time.time()) + PREVIEW_TTL
+                    )
                 _save(path, receipt)
                 return receipt.view()
             if existing.plan != plan:
@@ -170,7 +206,7 @@ class CallControl:
 
     def status(self, attempt_key: str) -> dict:
         try:
-            return _load(self._path(attempt_key), attempt_key).view()
+            return self._load(self._path(attempt_key), attempt_key).view()
         except FileNotFoundError:
             raise CallError("Unknown attempt key") from None
 
@@ -178,7 +214,7 @@ class CallControl:
         path = self._path(attempt_key)
         with cross_process_file_lock(path):
             try:
-                receipt = _load(path, attempt_key)
+                receipt = self._load(path, attempt_key)
             except FileNotFoundError:
                 raise CallError("Preview required") from None
             plan = receipt.plan
@@ -190,8 +226,12 @@ class CallControl:
                 raise CallError("Auto-hangup authorization must match the preview")
             if receipt.events != ["queued"]:
                 return receipt.view()
+            if receipt.external:
+                receipt.external.check_expiry()
             if self._verify(plan.target) != (plan.target_id, plan.display_name):
                 raise CallError("Target changed since preview")
+            if receipt.external:
+                receipt.external.check_expiry()
             # Commit the claim before crossing the adapter boundary. Even a crash
             # between this write and dial consumes the key. Never reclaim it.
             receipt.events.append("dialing")
@@ -221,6 +261,9 @@ class CallControl:
             receipt.events.append("unknown")
             receipt.result = "unknown"
         else:
+            if receipt.external and isinstance(call, CommandCall):
+                receipt.external.native_verified = call.native_verified
+                receipt.connected_seconds = call.elapsed
             receipt.events.append("ended")
             receipt.result = "peer_ended" if peer_ended else "timeout"
         _save(path, receipt)

@@ -57,6 +57,8 @@ def install_sandbox(server: FastMCP, sandbox: ActionSandbox) -> None:
 
 def create_call_server(control: CallControl) -> FastMCP:
     """Separate stdio catalog. An MCP client cannot approve its own preview."""
+    if control.adapter.synthetic is not True:
+        raise CallError("Synthetic adapter required")
     server = FastMCP("chatvault-call-sandbox")
 
     async def invoke(method, *args) -> dict:

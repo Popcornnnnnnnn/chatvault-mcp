@@ -277,7 +277,7 @@ Global flags include `--version`, `-c`/`--config FILE` and `-v`/`--verbose`.
 
 ### Outbound voice call sandbox
 
-`call-control` simulates a voice call offline. Choose a [private sandbox directory](CONFIG.md#outbound-voice-call-sandbox) for `DIR` and use it throughout. Preview the target and optional hang-up time first.
+`call-control` simulates a voice call offline by default. Leave `CHATVAULT_CALL_ADAPTER_CMD` unset for these examples. Choose a [private sandbox directory](CONFIG.md#outbound-voice-call-sandbox) for `DIR` and use it throughout. Preview the target and optional hang-up time first.
 
 ```bash
 chatvault-mcp call-control --sandbox DIR preview --key demo-1 --target demo-alice --hangup-after 10
@@ -297,6 +297,35 @@ Approval runs the simulation synchronously in virtual time. This example records
 An attempt key accepts 1–128 ASCII letters, digits or characters from `_.:-`. Each key binds one immutable request per sandbox. Repeating the same preview or approval never redials. If the adapter fails or cannot confirm the outcome, the result is `unknown`. An interruption can leave the last recorded state at `dialing`, `connected` or `hangup`. Check `status` with the original key. Keep the receipts and never retry an uncertain attempt with a new key.
 
 The separate stdio FastMCP server exposes only `wechat_sandbox_call_preview(attempt_key, target, hangup_after=None)` and the read-only `wechat_sandbox_call_status(attempt_key)`.
+
+### External call helper protocol
+
+With a [trusted local helper](CONFIG.md#external-outbound-call-helper), preview performs contact lookups only. Check the exact `target_id`, `display_name`, account and timer before approving. **The second command can dial a real contact.** Replace `ID` with the reviewed `preview_id` and use the same command and private directory throughout.
+
+```bash
+helper='"/absolute/path/to/call helper" --stdio'
+chatvault-mcp call-control --sandbox DIR --adapter-cmd "$helper" preview --key trial-1 --target CONTACT_ID --hangup-after 10
+chatvault-mcp call-control --sandbox DIR --adapter-cmd "$helper" approve --key trial-1 --preview-id ID --authorize-hangup-after 10
+CHATVAULT_CALL_ADAPTER_CMD="$helper" chatvault-mcp call-control --sandbox DIR status --key trial-1
+```
+
+External receipts use `wechat.call.v1`, `simulation=false` and `external_dispatch=true`. These flags identify the adapter even while queued. Only `approve` can dial. A queued preview expires after five minutes (`expires_at` in Unix seconds). Repeating preview does not renew it. A different command or switching modes cannot approve the same key. Status only reads the receipt.
+
+Each invocation reads one UTF-8 JSON object from stdin and returns one UTF-8 JSON object on stdout (at most 64 KiB), then exits zero. Use exactly the fields shown. For example, a timed call uses these exchanges.
+
+| Request | Response |
+| --- | --- |
+| `{"op":"matches","target":"Alice"}` | `{"matches":[{"target_id":"demo-alice","display_name":"Alice"}]}` |
+| `{"op":"dial","target_id":"demo-alice","attempt_key":"trial-1"}` | `{"target_id":"demo-alice","attempt_key":"trial-1","native_verified":true}` |
+| `{"op":"wait","attempt_key":"trial-1","target_id":"demo-alice","timeout":10}` | `{"target_id":"demo-alice","attempt_key":"trial-1","ended":false,"elapsed":10,"native_verified":true}` |
+| `{"op":"hangup","attempt_key":"trial-1","target_id":"demo-alice"}` | `{"target_id":"demo-alice","attempt_key":"trial-1","ok":true,"native_verified":true}` |
+| `{"op":"wait","attempt_key":"trial-1","target_id":"demo-alice","timeout":0}` | `{"target_id":"demo-alice","attempt_key":"trial-1","ended":true,"elapsed":10,"native_verified":true}` |
+
+- Return all exact matches by name or ID, including an empty list for no match. IDs and names must each contain 1–256 characters. Preview and approval both require a unique match and look up its ID again.
+- Return the dial handle only after connection. Persist the mapping from attempt key and target ID to that exact native call across invocations. Include the observed identity on each wait and hangup response. Refuse duplicate dials, account changes and stale handles. Never hang up whichever call happens to be active.
+- Wait until the peer ends or the timeout elapses. Return cumulative connected seconds as a nonnegative integer. A `null` timeout allows only peer termination. A zero timeout checks for a confirmed end after hang-up. The controller requires the full authorized duration before requesting hang-up.
+- `native_verified` is optional on dial, wait and hangup responses. Set it only with direct native evidence. A completed receipt reports `true` only if all these replies explicitly said `true`.
+- Commands have a 30-second limit plus the requested wait (one hour extra for `null`). Exit nonzero on failure. Failed lookups prevent dialing. Invalid responses, timeouts or failures after the durable dial claim leave an uncertain outcome without retries. **The call may still be active.** Check the native UI and the original receipt before taking any further action.
 
 ### Call assistant on macOS
 
