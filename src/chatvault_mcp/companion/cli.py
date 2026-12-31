@@ -382,6 +382,8 @@ def social(
     timeline, post, favorites, note, attachment or save. Demo profiles also
     provide requests, group_code and assets. Use pick for interactive selection.
     Add --sandbox for preview, simulate or operation_get on an initialized demo.
+    For Moments like/unlike and comment/reply with verified fixture results,
+    set request.moments_adapter to synthetic. See docs/SOCIAL.md.
     """
     from contextlib import closing
 

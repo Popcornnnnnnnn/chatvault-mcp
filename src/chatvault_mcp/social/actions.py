@@ -42,6 +42,7 @@ def _receipt(row: sqlite3.Row) -> dict:
         and row["reason"] in ("fixture_unchanged", "other_changes_verified"),
         "verified_at": row["verified"],
         "result_id": proof.get("result_id"),
+        **({"interaction": proof["interaction"]} if "interaction" in proof else {}),
         "items": proof.get("items", []),
         "history_preserved": bool(proof.get("history")),
     }
@@ -238,11 +239,15 @@ class Actions:
         view = scope.load(db)
         try:
             actual = observe(view, evidence)
+            if not hmac.compare_digest(row["expected"], actual):
+                db.execute("UPDATE operations SET reason='evidence_mismatch' WHERE id=?", (row["id"],))
+                return
+            if "interaction" in evidence:
+                from chatvault_mcp.social.publishing import verify_interaction
+
+                verify_interaction(view, evidence["interaction"])
         except ConnectionProblem:
             db.execute("UPDATE operations SET reason='evidence_unavailable' WHERE id=?", (row["id"],))
-            return
-        if not hmac.compare_digest(row["expected"], actual):
-            db.execute("UPDATE operations SET reason='evidence_mismatch' WHERE id=?", (row["id"],))
             return
         results = [i["changed"] for i in evidence["items"]]
         state, reason = "simulated", "readback_verified"

@@ -35,7 +35,10 @@ DEMO = {
     "assets": "List verified synthetic asset IDs available for note and post rehearsals.",
 }
 ACTIONS = {
-    "preview": "Plan a synthetic change for review. Inspect actor, exact selection, content and effects before approval.",
+    "preview": (
+        "Plan a synthetic change for review. For Moments like/unlike or comment/reply, set "
+        "request.moments_adapter to synthetic with post_like or post_comment and the exact post ID and revision."
+    ),
     "simulate": "Apply an explicitly confirmed preview once to the private fixture only. No external delivery.",
     "operation_get": "Read one synthetic receipt by key. Reconcile checks stored evidence and never replays.",
 }

@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 from chatvault_mcp.companion.profile import ConnectionProblem
+from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.social.feed import comments, describe_assets, read_asset, visible_note, visible_post
 from chatvault_mcp.social.people import destination, submission
 from chatvault_mcp.social.plan import Plan
 from chatvault_mcp.social.records import Comment, Favorite, Post
-from chatvault_mcp.social.scope import require
+from chatvault_mcp.social.scope import Visible, require
 
 
 def _assets(plan: Plan):
@@ -79,19 +80,21 @@ def _publish(plan: Plan) -> None:
     plan.result_id = post.id
 
 
-def _post(plan: Plan) -> None:
+def _synthetic_interaction(plan: Plan, post: Post) -> None:
+    """Project the local adapter effect on the private plan. Only Actions can commit it."""
     cmd = plan.change
-    post = plan.select("posts", visible_post(plan.before, plan.subject))
-    plan.facts.update(author=post.author, created=post.created, post_text=post.text)
     if cmd.kind == "post_like":
         require(post.likes is not None, "likes_unobserved")
         likes = post.likes.copy()
+        require(likes.count(plan.actor) <= 1, "ambiguous_like")
         require((plan.actor in likes) != cmd.enabled, "unchanged")
         if cmd.enabled:
             likes.append(plan.actor)
         else:
             likes.remove(plan.actor)
-        plan.put("posts", post.changed(likes=likes))
+        updated = post.changed(likes=likes)
+        action = "like" if cmd.enabled else "unlike"
+        effect = {"liked": cmd.enabled}
     elif cmd.kind == "post_comment":
         require(cmd.text.strip(), "empty_comment")
         require(post.comments is not None, "comments_unobserved")
@@ -102,13 +105,49 @@ def _post(plan: Plan) -> None:
             plan.facts["reply_to"] = parent
             plan.destination = parent["author"]
         added = Comment(id=plan.new_id, author=plan.actor, text=cmd.text, parent=cmd.parent)
-        plan.put("posts", post.changed(comments=[*post.comments, added]))
+        updated = post.changed(comments=[*post.comments, added])
         plan.result_id = added.id
-    elif cmd.kind == "post_delete":
+        action = "reply" if cmd.parent else "comment"
+        effect = {"comment_id": added.id, "parent": cmd.parent}
+    else:
+        raise ConnectionProblem("unknown_action")
+    plan.put("posts", updated)
+    if plan.request.moments_adapter:
+        plan.interaction = {
+            "adapter": plan.request.moments_adapter,
+            "action": action,
+            "post_id": post.id,
+            "revision": updated.revision,
+            **effect,
+        }
+        target = f"post {post.id} by {post.author} (revision {post.revision})"
+        if action == "reply":
+            target = f"comment {cmd.parent} by {plan.destination} on {target}"
+        verb = {"like": "Like", "unlike": "Unlike", "comment": "Comment on", "reply": "Reply to"}[action]
+        plan.facts.update(
+            summary=f"{verb} {target} as {plan.actor} in the synthetic fixture.", expected=plan.interaction
+        )
+
+
+def verify_interaction(view: Visible, effect: dict) -> None:
+    """Check the visible actor effect in addition to the full stored post digest."""
+    post = visible_post(view, effect["post_id"])
+    require(post.revision == effect["revision"], "revision_changed")
+    if "liked" in effect:
+        require(post.likes is not None and post.likes.count(view.actor) == int(effect["liked"]), "like_unverified")
+    else:
+        added = next((c for c in comments(view, post) or [] if c["id"] == effect["comment_id"]), None)
+        require(added and added["author"] == view.actor and added["parent"] == effect["parent"], "comment_unverified")
+
+
+def _post(plan: Plan) -> None:
+    post = plan.select("posts", visible_post(plan.before, plan.subject))
+    plan.facts.update(author=post.author, created=post.created, post_text=redact_sensitive(post.text))
+    if plan.change.kind == "post_delete":
         require(post.author == plan.actor, "not_owner")
         plan.remove("posts", post.id)
     else:
-        raise ConnectionProblem("unknown_action")
+        _synthetic_interaction(plan, post)
 
 
 def _note(plan: Plan) -> None:

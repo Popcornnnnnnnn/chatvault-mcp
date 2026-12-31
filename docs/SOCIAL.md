@@ -96,6 +96,47 @@ printf '%s\n' '{"login":{"instance":"demo-alpha","generation":1},"contact_id":"w
 
 A successful rehearsal returns `simulated` and `fixture_verified=true`. The contact now has `revision=2` and `starred=true`. The caller supplies the approval, so it proves matching inputs only. It cannot establish human consent for a real action.
 
+## Rehearse a Moments interaction
+
+Use a fresh `--with-social` demo. The CLI requires `--sandbox` for each action. For MCP, start the same demo with `--social-sandbox` and pass the same JSON objects to `wechat_social_post`, `wechat_social_preview`, `wechat_social_simulate` and `wechat_social_operation_get`. Registered profiles remain read-only.
+
+Set `request.moments_adapter` to `"synthetic"` for a readable action summary and a verified `interaction` receipt. This adapter changes only the demo fixture. Omitting the field keeps the original social rehearsal and receipt format. Other adapter names and unrelated change kinds are refused. Use only synthetic text.
+
+First read the exact post. In a fresh demo, post `8001` has revision 1 and a visible comment `comment-one` by `wxid_bob`.
+
+```sh
+post='{"login":{"instance":"demo-alpha","generation":1},"post_id":"8001"}'
+printf '%s\n' "$post" | social_demo post
+request='{"login":{"instance":"demo-alpha","generation":1},"idempotency_key":"like-1","moments_adapter":"synthetic","change":{"kind":"post_like","subject":"8001","revision":1,"enabled":true}}'
+printf '{"request":%s}\n' "$request" | social_demo preview --sandbox
+```
+
+Review `preview.details.summary`, the post text and author, the exact change and `preview.details.expected`. Preview leaves the post untouched. To approve within 120 seconds, copy `preview.confirm` and add `approved=true` and the returned `confirmation`. Keep the original request unchanged.
+
+```sh
+printf '{"request":%s,"approval":{"approved":true,"subject":"8001","confirmation":"REVIEWED_VALUE"}}\n' "$request" | social_demo simulate --sandbox
+printf '%s\n' '{"login":{"instance":"demo-alpha","generation":1},"idempotency_key":"like-1","reconcile":true}' | social_demo operation_get --sandbox
+printf '%s\n' "$post" | social_demo post
+```
+
+With `state=simulated` and `fixture_verified=true`, the receipt for this example includes the following object.
+
+```json
+{"interaction":{"adapter":"synthetic","action":"like","post_id":"8001","revision":2,"liked":true}}
+```
+
+For each subsequent action, read the current revision and choose a fresh key for the new intent. These examples assume each preceding change was verified in order.
+
+| Action | `request.change` |
+| --- | --- |
+| Unlike | `{"kind":"post_like","subject":"8001","revision":2,"enabled":false}` |
+| Comment | `{"kind":"post_comment","subject":"8001","revision":3,"text":"Sample"}` |
+| Reply | `{"kind":"post_comment","subject":"8001","revision":4,"parent":"comment-one","text":"Ready"}` |
+
+For a reply, check `preview.details.reply_to` and keep the exact parent author's ID in `approval.destination`. A parent must be visible on that same post, including its ancestry. A stale revision, missing post, unobserved interaction list, ambiguous actor like or unchanged like state stops the action. The fixture is checked again under the writer lock.
+
+Readback checks the full post and the visible actor's effect. For comments and replies, `interaction.comment_id` equals `result_id` and `interaction.parent` is null or the reviewed parent ID. The receipt omits the body. A verified receipt records the result at verification time. Use `post` for current state. For `unknown`, reconcile the original key as described under [Recovery](#recovery). No verified `interaction` is returned until the evidence matches. Both `native_verified` and `external_dispatch` remain false.
+
 ## Change kinds
 
 Every existing object requires its exact `subject` ID and positive `revision`. Read both from the current view. New tags, notes and posts get a proposed ID at preview time. Set `change.kind` to one value below. Extra fields, duplicate selections and substitutions are refused.

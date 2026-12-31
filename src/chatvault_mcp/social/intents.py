@@ -188,13 +188,24 @@ class Request(StrictRecord):
     login: Login
     idempotency_key: Key
     change: Proposal
+    moments_adapter: Literal["synthetic"] | None = None
+
+    @model_validator(mode="after")
+    def interaction_only(self):
+        if self.moments_adapter is not None and not isinstance(self.change, (Like, CommentOnPost)):
+            raise ValueError("The Moments adapter only accepts post_like and post_comment")
+        return self
 
     @property
     def media(self) -> bool:
         return bool(getattr(self.change, "assets", [])) or self.change.kind in ("note_edit", "note_share")
 
     def fingerprint(self) -> str:
-        return digest("social-change.v1", self.model_dump())
+        # Keep existing keys and in-flight reviews valid when the adapter is omitted.
+        fields = self.model_dump()
+        if self.moments_adapter is None:
+            del fields["moments_adapter"]
+        return digest("social-change.v1", fields)
 
 
 class Approval(StrictRecord):
