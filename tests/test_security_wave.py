@@ -1970,6 +1970,9 @@ def test_r3_all_cli_commands_enumerated_and_privacy_readers_fail_closed(
         ],
     }
     for label, template in extra_specs.items():
+        if label == "archive export" and os.name != "posix":
+            # Archive export requires owner-only POSIX permissions and fails before reading contact.db on Windows.
+            continue
         argv = [
             tok.format(db=str(cfg.decrypted_dir), cfg=str(cfg_path), out=str(out_root))
             for tok in template
