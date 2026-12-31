@@ -172,7 +172,7 @@ Verification checks the stored post, watched identities, labels, asset bytes and
 
 ## Dispatch through a local Moments helper
 
-**With `moments_adapter="command"`, an approved `simulate` can change WeChat.** The same demo profile, sandbox flags, write grant, exact login, scoped preview and 120-second confirmation window apply. Registered profiles remain read-only. The caller supplies the approval, so only enable the helper for trusted clients with a human review step. No UI helper ships with ChatVault.
+**With `moments_adapter="command"`, an approved `simulate` can change WeChat.** The same demo profile, sandbox flags, write grant, exact login, scoped preview and 120-second confirmation window apply. Registered profiles remain read-only. The caller supplies the approval, so only enable the helper for trusted clients with a human review step. An optional macOS [example UI helper](CONFIG.md#example-macos-ui-helper) ships in `scripts/wechat_ui_helper.swift`; it currently implements `publish`, while likes, comments and replies require your own helper.
 
 Set the environment on the CLI or stdio server process. Use a trusted executable and absolute paths for any script arguments. For example, preview a like with a fresh key.
 

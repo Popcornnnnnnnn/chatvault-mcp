@@ -319,7 +319,7 @@ The separate stdio FastMCP server exposes only `wechat_sandbox_call_preview(atte
 
 ### External call helper protocol
 
-With a [trusted local helper](CONFIG.md#external-outbound-call-helper), preview performs contact lookups only. Check the exact `target_id`, `display_name`, account and timer before approving. **The second command can dial a real contact.** Replace `ID` with the reviewed `preview_id` and use the same command and private directory throughout.
+An optional macOS example helper is included in [`scripts/wechat_ui_helper.swift`](CONFIG.md#example-macos-ui-helper). With a [trusted local helper](CONFIG.md#external-outbound-call-helper), preview performs contact lookups only. Check the exact `target_id`, `display_name`, account and timer before approving. **The second command can dial a real contact.** Replace `ID` with the reviewed `preview_id` and use the same command and private directory throughout.
 
 ```bash
 helper='"/absolute/path/to/call helper" --stdio'

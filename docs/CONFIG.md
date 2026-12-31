@@ -441,11 +441,31 @@ This server supports synthetic [preview and status](TOOLS.md#outbound-voice-call
 
 ### External outbound call helper
 
-The CLI defaults to offline simulation. To use a trusted local WeChat UI helper, pass `--adapter-cmd COMMAND` on the `call-control` group before `preview`, `approve` or `status`. The option takes precedence over `CHATVAULT_CALL_ADAPTER_CMD`. Scope the variable to the intended commands and unset it for simulations. **Approval with a helper can place a real call.** ChatVault does not ship a native UI helper.
+The CLI defaults to offline simulation. To use a trusted local WeChat UI helper, pass `--adapter-cmd COMMAND` on the `call-control` group before `preview`, `approve` or `status`. The option takes precedence over `CHATVAULT_CALL_ADAPTER_CMD`. Scope the variable to the intended commands and unset it for simulations. **Approval with a helper can place a real call.** An optional macOS [example UI helper](#example-macos-ui-helper) is included in `scripts/wechat_ui_helper.swift`.
 
 Use a separate private directory for each account and helper. Use absolute paths and keep the helper, working directory, account, arguments and environment stable. ChatVault splits the command with `shlex.split` and starts it directly without a shell. Quote paths with spaces inside the command string. Keep secrets out of arguments. The private receipt binds the parsed arguments, executable path and working directory by digest, which does not verify executable contents or the logged-in account.
 
 See the [CLI example and JSON protocol](TOOLS.md#external-call-helper-protocol). The helper runs with your privileges and must verify the account and call identity itself. Use only a helper you trust to perform read-only lookups and to refuse uncertain operations.
+
+### Example macOS UI helper
+
+`scripts/wechat_ui_helper.swift` is an optional trusted example for WeChat 4.2.x on macOS, tested with WeChat 4.2.2 and its English UI. It speaks both the [call protocol](TOOLS.md#external-call-helper-protocol) and the [Moments helper protocol](SOCIAL.md#dispatch-through-a-local-moments-helper). The helper uses macOS Vision OCR and synthetic clicks; grant Accessibility and Screen Recording to the process that runs it, keep WeChat logged in and visible, and review every preview before approval.
+
+It opens chats and looks up sidebar names through [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) `wxsend`, observes the call menu and call window, waits for the authorized duration and clicks the hang-up control. It reports native call verification only after observing the target in the call window. Call targets must support WeChat voice calls; the helper does not switch accounts or infer a missing identity. Set `CHATVAULT_WECHAT_HELPER_ALIASES` to a JSON object mapping an exact target ID to its visible chat title when they differ.
+
+For Moments, the example currently supports `publish` only, with one image supplied by `CHATVAULT_WECHAT_HELPER_IMAGE`; `audience` may be `self` or `public`. It reports `native_verified=false` after the composer closes because the private feed may not be readable from OCR. `like`, `unlike`, `comment` and `reply` are not implemented in this example and exit nonzero.
+
+```sh
+swiftc -O scripts/wechat_ui_helper.swift -o "$HOME/.local/bin/chatvault-wechat-ui-helper"
+export CHATVAULT_WECHAT_WXSEND_BIN=/absolute/path/to/wechat-send-bridge/wxsend
+export CHATVAULT_WECHAT_HELPER_STATE_DIR="$HOME/.local/share/chatvault-mcp/wechat-ui-helper"
+export CHATVAULT_WECHAT_HELPER_IMAGE=/absolute/path/to/image.png
+helper="$HOME/.local/bin/chatvault-wechat-ui-helper"
+chatvault-mcp call-control --sandbox DIR --adapter-cmd "$helper" preview --key trial-1 --target DISPLAY_NAME --hangup-after 10
+CHATVAULT_MOMENTS_ADAPTER_CMD="$helper" chatvault-mcp companion social --profile PROFILE --companion COMPANION --sandbox preview
+```
+
+Use a private state directory per account and helper. The helper stores attempt mappings atomically with mode `0600`; do not share the directory or point it at another logged-in account. Set `CHATVAULT_WECHAT_HELPER_DEBUG=1` to print OCR diagnostics to stderr; never enable it when logs could expose chat content. Compile and review the script before trusting it; newer WeChat releases can move controls, so verify the UI after upgrading.
 
 ## Silent call routing
 
