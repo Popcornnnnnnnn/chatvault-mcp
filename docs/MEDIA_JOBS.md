@@ -4,6 +4,31 @@ Export an authorized local snapshot and inspect each result before saving files.
 
 **Evidence boundary.** A registered profile supports local search, chat transcripts, cached media and voice exports, [sticker messages and shared notes](#sticker-messages-and-shared-notes). Only a newly created synthetic profile supplies the demo saved-sticker catalog, fixture notes, missing originals and sample transcripts. Each synthetic cache success requires a fresh readback and reports `synthetic_cache_verified=true`. Native support remains unverified. The ordinary `wechat_core_download_original` and `wechat_core_media_operation` tools remain unavailable.
 
+## Portable offline archive
+
+Use this standalone CLI with an authorized decrypted snapshot. It requires no Companion, client, network or registration. The separate `import-zip` command reads client-generated ZIPs and cannot restore this directory to a client.
+
+```sh
+chatvault-mcp archive export -c snapshot.json --session wxid_alice \
+  --since 2026-12-01T00:00:00Z --until 2026-12-31T23:59:59Z -o review
+# Copy the entire private directory, preserving permissions. On the other machine:
+chatvault-mcp archive verify review
+chatvault-mcp archive verify review --json
+```
+
+Open **review/index.html** in a browser offline. The static page needs no installed CLI. Search for a contract name and read the latest matching entry first. The timestamp jumps to its message. Open the relative file link for the saved copy. A newer missing revision stays visible even if an older copy opens. The transcript is chronological, with rich cards summarized. The CLI prints the inventory in both modes. With `--json`, inspect `verified`, `counts`, and `attachments` with message number, UTC time, title, status, reason and optional file name, size and SHA-256.
+
+| Status | What the evidence supports |
+| --- | --- |
+| `original` | A document matches its message checksum and passes a basic format check (UTF-8 TXT, PDF, DOCX, XLSX or PPTX), or decoded HD image bytes match the declared length and digest. No guarantee of app compatibility, provenance or file safety. |
+| `preview_only` | A readable PNG, JPEG or GIF is included. The original could not be established. |
+| `missing` | The indexed paths are absent under an accessible local cache root. This says nothing about other devices or servers. |
+| `unknown` | `forward_contents_unchecked` means the inner attachments of a merged forward could not be checked, even if the text mentions a picture. Other reasons include missing identity or index evidence, unavailable cache, unreadable bytes and unsupported media such as voice, video and stickers. A checksum-matched file of unconfirmed format is preserved as `.bin`. |
+
+Use an exact session ID. Both bounds are optional and inclusive. Dates without a zone use local time, with date-only values at midnight. With no bounds the whole visible snapshot session is selected, excluding separate recall archives. Narrow the range if it exceeds 5,000 messages, 16 MiB of manifest or 128 MiB of copied files. Individual reads are capped at 50 MiB. See [input selection](CONFIG.md#portable-archive-inputs).
+
+Use a fresh directory under an existing parent on a POSIX filesystem. The directory is 0700 and files are 0600. Text is filtered and redacted but **copied bytes are unredacted and the archive is unencrypted**. Protect it in transit. Verification checks `manifest.json`, regenerates the expected page, and compares file hashes. It rejects unsafe links, extra entries and changed files with nonzero exit status. A successful check validates the copy, including any documented gaps. It cannot authenticate a maliciously replaced bundle. Open only trusted copies. No downloads, recovery or write-back occur.
+
 ## Try a local export
 
 Run from the checkout with the CLI and Swift toolchain already available. Use this fresh synthetic profile for every example below. The generated observation lasts one hour. No Desktop Chat 4.x account or credentials are required.

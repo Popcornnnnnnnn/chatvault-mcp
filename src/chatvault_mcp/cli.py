@@ -6396,6 +6396,81 @@ def report_style_cmd(
     )
 
 
+@main.group("archive")
+def archive_group() -> None:
+    """Create or verify private, portable offline transcripts."""
+
+
+def _archive_result(operation, as_json: bool) -> None:
+    import sqlite3
+
+    from chatvault_mcp.companion.profile import ConnectionProblem
+
+    try:
+        result = operation()
+    except ConnectionProblem as exc:
+        result = {"verified": False, "errors": [exc.code]}
+    except (WeChatConfigError, OSError, ValueError, sqlite3.Error, RuntimeError, OverflowError):
+        result = {"verified": False, "errors": ["invalid_or_unreadable_archive_or_snapshot"]}
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False))
+    elif result["verified"]:
+        counts = ", ".join(f"{key}={value}" for key, value in result["counts"].items())
+        click.echo(f'Verified index.html · {result["messages"]} messages · {counts}')
+        for item in result["attachments"]:
+            label = "".join(c if c.isprintable() else " " for c in item["title"])
+            name = item["file"]["name"] if item["file"] else "-"
+            click.echo(f'{item["time"]} {item["kind"]} {item["status"]} ({item["reason"]}) {name} {label}')
+    else:
+        click.echo("Archive failed: " + ", ".join(result["errors"]), err=True)
+    if not result["verified"]:
+        raise click.exceptions.Exit(1)
+
+
+@archive_group.command("export")
+@click.option("--session", required=True, help="Exact session ID")
+@click.option("--since", help="Inclusive Unix seconds or ISO-8601")
+@click.option("--until", help="Inclusive Unix seconds or ISO-8601")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), help="Snapshot and privacy configuration")
+@click.option("--db-dir", type=click.Path(file_okay=False, path_type=Path), help="Decrypted snapshot directory")
+@click.option("--media-root", type=click.Path(file_okay=False, path_type=Path), help="Matching directory containing msg/")
+@click.option("--output", "-o", required=True, type=click.Path(file_okay=False, path_type=Path), help="New directory")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def archive_export(ctx, session, since, until, config, db_dir, media_root, output, as_json):
+    """Export one visible session and check the saved files. No sync or account discovery."""
+    from chatvault_mcp.privacy_scope import PolicyProvider
+    from chatvault_mcp.reports.archive import export_archive
+
+    start = _parse_timestamp_arg(since, name="since")
+    end = _parse_timestamp_arg(until, name="until")
+
+    def run():
+        path = _resolve_config_path(ctx, config)
+        cfg = load_send_config_fallback(path, require_explicit=path is not None)
+        if db_dir:
+            # Never mix an unrelated snapshot with the configured account's cache or image keys.
+            cfg.decrypted_dir = db_dir.expanduser()
+            cfg.wechat_base_dir = cfg.decrypted_dir
+            cfg.image_aes_key = cfg.image_xor_key = None
+        if media_root:
+            cfg.wechat_base_dir = media_root.expanduser()
+            cfg.image_aes_key = cfg.image_xor_key = None
+        return export_archive(cfg, PolicyProvider(cfg, config_path=path), session, start or 0, end, output)
+
+    _archive_result(run, as_json)
+
+
+@archive_group.command("verify")
+@click.argument("directory", type=click.Path(file_okay=False, path_type=Path))
+@click.option("--json", "as_json", is_flag=True)
+def archive_verify(directory, as_json):
+    """Check a copied archive without a config, database, account or network."""
+    from chatvault_mcp.reports.archive import verify_archive
+
+    _archive_result(lambda: verify_archive(directory), as_json)
+
+
 @main.group("export")
 def export_group() -> None:
     """Export PrivacyPolicy-filtered chats privately (0600/0700) to Obsidian, HTML, CSV, or JSONL."""

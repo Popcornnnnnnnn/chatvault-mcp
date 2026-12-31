@@ -215,6 +215,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |
 | `CHATVAULT_MCP_DISABLE_KEYCHAIN` | `0` (`false`) | Disable macOS Keychain lookups/writes for saved account passphrase (uses `CHATVAULT_PASSPHRASE_FILE` / `passphrase.key` instead) |
 
+## Portable archive inputs
+
+[`archive export`](MEDIA_JOBS.md#portable-offline-archive) reads the configured `decrypted_dir` snapshot and the corresponding cache beside `db_dir` (`db_storage`). It uses the configured privacy exclusions and explicit image settings, without account discovery, sync or key search. To select another snapshot, specify both `--db-dir PATH_TO_DECRYPTED` and `--media-root PATH_CONTAINING_MSG`. A snapshot override drops the configured media root. Either override drops the configured image keys. Without an explicit media root it checks only inside that snapshot. Keep inputs from the same account. `archive verify` needs only the copied directory.
+
 ## REST authentication and private files
 
 The first launch of `chatvault-mcp api` or `chatvault-mcp serve --mode all` creates

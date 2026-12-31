@@ -212,6 +212,8 @@ chatvault-mcp mcp --transport stdio --core-only                # FastMCP stdio s
 chatvault-mcp serve --mode all --port 8300 --mcp-port 8301     # REST API (:8300) + FastMCP SSE (:8301)
 ```
 
+**Read on another computer.** Run `chatvault-mcp archive export --session wxid_alice --since 2026-12-01 -o review`, copy the whole directory, run `chatvault-mcp archive verify review` and open `review/index.html`. Search for a contract name in the newest-first attachment list. It distinguishes originals, previews, missing entries and unknowns, including unchecked images inside merged forwards. Attachment bytes remain private and unredacted. No recovery or write-back. See [portable archives](docs/MEDIA_JOBS.md#portable-offline-archive).
+
 ### Minimal MCP client config
 
 Use this for your own chats after installing `chatvault-mcp`, configuring your account and completing the first sync. The client must be able to find the executable.

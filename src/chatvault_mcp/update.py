@@ -39,7 +39,7 @@ ENV_DISABLE = "CHATVAULT_MCP_NO_UPDATE_CHECK"
 LEGACY_ENV_DISABLE = "WECHAT_MCP_NO_UPDATE_CHECK"
 SKIP_SUBCOMMANDS = {
     None, "mcp", "serve", "upgrade", "doctor", "setup", "demo", "companion", "maintenance",
-    "e2e-sync", "graph", "triage", "vision", "workflow", "call-assistant",
+    "e2e-sync", "graph", "triage", "vision", "workflow", "call-assistant", "archive",
 }
 
 _VERSION_RE = re.compile(

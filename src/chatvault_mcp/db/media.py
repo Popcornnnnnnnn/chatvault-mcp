@@ -83,6 +83,30 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+class IndexedMediaMissing(FileNotFoundError):
+    """The snapshot names a resource and its indexed cache paths are absent."""
+
+
+def _absent_cache_path(root: Path, parts: tuple[str, ...]) -> bool:
+    # An unmounted cache, unsafe name, symlink or permission error proves nothing.
+    if any(not p or p in (".", "..") or re.search(r"[/\\:\x00]", p) for p in parts):
+        return False
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            return False
+        path = root
+        for part in parts:
+            path /= part
+            try:
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    return False
+            except FileNotFoundError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
     """Resolve relative segments strictly within *allowed_root* without following symlinks."""
     if allowed_root.is_symlink() or not allowed_root.is_dir():
@@ -687,6 +711,10 @@ class MediaManager:
         kind = ref["media_type"]
         size = ref["expected_size"]
         missing = [r for r in resources if not r["exists_locally"]]
+        if len(missing) != len(resources):
+            # A rejected candidate makes an otherwise empty lookup inconclusive.
+            for item in missing:
+                item.pop("_missing_paths", None)
         if kind == "file" and not ref["md5_candidates"]:
             # Count all name matches before filtering by size. A different-sized
             # duplicate still makes the filename ambiguous.
@@ -811,9 +839,9 @@ class MediaManager:
                             d1 = dir2id.get(r["dir1"], "")
                             d2 = dir2id.get(r["dir2"], "")
                             disk_path: Optional[Path] = None
+                            cand_specs: List[Tuple[Path, Tuple[str, ...]]] = []
                             if base_ok and self.wechat_base_dir is not None:
                                 msg_root = self.wechat_base_dir / "msg"
-                                cand_specs: List[Tuple[Path, Tuple[str, ...]]] = []
                                 if media_type == "image" and d1 and d2:
                                     attach_root = msg_root / "attach"
                                     cand_specs.append((attach_root, (d1, d2, "Img", fname)))
@@ -863,6 +891,7 @@ class MediaManager:
                                     "encrypted_container": container,
                                     "_rank": rank,
                                     "_indexed_size": _safe_int(r["file_size"]),
+                                    "_missing_paths": cand_specs if disk_path is None else None,
                                     "_path": disk_path,
                                 }
                             )
@@ -1273,6 +1302,11 @@ class MediaManager:
         kind = ref["media_type"]
         if variant != "default" and kind != "image":
             raise MediaDecodeError("An image variant requires an image")
+        if resources and all(
+            item.get("_missing_paths") and all(_absent_cache_path(*path) for path in item["_missing_paths"])
+            for item in resources
+        ):
+            raise IndexedMediaMissing("Indexed local cache entry missing")
         chosen = self._pick_resource(resources, variant, session, source_server_id)
         if sum(r["exists_locally"] and r["variant"] == chosen["variant"] for r in resources) != 1:
             raise MediaDecodeError("Ambiguous local media")
