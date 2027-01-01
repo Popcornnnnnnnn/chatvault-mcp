@@ -172,6 +172,10 @@ def test_filter_self_mute_quiet_and_explicit_escalation(run):
         {"attention": {"quiet_start": "08:00"}},
         {"attention": {"unknown": True}},
         {"attention": {"utc_offset_minutes": 9999}},
+        {"notify": {"enabled": "true"}},
+        {"notify": {"routes": ["digest", "digest"]}},
+        {"notify": {"retry_seconds": 1}},
+        {"notify": {"unknown": True}},
     ],
 )
 def test_bad_config_cannot_create_state_or_echo_values(run, bad, tmp_path):

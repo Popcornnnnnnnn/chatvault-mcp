@@ -24,4 +24,4 @@ d = agent.process_once(consumer="attention")["digest"]
 
 ## 接入范围
 
-CLI 复用单条消息的事件生成、Tier 0 和 AttentionFirewall，支持隐私过滤、限流、冷却和重启去重。`triage` 只读取显式输入。`sync --watch --superagent-rules FILE` 可对同步后追加的消息分流，按账户和数据库隔离状态。原型的 EventStore 水位仍会跳过晚到旧消息，调用方需自行处理隐私和账户隔离。通知、定时摘要、模型和 worker 尚未接入。
+CLI 复用单条消息的事件生成、Tier 0 和 AttentionFirewall，支持隐私过滤、限流、冷却和重启去重。`triage` 只读取显式输入。`sync --watch --superagent-rules FILE` 可对同步后追加的消息分流，按账户和数据库隔离状态。原型的 EventStore 水位仍会跳过晚到旧消息，调用方需自行处理隐私和账户隔离。`sync --watch` worker 现在可按 `notify` 策略发送带持久化重试的本地桌面通知；定时摘要和模型尚未接入。

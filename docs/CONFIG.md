@@ -542,7 +542,7 @@ Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and tim
 - **Foreground incremental watch (`chatvault-mcp sync --watch`):** Watches `db_storage` and its Desktop Chat 4.x subdirectories with `kqueue` on macOS/BSD, `inotify` on Linux and recursive directory change notifications on Windows, debouncing WAL bursts (`--debounce-ms`). On Windows a directory change wakes the sync loop, which checks for stale databases. If notifications fail, polling continues (5 seconds by default on Windows). All platforms run periodic sweeps (`--fallback-interval`, `--full-sync-interval`) and write aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
 - **Background macOS LaunchAgent (`chatvault-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
   ```bash
-  chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]
+  chatvault-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15] [--superagent-rules FILE]
   chatvault-mcp daemon status [--json]
   chatvault-mcp daemon uninstall [--keep-plist]
   ```
@@ -557,6 +557,29 @@ Use `{}` for defaults. For example, save `{"attention":{"focus_mode":true}}` as 
 chatvault-mcp sync --watch --core-only --config config.json --superagent-rules triage.json
 ```
 
+To deliver local desktop notifications for new alerts, add a `notify` policy to the
+same rules file. It is disabled by default; opt in explicitly:
+
+```json
+{
+  "attention": {"focus_mode": true},
+  "notify": {"enabled": true, "routes": ["interrupt"], "retry_seconds": 30, "max_attempts": 3}
+}
+```
+
+The watcher sends metadata-only notifications (`ChatVault · priority`, event type
+and a short opaque session reference plus reason codes); message text, names and
+sender IDs are not included. `routes` defaults to `["interrupt"]`; add `"digest"`
+only if you want every digest-routed alert to notify too. Success updates the
+archived alert's `notification_sent` flag. Failed notifications stay in the private
+state and retry after `retry_seconds` (5–3600) up to `max_attempts` (1–10), including
+after a restart; an unsupported desktop notifier is retried and then abandoned
+with a count. Notification failures never roll back triage or advance offsets.
+A successful send is recorded before the next cycle, so the same alert is not sent
+twice. The foreground watcher prints `superagent notify: sent=… retry=… abandoned=…`
+when it dispatches. `daemon install --superagent-rules FILE` puts the same rules
+and notifications in the background LaunchAgent or systemd user service.
+
 The first successful snapshot records starting positions without sending read receipts or producing alerts.
 Later cycles, including the first cycle after a restart, read appended rows in regular
 message shards. Each table has its own SQLite rowid position. Older or equal message
@@ -568,8 +591,10 @@ Rules load at startup. The account ID supplies the default `self_id`. Contact,
 group and tag exclusions run before scoring. When exclusions are active, unverified
 senders are skipped. Missing contact metadata stops triage until a later cycle.
 Cooldown, rate limits and quiet hours use message time. A nonempty cycle prints
-only counts such as `superagent: interrupt=0 digest=2`. Routes are suggestions.
-No notifications, models, workers or trigger actions are started by this option.
+only counts such as `superagent: interrupt=0 digest=2`; notification counts appear
+only when the `notify` policy is enabled. Routes are suggestions for notification
+routing and downstream consumers. Models and trigger actions are still separate;
+the `notify` policy is the only active delivery added by this option.
 
 The private file `<runtime_dir>/superagent/<scope>.sqlite` is scoped by account,
 source directory and decrypted directory. The watcher commits its positions and

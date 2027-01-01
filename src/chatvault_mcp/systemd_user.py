@@ -159,7 +159,8 @@ class SystemdUserServiceManager:
         self, *, label: str = DEFAULT_DAEMON_LABEL, plist_dir: Path | None = None,
         core_only: bool = False, debounce_ms: int = 300, fallback_interval: float = 15.0,
         full_sync_interval: float = 300.0, status_file: Path | None = None,
-        config_file: Path | None = None, print_only: bool = False, load: bool = True,
+        config_file: Path | None = None, superagent_rules: Path | None = None,
+        print_only: bool = False, load: bool = True,
     ) -> dict:
         label = _validate_label(label)
         path = _unit_path(label, plist_dir)
@@ -170,7 +171,7 @@ class SystemdUserServiceManager:
         args = _watch_args(
             core_only=core_only, debounce_ms=debounce_ms, fallback_interval=fallback_interval,
             full_sync_interval=full_sync_interval, status_file=status, config_file=config,
-            label=label,
+            superagent_rules=superagent_rules, label=label,
         )
         text = _render([*args, "--scheduled"])
         report = {

@@ -1098,6 +1098,15 @@ def sync(
                         click.echo(f"  superagent: interrupt={counts['interrupt']} digest={counts['digest']}")
                 except Exception:
                     click.echo("  SuperAgent triage failed. Will retry on the next sync cycle.", err=True)
+                try:
+                    notified = triage.notify_once()
+                    if notified:
+                        parts = " ".join(
+                            f"{name}={notified[name]}" for name in ("sent", "retry", "abandoned") if notified[name]
+                        )
+                        click.echo(f"  superagent notify: {parts}")
+                except Exception:
+                    click.echo("  SuperAgent notification failed. Will retry on the next sync cycle.", err=True)
             if trigger_engine is not None and trigger_reader is not None:
                 try:
                     trigger_reader.refresh()
@@ -7429,6 +7438,7 @@ def daemon_task(ctx, operation, label, config, as_json):
 @click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds)")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
 @click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--superagent-rules", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Opt in to local SuperAgent watch triage and notifications with this rules file")
 @click.option("--print-only", is_flag=True, default=False, help="Print the service definition without writing or starting it")
 @click.option("--no-load", is_flag=True, default=False, help="Write the service file without contacting the service manager")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -7443,6 +7453,7 @@ def daemon_install(
     full_sync_interval: float,
     status_file: str | None,
     config_file: str | None,
+    superagent_rules: Path | None,
     print_only: bool,
     no_load: bool,
     as_json: bool,
@@ -7461,6 +7472,7 @@ def daemon_install(
             full_sync_interval=full_sync_interval,
             status_file=Path(status_file) if status_file else None,
             config_file=resolved_cfg,
+            superagent_rules=superagent_rules,
             print_only=print_only,
             load=not no_load,
         )

@@ -41,6 +41,22 @@ MAX_DIGEST_GROUPS = 100
 MAX_DIGEST_ALERTS = 10_000
 
 
+class NotificationPolicy(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    enabled: bool = False
+    routes: list[Literal["interrupt", "digest"]] = Field(default_factory=lambda: ["interrupt"])
+    retry_seconds: int = Field(default=30, ge=5, le=3600)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+
+    @field_validator("routes")
+    @classmethod
+    def unique_routes(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate notification route")
+        return value
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
@@ -51,6 +67,7 @@ class Settings(BaseModel):
     max_per_minute: int = Field(default=10, ge=1, le=600)
     tier0: dict = {}
     attention: dict = {}
+    notify: NotificationPolicy = Field(default_factory=NotificationPolicy)
 
     @classmethod
     def from_file(cls, path: Path) -> Settings:
@@ -124,11 +141,18 @@ def alert_history(path: Path | None = None, *, watch: bool = False) -> Iterator[
             db.execute("BEGIN IMMEDIATE")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             expected = {"alerts_v1", "watch_offsets"} if watch else {"alerts_v1"}
-            if tables and tables != expected:
+            allowed = expected | ({"notifications_v1"} if watch else set())
+            if tables and not expected <= tables <= allowed:
                 raise ValueError("Expected a dedicated triage database")
             if watch:
                 db.execute("CREATE TABLE IF NOT EXISTS watch_offsets (stream TEXT PRIMARY KEY, position INTEGER)")
                 db.execute("CREATE TABLE IF NOT EXISTS alerts_v1 (id TEXT PRIMARY KEY, chat TEXT, at INTEGER, summary TEXT)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS notifications_v1 ("
+                    "alert_id TEXT PRIMARY KEY, route TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+                    "status TEXT NOT NULL DEFAULT 'pending', next_attempt_at INTEGER NOT NULL DEFAULT 0, "
+                    "last_outcome TEXT)"
+                )
             else:
                 db.execute("CREATE TABLE IF NOT EXISTS alerts_v1 (id TEXT PRIMARY KEY, chat TEXT, at INTEGER)")
             db.execute("CREATE INDEX IF NOT EXISTS by_chat ON alerts_v1(chat, at)")
@@ -272,6 +296,17 @@ class LocalTriage:
             return "rate_limited"
         if archive:
             db.execute("INSERT INTO alerts_v1 VALUES (?,?,?,?)", (alert["alert_id"], chat, at, json.dumps(alert)))
+            if (
+                self.settings.notify.enabled
+                and alert["route"] in self.settings.notify.routes
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications_v1'"
+                ).fetchone()
+            ):
+                db.execute(
+                    "INSERT OR IGNORE INTO notifications_v1(alert_id, route) VALUES (?,?)",
+                    (alert["alert_id"], alert["route"]),
+                )
         else:
             db.execute("DELETE FROM alerts_v1 WHERE at<=?", (now - 2 * _RETENTION,))
             db.execute("INSERT INTO alerts_v1 VALUES (?,?,?)", (alert["alert_id"], chat, at))

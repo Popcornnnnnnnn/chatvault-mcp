@@ -119,7 +119,120 @@ def test_list_watch_handles_empty_missing_and_invalid_state(workspace, monkeypat
     ).exit_code == 1
 
 
-def test_late_arrivals_restart_and_independent_scopes(workspace, tmp_path):
+def test_notify_metadata_retry_dedupe_and_readback(workspace):
+    cfg, rules = workspace
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "attention": {"focus_mode": True},
+        "notify": {"enabled": True, "routes": ["digest"], "retry_seconds": 5, "max_attempts": 2},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    assert not watcher.evaluate_once()
+    append(cfg, 4050, 1800000000)
+    assert watcher.evaluate_once() == {"digest": 1}
+    with closing(sqlite3.connect(watcher.path)) as db:
+        assert db.execute("SELECT status, attempts FROM notifications_v1").fetchone() == ("pending", 0)
+    calls = []
+
+    def notifier(**kwargs):
+        calls.append(kwargs)
+        return "notify_error"
+
+    assert watcher.notify_once(now=1000, notifier=notifier) == {"retry": 1}
+    assert len(calls) == 1
+    assert not watcher.alerts()[0]["notification_sent"]
+    assert not watcher.notify_once(now=1004, notifier=lambda **kw: calls.append(kw) or "notified_test")
+    assert len(calls) == 1
+
+    def success(**kwargs):
+        calls.append(kwargs)
+        return "notified_test"
+
+    assert watcher.notify_once(now=1005, notifier=success) == {"sent": 1}
+    assert watcher.alerts()[0]["notification_sent"] is True
+    assert not watcher.notify_once(now=2000, notifier=success)
+    assert len(calls) == 2
+    assert calls[0] == {
+        "title": "ChatVault · P2", "message": calls[0]["message"], "subtitle": "mention_or_implicit_ask",
+        "platform": calls[0]["platform"],
+    }
+    for sensitive in ("private-canary", "wxid_", "room_team", "Alice", "BobSecret"):
+        assert sensitive not in json.dumps(calls, ensure_ascii=False)
+
+
+def test_notify_abandons_after_attempts_and_respects_routes(workspace):
+    cfg, rules = workspace
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "notify": {"enabled": True, "retry_seconds": 5, "max_attempts": 2},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once()
+    append(cfg, 4060, 1800000000)
+    assert watcher.evaluate_once() == {"digest": 1}
+    calls = []
+    assert not watcher.notify_once(now=0, notifier=lambda **kw: calls.append(kw) or "notify_error")
+    with closing(sqlite3.connect(watcher.path)) as db:
+        assert db.execute("SELECT status FROM notifications_v1").fetchone() is None
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0, "notify": {"enabled": True, "routes": ["digest"], "retry_seconds": 5, "max_attempts": 2},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    append(cfg, 4061, 1800000001)
+    assert watcher.evaluate_once() == {"digest": 1}
+    assert watcher.notify_once(now=1000, notifier=lambda **kw: calls.append(kw) or "notify_error") == {"retry": 1}
+    assert watcher.notify_once(now=1005, notifier=lambda **kw: calls.append(kw) or "notify_error") == {"abandoned": 1}
+    assert not watcher.notify_once(now=2000, notifier=lambda **kw: calls.append(kw) or "notified_test")
+    assert len(calls) == 2
+
+
+def test_cli_watch_notification_output_is_metadata_only(workspace, monkeypatch):
+    cfg, rules = workspace
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0, "attention": {"focus_mode": True},
+        "notify": {"enabled": True, "routes": ["digest"]},
+    }))
+    calls = []
+
+    def notify(**kwargs):
+        calls.append(kwargs)
+        return "notified_osascript"
+
+    monkeypatch.setattr("chatvault_mcp.superagent.watch.send_notification", notify)
+    monkeypatch.setattr("chatvault_mcp.cli.load_config", lambda **kwargs: cfg)
+
+    def watch(manager, *, on_cycle, **kwargs):
+        on_cycle(SyncSummary(up_to_date=1), "initial")
+        append(cfg, 4070, 1800000000)
+        on_cycle(SyncSummary(synced=1), "incremental")
+
+    monkeypatch.setattr("chatvault_mcp.cli.run_sync_watch", watch)
+    result = CliRunner().invoke(main, ["sync", "--watch", "--superagent-rules", str(rules)])
+    assert result.exit_code == 0, result.output
+    assert "superagent notify: sent=1" in result.output
+    assert len(calls) == 1
+    for sensitive in ("private-canary", "wxid_", "room_team", "Alice", "BobSecret"):
+        assert sensitive not in result.output and sensitive not in json.dumps(calls, ensure_ascii=False)
+
+
+def test_daemon_carries_superagent_rules(workspace, tmp_path):
+    from chatvault_mcp import daemon
+    rules = tmp_path / "triage rules.json"
+    rules.write_text("{}")
+    plist = daemon.build_launchagent_plist(
+        label="test.superagent", config_file=tmp_path / "config.json", superagent_rules=rules,
+    )
+    args = plist["ProgramArguments"]
+    assert args[args.index("--superagent-rules") + 1] == str(rules.absolute())
+    path = tmp_path / "test.superagent.plist"
+    path.write_bytes(daemon.render_launchagent_plist(
+        label="test.superagent", config_file=tmp_path / "config.json", superagent_rules=rules,
+    ))
+    status = tmp_path / "status"
+    assert daemon._installed_status_path(path, "test.superagent", tmp_path / "config.json") is not None
+
+
+def test_list_watch_handles_empty_missing_and_invalid_state(workspace, monkeypatch, tmp_path):
     cfg, rules = workspace
     watchers = [WatchTriage(c, rules) for c in (cfg, replace(cfg, wxid="other"), replace(cfg, db_dir=tmp_path))]
     assert len({w.path for w in watchers}) == 3

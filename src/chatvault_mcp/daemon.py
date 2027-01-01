@@ -108,7 +108,8 @@ def _installed_status_path(
         options.remove("--core-only")
     values = dict(zip(options[::2], options[1::2]))
     required = {"--debounce-ms", "--fallback-interval", "--full-sync-interval", "--status-file"}
-    if len(options) != 2 * len(values) or values.keys() - {"--config"} != required:
+    optional = {"--config", "--superagent-rules"}
+    if len(options) != 2 * len(values) or required - values.keys() or values.keys() - (required | optional):
         raise ValueError("Unrecognized LaunchAgent sync arguments")
     if installing or config_file is not None:
         previous = Path(values["--config"]) if "--config" in values else None
@@ -143,8 +144,8 @@ def resolve_daemon_command() -> List[str]:
 
 def _watch_args(
     *, core_only: bool, debounce_ms: int, fallback_interval: float, full_sync_interval: float,
-    status_file: Optional[Path], config_file: Optional[Path], command: Optional[List[str]] = None,
-    label: str = DEFAULT_DAEMON_LABEL,
+    status_file: Optional[Path], config_file: Optional[Path], superagent_rules: Optional[Path] = None,
+    command: Optional[List[str]] = None, label: str = DEFAULT_DAEMON_LABEL,
 ) -> List[str]:
     if debounce_ms < 50:
         raise ValueError("debounce_ms must be >= 50")
@@ -175,6 +176,8 @@ def _watch_args(
         program_args.append("--core-only")
     if config_file is not None:
         program_args.extend(["--config", str(Path(config_file).expanduser().absolute())])
+    if superagent_rules is not None:
+        program_args.extend(["--superagent-rules", str(Path(superagent_rules).expanduser().absolute())])
     return program_args
 
 
@@ -187,14 +190,15 @@ def build_launchagent_plist(
     full_sync_interval: float = 300.0,
     status_file: Optional[Path] = None,
     config_file: Optional[Path] = None,
+    superagent_rules: Optional[Path] = None,
     command: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Construct a LaunchAgent property list dictionary for `chatvault-mcp sync --watch`."""
     valid_label = _validate_label(label)
     program_args = _watch_args(
         core_only=core_only, debounce_ms=debounce_ms, fallback_interval=fallback_interval,
-        full_sync_interval=full_sync_interval, status_file=status_file, config_file=config_file, command=command,
-        label=valid_label,
+        full_sync_interval=full_sync_interval, status_file=status_file, config_file=config_file,
+        superagent_rules=superagent_rules, command=command, label=valid_label,
     )
     return {
         "Label": valid_label,
@@ -306,6 +310,7 @@ class ServiceManager(Protocol):
         full_sync_interval: float = 300.0,
         status_file: Optional[Path] = None,
         config_file: Optional[Path] = None,
+        superagent_rules: Optional[Path] = None,
         print_only: bool = False,
         load: bool = True,
     ) -> Dict[str, Any]: ...
@@ -347,6 +352,7 @@ class _BaseLaunchAgentManager:
         full_sync_interval: float,
         status_file: Optional[Path],
         config_file: Optional[Path],
+        superagent_rules: Optional[Path],
         print_only: bool,
     ) -> tuple[str, Path, Optional[Path], Optional[Dict[str, Any]]]:
         valid_label = _validate_label(label)
@@ -359,6 +365,7 @@ class _BaseLaunchAgentManager:
             full_sync_interval=full_sync_interval,
             status_file=resolved_status,
             config_file=config_file,
+            superagent_rules=superagent_rules,
         )
         if print_only:
             return (
@@ -400,6 +407,7 @@ class LaunchdServiceManager(_BaseLaunchAgentManager):
         full_sync_interval: float = 300.0,
         status_file: Optional[Path] = None,
         config_file: Optional[Path] = None,
+        superagent_rules: Optional[Path] = None,
         print_only: bool = False,
         load: bool = True,
     ) -> Dict[str, Any]:
@@ -412,6 +420,7 @@ class LaunchdServiceManager(_BaseLaunchAgentManager):
             full_sync_interval=full_sync_interval,
             status_file=status_file,
             config_file=config_file,
+            superagent_rules=superagent_rules,
             print_only=print_only,
         )
         if print_payload is not None:
@@ -535,6 +544,7 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
         full_sync_interval: float = 300.0,
         status_file: Optional[Path] = None,
         config_file: Optional[Path] = None,
+        superagent_rules: Optional[Path] = None,
         print_only: bool = False,
         load: bool = True,
     ) -> Dict[str, Any]:
@@ -549,6 +559,7 @@ class UnsupportedServiceManager(_BaseLaunchAgentManager):
             full_sync_interval=full_sync_interval,
             status_file=status_file,
             config_file=config_file,
+            superagent_rules=superagent_rules,
             print_only=print_only,
         )
         if print_payload is not None:
@@ -639,6 +650,7 @@ def install_launchagent(
     full_sync_interval: float = 300.0,
     status_file: Optional[Path] = None,
     config_file: Optional[Path] = None,
+    superagent_rules: Optional[Path] = None,
     print_only: bool = False,
     load: bool = True,
 ) -> Dict[str, Any]:
@@ -652,6 +664,7 @@ def install_launchagent(
         full_sync_interval=full_sync_interval,
         status_file=status_file,
         config_file=config_file,
+        superagent_rules=superagent_rules,
         print_only=print_only,
         load=load,
     )
