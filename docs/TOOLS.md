@@ -220,7 +220,7 @@ The standard stdio server advertises resources and prompts separately from tools
   - `wechat-core://open-loops/{days}`
 - **Optional [memory graph](MEMORY_GRAPH.md) templates** with `CHATVAULT_MCP_GRAPH=1` and `wechat_core_relationships` enabled
   - `wechat-core://graph/{view}`
-  - `wechat-core://graph/{view}/{target}`
+  - `wechat-core://graph/{view}/{target}` (including `view=context` for a contact card)
 - **Prompts (4)**:
   - `pre_meeting_brief(contact, days=90)`
   - `search_multimodal_recall(query)`

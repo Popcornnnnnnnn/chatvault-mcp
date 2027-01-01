@@ -281,9 +281,17 @@ async def test_mcp_opt_in_read_only_live_policy(graph, monkeypatch):
     assert (await read("stats"))["messages"] == 6
     assert (await read("topics/Bob"))["items"][0]["name"] == "Project Secret"
     assert (await read("facts/Bob"))["items"][0]["actor"] == "bob"
-    assert (await read("context/Bob"))["schema"] == "wechat.core.error.v1"
+    _seed_context(graph)
+    graph.update()
+    context = await read("context/Bob")
+    assert context["schema"] == "wechat.graph.v1" and context["view"] == "context"
+    assert context["target"]["id"] == "bob"
+    assert [f["attributes"]["quantity"] for f in context["groups"]["commitments"]] == [10]
+    assert (await read("context/Team"))["schema"] == "wechat.core.error.v1"
     monkeypatch.setenv("CHATVAULT_EXCLUDED_CONTACTS", "Bob")
     assert (await read("topics/Bob"))["schema"] == "wechat.core.error.v1"
+    graph.update()
+    assert (await read("context/Bob"))["target"] is None
     graph.update()
     assert (await read("topics/Bob"))["items"] == []
 

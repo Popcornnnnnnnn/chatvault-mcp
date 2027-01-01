@@ -4861,7 +4861,7 @@ def create_mcp_server(
             def _impl() -> dict:
                 try:
                     # New local CLI views require explicit opt-in here.
-                    if view not in {"stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts"}:
+                    if view not in {"stats", "people", "groups", "members", "neighbors", "interactions", "topics", "facts", "context"}:
                         raise MemoryGraphError("Unknown graph view.")
                     result = LocalGraph(reader, policy_provider).query(view, target)
                 except MemoryGraphError:
@@ -4874,14 +4874,14 @@ def create_mcp_server(
 
         @server.resource(
             "wechat-core://graph/{view}", name="wechat_graph", mime_type="application/json",
-            description="Read a local graph view (stats, people, groups, interactions, topics, facts).",
+            description="Read a local graph view (stats, people, groups, interactions, topics, facts, context).",
         )
         def resource_graph(view: str) -> str:
             return _graph_resource(view)
 
         @server.resource(
             "wechat-core://graph/{view}/{target}", name="wechat_graph_target", mime_type="application/json",
-            description="Read members, neighbors, interactions, topics or facts by exact ID or unique display name.",
+            description="Read members, neighbors, interactions, topics, facts or a contact context card by exact ID or unique display name.",
         )
         def resource_graph_target(view: str, target: str) -> str:
             return _graph_resource(view, unquote(target))
