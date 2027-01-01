@@ -18,8 +18,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import closing
 import hashlib
+import json
 from pathlib import Path
+import sqlite3
 
 from chatvault_mcp.config import Config
 from chatvault_mcp.db.reader import HistoryReader
@@ -37,6 +40,24 @@ class WatchTriage:
         scope = "\0".join((config.wxid, str(config.db_dir.resolve()), str(self.directory.resolve())))
         key = hashlib.blake2b(scope.encode(), digest_size=16).hexdigest()
         self.path = config.runtime_dir / "superagent" / f"{key}.sqlite"
+
+    def alerts(self, limit: int = 50) -> list[dict]:
+        """Read recent archived alerts without creating or changing the watch database."""
+        if not 1 <= limit <= 500:
+            raise ValueError("Limit must be between 1 and 500.")
+        if not self.path.exists():
+            return []
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT summary FROM alerts_v1 ORDER BY at DESC, id DESC LIMIT ?", (limit,),
+            ).fetchall()
+        alerts = []
+        for (raw,) in rows:
+            value = json.loads(raw)
+            if not isinstance(value, dict) or value.get("schema") != "chatvault.superagent.alert.v1":
+                raise ValueError("Invalid triage state.")
+            alerts.append(value)
+        return alerts
 
     def evaluate_once(self) -> Counter[str]:
         """Commit the alerts, limits and offsets together. Failed cycles can be replayed."""

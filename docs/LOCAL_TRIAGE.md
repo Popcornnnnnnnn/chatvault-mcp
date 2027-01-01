@@ -84,6 +84,16 @@ larger inputs into separate runs. On an input error, queued summaries are
 discarded. Interrupts already written can repeat on retry. Deduplicate them
 by `alert_id` downstream.
 
+## Read recorded watch alerts
+
+When `sync --watch --superagent-rules FILE` is enabled, accepted alerts are archived in the private per-account watch triage database. Read the most recent alerts without changing that state or reading message bodies:
+
+```sh
+chatvault-mcp triage --rules FILE --list-watch --limit 20
+```
+
+The command prints one metadata-only alert JSON object per line, newest first, using the same `chatvault.superagent.alert.v1` fields as input mode. It requires the same root configuration and rules file as the watch, rejects input files and batch/state options, and prints nothing when no watch state exists yet. A missing or unreadable state is a nonzero error with a fixed message; the private state is never created by listing.
+
 ## Use an existing trigger archive
 
 ```sh

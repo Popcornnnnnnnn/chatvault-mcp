@@ -90,6 +90,33 @@ def test_cli_opt_in_and_private_output(workspace, monkeypatch):
         assert path.stat().st_mode & 0o777 == 0o600
     for sensitive in ("private-canary", "wxid_", "room_team", "Alice", "BobSecret"):
         assert sensitive not in result.output and sensitive.encode() not in path.read_bytes()
+    listed = runner.invoke(main, ["triage", "--rules", str(rules), "--list-watch"])
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.output) == alert
+    limited = runner.invoke(main, ["triage", "--rules", str(rules), "--list-watch", "--limit", "1"])
+    assert limited.exit_code == 0 and json.loads(limited.output) == alert
+    assert runner.invoke(main, ["triage", "--list-watch"]).exit_code == 1
+    assert runner.invoke(
+        main, ["triage", "--rules", str(rules), "--list-watch", "--batch-digest"],
+    ).exit_code == 1
+
+
+def test_list_watch_handles_empty_missing_and_invalid_state(workspace, monkeypatch, tmp_path):
+    cfg, rules = workspace
+    monkeypatch.setattr("chatvault_mcp.cli.load_config", lambda **kwargs: cfg)
+    runner = CliRunner()
+    missing = runner.invoke(main, ["triage", "--rules", str(rules), "--list-watch"])
+    assert missing.exit_code == 0 and not missing.output
+    watcher = WatchTriage(cfg, rules)
+    watcher.path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(watcher.path)) as db, db:
+        db.execute("CREATE TABLE alerts_v1 (id TEXT, chat TEXT, at INTEGER, summary TEXT)")
+        db.execute("INSERT INTO alerts_v1 VALUES ('bad', 'chat', 1, 'not-json')")
+    invalid = runner.invoke(main, ["triage", "--rules", str(rules), "--list-watch"])
+    assert invalid.exit_code == 1 and "not-json" not in invalid.output
+    assert runner.invoke(
+        main, ["triage", "--rules", str(rules), "--list-watch", "other.jsonl"],
+    ).exit_code == 1
 
 
 def test_late_arrivals_restart_and_independent_scopes(workspace, tmp_path):
