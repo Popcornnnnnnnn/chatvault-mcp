@@ -88,7 +88,7 @@ chatvault-mcp timeline --limit 50 --redact                     # cross-session t
 chatvault-mcp import-zip ./chat-export.zip --json              # import a merged-forward ZIP
 chatvault-mcp report daily --days 7 --redact -o digest.html    # interactive offline HTML report
 chatvault-mcp group-digest --group ID --yesterday              # read-only group text digest (JSON with sync coverage)
-chatvault-mcp e2e-sync demo                                    # offline demo of encrypted snapshots and two-device convergence
+chatvault-mcp e2e-sync demo                                    # offline demo of two-device incremental sync and convergence
 chatvault-mcp triage --rules triage.json --list-watch          # read-only list of archived SuperAgent metadata alerts
 chatvault-mcp export obsidian --session wxid_alice -o vault    # private Obsidian Markdown export (0600/0700)
 chatvault-mcp send filehelper "Draft note" --stage             # 4.2+ default: stage draft without pressing Send
@@ -209,7 +209,7 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Moments** | Browse and search cached posts, including shared links, Channels cards and places, and export photos and videos |
 | **Moments interactions** (opt-in) | See likes and comments from your notifications |
-| **Moments actions** (macOS, optional helper, opt-in) | Review and approve a like, unlike, comment, reply or publish through a local command adapter; an example UI helper ships in the source and changes real Moments |
+| **Moments actions** (macOS, optional helper, opt-in) | Review and approve a like, unlike, comment, reply or publish through a local command adapter; an example UI helper ships in the source and can change real Moments |
 | **Favorites** | Search saved messages, links, notes and chat records |
 | **Group members** | See the owner and the member list |
 | **Group signups** (opt-in) | Look up signup lists and who joined |
@@ -257,7 +257,7 @@ Once you've connected your own chats, try asking:
 
 | Feature | What it does |
 | --- | --- |
-| **Hide list** | Hide contacts, groups, tags or specific members inside one group. Reads, statistics, exports and local triage all apply the rules; if the settings cannot be read, access is refused |
+| **Hide list** | Hide contacts, groups, tags or specific members inside one group. Reads, statistics, exports and reports all apply the rules; if the settings cannot be read, access is refused |
 | **Redaction** | Mask phone numbers, emails, ID numbers and links in the commands and tools that support it |
 | **Read-only mode** | Expose only reading tools with `--read-only` |
 | **Prompt-injection guard** | Mark chat content as untrusted data and hold suspicious cross-chat sends |

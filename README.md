@@ -89,7 +89,7 @@ chatvault-mcp timeline --limit 50 --redact                      # 跨会话时�
 chatvault-mcp import-zip ./chat-export.zip --json               # 导入合并转发 ZIP
 chatvault-mcp report daily --days 7 --redact -o digest.html     # 生成零依赖交互式 HTML 日报
 chatvault-mcp group-digest --group ID --yesterday               # 只读群文本日报（JSON，附同步覆盖范围）
-chatvault-mcp e2e-sync demo                                     # 离线演示加密快照与两台模拟设备收敛
+chatvault-mcp e2e-sync demo                                     # 离线演示双设备增量同步与收敛
 chatvault-mcp triage --rules triage.json --list-watch           # 只读查看 SuperAgent 已归档的元数据提醒
 chatvault-mcp export obsidian --session wxid_alice -o vault     # 私有导出 Obsidian Markdown (0600/0700)
 chatvault-mcp send filehelper "草稿预览" --stage                # 4.2+ 默认外发：只暂存草稿，不代按发送
@@ -208,7 +208,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 | --- | --- |
 | **朋友圈** | 浏览和搜索已缓存的动态，包括分享链接、视频号卡片和地点，并导出图片与视频 |
 | **朋友圈互动**（需开启） | 查看互动通知里的点赞和评论 |
-| **朋友圈操作**（macOS，可选助手，需开启） | 通过本地命令适配器审核后点赞、取消赞、评论、回复或发布；示例 UI 助手随源码提供，操作会改动真实朋友圈 |
+| **朋友圈操作**（macOS，可选助手，需开启） | 通过本地命令适配器审核后点赞、取消赞、评论、回复或发布；示例 UI 助手随源码提供，可能改动真实朋友圈 |
 | **收藏** | 搜索收藏的消息、链接、笔记和聊天记录 |
 | **群成员** | 查看群主和成员名单 |
 | **群接龙**（需开启） | 查询接龙内容和参与人 |
@@ -256,7 +256,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 | 功能 | 能做什么 |
 | --- | --- |
-| **隐藏名单** | 按联系人、群、标签或指定群成员隐藏内容；群成员规则只在该群内生效。查询、统计、导出和本地筛选都会遵守，设置读不出来时拒绝读取 |
+| **隐藏名单** | 按联系人、群、标签或指定群成员隐藏内容；群成员规则只在该群内生效。查询、统计、导出和报告都会遵守，设置读不出来时拒绝读取 |
 | **脱敏** | 在支持的命令和工具里遮盖手机号、邮箱、证件号和链接 |
 | **只读模式** | 用 `--read-only` 只开放读取类工具 |
 | **防提示词注入** | 把聊天内容标记为不可信数据，拦下可疑的跨会话外发 |
