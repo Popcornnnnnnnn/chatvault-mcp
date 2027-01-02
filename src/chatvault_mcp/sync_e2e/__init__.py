@@ -62,6 +62,7 @@ from chatvault_mcp.sync_e2e.model import (
 from chatvault_mcp.sync_e2e.relay import FileRelay, MemoryRelay, Relay, RelayError, RelayRecord
 from chatvault_mcp.sync_e2e.snapshot import (
     DirectoryTransport,
+    HttpSnapshotTransport,
     SnapshotClient,
     SnapshotConflict,
     SnapshotDiff,
@@ -71,6 +72,7 @@ from chatvault_mcp.sync_e2e.snapshot import (
 
 __all__ = [
     "DirectoryTransport",
+    "HttpSnapshotTransport",
     "SnapshotClient",
     "SnapshotConflict",
     "SnapshotDiff",

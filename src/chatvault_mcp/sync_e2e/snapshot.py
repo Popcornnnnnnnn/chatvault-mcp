@@ -8,12 +8,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import re
 import struct
 from typing import Protocol
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from chatvault_mcp.private_files import cross_process_file_lock, private_output
 from chatvault_mcp.sync_e2e.crypto import (
@@ -69,6 +73,79 @@ class DirectoryTransport:
                 raise SnapshotConflict("Relay changed during publication. Check status and pull first.")
             with private_output(self.path, replace=expected is not None) as stream:
                 stream.write(blob)
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class HttpSnapshotTransport:
+    """Opaque HTTP object relay using conditional ETag writes for compare-and-swap.
+
+    The server must return bytes on GET (404 when absent) and accept PUT with
+    either ``If-None-Match: *`` (absent expected head) or a strong ``If-Match``
+    matching the SHA-256 hex of the previous blob. It must atomically compare
+    and replace before responding and return 200, 201 or 204 on success, or
+    404/409/412 on a missing or mismatched base. Redirects are not followed.
+    """
+
+    local_root = None
+
+    def __init__(self, url: str, *, token: str | None = None, timeout: float = 15.0):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("Relay URL must use http or https.")
+        self.url = url
+        self._token = token or None
+        self.timeout = timeout
+        self._opener = build_opener(_NoRedirect())
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/octet-stream"}
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def read(self) -> bytes | None:
+        request = Request(self.url, method="GET", headers=self._headers())
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                data = response.read(_MAX_BLOB + 1)
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            if exc.code in (401, 403):
+                raise SyncError("Relay authentication failed.") from None
+            raise SyncError("Relay request failed.") from None
+        except (URLError, TimeoutError, OSError, HTTPException, ValueError):
+            raise SyncError("Relay request failed.") from None
+        if len(data) > _MAX_BLOB:
+            raise SyncError("Relay snapshot size limit exceeded.")
+        return data
+
+    def compare_and_swap(self, expected: bytes | None, blob: bytes) -> None:
+        if len(blob) > _MAX_BLOB:
+            raise SyncError("Relay snapshot size limit exceeded.")
+        headers = self._headers()
+        headers["Content-Type"] = "application/octet-stream"
+        if expected is None:
+            headers["If-None-Match"] = "*"
+        else:
+            headers["If-Match"] = f'"{expected.hex()}"'
+        request = Request(self.url, data=blob, method="PUT", headers=headers)
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                if response.status not in (200, 201, 204):
+                    raise SyncError("Relay request failed.")
+        except HTTPError as exc:
+            if exc.code in (404, 409, 412):
+                raise SnapshotConflict("Relay changed during publication. Check status and pull first.") from None
+            if exc.code in (401, 403):
+                raise SyncError("Relay authentication failed.") from None
+            raise SyncError("Relay request failed.") from None
+        except (URLError, TimeoutError, OSError, HTTPException, ValueError):
+            raise SyncError("Relay request failed.") from None
 
 
 @dataclass(frozen=True)

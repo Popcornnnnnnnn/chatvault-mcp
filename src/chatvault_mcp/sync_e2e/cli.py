@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -17,7 +18,7 @@ import click
 from chatvault_mcp.sync_e2e.crypto import DecryptionError, SyncError
 from chatvault_mcp.sync_e2e.demo import run_demo
 from chatvault_mcp.sync_e2e.relay import RelayError
-from chatvault_mcp.sync_e2e.snapshot import DirectoryTransport, SnapshotClient
+from chatvault_mcp.sync_e2e.snapshot import DirectoryTransport, HttpSnapshotTransport, SnapshotClient
 
 
 @click.group("e2e-sync")
@@ -35,15 +36,28 @@ from chatvault_mcp.sync_e2e.snapshot import DirectoryTransport, SnapshotClient
     show_default=True,
     help="Directory shared by clients of one vault.",
 )
+@click.option(
+    "--relay-url",
+    default=None,
+    help="HTTP(S) URL of one opaque snapshot object, used instead of --relay.",
+)
 @click.option("--passphrase-stdin", is_flag=True, help="Read one passphrase line from stdin instead of prompting.")
 @click.pass_context
-def e2e_sync(ctx: click.Context, state_dir: Path, relay: Path, passphrase_stdin: bool) -> None:
+def e2e_sync(
+    ctx: click.Context, state_dir: Path, relay: Path, relay_url: str | None, passphrase_stdin: bool,
+) -> None:
     """Exchange encrypted export snapshots or run the offline delta demo."""
-    ctx.obj = (state_dir, relay, passphrase_stdin)
+    ctx.obj = (state_dir, relay, relay_url, passphrase_stdin)
 
 
 def _run(operation, *args: Path) -> None:
-    state_dir, relay, from_stdin = click.get_current_context().obj
+    state_dir, relay, relay_url, from_stdin = click.get_current_context().obj
+    transport = None
+    if relay_url is not None:
+        try:
+            transport = HttpSnapshotTransport(relay_url, token=os.environ.get("CHATVAULT_E2E_RELAY_TOKEN"))
+        except ValueError:
+            raise click.ClickException("Invalid relay URL. Use http or https.") from None
     if from_stdin:
         password = sys.stdin.readline().rstrip("\r\n")
     else:
@@ -51,7 +65,9 @@ def _run(operation, *args: Path) -> None:
             "Vault passphrase", hide_input=True, confirmation_prompt=operation is SnapshotClient.init
         )
     try:
-        client = SnapshotClient(state_dir, DirectoryTransport(relay))
+        if transport is None:
+            transport = DirectoryTransport(relay)
+        client = SnapshotClient(state_dir, transport)
         status = operation(client, password, *args)
     except DecryptionError:
         raise click.ClickException("Authentication failed. Check passphrase, relay and client state.") from None

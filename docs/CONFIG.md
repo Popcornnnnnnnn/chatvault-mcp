@@ -169,6 +169,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | Variable | Default | Purpose |
 |---|---|---|
 | `CHATVAULT_CONFIG_FILE` | `~/.config/chatvault-mcp/config.json` | Path to JSON config file |
+| `CHATVAULT_E2E_RELAY_TOKEN` | unset | Optional bearer token for `e2e-sync --relay-url`; never printed. |
 | `CHATVAULT_DB_DIR` | Auto-discovered | Path to Desktop Chat 4.x `db_storage` folder |
 | `CHATVAULT_KEYS_FILE` | `~/.config/chatvault-mcp/keys.json` | Path to extracted encryption keys |
 | `CHATVAULT_DECRYPTED_DIR` | `~/.local/share/chatvault-mcp/decrypted` | Path for decrypted SQLite shards |
