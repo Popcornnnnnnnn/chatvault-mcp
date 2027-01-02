@@ -48,6 +48,8 @@ class NotificationPolicy(BaseModel):
     routes: list[Literal["interrupt", "digest"]] = Field(default_factory=lambda: ["interrupt"])
     retry_seconds: int = Field(default=30, ge=5, le=3600)
     max_attempts: int = Field(default=3, ge=1, le=10)
+    digest_times: list[str] = Field(default_factory=list)
+    utc_offset_minutes: int = Field(default=0, ge=-14 * 60, le=14 * 60)
 
     @field_validator("routes")
     @classmethod
@@ -55,6 +57,41 @@ class NotificationPolicy(BaseModel):
         if len(set(value)) != len(value):
             raise ValueError("Duplicate notification route")
         return value
+
+    @field_validator("digest_times")
+    @classmethod
+    def valid_digest_times(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate digest time")
+        for item in value:
+            if (
+                len(item) != 5
+                or item[2] != ":"
+                or not item[:2].isascii()
+                or not item[:2].isdigit()
+                or not item[3:].isascii()
+                or not item[3:].isdigit()
+                or int(item[:2]) > 23
+                or int(item[3:]) > 59
+            ):
+                raise ValueError("Digest time must be HH:MM")
+        return sorted(value)
+
+
+def next_digest_slot(at: int, times: list[str], offset_minutes: int = 0) -> int:
+    """Return the first scheduled local minute strictly after ``at``."""
+    if not times:
+        return 0
+    local = int(at) + offset_minutes * 60
+    day, second = divmod(local, 86400)
+    ordered = sorted(times)
+    for item in ordered:
+        slot = day * 86400 + (int(item[:2]) * 60 + int(item[3:])) * 60
+        if slot > local:
+            return slot - offset_minutes * 60
+    first = ordered[0]
+    next_day = day + 1
+    return next_day * 86400 + (int(first[:2]) * 60 + int(first[3:])) * 60 - offset_minutes * 60
 
 
 class Settings(BaseModel):
@@ -151,7 +188,14 @@ def alert_history(path: Path | None = None, *, watch: bool = False) -> Iterator[
                     "CREATE TABLE IF NOT EXISTS notifications_v1 ("
                     "alert_id TEXT PRIMARY KEY, route TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
                     "status TEXT NOT NULL DEFAULT 'pending', next_attempt_at INTEGER NOT NULL DEFAULT 0, "
-                    "last_outcome TEXT)"
+                    "last_outcome TEXT, digest_slot_at INTEGER NOT NULL DEFAULT 0)"
+                )
+                columns = {row[1] for row in db.execute("PRAGMA table_info(notifications_v1)")}
+                if "digest_slot_at" not in columns:
+                    db.execute("ALTER TABLE notifications_v1 ADD COLUMN digest_slot_at INTEGER NOT NULL DEFAULT 0")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS notifications_due "
+                    "ON notifications_v1(status, next_attempt_at)"
                 )
             else:
                 db.execute("CREATE TABLE IF NOT EXISTS alerts_v1 (id TEXT PRIMARY KEY, chat TEXT, at INTEGER)")
@@ -209,7 +253,7 @@ class BatchDigest:
 class LocalTriage:
     def __init__(
         self, settings: Settings, privacy: PrivacyPolicy, history: sqlite3.Connection,
-        *, metadata: SessionMetaIndex | None = None,
+        *, metadata: SessionMetaIndex | None = None, notify_now: int | None = None,
     ):
         if privacy.excluded_tags and metadata is None:
             raise ValueError("JSONL has no authoritative tag metadata")
@@ -217,6 +261,7 @@ class LocalTriage:
         self.settings = settings
         self.privacy = privacy
         self.history = history
+        self.notify_now = notify_now
         self.engine = TriageEngine(Tier0Rules(**settings.tier0))
         self.firewall = AttentionFirewall(AttentionPolicy(**settings.attention))
 
@@ -303,9 +348,18 @@ class LocalTriage:
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications_v1'"
                 ).fetchone()
             ):
+                next_attempt = 0
+                digest_slot = 0
+                if alert["route"] == "digest" and self.settings.notify.digest_times:
+                    scheduled_from = at if self.notify_now is None else self.notify_now
+                    next_attempt = next_digest_slot(
+                        scheduled_from, self.settings.notify.digest_times, self.settings.notify.utc_offset_minutes,
+                    )
+                    digest_slot = next_attempt
                 db.execute(
-                    "INSERT OR IGNORE INTO notifications_v1(alert_id, route) VALUES (?,?)",
-                    (alert["alert_id"], alert["route"]),
+                    "INSERT OR IGNORE INTO notifications_v1(alert_id, route, next_attempt_at, digest_slot_at) "
+                    "VALUES (?,?,?,?)",
+                    (alert["alert_id"], alert["route"], next_attempt, digest_slot),
                 )
         else:
             db.execute("DELETE FROM alerts_v1 WHERE at<=?", (now - 2 * _RETENTION,))

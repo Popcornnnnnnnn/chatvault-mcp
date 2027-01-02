@@ -1922,6 +1922,7 @@ def run_sync_watch(
     stop_event: Optional[threading.Event] = None,
     on_cycle: Optional[Callable[[SyncSummary, str], None]] = None,
     on_idle: Optional[Callable[[], None]] = None,
+    on_tick: Optional[Callable[[], None]] = None,
 ) -> SyncSummary:
     """Run continuous native-watch incremental sync with fallback sweeps."""
     from chatvault_mcp.watcher.factory import create_watcher
@@ -1973,14 +1974,17 @@ def run_sync_watch(
                 changed = False
                 has_native_watch = watcher is not None and watcher.is_event_driven
                 if has_native_watch:
-                    wait_s = min(fallback_s, 1.0) if stop_event is not None else fallback_s
+                    wait_s = min(fallback_s, 1.0) if (stop_event is not None or on_tick is not None) else fallback_s
                     changed = watcher.wait(timeout=wait_s)
                 else:
-                    if _interruptible_sleep(min(fallback_s, 1.0), stop_event):
+                    sleep_s = min(fallback_s, 1.0) if (stop_event is not None or on_tick is not None) else fallback_s
+                    if _interruptible_sleep(sleep_s, stop_event):
                         break
 
                 if stop_event is not None and stop_event.is_set():
                     break
+                if on_tick is not None:
+                    on_tick()
 
                 now = time.monotonic()
                 if not core_only and (now - last_full_ts) >= full_s:

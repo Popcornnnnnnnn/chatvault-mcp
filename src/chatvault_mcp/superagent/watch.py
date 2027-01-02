@@ -76,36 +76,36 @@ class WatchTriage:
         with alert_history(self.path, watch=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                "SELECT n.alert_id,n.attempts,a.summary FROM notifications_v1 n "
-                "JOIN alerts_v1 a ON a.id=n.alert_id "
+                "SELECT n.alert_id,n.attempts,n.route,n.next_attempt_at,n.digest_slot_at,a.summary "
+                "FROM notifications_v1 n JOIN alerts_v1 a ON a.id=n.alert_id "
                 "WHERE n.status='pending' AND n.attempts < ? AND n.next_attempt_at <= ? "
-                "ORDER BY a.at, n.alert_id LIMIT 100",
+                "ORDER BY a.at, n.alert_id",
                 (policy.max_attempts, current),
             ).fetchall()
-            for alert_id, attempts, raw in rows:
-                try:
-                    alert = json.loads(raw)
-                    if not isinstance(alert, dict) or alert.get("schema") != "chatvault.superagent.alert.v1":
-                        raise ValueError("Invalid triage state.")
-                    priority = str(alert.get("priority") or "P2")[:8]
-                    event_type = str(alert.get("event_type") or "message")[:60]
-                    route = str(alert.get("route") or "digest")[:16]
-                    reference = str(alert.get("session_ref") or "")[:8]
-                    reasons = [str(reason)[:40] for reason in alert.get("reasons", [])[:2]]
-                    detail = " · ".join(part for part in (route, reference, ", ".join(reasons)) if part)
-                    outcome = send(
-                        title=f"ChatVault · {priority}", message=detail, subtitle=event_type, platform=sys.platform,
-                    )
-                except Exception:
-                    outcome = "notify_error"
-                try:
-                    success = isinstance(outcome, str) and outcome.startswith("notified_")
-                except Exception:
-                    success = False
+            batches: list[tuple[str, int, list[tuple]]] = []
+            digest_groups: dict[int, list[tuple]] = {}
+            for row in rows:
+                _alert_id, _attempts, route, next_attempt_at, digest_slot_at, _raw = row
+                if route == "digest" and int(digest_slot_at) > 0:
+                    slot = int(digest_slot_at)
+                    group = digest_groups.get(slot)
+                    if group is None:
+                        group = []
+                        digest_groups[slot] = group
+                        batches.append(("digest", slot, group))
+                    group.append(row)
+                else:
+                    batches.append(("single", 0, [row]))
+
+            def finish(alert_id: str, summary: str, attempts: int, outcome: str, success: bool) -> None:
                 attempts += 1
                 if success:
-                    alert["notification_sent"] = True
-                    db.execute("UPDATE alerts_v1 SET summary=? WHERE id=?", (json.dumps(alert), alert_id))
+                    try:
+                        alert = json.loads(summary)
+                        alert["notification_sent"] = True
+                        db.execute("UPDATE alerts_v1 SET summary=? WHERE id=?", (json.dumps(alert), alert_id))
+                    except Exception as exc:
+                        raise RuntimeError("Cannot mark notification state") from exc
                     db.execute(
                         "UPDATE notifications_v1 SET attempts=?,status='sent',last_outcome=? WHERE alert_id=?",
                         (attempts, str(outcome)[:64], alert_id),
@@ -125,18 +125,63 @@ class WatchTriage:
                         (attempts, str(outcome)[:64], current + policy.retry_seconds, alert_id),
                     )
                     counts["retry"] += 1
+
+            for kind, _slot, group in batches:
+                if kind == "digest":
+                    outcome = ""
+                    alerts: list[dict] = []
+                    summaries = [(row[0], row[5], row[1]) for row in group]
+                    try:
+                        for _alert_id, _attempts, _route, _next, _slot, raw in group:
+                            alert = json.loads(raw)
+                            if not isinstance(alert, dict) or alert.get("schema") != "chatvault.superagent.alert.v1":
+                                raise ValueError("Invalid triage state.")
+                            alerts.append(alert)
+                        sessions = {str(alert.get("session_ref") or "") for alert in alerts}
+                        outcome = send(
+                            title=f"ChatVault · digest ({len(group)})",
+                            message=f"{len(group)} alerts · {len(sessions)} conversations",
+                            subtitle="scheduled digest",
+                            platform=sys.platform,
+                        )
+                    except Exception:
+                        outcome = "notify_error"
+                    success = isinstance(outcome, str) and outcome.startswith("notified_")
+                    for alert_id, raw, attempts in summaries:
+                        finish(alert_id, raw, attempts, outcome, success)
+                    continue
+                for alert_id, attempts, _route, _next, _slot, raw in group:
+                    try:
+                        alert = json.loads(raw)
+                        if not isinstance(alert, dict) or alert.get("schema") != "chatvault.superagent.alert.v1":
+                            raise ValueError("Invalid triage state.")
+                        priority = str(alert.get("priority") or "P2")[:8]
+                        event_type = str(alert.get("event_type") or "message")[:60]
+                        route = str(alert.get("route") or "digest")[:16]
+                        reference = str(alert.get("session_ref") or "")[:8]
+                        reasons = [str(reason)[:40] for reason in alert.get("reasons", [])[:2]]
+                        detail = " · ".join(part for part in (route, reference, ", ".join(reasons)) if part)
+                        outcome = send(
+                            title=f"ChatVault · {priority}", message=detail, subtitle=event_type,
+                            platform=sys.platform,
+                        )
+                    except Exception:
+                        outcome = "notify_error"
+                    success = isinstance(outcome, str) and outcome.startswith("notified_")
+                    finish(alert_id, raw, attempts, outcome, success)
         return counts
 
-    def evaluate_once(self) -> Counter[str]:
+    def evaluate_once(self, *, now: int | None = None) -> Counter[str]:
         """Commit the alerts, limits and offsets together. Failed cycles can be replayed."""
         policy = self.policy.get()
+        clock = int(time.time()) if now is None else int(now)
         with HistoryReader(self.directory) as reader, alert_history(self.path, watch=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
             before = reader.message_revision(include_metadata=True)
             if not policy.is_empty and not reader.contact_db.is_file():
                 raise PrivacyMetadataError("Contact metadata unavailable")
             metadata = SessionMetaIndex.build(reader, policy=policy)
-            pipeline = LocalTriage(self.settings, policy, db, metadata=metadata)
+            pipeline = LocalTriage(self.settings, policy, db, metadata=metadata, notify_now=clock)
             counts = self._scan(reader, pipeline)
             if before != reader.message_revision(include_metadata=True) or policy != self.policy.get():
                 raise RuntimeError("Snapshot or exclusions changed during triage")

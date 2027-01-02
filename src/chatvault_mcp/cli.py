@@ -1084,6 +1084,19 @@ def sync(
             except Exception as exc:
                 click.secho(f"  Warning: could not initialize watch triggers: {exc}", fg="yellow")
 
+        def _notify_superagent() -> None:
+            if triage is None:
+                return
+            try:
+                notified = triage.notify_once()
+                if notified:
+                    parts = " ".join(
+                        f"{name}={notified[name]}" for name in ("sent", "retry", "abandoned") if notified[name]
+                    )
+                    click.echo(f"  superagent notify: {parts}")
+            except Exception:
+                click.echo("  SuperAgent notification failed. Will retry on the next sync cycle.", err=True)
+
         def _on_cycle(cycle_summary: Any, reason: str) -> None:
             click.echo(
                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
@@ -1098,15 +1111,7 @@ def sync(
                         click.echo(f"  superagent: interrupt={counts['interrupt']} digest={counts['digest']}")
                 except Exception:
                     click.echo("  SuperAgent triage failed. Will retry on the next sync cycle.", err=True)
-                try:
-                    notified = triage.notify_once()
-                    if notified:
-                        parts = " ".join(
-                            f"{name}={notified[name]}" for name in ("sent", "retry", "abandoned") if notified[name]
-                        )
-                        click.echo(f"  superagent notify: {parts}")
-                except Exception:
-                    click.echo("  SuperAgent notification failed. Will retry on the next sync cycle.", err=True)
+                _notify_superagent()
             if trigger_engine is not None and trigger_reader is not None:
                 try:
                     trigger_reader.refresh()
@@ -1158,6 +1163,7 @@ def sync(
                 stop_event=stop_event,
                 on_cycle=_on_cycle,
                 on_idle=_retry_images,
+                on_tick=_notify_superagent,
             )
         finally:
             if trigger_reader is not None and hasattr(trigger_reader, "shards"):

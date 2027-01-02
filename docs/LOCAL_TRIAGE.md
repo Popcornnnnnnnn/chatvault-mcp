@@ -133,7 +133,7 @@ Use the normal root `--config` for privacy and a separate JSON object for
 chatvault-mcp --config config.json triage --rules triage.json messages.jsonl
 ```
 
-`notify` is optional and disabled by default. `enabled: true` delivers local desktop notifications for new alerts recorded by `sync --watch`; `routes` defaults to `["interrupt"]` and accepts `"interrupt"` and/or `"digest"` (no duplicates). `retry_seconds` defaults to 30 (5–3600) and `max_attempts` to 3 (1–10). Notifications contain only metadata fields (priority, event type, route, opaque session reference and reason codes), never message text, names or sender IDs. See [SuperAgent watch triage](CONFIG.md#superagent-watch-triage).
+`notify` is optional and disabled by default. `enabled: true` delivers local desktop notifications for new alerts recorded by `sync --watch`; `routes` defaults to `["interrupt"]` and accepts `"interrupt"` and/or `"digest"` (no duplicates). `retry_seconds` defaults to 30 (5–3600), `max_attempts` to 3 (1–10). `digest_times` defaults to an empty list; when nonempty, digest-routed alerts are batched until the next scheduled local `HH:MM` slot and sent as one metadata-only summary, with `utc_offset_minutes` (default 0, −840–840) selecting the local offset. Notifications contain only metadata fields (priority, event type, route, opaque session reference and reason codes, or digest counts), never message text, names or sender IDs. See [SuperAgent watch triage](CONFIG.md#superagent-watch-triage).
 
 Example `triage.json` with a 30-second cooldown and quiet hours in UTC+8:
 

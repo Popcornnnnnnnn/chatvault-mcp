@@ -928,6 +928,38 @@ def test_run_sync_watch_idle_sweep_rechecks_media_without_replaying_cycle(
     assert events == ["sync", "initial", "sync", "idle"]
 
 
+def test_run_sync_watch_calls_on_tick_while_idle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    stop = threading.Event()
+    elapsed = 0.0
+    events = []
+
+    def wait(timeout):
+        nonlocal elapsed
+        elapsed += timeout
+        if elapsed > 2.5:
+            stop.set()
+        return False
+
+    watcher = SimpleNamespace(is_event_driven=True, wait=wait, close=lambda: None)
+    manager = SimpleNamespace(
+        config=SimpleNamespace(db_dir=tmp_path),
+        sync_all=lambda **kwargs: SyncSummary(up_to_date=1),
+        sync_core_if_stale=lambda **kwargs: SyncSummary(up_to_date=1),
+    )
+    monkeypatch.setattr("chatvault_mcp.watcher.factory.create_watcher", lambda *a, **kw: watcher)
+    monkeypatch.setattr("chatvault_mcp.crypto.sync.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    run_sync_watch(
+        manager,
+        core_only=True,
+        fallback_interval=60,
+        stop_event=stop,
+        on_tick=lambda: events.append("tick"),
+    )
+
+    assert len(events) >= 2
+
+
 def test_run_sync_watch_starts_watcher_before_initial_and_syncs_non_core_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

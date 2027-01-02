@@ -29,7 +29,7 @@ from chatvault_mcp.cli import main
 from chatvault_mcp.crypto.sync import SyncSummary
 from chatvault_mcp.db.shards import md5_table
 from chatvault_mcp.privacy_scope import PrivacyMetadataError
-from chatvault_mcp.superagent.local import LocalTriage
+from chatvault_mcp.superagent.local import LocalTriage, alert_history
 from chatvault_mcp.superagent.watch import WatchTriage
 from tests.test_security_wave import _build_synthetic_db
 
@@ -312,3 +312,243 @@ def test_same_chat_across_shards_and_source_mention(workspace):
     assert watcher.evaluate_once() == {"digest": 1, "interrupt": 1}
     assert not WatchTriage(cfg, rules).evaluate_once()
     assert [alert["priority"] for alert in summaries(watcher.path)] == ["P2", "P0"]
+
+
+def test_scheduled_digest_batches_retries_and_dedupes(workspace):
+    cfg, rules = workspace
+    base = 1798761600  # 2027-01-01 00:00 UTC
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "max_per_minute": 100,
+        "attention": {"focus_mode": True},
+        "notify": {
+            "enabled": True,
+            "routes": ["digest"],
+            "retry_seconds": 5,
+            "max_attempts": 2,
+            "digest_times": ["12:00", "18:00"],
+        },
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once(now=base + 10 * 3600)
+    append(cfg, 4101, base + 11 * 3600)
+    append(cfg, 4102, base + 11 * 3600 + 60)
+    assert watcher.evaluate_once(now=base + 11 * 3600 + 60) == {"digest": 2}
+    with closing(sqlite3.connect(watcher.path)) as db:
+        assert db.execute(
+            "SELECT next_attempt_at FROM notifications_v1 ORDER BY next_attempt_at", (),
+        ).fetchall() == [(base + 12 * 3600,), (base + 12 * 3600,)]
+    calls = []
+
+    def notifier(**kwargs):
+        calls.append(kwargs)
+        return "notify_error"
+
+    assert not watcher.notify_once(now=base + 12 * 3600 - 1, notifier=notifier)
+    assert watcher.notify_once(now=base + 12 * 3600, notifier=notifier) == {"retry": 2}
+    assert len(calls) == 1
+    assert calls[0]["title"] == "ChatVault · digest (2)"
+    assert "2 alerts" in calls[0]["message"] and "1 conversations" in calls[0]["message"]
+    assert not any(alert["notification_sent"] for alert in watcher.alerts())
+
+    def success(**kwargs):
+        calls.append(kwargs)
+        return "notified_test"
+
+    assert watcher.notify_once(now=base + 12 * 3600 + 5, notifier=success) == {"sent": 2}
+    assert all(alert["notification_sent"] for alert in watcher.alerts())
+    assert len(calls) == 2
+    assert not watcher.notify_once(now=base + 12 * 3600 + 10, notifier=success)
+    assert len(calls) == 2
+
+    append(cfg, 4103, base + 13 * 3600)
+    assert watcher.evaluate_once(now=base + 13 * 3600) == {"digest": 1}
+    assert watcher.notify_once(now=base + 18 * 3600, notifier=success) == {"sent": 1}
+    assert calls[-1]["title"] == "ChatVault · digest (1)"
+    assert len(calls) == 3
+
+
+def test_scheduled_digest_utc_offset_and_policy_validation(workspace):
+    cfg, rules = workspace
+    base = 1798761600  # 2027-01-01 00:00 UTC
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "attention": {"focus_mode": True},
+        "notify": {
+            "enabled": True,
+            "routes": ["digest"],
+            "digest_times": ["12:00"],
+            "utc_offset_minutes": 480,
+        },
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once(now=base + 2 * 3600)
+    append(cfg, 4201, base + 3 * 3600)  # 11:00 local (UTC+8), next slot 12:00
+    assert watcher.evaluate_once(now=base + 3 * 3600) == {"digest": 1}
+    calls = []
+    assert not watcher.notify_once(now=base + 4 * 3600 - 1, notifier=lambda **kw: calls.append(kw) or "notified_test")
+    assert watcher.notify_once(now=base + 4 * 3600, notifier=lambda **kw: calls.append(kw) or "notified_test") == {"sent": 1}
+    assert calls[0]["title"] == "ChatVault · digest (1)"
+
+    for bad in (
+        {"digest_times": ["9:00"]},
+        {"digest_times": ["12:00", "12:00"]},
+        {"digest_times": ["24:00"]},
+        {"digest_times": ["12:60"]},
+        {"utc_offset_minutes": 841},
+        {"utc_offset_minutes": -841},
+    ):
+        data = {"notify": {"enabled": False, **bad}}
+        rules.write_text(json.dumps(data))
+        with pytest.raises(ValueError):
+            WatchTriage(cfg, rules)
+
+
+def test_scheduled_digest_late_alert_uses_sync_time(workspace):
+    cfg, rules = workspace
+    base = 1798761600  # 2027-01-01 00:00 UTC
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "attention": {"focus_mode": True},
+        "notify": {"enabled": True, "routes": ["digest"], "digest_times": ["12:00", "18:00"]},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once(now=base + 11 * 3600)
+    append(cfg, 4301, base + 11 * 3600 + 59 * 60)  # message at 11:59 UTC
+    assert watcher.evaluate_once(now=base + 12 * 3600 + 60) == {"digest": 1}
+    calls = []
+    assert not watcher.notify_once(now=base + 12 * 3600 + 120, notifier=lambda **kw: calls.append(kw) or "notified_test")
+    assert watcher.notify_once(now=base + 18 * 3600, notifier=lambda **kw: calls.append(kw) or "notified_test") == {"sent": 1}
+    assert len(calls) == 1
+
+
+def test_scheduled_digest_keeps_slot_and_all_due_alerts_together(workspace):
+    cfg, rules = workspace
+    base = 1798761600
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "max_per_minute": 600,
+        "attention": {"focus_mode": True},
+        "notify": {
+            "enabled": True,
+            "routes": ["digest"],
+            "retry_seconds": 5,
+            "max_attempts": 2,
+            "digest_times": ["12:00", "18:00"],
+        },
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once(now=base + 10 * 3600)
+    for index in range(101):
+        append(cfg, 4400 + index, base + 11 * 3600 + index)
+    assert watcher.evaluate_once(now=base + 11 * 3600 + 200) == {"digest": 101}
+    calls = []
+    assert watcher.notify_once(
+        now=base + 12 * 3600, notifier=lambda **kw: calls.append(kw) or "notify_error",
+    ) == {"retry": 101}
+    assert len(calls) == 1 and calls[0]["title"] == "ChatVault · digest (101)"
+    assert "101 alerts" in calls[0]["message"]
+    assert watcher.notify_once(
+        now=base + 12 * 3600 + 5, notifier=lambda **kw: calls.append(kw) or "notified_test",
+    ) == {"sent": 101}
+    assert len(calls) == 2 and calls[-1]["title"] == "ChatVault · digest (101)"
+    assert all(alert["notification_sent"] for alert in watcher.alerts(limit=200))
+
+    # Two different slots failing together must stay separate on retry.
+    cfg2 = replace(cfg, wxid="slot-test")
+    watcher2 = WatchTriage(cfg2, rules)
+    watcher2.evaluate_once(now=base + 10 * 3600)
+    append(cfg2, 4501, base + 11 * 3600)
+    assert watcher2.evaluate_once(now=base + 11 * 3600) == {"digest": 1}
+    append(cfg2, 4502, base + 13 * 3600)
+    assert watcher2.evaluate_once(now=base + 13 * 3600) == {"digest": 1}
+    calls2 = []
+    assert watcher2.notify_once(
+        now=base + 19 * 3600, notifier=lambda **kw: calls2.append(kw) or "notify_error",
+    ) == {"retry": 2}
+    assert [call["title"] for call in calls2] == ["ChatVault · digest (1)", "ChatVault · digest (1)"]
+    assert watcher2.notify_once(
+        now=base + 19 * 3600 + 5, notifier=lambda **kw: calls2.append(kw) or "notified_test",
+    ) == {"sent": 2}
+    assert [call["title"] for call in calls2[2:]] == ["ChatVault · digest (1)", "ChatVault · digest (1)"]
+
+
+def test_watch_notification_history_migrates_old_schema(tmp_path):
+    path = tmp_path / "old-state.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE alerts_v1 (id TEXT PRIMARY KEY, chat TEXT, at INTEGER, summary TEXT)")
+        db.execute(
+            "CREATE TABLE notifications_v1 (alert_id TEXT PRIMARY KEY, route TEXT NOT NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', "
+            "next_attempt_at INTEGER NOT NULL DEFAULT 0, last_outcome TEXT)"
+        )
+        db.execute("CREATE TABLE watch_offsets (stream TEXT PRIMARY KEY, position INTEGER)")
+    with alert_history(path, watch=True) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(notifications_v1)")}
+    assert "digest_slot_at" in columns
+
+
+def test_scheduled_digest_keeps_batch_after_rule_change(workspace):
+    cfg, rules = workspace
+    base = 1798761600
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "max_per_minute": 100,
+        "attention": {"focus_mode": True},
+        "notify": {"enabled": True, "routes": ["digest"], "digest_times": ["12:00"], "retry_seconds": 5},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.evaluate_once(now=base + 11 * 3600)
+    append(cfg, 4601, base + 11 * 3600)
+    append(cfg, 4602, base + 11 * 3600 + 60)
+    assert watcher.evaluate_once(now=base + 11 * 3600 + 60) == {"digest": 2}
+    assert watcher.notify_once(now=base + 12 * 3600, notifier=lambda **kw: "notify_error") == {"retry": 2}
+    # Removing digest routing/times must not split an already-persisted digest batch.
+    rules.write_text(json.dumps({"cooldown_seconds": 0, "notify": {"enabled": True, "routes": ["interrupt"]}}))
+    calls = []
+    restarted = WatchTriage(cfg, rules)
+    assert restarted.notify_once(
+        now=base + 12 * 3600 + 5, notifier=lambda **kw: calls.append(kw) or "notified_test",
+    ) == {"sent": 2}
+    assert len(calls) == 1 and calls[0]["title"] == "ChatVault · digest (2)"
+
+
+def test_watch_notification_old_rows_stay_individual(workspace):
+    cfg, rules = workspace
+    base = 1798761600
+    rules.write_text(json.dumps({
+        "cooldown_seconds": 0,
+        "attention": {"focus_mode": True},
+        "notify": {"enabled": True, "routes": ["digest"], "digest_times": ["12:00"]},
+    }))
+    watcher = WatchTriage(cfg, rules)
+    watcher.path.parent.mkdir(parents=True, exist_ok=True)
+    alert_one = {
+        "schema": "chatvault.superagent.alert.v1", "alert_id": "old-1", "session_ref": "a" * 32,
+        "occurred_at": base + 3600, "event_type": "message", "priority": "P2", "score": 30,
+        "reasons": ["implicit_question"], "mode": "normal", "route": "digest", "notification_sent": False,
+    }
+    alert_two = {**alert_one, "alert_id": "old-2", "session_ref": "b" * 32}
+    with closing(sqlite3.connect(watcher.path)) as db, db:
+        db.execute("CREATE TABLE alerts_v1 (id TEXT PRIMARY KEY, chat TEXT, at INTEGER, summary TEXT)")
+        db.execute("CREATE TABLE watch_offsets (stream TEXT PRIMARY KEY, position INTEGER)")
+        db.execute(
+            "CREATE TABLE notifications_v1 (alert_id TEXT PRIMARY KEY, route TEXT NOT NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', "
+            "next_attempt_at INTEGER NOT NULL DEFAULT 0, last_outcome TEXT, digest_slot_at INTEGER NOT NULL DEFAULT 0)"
+        )
+        for alert in (alert_one, alert_two):
+            db.execute("INSERT INTO alerts_v1 VALUES (?,?,?,?)", (alert["alert_id"], alert["session_ref"], alert["occurred_at"], json.dumps(alert)))
+            db.execute("INSERT INTO notifications_v1(alert_id, route) VALUES (?,?)", (alert["alert_id"], "digest"))
+    calls = []
+    assert watcher.notify_once(
+        now=base + 12 * 3600, notifier=lambda **kw: calls.append(kw) or "notified_test",
+    ) == {"sent": 2}
+    assert [call["title"] for call in calls] == ["ChatVault · P2", "ChatVault · P2"]
+
+
+def test_scheduled_digest_rejects_non_ascii_times(workspace):
+    cfg, rules = workspace
+    rules.write_text(json.dumps({"notify": {"enabled": False, "digest_times": ["０９:００", "12:00"]}}))
+    with pytest.raises(ValueError):
+        WatchTriage(cfg, rules)

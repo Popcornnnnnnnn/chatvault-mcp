@@ -584,6 +584,35 @@ twice. The foreground watcher prints `superagent notify: sent=… retry=… aban
 when it dispatches. `daemon install --superagent-rules FILE` puts the same rules
 and notifications in the background LaunchAgent or systemd user service.
 
+To batch digest-routed alerts into a scheduled summary, add local `HH:MM`
+times and an optional `utc_offset_minutes` (−840–840, default 0 UTC) to
+`notify`:
+
+```json
+{
+  "attention": {"focus_mode": true},
+  "notify": {
+    "enabled": true,
+    "routes": ["digest"],
+    "retry_seconds": 30,
+    "max_attempts": 3,
+    "digest_times": ["12:00", "18:00"],
+    "utc_offset_minutes": 480
+  }
+}
+```
+
+Digest-routed alerts are held for the next scheduled local minute after the
+alert is recorded and then sent as one metadata-only notification
+(`ChatVault · digest (N)`, containing only alert and conversation counts).
+Alerts recorded after a slot wait for the next one, including late-arriving
+messages; each due slot is summarized separately. Interrupt-routed alerts still send
+immediately. A failed digest keeps the same batch pending and retries after
+`retry_seconds` up to `max_attempts`; a successful batch marks all included
+alerts `notification_sent`. Leaving `digest_times` empty keeps the existing
+per-alert behavior. Changes to `notify` rules apply to alerts recorded afterward;
+already pending batches retain their recorded route and schedule.
+
 The first successful snapshot records starting positions without sending read receipts or producing alerts.
 Later cycles, including the first cycle after a restart, read appended rows in regular
 message shards. Each table has its own SQLite rowid position. Older or equal message
