@@ -18,7 +18,10 @@ Start with the demo before connecting an account. The [changelog](../CHANGELOG.m
 | 从二维码申请加群 / Join groups from QR images | [群二维码自动申请](GROUP_JOIN.md) · [Group join](GROUP_JOIN.md) |
 | 阅读使用风险与责任限制 / Read the disclaimer | [使用风险与免责声明](../DISCLAIMER.md) · [Disclaimer](../DISCLAIMER.md#english) |
 | 检查 Mac 通话设备 / Check call devices | [静音预检](SILENT_AUDIO.md) · [Silent audio check](SILENT_AUDIO.md#macos-silent-audio-check) · [Call assistant](TOOLS.md#call-assistant-on-macos) · [Transcript settings](CONFIG.md#local-call-transcripts) |
-| 离线整理消息和订单 / Review messages and orders offline | [Local triage](LOCAL_TRIAGE.md) · [Order workflow](WORKFLOW.md) |
+| 离线整理消息、群日报和订单 / Review messages, group digests and orders | [Local triage](LOCAL_TRIAGE.md) · [Daily group digest](TOOLS.md#daily-group-digest) · [Order workflow](WORKFLOW.md) |
+| 配置监听提醒与定时摘要 / Watch alerts and scheduled digests | [Local triage](LOCAL_TRIAGE.md) · [SuperAgent watch triage](CONFIG.md#superagent-watch-triage) |
+| 多设备加密快照 / Encrypted multi-device snapshots | [e2e-sync](E2E_SYNC.md) · [Snapshot spike](E2E_SYNC_SPIKE.md) |
+| 审核并操作朋友圈或外呼 / Review and dispatch Moments actions or outbound calls | [Moments helper](SOCIAL.md#dispatch-through-a-local-moments-helper) · [Example macOS UI helper](CONFIG.md#example-macos-ui-helper) · [Outbound call sandbox](TOOLS.md#outbound-voice-call-sandbox) |
 | 识别窗口文字、查询关系 / Read visible text and explore relationships | [Visible chat OCR](VISION_FALLBACK.md) · [Memory graph](MEMORY_GRAPH.md) |
 
 ## 开发与维护 · Development

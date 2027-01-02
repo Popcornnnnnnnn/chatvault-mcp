@@ -87,6 +87,9 @@ chatvault-mcp open-loops --days 14                             # unanswered DMs,
 chatvault-mcp timeline --limit 50 --redact                     # cross-session timeline with PII redaction
 chatvault-mcp import-zip ./chat-export.zip --json              # import a merged-forward ZIP
 chatvault-mcp report daily --days 7 --redact -o digest.html    # interactive offline HTML report
+chatvault-mcp group-digest --group ID --yesterday              # read-only group text digest (JSON with sync coverage)
+chatvault-mcp e2e-sync demo                                    # offline demo of encrypted snapshots and two-device convergence
+chatvault-mcp triage --rules triage.json --list-watch          # read-only list of archived SuperAgent metadata alerts
 chatvault-mcp export obsidian --session wxid_alice -o vault    # private Obsidian Markdown export (0600/0700)
 chatvault-mcp send filehelper "Draft note" --stage             # 4.2+ default: stage draft without pressing Send
 chatvault-mcp companion session-counts --config source.json    # inode-pinned read-only session totals
@@ -180,6 +183,7 @@ Once you've connected your own chats, try asking:
 | **Recalled messages** (opt-in) | With the watcher running beforehand, recalled messages are kept locally and shown in their original place in reads and exports |
 | **Message cards** | Read transfers, red packets, links, group announcements, pats and merged forwards. Search and export mini-program card metadata (subtypes 33, 36, 40 and 44). ChatVault never launches or opens the mini program |
 | **Service accounts** | Read and search template cards such as payment and delivery notices, and article pushes by default. Set `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` in both sync and reader processes to disable |
+| [Daily group digest](docs/TOOLS.md#daily-group-digest) | Export plain-text messages for selected groups and a day as JSON, with the latest sync status and intervals of uncertain coverage. Never starts a sync |
 | **ZIP import** | Import merged-forward ZIP files exported by the client and search them without a database key |
 
 </details>
@@ -205,6 +209,7 @@ Once you've connected your own chats, try asking:
 | --- | --- |
 | **Moments** | Browse and search cached posts, including shared links, Channels cards and places, and export photos and videos |
 | **Moments interactions** (opt-in) | See likes and comments from your notifications |
+| **Moments actions** (macOS, optional helper, opt-in) | Review and approve a like, unlike, comment, reply or publish through a local command adapter; an example UI helper ships in the source and changes real Moments |
 | **Favorites** | Search saved messages, links, notes and chat records |
 | **Group members** | See the owner and the member list |
 | **Group signups** (opt-in) | Look up signup lists and who joined |
@@ -234,10 +239,13 @@ Once you've connected your own chats, try asking:
 | **Continuous sync** | Update incrementally in the background, optionally from sign-in |
 | **Watch rules** (opt-in) | Show a notification, save a copy or call a local webhook when a new message matches a rule |
 | [Offline triage](docs/LOCAL_TRIAGE.md) (0.10.0) | Filter JSONL messages and deduplicate metadata-only alerts |
+| **SuperAgent alerts** (opt-in) | Triage newly watched messages locally, keep retrying metadata-only notifications and batch them into scheduled digest summaries by local time; list archived alerts read-only from the CLI |
+| **Encrypted snapshots** (opt-in) | Share an encrypted export through a local directory or an HTTP conditional-write endpoint with `e2e-sync`, including diff, status and verified pull. Anyone with the passphrase can read and author the vault |
 | [Order review](docs/WORKFLOW.md) (0.10.0) | Review proposed order changes from messages before approving and exporting them to JSONL or CSV |
 | **Reports** | Create offline HTML reports: daily digest, favorites, a person's portrait and messaging style |
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
+| **Outbound calls and timed hang-up** (macOS, optional helper, opt-in) | `call-control` previews the contact, account and duration, then CLI approval dispatches it. It can simulate offline; with a trusted local helper, it can dial a real voice call and hang up after the authorized duration |
 | **Call agent** (macOS, source build, opt-in) | [Check for the `--agent` option](docs/CONFIG.md#call-agent) and run `chatvault-mcp call-assistant --check-audio --engine openai-live` before answering. With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
 | **Call assistant** (macOS, 0.10.0) | Answer manually and let AI respond. Follow both sides live (`--view`) or save transcripts locally (`--save-transcript`, off by default). The default silent route needs a separate driver. [Check audio first](docs/SILENT_AUDIO.md#macos-silent-audio-check). The default engine runs locally. Optional GPT-Live sends audio to OpenAI and incurs charges. Inform callers and obtain consent as required. [Setup and costs](docs/TOOLS.md#call-assistant-on-macos) |
@@ -249,7 +257,7 @@ Once you've connected your own chats, try asking:
 
 | Feature | What it does |
 | --- | --- |
-| **Hide list** | Hide contacts, groups or tags across reads, statistics and exports. If the settings cannot be read, access is refused |
+| **Hide list** | Hide contacts, groups, tags or specific members inside one group. Reads, statistics, exports and local triage all apply the rules; if the settings cannot be read, access is refused |
 | **Redaction** | Mask phone numbers, emails, ID numbers and links in the commands and tools that support it |
 | **Read-only mode** | Expose only reading tools with `--read-only` |
 | **Prompt-injection guard** | Mark chat content as untrusted data and hold suspicious cross-chat sends |
@@ -371,6 +379,9 @@ ChatVault uses the local key to read the client's local SQLCipher 4 databases in
 | Optional bilingual macOS Desktop Workspace | [docs/DESKTOP.md](docs/DESKTOP.md) |
 | Contacts, groups, Moments ZIP export, and synthetic social rehearsals | [docs/SOCIAL.md](docs/SOCIAL.md) |
 | Scoped media search, resumable export jobs, and acquisition limits | [docs/MEDIA_JOBS.md](docs/MEDIA_JOBS.md) |
+| Encrypted multi-device snapshots (`e2e-sync`, local/HTTP relay, passphrase and limits) | [docs/E2E_SYNC.md](docs/E2E_SYNC.md) |
+| Offline triage, SuperAgent watch alerts and scheduled digests | [docs/LOCAL_TRIAGE.md](docs/LOCAL_TRIAGE.md) · [docs/CONFIG.md](docs/CONFIG.md#superagent-watch-triage) |
+| Example macOS UI helper (outbound calls and Moments) | [docs/CONFIG.md](docs/CONFIG.md#example-macos-ui-helper) |
 | Targeted message queries and offline action rehearsal | [docs/MESSAGE_ACTIONS.md](docs/MESSAGE_ACTIONS.md) |
 | Maintenance CLI, storage isolation checks, cache cleanup, offline build kit | [docs/MAINTENANCE.md](docs/MAINTENANCE.md) |
 | Capability roadmap (P0 to P7), multi-account boundaries, and live evidence log | [docs/ROADMAP.md](docs/ROADMAP.md) · [docs/PROGRESS.md](docs/PROGRESS.md) |

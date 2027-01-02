@@ -88,6 +88,9 @@ chatvault-mcp open-loops --days 14                              # 查看未回�
 chatvault-mcp timeline --limit 50 --redact                      # 跨会话时间线检索与敏感信息脱敏
 chatvault-mcp import-zip ./chat-export.zip --json               # 导入合并转发 ZIP
 chatvault-mcp report daily --days 7 --redact -o digest.html     # 生成零依赖交互式 HTML 日报
+chatvault-mcp group-digest --group ID --yesterday               # 只读群文本日报（JSON，附同步覆盖范围）
+chatvault-mcp e2e-sync demo                                     # 离线演示加密快照与两台模拟设备收敛
+chatvault-mcp triage --rules triage.json --list-watch           # 只读查看 SuperAgent 已归档的元数据提醒
 chatvault-mcp export obsidian --session wxid_alice -o vault     # 私有导出 Obsidian Markdown (0600/0700)
 chatvault-mcp send filehelper "草稿预览" --stage                # 4.2+ 默认外发：只暂存草稿，不代按发送
 chatvault-mcp companion session-counts --config source.json     # inode 强绑定单账号只读会话统计
@@ -179,6 +182,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 | **防撤回**（需开启） | 提前运行监听后，撤回的消息会保存在本地，并按原位置显示在查询和导出结果里 |
 | **卡片消息详情** | 读取转账、红包、链接、群公告、拍一拍和合并转发。可搜索和导出小程序卡片元数据（子类型 33、36、40、44），不会启动或打开小程序 |
 | **服务号消息** | 默认读取和搜索付款通知、物流提醒等模板卡片，以及图文推送。在同步和读取进程中都设置 `CHATVAULT_INCLUDE_BIZ_MESSAGES=0` 可关闭 |
+| [群日报](docs/TOOLS.md#daily-group-digest) | 按群和日期导出纯文本消息 JSON，附带最近同步状态和覆盖不确定的时间区间，不启动同步 |
 | **导入聊天压缩包** | 导入客户端导出的合并转发 ZIP，不需要数据库密钥也能搜索 |
 
 </details>
@@ -204,6 +208,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 | --- | --- |
 | **朋友圈** | 浏览和搜索已缓存的动态，包括分享链接、视频号卡片和地点，并导出图片与视频 |
 | **朋友圈互动**（需开启） | 查看互动通知里的点赞和评论 |
+| **朋友圈操作**（macOS，可选助手，需开启） | 通过本地命令适配器审核后点赞、取消赞、评论、回复或发布；示例 UI 助手随源码提供，操作会改动真实朋友圈 |
 | **收藏** | 搜索收藏的消息、链接、笔记和聊天记录 |
 | **群成员** | 查看群主和成员名单 |
 | **群接龙**（需开启） | 查询接龙内容和参与人 |
@@ -233,10 +238,13 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 | **持续同步** | 后台增量更新，可设为登录后自动运行 |
 | **关键词提醒**（需开启） | 新消息符合规则时弹出通知、存档，或调用本机 Webhook |
 | [离线筛选](docs/LOCAL_TRIAGE.md)（0.10.0） | 从 JSONL 消息中筛选并去重，提醒只包含元数据 |
+| **SuperAgent 提醒**（需开启） | 监听时在本地按规则筛选新消息，只保存和重试元数据提醒；可按本地时间合并成定时摘要，并用 CLI 只读查看已归档提醒 |
+| **加密快照同步**（需开启） | 用 `e2e-sync` 经本机目录或 HTTP 条件写端点同步加密导出，支持预览、校验、恢复和共享口令；同一口令持有者都能读写 |
 | [订单审核](docs/WORKFLOW.md)（0.10.0） | 从消息提取订单变更，人工确认后导出 JSONL 或 CSV |
 | **报告** | 生成可离线打开的 HTML 日报、收藏报告、人物画像和聊天风格报告 |
 | **导出** | 导出为 Obsidian、HTML、CSV 或 JSONL |
 | **发送消息**（需开启） | 先存草稿再由你确认，或通过官方 iLink Bot 发给白名单里的一对一会话 |
+| **外呼预演与定时挂断**（macOS，可选助手，需开启） | `call-control` 先预览联系人、账号和时长，再由 CLI 批准；可离线模拟，配置受信任的本地助手后可拨打真实语音通话并按授权时长挂断 |
 | **通话 Agent**（macOS，源码版，需开启） | 按[通话配置](docs/CONFIG.md#call-agent)确认帮助中有 `--agent`，接听前运行 `chatvault-mcp call-assistant --check-audio --engine openai-live`。使用 GPT-Live 时，可分别开启公开资料、通话中打字指导 AI 和本机待办。比如你打「问他几点到」，看 AI 怎么接话。公开资料和指示会发给 OpenAI，任何来电人都可能听到。即使逐字稿关闭，开启待办也会保存留言摘录。 |
 | **自动回复**（需开启） | 按你写的规则回复，带白名单、频率限制和人工审核队列 |
 | **通话助手**（macOS，0.10.0） | 手动接听，AI 应答。可实时查看双方对话（`--view`），按需保存本地逐字稿（`--save-transcript`，默认关闭）。默认静音需另装驱动，请先做[音频预检](docs/SILENT_AUDIO.md)。默认使用本地引擎。选用 GPT-Live 会将音频发给 OpenAI 并产生费用。使用前请告知来电人并取得必要同意。[设置与费用](docs/TOOLS.md#call-assistant-on-macos) |
@@ -248,7 +256,7 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 | 功能 | 能做什么 |
 | --- | --- |
-| **隐藏名单** | 按联系人、群或标签隐藏内容，查询、统计和导出都会遵守。设置读不出来时会拒绝读取 |
+| **隐藏名单** | 按联系人、群、标签或指定群成员隐藏内容；群成员规则只在该群内生效。查询、统计、导出和本地筛选都会遵守，设置读不出来时拒绝读取 |
 | **脱敏** | 在支持的命令和工具里遮盖手机号、邮箱、证件号和链接 |
 | **只读模式** | 用 `--read-only` 只开放读取类工具 |
 | **防提示词注入** | 把聊天内容标记为不可信数据，拦下可疑的跨会话外发 |
@@ -370,6 +378,9 @@ ChatVault 先使用本机密钥读取客户端的本地 SQLCipher 4 数据库，
 | 可选双语 macOS 独立桌面工作台 | [docs/DESKTOP.md](docs/DESKTOP.md) |
 | 通讯录、群聊、朋友圈 ZIP 导出与合成社交预演 | [docs/SOCIAL.md](docs/SOCIAL.md) |
 | 私有媒体检索、断点续传导出任务与获取限制 | [docs/MEDIA_JOBS.md](docs/MEDIA_JOBS.md) |
+| 多设备加密快照（`e2e-sync`、本地/HTTP relay、口令与限制） | [docs/E2E_SYNC.md](docs/E2E_SYNC.md) |
+| 离线筛选、SuperAgent 监听提醒与定时摘要 | [docs/LOCAL_TRIAGE.md](docs/LOCAL_TRIAGE.md) · [docs/CONFIG.md](docs/CONFIG.md#superagent-watch-triage) |
+| 示例 macOS UI 助手（外呼与朋友圈） | [docs/CONFIG.md](docs/CONFIG.md#example-macos-ui-helper) |
 | 精确消息查询与离线动作预演 | [docs/MESSAGE_ACTIONS.md](docs/MESSAGE_ACTIONS.md) |
 | 维护命令、多账号存储隔离校验、缓存清理与离线构建验证 | [docs/MAINTENANCE.md](docs/MAINTENANCE.md) |
 | 独立能力路线图（P0–P7）、双号边界与实测验收记录 | [docs/ROADMAP.md](docs/ROADMAP.md) · [docs/PROGRESS.md](docs/PROGRESS.md) |
