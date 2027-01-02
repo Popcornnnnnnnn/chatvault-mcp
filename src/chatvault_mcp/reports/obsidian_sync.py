@@ -960,7 +960,7 @@ def _is_favorite_excluded(
     from_user = str(fav.get("from_user") or "").strip()
     from_name = str(fav.get("from_name") or "").strip()
     if from_user or from_name:
-        if policy._is_person_excluded(from_user, from_name, meta_map, name_index):
+        if policy._is_person_excluded(from_user, from_name, meta_map, name_index, chat_id):
             return True
     return False
 

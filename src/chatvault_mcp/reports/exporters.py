@@ -316,11 +316,13 @@ def _parse_rich_content(
         meta = session_meta_map or {}
         index = privacy_policy.build_name_meta_index(meta)
 
+        room = str(msg.get("session") or msg.get("session_id") or msg.get("chat") or "")
+
         def visible(item: Mapping[str, Any]) -> bool:
             uid = str(item.get("sender_wxid") or "")
             name = str(item.get("speaker") or item.get("sender") or "")
             return not privacy_policy.record_author_hidden(
-                [uid] if uid else [], [], [name] if name else [], meta, index,
+                [uid] if uid else [], [], [name] if name else [], meta, index, room=room,
             )
 
         msg = dict(msg)

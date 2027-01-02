@@ -133,6 +133,7 @@ class Config:
     excluded_contacts: List[str] = field(default_factory=list)
     excluded_groups: List[str] = field(default_factory=list)
     excluded_tags: List[str] = field(default_factory=list)
+    excluded_group_members: Dict[str, List[str]] = field(default_factory=dict)
     live_sqlcipher_enabled: bool = False
     source_grant_id: str | None = None
     send_outbound_mode: str | None = None
@@ -202,6 +203,9 @@ class Config:
             "excluded_contacts": list(self.excluded_contacts),
             "excluded_groups": list(self.excluded_groups),
             "excluded_tags": list(self.excluded_tags),
+            "excluded_group_members": {
+                group: list(members) for group, members in self.excluded_group_members.items()
+            },
             "live_sqlcipher_enabled": self.live_sqlcipher_enabled,
         }
 
@@ -520,6 +524,40 @@ def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
     return list(_parse_entries(raw))
 
 
+def _parse_privacy_group_members(raw: Any, *, field_name: str) -> Dict[str, List[str]]:
+    """Parse excluded_group_members as a JSON object string or a mapping."""
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            raw = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise WeChatConfigError(
+                f"Invalid {field_name} configuration: expected a JSON object"
+            ) from exc
+    if not isinstance(raw, dict):
+        raise WeChatConfigError(
+            f"Invalid {field_name} configuration: expected an object mapping group to members"
+        )
+    result: Dict[str, List[str]] = {}
+    for group, members in raw.items():
+        if not isinstance(group, str) or not group.strip():
+            raise WeChatConfigError(f"Invalid {field_name} group: expected a non-empty string")
+        if isinstance(members, str):
+            parsed_members = _parse_privacy_list(members, field_name=field_name)
+        elif isinstance(members, (list, tuple, set)):
+            parsed_members = _parse_privacy_list(members, field_name=field_name)
+        else:
+            raise WeChatConfigError(
+                f"Invalid {field_name} members: expected a list or comma-separated string"
+            )
+        result[" ".join(group.split())] = parsed_members
+    return result
+
+
 def _extract_embed_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Parse loopback-only local embedding settings from env + config JSON."""
     from chatvault_mcp.db.embeddings import (
@@ -597,6 +635,13 @@ def _extract_privacy_and_live_settings(
         raw_cfg = json_cfg[cfg_key] if cfg_key in json_cfg else privacy_section.get(cfg_key)
         return _parse_privacy_list(raw_cfg, field_name=cfg_key)
 
+    def _pick_group_members(env_name: str, cfg_key: str) -> Dict[str, List[str]]:
+        raw_env = get_env_raw(env_name, env=env)
+        if raw_env is not None:
+            return _parse_privacy_group_members(raw_env, field_name=env_name)
+        raw_cfg = json_cfg[cfg_key] if cfg_key in json_cfg else privacy_section.get(cfg_key)
+        return _parse_privacy_group_members(raw_cfg, field_name=cfg_key)
+
     raw_live, live_env_source = get_env_with_source("CHATVAULT_LIVE_SQLCIPHER", env=env)
     if raw_live is not None and raw_live != "":
         live_val: Any = raw_live
@@ -616,6 +661,9 @@ def _extract_privacy_and_live_settings(
         "excluded_contacts": _pick_list("CHATVAULT_EXCLUDED_CONTACTS", "excluded_contacts"),
         "excluded_groups": _pick_list("CHATVAULT_EXCLUDED_GROUPS", "excluded_groups"),
         "excluded_tags": _pick_list("CHATVAULT_EXCLUDED_TAGS", "excluded_tags"),
+        "excluded_group_members": _pick_group_members(
+            "CHATVAULT_EXCLUDED_GROUP_MEMBERS", "excluded_group_members"
+        ),
         "live_sqlcipher_enabled": live_sqlcipher_enabled,
     }
 

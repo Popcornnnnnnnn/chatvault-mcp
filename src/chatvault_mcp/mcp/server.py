@@ -864,8 +864,7 @@ def create_mcp_server(
 
         can_tight_probe = bool(
             excluded_sessions
-            and not policy.excluded_contacts
-            and not policy.excluded_tags
+            and not policy.has_sender_exclusions
         )
         if can_tight_probe:
             probe_limit = min(1000, max((parsed_offset + eff_limit) * 2, 40))

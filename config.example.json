@@ -79,5 +79,6 @@
   "excluded_contacts": [],
   "excluded_groups": [],
   "excluded_tags": [],
+  "excluded_group_members": {},
   "live_sqlcipher_enabled": false
 }

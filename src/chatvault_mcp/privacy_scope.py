@@ -36,6 +36,7 @@ _ENV_POLICY_KEYS = (
     "CHATVAULT_EXCLUDED_CONTACTS",
     "CHATVAULT_EXCLUDED_GROUPS",
     "CHATVAULT_EXCLUDED_TAGS",
+    "CHATVAULT_EXCLUDED_GROUP_MEMBERS",
     "WECHAT_EXCLUDED_CONTACTS",
     "WECHAT_EXCLUDED_GROUPS",
     "WECHAT_EXCLUDED_TAGS",
@@ -44,6 +45,7 @@ _CFG_POLICY_KEYS = (
     "excluded_contacts",
     "excluded_groups",
     "excluded_tags",
+    "excluded_group_members",
 )
 _MAX_METADATA_BATCHES = 500
 _METADATA_BATCH_SIZE = 1000
@@ -56,6 +58,10 @@ class PrivacyMetadataError(RuntimeError):
 def _freeze_policy_value(value: Any) -> Any:
     if value is None or isinstance(value, str):
         return value
+    if isinstance(value, Mapping):
+        return tuple(
+            sorted((str(key), _freeze_policy_value(item)) for key, item in value.items())
+        )
     if isinstance(value, Iterable):
         frozen: List[Any] = []
         for item in value:
@@ -902,6 +908,9 @@ def _favorite_node_excluded(
     src = outer if isinstance(outer, Mapping) else node
     chat_id = str(src.get("chat") or src.get("session") or "").strip()
     chat_name = str(node.get("chat_name") or "").strip() if (src is node or chat_id) else ""
+    meta_map, name_index, _ = _unwrap_meta(meta)
+    if name_index is None:
+        name_index = policy.build_name_meta_index(meta_map)
     if chat_id:
         if is_session_excluded(policy, chat_id, meta, extra_display=chat_name):
             return True
@@ -920,13 +929,20 @@ def _favorite_node_excluded(
         if uid:
             if is_session_excluded(policy, uid, meta, extra_display=uname, is_group=False):
                 return True
+            if policy._is_person_excluded(uid, uname, meta_map, name_index, chat_id):
+                return True
         if uname and not uid:
             if is_target_excluded(policy, uname, meta, is_group=False):
+                return True
+            if policy._is_person_excluded("", uname, meta_map, name_index, chat_id):
                 return True
 
     for name_only_key in ("author", "source_name"):
         val = str(src.get(name_only_key) or "").strip()
-        if val and is_target_excluded(policy, val, meta, is_group=False):
+        if val and (
+            is_target_excluded(policy, val, meta, is_group=False)
+            or policy._is_person_excluded("", val, meta_map, name_index, chat_id)
+        ):
             return True
 
     for extra_uid in (*node.get("_source_from_users", ()), *node.get("source_from_users", ())):
@@ -990,15 +1006,16 @@ def _visible_record_items(policy, fav, meta_map, name_index):
 
     if fav.get("parse_error"):
         return []
+    room = str(fav.get("chat") or fav.get("session") or "").strip()
     if raw := fav.get("_raw_xml"):
-        root = policy.filter_record_xml(raw, meta_map, name_index)
+        root = policy.filter_record_xml(raw, meta_map, name_index, room=room)
         return [] if root is None else _parse_record_items(root)
 
     # Dossier projections can already have had internal XML stripped.
     items = fav.get("items") or []
     for item in items:
         if not isinstance(item, Mapping) or policy.record_author_hidden(
-            *_node_source_ids_and_names(item), meta_map, name_index
+            *_node_source_ids_and_names(item), meta_map, name_index, room=room
         ):
             return []
     return items

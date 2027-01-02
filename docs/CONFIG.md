@@ -157,9 +157,12 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
   "excluded_contacts": [],
   "excluded_groups": [],
   "excluded_tags": [],
+  "excluded_group_members": {},
   "live_sqlcipher_enabled": false
 }
 ```
+
+`excluded_group_members` maps a group (ID or name) to members (wxid or name) hidden only inside that group. For example `{"team@chatroom": ["wxid_alice"]}` hides Alice's messages and previews in that group while keeping her visible in other groups and private chats. Prefer group IDs when names are ambiguous; matching is fail-closed across matching names. The same filter applies to CLI, MCP, REST, archive/export, reports, and local triage.
 
 ## Environment Variables
 
@@ -222,6 +225,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_EXCLUDED_CONTACTS` | Empty | Comma-separated contact wxids, remarks, nicknames, or aliases hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_GROUPS` | Empty | Comma-separated `@chatroom` IDs or group display names hidden by `PrivacyPolicy` |
 | `CHATVAULT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
+| `CHATVAULT_EXCLUDED_GROUP_MEMBERS` | Empty | JSON object mapping a group ID/name to member IDs/names hidden only in that group, e.g. `{"team@chatroom":["wxid_alice"]}` |
 | `CHATVAULT_MCP_CORE_ONLY` | `0` (`false`) | Remove legacy aliases from the selected tools. With no explicit toolset, this leaves 40 core tools. |
 | `CHATVAULT_MCP_TOOLSETS` | Unset (50 tools) | Comma-separated atomic toolsets (`read`, `search`, `favorites`, `moments`, `recalls`, `media`, `outbound`, `admin`, `legacy`) or presets (`minimal`, `triage`, `default`, `social`, `ops`, `core`, `all`). Explicit `default` means `triage` (10 tools). Explicit `core` and `all` include [three opt-in reads](TOOLS.md#core-fastmcp-tools-40-tools). |
 | `CHATVAULT_MCP_GRAPH` | `0` | Set to `1` to enable two read-only [memory graph](MEMORY_GRAPH.md) resource templates when the selected tools include `wechat_core_relationships`. Build the graph separately with `chatvault-mcp graph update`. |

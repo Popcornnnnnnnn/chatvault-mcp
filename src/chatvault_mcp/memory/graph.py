@@ -68,6 +68,7 @@ def _stamp(reader: HistoryReader, policy: PrivacyPolicy) -> tuple[str, str]:
             policy.excluded_contacts,
             policy.excluded_groups,
             policy.excluded_tags,
+            policy.excluded_group_members,
             _EXTRACTOR,
         ]
     )

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from itertools import islice
 import hashlib
 import html
+import json
 import os
 from chatvault_mcp.env import get_env_raw
 from chatvault_mcp.mini_program import MINI_PROGRAM_APP_TYPES, is_mini_program_appmsg
@@ -583,6 +584,61 @@ def _table_hashes_for_entries(entries: Iterable[str]) -> set[str]:
     return hashes
 
 
+def _parse_group_member_rules(raw: Any) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """Parse per-group member exclusions from a mapping, pair iterable, or JSON object string."""
+    if raw is None or raw == () or raw == {} or raw == "":
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return ()
+        try:
+            raw = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid excluded_group_members JSON") from exc
+    if isinstance(raw, Mapping):
+        items = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for item in raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("Invalid excluded_group_members entry")
+            items.append((item[0], item[1]))
+    else:
+        raise ValueError("Invalid excluded_group_members configuration")
+
+    grouped: Dict[str, list[Any]] = {}
+    order: List[str] = []
+    for group, members in items:
+        if not isinstance(group, str) or not group.strip():
+            raise ValueError("Invalid excluded_group_members group")
+        clean_group = " ".join(unicodedata.normalize("NFKC", group).strip().split())
+        if not clean_group:
+            raise ValueError("Invalid excluded_group_members group")
+        if isinstance(members, str):
+            member_entries = _parse_entries(members)
+        elif isinstance(members, Iterable) and not isinstance(members, (bytes, bytearray)):
+            entries = list(members)
+            if not all(isinstance(item, str) for item in entries):
+                raise ValueError("Invalid excluded_group_members member")
+            member_entries = _parse_entries(entries)
+        else:
+            raise ValueError("Invalid excluded_group_members members")
+        if not member_entries:
+            continue
+        group_norm = _normalize_text(clean_group)
+        if group_norm not in grouped:
+            grouped[group_norm] = [clean_group, [], set()]
+            order.append(group_norm)
+        _, existing, seen = grouped[group_norm]
+        for member in member_entries:
+            member_norm = _normalize_text(member)
+            if member_norm not in seen:
+                seen.add(member_norm)
+                existing.append(member)
+    return tuple((grouped[key][0], tuple(grouped[key][1])) for key in order)
+
+
 def _looks_like_timestamp_digits(digits: str, *, has_separators: bool) -> bool:
     """Guard 13-19 digit runs against ordinary epoch ms/us/ns or compact YYYYMMDDHHMMSS stamps."""
     if has_separators:
@@ -614,17 +670,28 @@ class PrivacyPolicy:
     excluded_contacts: Tuple[str, ...] = ()
     excluded_groups: Tuple[str, ...] = ()
     excluded_tags: Tuple[str, ...] = ()
+    excluded_group_members: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         contacts = _parse_entries(self.excluded_contacts)
         groups = _parse_entries(self.excluded_groups)
         tags = _parse_entries(self.excluded_tags)
+        group_members = _parse_group_member_rules(self.excluded_group_members)
         object.__setattr__(self, "excluded_contacts", contacts)
         object.__setattr__(self, "excluded_groups", groups)
         object.__setattr__(self, "excluded_tags", tags)
+        object.__setattr__(self, "excluded_group_members", group_members)
         object.__setattr__(self, "_contacts_norm", frozenset(_normalize_text(x) for x in contacts))
         object.__setattr__(self, "_groups_norm", frozenset(_normalize_text(x) for x in groups))
         object.__setattr__(self, "_tags_norm", frozenset(_normalize_text(x) for x in tags))
+        group_norm: Dict[str, set[str]] = {}
+        for group, members in group_members:
+            group_norm.setdefault(_normalize_text(group), set()).update(
+                _normalize_text(member) for member in members
+            )
+        object.__setattr__(
+            self, "_group_members_norm", {key: frozenset(value) for key, value in group_norm.items()}
+        )
         table_hashes = _table_hashes_for_entries(contacts) | _table_hashes_for_entries(groups)
         object.__setattr__(self, "_excluded_table_hashes", frozenset(table_hashes))
 
@@ -659,16 +726,28 @@ class PrivacyPolicy:
             excluded_contacts=_parse_entries(_pick("CHATVAULT_EXCLUDED_CONTACTS", "excluded_contacts")),
             excluded_groups=_parse_entries(_pick("CHATVAULT_EXCLUDED_GROUPS", "excluded_groups")),
             excluded_tags=_parse_entries(_pick("CHATVAULT_EXCLUDED_TAGS", "excluded_tags")),
+            excluded_group_members=_pick("CHATVAULT_EXCLUDED_GROUP_MEMBERS", "excluded_group_members"),
         )
 
     @property
     def is_empty(self) -> bool:
-        """Return True when no contacts, groups, or tags are excluded."""
-        return not (self.excluded_contacts or self.excluded_groups or self.excluded_tags)
+        """Return True when no contacts, groups, tags, or group members are excluded."""
+        return not (
+            self.excluded_contacts
+            or self.excluded_groups
+            or self.excluded_tags
+            or self.excluded_group_members
+        )
+
+    @property
+    def has_sender_exclusions(self) -> bool:
+        """Return True when filtering must check each message sender."""
+        return bool(self.excluded_contacts or self.excluded_tags or self.excluded_group_members)
 
     def summary(self) -> Dict[str, Any]:
         """Return rule counts only without exposing any excluded names or values."""
-        return {
+        group_member_count = sum(len(members) for _, members in self.excluded_group_members)
+        result = {
             "active": not self.is_empty,
             "excluded_contacts_count": len(self.excluded_contacts),
             "excluded_groups_count": len(self.excluded_groups),
@@ -677,8 +756,12 @@ class PrivacyPolicy:
                 len(self.excluded_contacts)
                 + len(self.excluded_groups)
                 + len(self.excluded_tags)
+                + group_member_count
             ),
         }
+        if self.excluded_group_members:
+            result["excluded_group_members_count"] = group_member_count
+        return result
 
     def is_excluded(
         self,
@@ -743,6 +826,12 @@ class PrivacyPolicy:
         last_sender = str(out.get("last_msg_sender") or "").strip()
         summary = str(out.get("summary") or "")
         room = str(sess.get("username") or "")
+        room_names = (
+            str(out.get("display_name") or ""),
+            str(out.get("remark") or ""),
+            str(out.get("nick_name") or out.get("nickname") or ""),
+            str(out.get("alias") or ""),
+        )
         group = sess.get("is_group") or _is_group_session_id(room)
         unknown = group and (
             not last_sender or last_sender.isdecimal() or _is_group_session_id(last_sender)
@@ -750,14 +839,18 @@ class PrivacyPolicy:
         )
         if unknown:
             hide_preview = any(
-                self._is_person_excluded("", summary[:i].strip(), meta_lookup, name_index, room)
+                self._is_person_excluded(
+                    "", summary[:i].strip(), meta_lookup, name_index, room, room_names=room_names
+                )
                 for i, char in enumerate(summary[:256]) if char in ":：" and summary[i + 1:i + 2].isspace()
             )
             if not hide_preview:
                 out.pop("summary", None)
                 return out, False
         else:
-            hide_preview = self._is_person_excluded(last_sender, last_sender, meta_lookup, name_index, room)
+            hide_preview = self._is_person_excluded(
+                last_sender, last_sender, meta_lookup, name_index, room, room_names=room_names
+            )
         if not hide_preview and (isinstance(sess.get("summary"), ForwardSummary) or (
             str(sess.get("last_msg_type")) == "49" and str(sess.get("last_msg_sub_type")) == "19"
         )):
@@ -830,6 +923,83 @@ class PrivacyPolicy:
                 name_index.setdefault(val, []).append(meta_val)
         return name_index
 
+    def _group_rule_members(
+        self,
+        room: str,
+        meta_lookup: Mapping[str, Mapping[str, Any]],
+        room_names: Iterable[str] = (),
+    ) -> frozenset[str]:
+        rules = getattr(self, "_group_members_norm", {})
+        if not rules or not room:
+            return frozenset()
+        candidates: set[str] = set()
+
+        def add(value: Any) -> None:
+            norm = _normalize_text(value)
+            if norm:
+                candidates.add(norm)
+
+        add(room)
+        for name in room_names:
+            add(name)
+        meta = meta_lookup.get(room) if isinstance(meta_lookup, Mapping) else None
+        if isinstance(meta, Mapping):
+            for field in ("username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname"):
+                add(meta.get(field))
+        matched: set[str] = set()
+        for ident in candidates:
+            members = rules.get(ident)
+            if members:
+                matched.update(members)
+            table = ident[2:] if ident.startswith("v_msg_") else ""
+            if table:
+                members = rules.get(table)
+                if members:
+                    matched.update(members)
+        return frozenset(matched)
+
+    def _person_matches_group_rule(
+        self,
+        uid: str,
+        disp: str,
+        meta_lookup: Mapping[str, Mapping[str, Any]],
+        rule_members: frozenset[str],
+        room: str,
+        name_index: Mapping[str, List[Mapping[str, Any]]],
+    ) -> bool:
+        if not rule_members:
+            return False
+        room_norm = _normalize_text(room)
+        names: set[str] = set()
+
+        def add(value: Any) -> None:
+            norm = _normalize_text(value)
+            if not norm:
+                return
+            names.add(norm)
+            prefix, sep, suffix = norm.rpartition("\0")
+            if sep and suffix and (not prefix or prefix == room_norm):
+                names.add(suffix)
+
+        add(uid)
+        add(disp)
+        meta = meta_lookup.get(uid) if uid and isinstance(meta_lookup, Mapping) else None
+        if isinstance(meta, Mapping):
+            for field in ("username", "display_name", "remark", "nick_name", "nickname", "alias", "group_nickname"):
+                add(meta.get(field))
+            for pair in meta.get("group_aliases") or ():
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    prefix = _normalize_text(pair[0])
+                    if not prefix or prefix == room_norm:
+                        add(pair[1])
+        if disp and isinstance(name_index, Mapping):
+            for candidate in name_index.get(_normalize_text(disp), ()):
+                if not isinstance(candidate, Mapping):
+                    continue
+                for field in ("username", "display_name", "remark", "nick_name", "nickname", "alias"):
+                    add(candidate.get(field))
+        return bool(names & rule_members)
+
     def _is_person_excluded(
         self,
         wxid: str,
@@ -837,12 +1007,18 @@ class PrivacyPolicy:
         meta_lookup: Mapping[str, Mapping[str, Any]],
         name_index: Mapping[str, List[Mapping[str, Any]]],
         room: str = "",
+        *,
+        room_names: Iterable[str] = (),
     ) -> bool:
-        """Check whether a sender or quoted author is excluded by id or display name."""
+        """Check whether a sender or quoted author is excluded by id, display name, or group rule."""
         uid = wxid.strip()
         disp = name.strip()
         if not uid and not disp:
             return False
+        if room:
+            rule_members = self._group_rule_members(room, meta_lookup, room_names)
+            if self._person_matches_group_rule(uid, disp, meta_lookup, rule_members, room, name_index):
+                return True
         if uid:
             meta = meta_lookup.get(uid) or {}
             if self.is_excluded(
@@ -876,16 +1052,21 @@ class PrivacyPolicy:
                     return True
         return False
 
-    def record_author_hidden(self, people, rooms, names, meta, index) -> bool:
+    def record_author_hidden(self, people, rooms, names, meta, index, *, room: str = "") -> bool:
         """A room identifies the source chat, never the author of an item or quote."""
-        if any(self._is_person_excluded(uid, "", meta, index) for uid in (*people, *rooms)):
+        if any(self._is_person_excluded(uid, "", meta, index, room) for uid in (*people, *rooms)):
             return True
         if people and all(
             uid in meta and meta[uid].get("is_contact", True) and not meta[uid].get("is_group") for uid in people
         ):
             return False
+        if rooms:
+            context_rooms = tuple(dict.fromkeys(rooms))
+        else:
+            context_rooms = tuple(dict.fromkeys(([room] if room else []) + [""]))
         return not names or any(
-            self._is_person_excluded("", name, meta, index, room) for name in names for room in rooms or ("",)
+            self._is_person_excluded("", name, meta, index, context_room)
+            for name in names for context_room in context_rooms
         )
 
     def _notice_hidden(self, source: str, meta, index, room: str) -> bool:
@@ -907,11 +1088,15 @@ class PrivacyPolicy:
 
     def _hidden_names(self, index, meta, room: str) -> set[str]:
         cached = getattr(self, "_hidden_keys", None)
-        if cached is None or cached[0] is not index:
-            keys = {key for key in index if self._is_person_excluded("", key, meta, index)}
-            cached = index, keys | getattr(self, "_contacts_norm")
+        if cached is None or cached.get("index") is not index:
+            cached = {"index": index, "rooms": {}}
             object.__setattr__(self, "_hidden_keys", cached)
-        return _names_in_room(cached[1], room)
+        if room not in cached["rooms"]:
+            keys = {
+                key for key in index if self._is_person_excluded("", key, meta, index, room)
+            }
+            cached["rooms"][room] = keys | getattr(self, "_contacts_norm")
+        return _names_in_room(cached["rooms"][room], room)
 
     def _card_hidden(self, source: str, meta, index, sid: str) -> bool:
         """Treat a notification as one unit, including fields omitted from its preview."""
@@ -934,8 +1119,11 @@ class PrivacyPolicy:
                     return True
         return False
 
-    def filter_record_xml(self, text: str, meta, index) -> Optional[Element]:
-        return _clean_record_xml(text, lambda node: self.record_author_hidden(*_forward_sources(node), meta, index))[0]
+    def filter_record_xml(self, text: str, meta, index, *, room: str = "") -> Optional[Element]:
+        return _clean_record_xml(
+            text,
+            lambda node: self.record_author_hidden(*_forward_sources(node), meta, index, room=room),
+        )[0]
 
     def filter_message(
         self,
@@ -996,7 +1184,8 @@ class PrivacyPolicy:
 
         sender_wxid = str(msg.get("sender_wxid") or "").strip()
         sender_name = str(msg.get("sender") or msg.get("sender_name") or "").strip()
-        if self._is_person_excluded(sender_wxid, sender_name, meta_lookup, name_index, sid):
+        sid_names = (display, remark, nick_name, alias)
+        if self._is_person_excluded(sender_wxid, sender_name, meta_lookup, name_index, sid, room_names=sid_names):
             return None
         if sender_wxid and not sid and self.is_excluded(
             sender_wxid, remark=remark, nick_name=nick_name, alias=alias, tags=tags, is_group=False
@@ -1010,7 +1199,7 @@ class PrivacyPolicy:
         for key in ("transfer", "red_packet"):
             payment = msg.get(key)
             if isinstance(payment, PaymentInfo) and any(
-                self._is_person_excluded(uid, name, meta_lookup, name_index, sid)
+                self._is_person_excluded(uid, name, meta_lookup, name_index, sid, room_names=sid_names)
                 for uid, name in payment.parties.items()
             ):
                 return None
@@ -1059,13 +1248,13 @@ class PrivacyPolicy:
 
         def excluded(value: str) -> bool:
             name = strip_invisible_controls(_unescape_bounded(value)).strip()
-            return self._is_person_excluded("", name, meta_lookup, name_index, sid)
+            return self._is_person_excluded("", name, meta_lookup, name_index, sid, room_names=sid_names)
 
         if isinstance(source, str) and (
             isinstance(content, ForwardPreview) or "forwarded_items" in out
             or msg.get("sub_type") in (19, "19") or is_forward_message(source)
         ):
-            root = self.filter_record_xml(source, meta_lookup, name_index)
+            root = self.filter_record_xml(source, meta_lookup, name_index, room=sid)
             for field in ("snippet", "title", "description", "summary", "quoted", "reply_to_server_id",
                           "forwarded_items", "item_count", "transfer", "red_packet", "mini_program", "pat", "announcement"):
                 out.pop(field, None)
@@ -1096,7 +1285,8 @@ class PrivacyPolicy:
 
         def clean_quote(block: str) -> Optional[str]:
             root, changed = _clean_record_xml(
-                block, lambda node: self.record_author_hidden(*_forward_sources(node), meta_lookup, name_index),
+                block,
+                lambda node: self.record_author_hidden(*_forward_sources(node), meta_lookup, name_index, room=sid),
                 reference=True,
             )
             if root is None:
@@ -1131,7 +1321,7 @@ class PrivacyPolicy:
                 self.record_author_hidden(
                     [q_wxid] if q_wxid and not _is_group_session_id(q_wxid) else [],
                     [q_wxid] if _is_group_session_id(q_wxid) else [],
-                    [q_name] if q_name else [], meta_lookup, name_index,
+                    [q_name] if q_name else [], meta_lookup, name_index, room=sid,
                 )
                 or nested_quoted_excluded
             ):
@@ -1203,7 +1393,10 @@ class PrivacyPolicy:
                         sanitized["snippet"] = "撤回了一条消息"
                     return sanitized
         if source_ids is not None:
-            if any(self._is_person_excluded(uid, "", meta_lookup, name_index, sid) for uid in source_ids):
+            if any(
+                self._is_person_excluded(uid, "", meta_lookup, name_index, sid, room_names=sid_names)
+                for uid in source_ids
+            ):
                 return None
             return out
 

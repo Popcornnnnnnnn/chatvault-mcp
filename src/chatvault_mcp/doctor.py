@@ -1169,6 +1169,11 @@ def _check_privacy_policy(cfg: Optional[Config]) -> Dict[str, Any]:
     policy = PrivacyPolicy.from_env_and_config(cfg)
     summary_dict = policy.summary()
     if summary_dict["active"]:
+        extra = (
+            f", {summary_dict['excluded_group_members_count']} group member rule(s)"
+            if summary_dict.get("excluded_group_members_count")
+            else ""
+        )
         return _make_check(
             "privacy_policy",
             "Privacy Hide-List",
@@ -1176,7 +1181,7 @@ def _check_privacy_policy(cfg: Optional[Config]) -> Dict[str, Any]:
             (
                 f"Active ({summary_dict['excluded_contacts_count']} contact(s), "
                 f"{summary_dict['excluded_groups_count']} group(s), "
-                f"{summary_dict['excluded_tags_count']} tag(s))"
+                f"{summary_dict['excluded_tags_count']} tag(s){extra})"
             ),
             details=summary_dict,
         )

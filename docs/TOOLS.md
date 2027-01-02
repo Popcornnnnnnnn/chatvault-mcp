@@ -184,7 +184,7 @@ Every endpoint requires an `Authorization: Bearer <token>` header. Read the toke
 from `api-token` in the [runtime directory](CONFIG.md#rest-authentication-and-private-files).
 Missing or invalid credentials return HTTP 401. Replace path placeholders and `<query>` with URL-encoded values. Omit unused filters. Empty numeric and boolean values return HTTP 422.
 
-> **Privacy scope (fail-closed):** The bearer-authenticated loopback REST API enforces canonical `privacy_scope` (`PrivacyPolicy`) hide-lists (`excluded_contacts`, `excluded_groups`, `excluded_tags`) across query endpoints (returning `excluded: true` on directly queried hidden targets) and fails closed with HTTP `503` if privacy metadata is unreadable (`PrivacyMetadataError`).
+> **Privacy scope (fail-closed):** The bearer-authenticated loopback REST API enforces canonical `privacy_scope` (`PrivacyPolicy`) hide-lists (`excluded_contacts`, `excluded_groups`, `excluded_tags`, `excluded_group_members`) across query endpoints (returning `excluded: true` on directly queried hidden targets) and fails closed with HTTP `503` if privacy metadata is unreadable (`PrivacyMetadataError`).
 
 - `GET /api/stats` — Total chats, messages, and contact statistics.
 - `GET /api/group-join/state` — Opt-in [group-join](GROUP_JOIN.md) configuration summary and recent recorded outcomes (digests only).

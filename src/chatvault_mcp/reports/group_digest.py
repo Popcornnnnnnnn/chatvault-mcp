@@ -52,7 +52,7 @@ def _text_messages(
 ) -> list[dict]:
     messages = []
     for raw in reader.iter_transcript(session, message_type=1, window=window):
-        if (policy.excluded_contacts or policy.excluded_tags) and not getattr(raw["sender_wxid"], "verified", False):
+        if policy.has_sender_exclusions and not getattr(raw["sender_wxid"], "verified", False):
             # A shard-local numeric fallback cannot establish whether this sender is hidden.
             continue
         formatted = format_message_for_agent(

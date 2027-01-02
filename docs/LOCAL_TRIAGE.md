@@ -159,7 +159,7 @@ Example `triage.json` with a 30-second cooldown and quiet hours in UTC+8:
 }
 ```
 
-- ChatVault's usual config and environment privacy exclusions run before scoring.
+- ChatVault's usual config and environment privacy exclusions run before scoring, including per-group member exclusions (`excluded_group_members`).
   Only identifiers and display names present on the row are available. For
   reliable filtering include canonical session and sender IDs and filter at
   the source with full metadata. Tag exclusions stop the command because

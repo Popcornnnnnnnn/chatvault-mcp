@@ -119,7 +119,7 @@ def list_call_records(
             sender_wxid = str(msg.get("sender_wxid") or "").strip()
             sender_name = str(msg.get("sender") or "").strip()
             if privacy_policy is not None and not privacy_policy.is_empty:
-                if privacy_policy._is_person_excluded(sender_wxid, sender_name, meta_map, name_index):
+                if privacy_policy._is_person_excluded(sender_wxid, sender_name, meta_map, name_index, uname):
                     continue
             raw_content = msg.get("content")
             rec = parse_call_record(raw_content, sender_wxid=sender_wxid) or _fallback_record()
